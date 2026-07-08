@@ -39,6 +39,8 @@ pub enum ComputeRecallError {
     NotEnoughGroundTruth(usize, usize),
     #[error("number of groundtruth distances {0} does not match groundtruth entries {1}")]
     GroundTruthDistanceMismatch(usize, usize),
+    #[error(transparent)]
+    AveragePrecision(#[from] AveragePrecisionError),
 }
 
 /// An abstraction over data-structures such as vector-of-vectors.
@@ -151,6 +153,19 @@ pub fn knn<T>(
 where
     T: RecallCompatible,
 {
+    // Experimental change: compute average preciison instead of recall when
+    // GroundtruthMode is Flexible. We then take the metrics from the average precision
+    // and transform them into recall metrics
+    if let GroundTruthMode::Flexible = ground_truth_mode {
+        let average_precision_metrics = average_precision(groundtruth, results)?;
+        return Ok(RecallMetrics {
+            recall_k,
+            recall_n,
+            num_queries: average_precision_metrics.num_queries,
+            average: average_precision_metrics.average_precision,
+        });
+    }
+
     if recall_k > recall_n {
         return Err(ComputeRecallError::RecallKAndNError(recall_k, recall_n));
     }
