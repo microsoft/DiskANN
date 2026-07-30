@@ -233,3 +233,17 @@ impl TopkInlineFilter {
         "topk + inline filter"
     }
 }
+
+/// A search plugin for paged beta-filtered search.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PagedBetaFilter;
+
+impl PagedBetaFilter {
+    pub(crate) fn is_match(phase: &SearchPhase) -> bool {
+        phase.as_paged_beta_filter().is_ok()
+    }
+
+    pub(crate) const fn as_str() -> &'static str {
+        "paged beta filter"
+    }
+}

@@ -79,7 +79,8 @@ pub(crate) fn register_benchmarks(registry: &mut Registry) -> anyhow::Result<()>
             .search(plugins::TopkBetaFilter)
             .search(plugins::TopkMultihopFilter)
             .search(plugins::TopkInlineFilter)
-            .search(plugins::DeterminantDiversity),
+            .search(plugins::DeterminantDiversity)
+            .search(plugins::PagedBetaFilter),
     )?;
 
     registry.register(
@@ -93,7 +94,8 @@ pub(crate) fn register_benchmarks(registry: &mut Registry) -> anyhow::Result<()>
             .search(plugins::Range)
             .search(plugins::TopkBetaFilter)
             .search(plugins::TopkMultihopFilter)
-            .search(plugins::TopkInlineFilter),
+            .search(plugins::TopkInlineFilter)
+            .search(plugins::PagedBetaFilter),
     )?;
     registry.register(
         "graph-index-full-precision-i8",
@@ -756,6 +758,124 @@ where
 
         let result = search::knn::run(&inline, &groundtruth, steps)?;
         Ok(AggregatedSearchResults::Topk(result))
+    }
+}
+
+//------------------//
+// PagedBetaFilter  //
+//------------------//
+
+impl<DP, S> search::Plugin<DP, SearchPhase, Strategy<S>> for plugins::PagedBetaFilter
+where
+    DP: DataProvider<Context: Default, InternalId = u32, ExternalId = u32> + QueryType,
+    S: for<'a> glue::DefaultSearchStrategy<
+            'a,
+            DP,
+            &'a [DP::Element],
+            SearchAccessor: glue::SearchAccessor,
+        > + Clone
+        + AsyncFriendly,
+    diskann_providers::model::graph::provider::layers::BetaFilter<S, u32>:
+        for<'a> glue::SearchStrategy<
+            'a,
+            DP,
+            &'a [DP::Element],
+            SearchAccessor: glue::SearchAccessor,
+        >,
+{
+    fn is_match(&self, phase: &SearchPhase) -> bool {
+        plugins::PagedBetaFilter::is_match(phase)
+    }
+
+    fn kind(&self) -> &'static str {
+        plugins::PagedBetaFilter::as_str()
+    }
+
+    fn run(
+        &self,
+        index: Arc<DiskANNIndex<DP>>,
+        phase: &SearchPhase,
+        strategy: &Strategy<S>,
+    ) -> anyhow::Result<AggregatedSearchResults> {
+        let paged_beta = phase.as_paged_beta_filter()?;
+
+        let queries: Arc<Matrix<DP::Element>> = Arc::new(datafiles::load_dataset(
+            datafiles::BinFile(&paged_beta.queries),
+        )?);
+
+        let groundtruth =
+            datafiles::load_range_groundtruth(datafiles::BinFile(&paged_beta.groundtruth))?;
+
+        let bit_maps = generate_bitmaps(&paged_beta.query_predicates, &paged_beta.data_labels)?;
+
+        // Build per-query BetaFilter strategies (for biased graph traversal) and
+        // per-query label predicates (for post-filtering paged results) from the same bitmaps.
+        let label_providers: Vec<Arc<dyn diskann::graph::ext::labeled::QueryLabelProvider<u32>>> =
+            bit_maps
+                .iter()
+                .cloned()
+                .map(utils::filters::as_query_label_provider)
+                .collect();
+
+        let strategies = setup_filter_strategies(
+            paged_beta.beta,
+            label_providers.iter().cloned(),
+            strategy.inner(),
+        );
+
+        let labels: Arc<[_]> = label_providers.into();
+
+        let searcher = benchmark_core::search::graph::PagedBetaFilter::new(
+            index,
+            queries,
+            strategies,
+            labels,
+        )?;
+
+        let mut all = Vec::new();
+
+        for threads in paged_beta.num_threads.iter() {
+            for run in paged_beta.runs.iter() {
+                let setup = benchmark_core::search::Setup {
+                    threads: *threads,
+                    tasks: *threads,
+                    reps: paged_beta.reps,
+                };
+
+                let parameters: Vec<_> = run
+                    .search_l
+                    .iter()
+                    .map(|&l| {
+                        benchmark_core::search::Run::new(
+                            benchmark_core::search::graph::paged_beta::PagedBetaParams {
+                                l_value: l,
+                                max_pages: run.max_pages,
+                                search_n: run.search_n,
+                            },
+                            setup.clone(),
+                        )
+                    })
+                    .collect();
+
+                let summaries = benchmark_core::search::search_all(
+                    searcher.clone(),
+                    parameters.into_iter(),
+                    benchmark_core::search::graph::paged_beta::Aggregator::new(
+                        &groundtruth,
+                        run.recall_k,
+                        GroundTruthMode::Flexible,
+                    ),
+                )?;
+
+                all.extend(
+                    summaries
+                        .into_iter()
+                        .map(crate::index::result::SearchResults::from_paged_beta),
+                );
+            }
+        }
+
+        Ok(AggregatedSearchResults::Topk(all))
     }
 }
 

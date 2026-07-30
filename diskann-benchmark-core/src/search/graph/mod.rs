@@ -6,6 +6,7 @@
 pub mod inline;
 pub mod knn;
 pub mod multihop;
+pub mod paged_beta;
 pub mod range;
 
 pub mod strategy;
@@ -13,6 +14,7 @@ pub mod strategy;
 pub use inline::InlineFilterSearch;
 pub use knn::KNN;
 pub use multihop::MultiHop;
+pub use paged_beta::PagedBetaFilter;
 pub use range::Range;
 
 pub use strategy::Strategy;

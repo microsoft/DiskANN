@@ -224,6 +224,79 @@ impl BetaSearchPhase {
     }
 }
 
+/// Search parameters for a single paged beta-filtered run.
+///
+/// Like [`GraphSearch`] but with an additional `max_pages` field that caps
+/// how many paged-search iterations are performed per query.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PagedBetaGraphSearch {
+    pub(crate) search_n: usize,
+    pub(crate) search_l: Vec<usize>,
+    pub(crate) recall_k: usize,
+    /// Maximum number of pages to fetch per query before stopping.
+    pub(crate) max_pages: usize,
+}
+
+impl PagedBetaGraphSearch {
+    pub(crate) fn validate(&mut self, _checker: &mut Checker) -> Result<(), anyhow::Error> {
+        if self.max_pages == 0 {
+            return Err(anyhow::anyhow!("max_pages must be greater than 0"));
+        }
+        for (i, l) in self.search_l.iter().enumerate() {
+            if *l < self.search_n {
+                return Err(anyhow::anyhow!(
+                    "search_l {} at position {} is less than search_n: {}",
+                    l,
+                    i,
+                    self.search_n
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A paged beta-filtered search phase.
+///
+/// Like [`BetaSearchPhase`] but uses iterative paged graph traversal.
+/// For each query, pages of candidates are fetched and post-filtered by the
+/// per-query beta predicate until `search_n` results are found, `max_pages`
+/// pages have been fetched, or the graph search is exhausted.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PagedBetaSearchPhase {
+    pub(crate) queries: InputFile,
+    pub(crate) query_predicates: InputFile,
+    pub(crate) groundtruth: InputFile,
+    pub(crate) reps: NonZeroUsize,
+    pub(crate) beta: f32,
+    pub(crate) data_labels: InputFile,
+    pub(crate) num_threads: Vec<NonZeroUsize>,
+    pub(crate) runs: Vec<PagedBetaGraphSearch>,
+}
+
+impl PagedBetaSearchPhase {
+    pub(crate) fn validate(&mut self, checker: &mut Checker) -> Result<(), anyhow::Error> {
+        self.queries.resolve(checker)?;
+        self.query_predicates.resolve(checker)?;
+        self.data_labels.resolve(checker)?;
+
+        if self.beta <= 0.0 || self.beta > 1.0 {
+            return Err(anyhow::anyhow!(
+                "beta must be in the range (0, 1], got: {}",
+                self.beta
+            ));
+        }
+
+        self.groundtruth.resolve(checker)?;
+        for (i, run) in self.runs.iter_mut().enumerate() {
+            run.validate(checker)
+                .with_context(|| format!("search run {}", i))?;
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct MultihopFilterSearchPhase {
     pub(crate) queries: InputFile,
@@ -418,6 +491,7 @@ pub(crate) enum SearchPhase {
     TopkMultihopFilter(MultihopFilterSearchPhase),
     TopkInlineFilter(InlineFilterSearchPhase),
     TopkDeterminantDiversity(TopkDeterminantDiversityPhase),
+    PagedBetaFilter(PagedBetaSearchPhase),
 }
 
 #[derive(Debug, Error)]
@@ -446,6 +520,7 @@ impl SearchPhase {
             Self::TopkMultihopFilter(_) => SearchPhaseKind::TopkMultihopFilter,
             Self::TopkInlineFilter(_) => SearchPhaseKind::TopkInlineFilter,
             Self::TopkDeterminantDiversity(_) => SearchPhaseKind::TopkDeterminantDiversity,
+            Self::PagedBetaFilter(_) => SearchPhaseKind::PagedBetaFilter,
         }
     }
 
@@ -514,6 +589,18 @@ impl SearchPhase {
             )),
         }
     }
+
+    pub(crate) fn as_paged_beta_filter(
+        &self,
+    ) -> Result<&PagedBetaSearchPhase, WrongSearchPhaseKind> {
+        match self {
+            Self::PagedBetaFilter(phase) => Ok(phase),
+            _ => Err(WrongSearchPhaseKind::new(
+                SearchPhaseKind::PagedBetaFilter,
+                self.kind(),
+            )),
+        }
+    }
 }
 
 impl SearchPhase {
@@ -525,6 +612,7 @@ impl SearchPhase {
             SearchPhase::TopkMultihopFilter(phase) => phase.validate(checker),
             SearchPhase::TopkInlineFilter(phase) => phase.validate(checker),
             SearchPhase::TopkDeterminantDiversity(phase) => phase.validate(checker),
+            SearchPhase::PagedBetaFilter(phase) => phase.validate(checker),
         }
     }
 }
@@ -537,6 +625,7 @@ pub(crate) enum SearchPhaseKind {
     TopkMultihopFilter,
     TopkInlineFilter,
     TopkDeterminantDiversity,
+    PagedBetaFilter,
 }
 
 impl SearchPhaseKind {
@@ -548,6 +637,7 @@ impl SearchPhaseKind {
             Self::TopkMultihopFilter => "topk-multihop-filter",
             Self::TopkInlineFilter => "topk-inline-filter",
             Self::TopkDeterminantDiversity => "topk-determinant-diversity",
+            Self::PagedBetaFilter => "paged-beta-filter",
         }
     }
 }

@@ -131,6 +131,40 @@ impl SearchResults {
             mean_hops: mean_hops as f32,
         }
     }
+
+    pub fn from_paged_beta(
+        summary: benchmark_core::search::graph::paged_beta::Summary,
+    ) -> Self {
+        let benchmark_core::search::graph::paged_beta::Summary {
+            setup,
+            parameters,
+            end_to_end_latencies,
+            mean_latencies,
+            p90_latencies,
+            p99_latencies,
+            recall,
+            ..
+        } = summary;
+
+        let qps = end_to_end_latencies
+            .iter()
+            .map(|latency| recall.num_queries as f64 / latency.as_seconds())
+            .collect();
+
+        Self {
+            num_tasks: setup.tasks.into(),
+            search_n: parameters.search_n,
+            search_l: parameters.l_value,
+            qps,
+            search_latencies: end_to_end_latencies,
+            mean_latencies,
+            p90_latencies,
+            p99_latencies,
+            recall: (&recall).into(),
+            mean_cmps: 0.0,
+            mean_hops: 0.0,
+        }
+    }
 }
 
 fn format_search_results_table<F>(
