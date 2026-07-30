@@ -836,6 +836,20 @@ where
 
         for threads in paged_beta.num_threads.iter() {
             for run in paged_beta.runs.iter() {
+                // Load per-query start points if configured for this run.
+                if let Some(path) = &run.start_points_file {
+                    let start_ids =
+                        datafiles::load_groundtruth(datafiles::BinFile(path.as_path()), None)
+                            .map(Arc::new)
+                            .map_err(|e| {
+                                anyhow::anyhow!(
+                                    "Failed to load start_points_file {:?}: {}",
+                                    path,
+                                    e
+                                )
+                            })?;
+                    searcher.set_start_points(start_ids);
+                }
                 let setup = benchmark_core::search::Setup {
                     threads: *threads,
                     tasks: *threads,

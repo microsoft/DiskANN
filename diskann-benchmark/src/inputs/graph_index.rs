@@ -235,6 +235,10 @@ pub(crate) struct PagedBetaGraphSearch {
     pub(crate) recall_k: usize,
     /// Maximum number of pages to fetch per query before stopping.
     pub(crate) max_pages: usize,
+    /// Optional path to a per-query start-point file in groundtruth binary format.
+    /// When provided, the IDs are injected as extra start points for the paged traversal.
+    #[serde(default)]
+    pub(crate) start_points_file: Option<std::path::PathBuf>,
 }
 
 impl PagedBetaGraphSearch {
