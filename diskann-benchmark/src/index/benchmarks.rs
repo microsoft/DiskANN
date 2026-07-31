@@ -863,6 +863,7 @@ where
                         benchmark_core::search::Run::new(
                             benchmark_core::search::graph::paged_beta::PagedBetaParams {
                                 l_value: l,
+                                page_size: run.page_size,
                                 max_pages: run.max_pages,
                                 search_n: run.search_n,
                             },

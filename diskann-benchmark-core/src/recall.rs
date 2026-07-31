@@ -42,6 +42,8 @@ pub enum ComputeRecallError {
     NotEnoughGroundTruth(usize, usize),
     #[error("number of groundtruth distances {0} does not match groundtruth entries {1}")]
     GroundTruthDistanceMismatch(usize, usize),
+    #[error(transparent)]
+    AveragePrecision(#[from] AveragePrecisionError),
 }
 
 /// An abstraction over data-structures such as vector-of-vectors.
@@ -154,6 +156,54 @@ pub fn knn<T>(
 where
     T: RecallCompatible,
 {
+    // Experimental change: compute average preciison instead of recall when
+    // GroundtruthMode is Flexible. We then take the metrics from the average precision
+    // and transform them into recall metrics
+    if let GroundTruthMode::Flexible = ground_truth_mode {
+        if groundtruth_distances.is_none() {
+            let nrows = results.nrows();
+            if nrows != groundtruth.nrows() {
+                return Err(ComputeRecallError::RowsMismatch(nrows, groundtruth.nrows()));
+            }
+
+            let mut num_reported_results = 0usize;
+            let mut num_gt_results = 0usize;
+            let mut scratch = HashSet::new();
+
+            for i in 0..nrows {
+                let result = results.row(i);
+                let gt = groundtruth.row(i);
+                // Cap groundtruth at recall_k, matching the Fixed-mode behaviour.
+                let this_k = gt.len().min(recall_k);
+                scratch.clear();
+                scratch.extend(result.iter().cloned());
+                num_reported_results +=
+                    gt.iter().take(this_k).filter(|id| scratch.contains(*id)).count();
+                num_gt_results += this_k;
+            }
+
+            let average = if num_gt_results == 0 {
+                0.0
+            } else {
+                num_reported_results as f64 / num_gt_results as f64
+            };
+
+            eprintln!(
+                "[flexible recall] found {}/{} groundtruth matches across {} queries",
+                num_reported_results,
+                num_gt_results,
+                nrows,
+            );
+
+            return Ok(RecallMetrics {
+                recall_k,
+                recall_n,
+                num_queries: nrows,
+                average,
+            });
+        }
+    }
+
     if recall_k > recall_n {
         return Err(ComputeRecallError::RecallKAndNError(recall_k, recall_n));
     }
@@ -307,6 +357,10 @@ pub struct AveragePrecisionMetrics {
     pub num_queries: usize,
     /// The average precision
     pub average_precision: f64,
+    /// Total number of result entries that matched the groundtruth, summed across all queries.
+    pub num_reported_results: usize,
+    /// Total number of groundtruth entries across all queries.
+    pub num_gt_results: usize,
 }
 
 #[derive(Debug, Error)]
@@ -350,11 +404,17 @@ where
     }
 
     // Perform post-processing.
-    let average_precision = (num_reported_results as f64) / (num_gt_results as f64);
+    let average_precision = if num_gt_results == 0 {
+        0.0
+    } else {
+        (num_reported_results as f64) / (num_gt_results as f64)
+    };
 
     Ok(AveragePrecisionMetrics {
         average_precision,
         num_queries: nrows,
+        num_reported_results,
+        num_gt_results,
     })
 }
 

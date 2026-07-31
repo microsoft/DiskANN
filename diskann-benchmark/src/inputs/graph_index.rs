@@ -235,6 +235,8 @@ pub(crate) struct PagedBetaGraphSearch {
     pub(crate) recall_k: usize,
     /// Maximum number of pages to fetch per query before stopping.
     pub(crate) max_pages: usize,
+    /// Number of candidates to request per page. Must be <= each value in `search_l`.
+    pub(crate) page_size: usize,
     /// Optional path to a per-query start-point file in groundtruth binary format.
     /// When provided, the IDs are injected as extra start points for the paged traversal.
     #[serde(default)]
@@ -246,6 +248,9 @@ impl PagedBetaGraphSearch {
         if self.max_pages == 0 {
             return Err(anyhow::anyhow!("max_pages must be greater than 0"));
         }
+        if self.page_size == 0 {
+            return Err(anyhow::anyhow!("page_size must be greater than 0"));
+        }
         for (i, l) in self.search_l.iter().enumerate() {
             if *l < self.search_n {
                 return Err(anyhow::anyhow!(
@@ -253,6 +258,14 @@ impl PagedBetaGraphSearch {
                     l,
                     i,
                     self.search_n
+                ));
+            }
+            if self.page_size > *l {
+                return Err(anyhow::anyhow!(
+                    "page_size {} is greater than search_l {} at position {}",
+                    self.page_size,
+                    l,
+                    i
                 ));
             }
         }
