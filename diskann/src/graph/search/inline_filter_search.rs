@@ -326,6 +326,7 @@ fn compute_adaptive_l(base_l: usize, visited: usize, matched: usize, max_multipl
     };
 
     let multiplier = multiplier.clamp(1.0, max_multiplier);
+    let multiplier = multiplier * 3.0;
     (base_l as f64 * multiplier) as usize
 }
 
