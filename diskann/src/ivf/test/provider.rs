@@ -67,6 +67,17 @@ impl Provider {
         }
     }
 
+    /// Construct a provider publishing [`Snapshot::from_lists`].
+    ///
+    /// All counters will be initialized to zero.
+    pub fn from_lists<L, P>(dim: NonZeroUsize, lists: L) -> ANNResult<Self>
+    where
+        L: IntoIterator<Item = (Vec<f32>, P)>,
+        P: IntoIterator<Item = Vec<f32>>,
+    {
+        Ok(Self::new(Snapshot::from_lists(dim, lists)?))
+    }
+
     /// Fail the zero-based `nth` subsequent call of kind `call`, once.
     pub fn with_fault(self, call: Call, nth: usize) -> Self {
         Self {
@@ -116,6 +127,29 @@ impl traits::HasIds for Provider {
     type ListId = u32;
 }
 
+#[cfg(test)]
+impl Provider {
+    /// Seed a 1D fixture: list IDs follow slice order, point IDs follow flattened member order.
+    pub(super) fn line(lists: &[(f32, &[f32])]) -> Self {
+        Self::from_lists(
+            crate::utils::ONE,
+            lists
+                .iter()
+                .map(|&(centroid, xs)| (vec![centroid], xs.iter().map(|&x| vec![x]))),
+        )
+        .unwrap()
+    }
+
+    #[track_caller]
+    pub(super) fn assert_abandoned(&self, before: &Arc<Snapshot>) {
+        assert!(
+            Arc::ptr_eq(&self.snapshot(), before),
+            "an abandoned build must not publish"
+        );
+        drop(Build::new(self).expect("an abandoned build must release its lease"));
+    }
+}
+
 //---------//
 // Metrics //
 //---------//
@@ -136,6 +170,22 @@ pub enum Call {
     Finish,
     /// The scan of one list by a search.
     Scan,
+}
+
+#[cfg(test)]
+impl Call {
+    pub(super) const ALL: [Self; 10] = [
+        Self::Route,
+        Self::Find,
+        Self::Fill,
+        Self::AppendMembers,
+        Self::RemoveMembers,
+        Self::Retire,
+        Self::Create,
+        Self::RegionFinish,
+        Self::Finish,
+        Self::Scan,
+    ];
 }
 
 /// Provider calls and point distances accumulated across operations.
@@ -171,6 +221,53 @@ crate::test::cmp::verbose_eq!(Metrics {
     scan,
     distances,
 });
+
+#[cfg(test)]
+impl Metrics {
+    pub(super) fn count(self, call: Call) -> usize {
+        match call {
+            Call::Route => self.route,
+            Call::Find => self.find,
+            Call::Fill => self.fill,
+            Call::AppendMembers => self.append_members,
+            Call::RemoveMembers => self.remove_members,
+            Call::Retire => self.retire,
+            Call::Create => self.create,
+            Call::RegionFinish => self.region_finish,
+            Call::Finish => self.finish,
+            Call::Scan => self.scan,
+        }
+    }
+
+    pub(super) fn since(self, before: Self) -> Self {
+        Self {
+            route: self.route - before.route,
+            find: self.find - before.find,
+            fill: self.fill - before.fill,
+            append_members: self.append_members - before.append_members,
+            remove_members: self.remove_members - before.remove_members,
+            retire: self.retire - before.retire,
+            create: self.create - before.create,
+            region_finish: self.region_finish - before.region_finish,
+            finish: self.finish - before.finish,
+            scan: self.scan - before.scan,
+            distances: self.distances - before.distances,
+        }
+    }
+
+    /// Scanning should do no work other than visiting lists and scoring their members.
+    #[track_caller]
+    pub(super) fn assert_scans(self, lists: usize, points: usize) {
+        crate::test::cmp::assert_eq_verbose!(
+            self,
+            Self {
+                scan: lists,
+                distances: points,
+                ..Self::default()
+            }
+        );
+    }
+}
 
 /// The calls a provider serves, counted atomically.
 #[derive(Debug)]
@@ -276,6 +373,7 @@ impl Fault {
 ///
 /// Vectors are stored by point ID, so changes can name points by ID alone.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Snapshot {
     dim: usize,
     lists: BTreeMap<u32, StoredList>,
@@ -293,6 +391,43 @@ impl Snapshot {
             vectors: BTreeMap::new(),
             next_id: 0,
         }
+    }
+
+    /// Construct a validated snapshot from `(centroid, points)` lists.
+    ///
+    /// List IDs follow iterator order from zero; point IDs follow flattened member order
+    /// from zero.
+    ///
+    /// # Errors
+    ///
+    /// Fails if any centroid or vector does not match `dim`, or if list or point IDs
+    /// overflow `u32`.
+    pub fn from_lists<L, P>(dim: NonZeroUsize, lists: L) -> ANNResult<Self>
+    where
+        L: IntoIterator<Item = (Vec<f32>, P)>,
+        P: IntoIterator<Item = Vec<f32>>,
+    {
+        let mut snapshot = Self::new(dim);
+        for (centroid, points) in lists {
+            let list_id = snapshot.next_id;
+            snapshot.next_id = list_id
+                .checked_add(1)
+                .ok_or_else(|| message!("list IDs are exhausted"))?;
+
+            let mut members = Vec::new();
+            for vector in points {
+                let point_id = u32::try_from(snapshot.vectors.len())
+                    .map_err(|_| message!("point IDs are exhausted"))?;
+                snapshot.vectors.insert(point_id, vector);
+                members.push(point_id);
+            }
+            snapshot
+                .lists
+                .insert(list_id, StoredList { centroid, members });
+        }
+
+        snapshot.is_consistent()?;
+        Ok(snapshot)
     }
 
     /// Return the dimension of the vectors and centroids.
@@ -368,6 +503,31 @@ impl Snapshot {
         changes.lists.apply(&mut self.lists);
         self.vectors.extend(changes.vectors);
         self.next_id = changes.next_id;
+    }
+}
+
+#[cfg(test)]
+impl Snapshot {
+    pub(super) fn vectors(&self) -> &BTreeMap<u32, Vec<f32>> {
+        &self.vectors
+    }
+
+    /// Return `(list ID, centroid, member coordinates)` without reordering members.
+    #[track_caller]
+    pub(super) fn layout_1d(&self) -> Vec<(u32, f32, Vec<f32>)> {
+        assert_eq!(
+            self.dim(),
+            1,
+            "layout_1d requires a one-dimensional snapshot"
+        );
+        self.is_consistent().unwrap();
+        self.lists()
+            .iter()
+            .map(|(&id, list)| {
+                let points = list.members().iter().map(|p| self.vectors[p][0]).collect();
+                (id, list.centroid()[0], points)
+            })
+            .collect()
     }
 }
 
@@ -1005,6 +1165,8 @@ fn distance(x: &[f32], y: &[f32]) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use diskann_utils::assert_contains;
+
     use super::*;
 
     use crate::{
@@ -1012,25 +1174,25 @@ mod tests {
         ivf::{
             region::Region as _,
             split::{Links, links::LinkError},
-            test::harness::{assert_abandoned, assert_fails, assert_scans, batch, layout, line},
+            test::assert_fails,
             traits::{BuildAccessor as _, SearchAccessor as _},
         },
         test::cmp::assert_eq_verbose,
         utils::ONE,
     };
-    use diskann_utils::assert_contains;
-
-    async fn provider() -> Provider {
-        line(&[(0.0, &[0.0, 1.0]), (10.0, &[10.0]), (20.0, &[])]).await
+    fn provider() -> Provider {
+        Provider::line(&[(0.0, &[0.0, 1.0]), (10.0, &[10.0]), (20.0, &[])])
     }
 
     /// Collect routed list sizes, checking point counts and that errors emit nothing.
     async fn route(build: &mut Build<'_>, points: &[(u32, f32)]) -> ANNResult<Vec<(u32, usize)>> {
+        let batch: Vec<_> = points
+            .iter()
+            .map(|(id, x)| (*id, std::slice::from_ref(x)))
+            .collect();
         let mut reported = Vec::new();
         let routed = build
-            .route(&batch(points)[..], |list, size| {
-                reported.push((list, size.get()))
-            })
+            .route(&batch[..], |list, size| reported.push((list, size.get())))
             .await;
 
         match routed {
@@ -1095,12 +1257,53 @@ mod tests {
     // Snapshot //
     //----------//
 
+    #[test]
+    fn from_lists_populates_prescribed_lists_with_zero_metrics() {
+        // Routing would put point 0 at 6 in list 1, and point 2 at 1 in list 0.
+        let provider = Provider::line(&[(0.0, &[6.0, -1.0]), (10.0, &[]), (20.0, &[1.0])]);
+        let snapshot = provider.snapshot();
+
+        assert_eq!(
+            snapshot.layout_1d(),
+            [
+                (0, 0.0, vec![6.0, -1.0]),
+                (1, 10.0, vec![]),
+                (2, 20.0, vec![1.0])
+            ]
+        );
+        for (id, x) in [(0, 6.0), (1, -1.0), (2, 1.0)] {
+            assert_eq!(
+                snapshot.vector(id),
+                Some(&[x][..]),
+                "points are numbered in order"
+            );
+        }
+        assert_eq!(snapshot.next_list(), 3);
+        assert_eq!(
+            provider.metrics(),
+            Metrics::default(),
+            "seeding should not count"
+        );
+
+        assert!(Provider::line(&[]).snapshot().layout_1d().is_empty());
+
+        // Dimension mismatches fail validation.
+        assert_fails(
+            Snapshot::from_lists(ONE, [(vec![0.0, 1.0], std::iter::empty::<Vec<f32>>())]),
+            "list 0 has a centroid of 2 entries, expected 1",
+        );
+        assert_fails(
+            Snapshot::from_lists(ONE, [(vec![0.0], [vec![1.0, 2.0]])]),
+            "point 0 has a vector of 2 entries, expected 1",
+        );
+    }
+
     /// A change that breaks a snapshot.
     type Corrupt = fn(&mut Snapshot);
 
-    #[tokio::test]
-    async fn is_consistent_reports_each_violation() {
-        let valid = line(&[(0.0, &[0.0, 1.0]), (5.0, &[5.0])]).await.snapshot();
+    #[test]
+    fn is_consistent_reports_each_violation() {
+        let valid = Provider::line(&[(0.0, &[0.0, 1.0]), (5.0, &[5.0])]).snapshot();
         valid.is_consistent().unwrap();
 
         let cases: [(Corrupt, &str); 7] = [
@@ -1143,9 +1346,9 @@ mod tests {
     // Route //
     //-------//
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn route_appends_each_point_to_its_nearest_list() {
-        let provider = provider().await;
+        let provider = provider();
         let mut build = Build::new(&provider).unwrap();
 
         // Point 4 at 5 is as near list 0 as list 1, and goes to the lower ID.
@@ -1158,7 +1361,7 @@ mod tests {
 
         build.finish().await.unwrap();
         assert_eq!(
-            layout(&provider.snapshot()),
+            provider.snapshot().layout_1d(),
             [
                 (0, 0.0, vec![0.0, 1.0, 5.0, -1.0]),
                 (1, 10.0, vec![10.0, 9.0]),
@@ -1167,10 +1370,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn route_rejects_bad_batches_without_changes() {
-        let provider = provider().await;
-        let before = layout(&provider.snapshot());
+        let provider = provider();
+        let before = provider.snapshot().layout_1d();
 
         let cases: [(&[(u32, f32)], &str); 3] = [
             (&[], "cannot insert an empty batch"),
@@ -1182,10 +1385,10 @@ mod tests {
             assert_fails(route(&mut build, points).await, expected);
 
             build.finish().await.unwrap();
-            assert_eq!(layout(&provider.snapshot()), before);
+            assert_eq!(provider.snapshot().layout_1d(), before);
         }
 
-        let provider = line(&[]).await;
+        let provider = Provider::line(&[]);
         let mut build = Build::new(&provider).unwrap();
         assert_fails(
             route(&mut build, &[(0, 1.0)]).await,
@@ -1197,9 +1400,9 @@ mod tests {
     // Fill //
     //------//
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn fill_lends_lists_and_one_matrix_of_their_vectors() {
-        let provider = provider().await;
+        let provider = provider();
         let mut build = Build::new(&provider).unwrap();
         route(&mut build, &[(3, 2.0)]).await.unwrap();
 
@@ -1227,9 +1430,9 @@ mod tests {
         assert_unfilled(&region, 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn fill_rejects_lists_it_cannot_gather() {
-        let provider = provider().await;
+        let provider = provider();
         let mut build = Build::new(&provider).unwrap();
 
         assert_fails(build.fill([0, 3].into_iter()).await, "list 3 is not live");
@@ -1280,9 +1483,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn region_reads_see_the_lists_as_filled() {
-        let provider = provider().await;
+        let provider = provider();
         let mut build = Build::new(&provider).unwrap();
         let mut region = build.fill([0, 1].into_iter()).await.unwrap();
 
@@ -1296,14 +1499,13 @@ mod tests {
         assert_unfilled(&region, created);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn region_writes_edit_members_and_lists() {
-        let provider = line(&[
+        let provider = Provider::line(&[
             (0.0, &[0.0, 1.0, 2.0, 3.0]),
             (10.0, &[10.0]),
             (20.0, &[20.0]),
-        ])
-        .await;
+        ]);
         let mut build = Build::new(&provider).unwrap();
         let mut region = build.fill([0, 1, 2].into_iter()).await.unwrap();
 
@@ -1321,7 +1523,7 @@ mod tests {
 
         let snapshot = provider.snapshot();
         assert_eq!(
-            layout(&snapshot),
+            snapshot.layout_1d(),
             [
                 (0, 0.0, vec![1.0, 3.0]),
                 (1, 10.0, vec![10.0, 2.0, 0.0]),
@@ -1332,7 +1534,7 @@ mod tests {
         assert_eq!(snapshot.next_list(), 5);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn region_writes_reject_contract_violations() {
         let cases: [(Write, &str); 10] = [
             (|r| r.append_members(2, &[0]), "list 2 was not filled"),
@@ -1374,7 +1576,7 @@ mod tests {
             ),
         ];
 
-        let provider = provider().await;
+        let provider = provider();
         for (write, expected) in cases {
             let mut build = Build::new(&provider).unwrap();
             let mut region = build.fill([0, 1].into_iter()).await.unwrap();
@@ -1382,7 +1584,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn region_create_fails_once_list_ids_are_exhausted() {
         let mut snapshot = Snapshot::new(ONE);
         snapshot.next_id = u32::MAX - 1;
@@ -1394,9 +1596,9 @@ mod tests {
         assert_fails(region.create(&[0.0], &[]), "list IDs are exhausted");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn region_finish_shows_its_changes_to_the_rest_of_the_build() {
-        let provider = provider().await;
+        let provider = provider();
         let mut build = Build::new(&provider).unwrap();
         let mut region = build.fill([0].into_iter()).await.unwrap();
         region.retire(0).unwrap();
@@ -1419,7 +1621,7 @@ mod tests {
         // Finishing the build publishes the changes.
         build.finish().await.unwrap();
         assert_eq!(
-            layout(&provider.snapshot()),
+            provider.snapshot().layout_1d(),
             [
                 (1, 10.0, vec![10.0]),
                 (2, 20.0, vec![]),
@@ -1428,10 +1630,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn region_dropped_without_finish_discards_its_changes() {
-        let provider = provider().await;
-        let before = layout(&provider.snapshot());
+        let provider = provider();
+        let before = provider.snapshot().layout_1d();
         let mut build = Build::new(&provider).unwrap();
         let mut region = build.fill([0, 1].into_iter()).await.unwrap();
         region.remove_members(0, &[1]).unwrap();
@@ -1448,7 +1650,7 @@ mod tests {
 
         build.finish().await.unwrap();
         let snapshot = provider.snapshot();
-        assert_eq!(layout(&snapshot), before);
+        assert_eq!(snapshot.layout_1d(), before);
         assert_eq!(
             snapshot.next_list(),
             4,
@@ -1460,9 +1662,9 @@ mod tests {
     // Find //
     //------//
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn find_emits_the_nearest_live_lists_that_pred_accepts() {
-        let provider = line(&[(0.0, &[]), (10.0, &[]), (20.0, &[]), (30.0, &[])]).await;
+        let provider = Provider::line(&[(0.0, &[]), (10.0, &[]), (20.0, &[]), (30.0, &[])]);
         let build = Build::new(&provider).unwrap();
 
         // Nearest first and then by ID, the list itself included.
@@ -1481,9 +1683,9 @@ mod tests {
         assert_fails(find(&build, 4, 1, |_| true).await, "list 4 is not live");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn find_propagates_emit_errors_without_further_callbacks() {
-        let provider = provider().await;
+        let provider = provider();
         let build = Build::new(&provider).unwrap();
         let all = [0, 1, 2];
 
@@ -1516,9 +1718,9 @@ mod tests {
     // Build //
     //-------//
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn build_new_fails_while_another_build_is_live() {
-        let provider = provider().await.with_fault(Call::Finish, 0);
+        let provider = provider().with_fault(Call::Finish, 0);
 
         let build = Build::new(&provider).unwrap();
         assert_fails(Build::new(&provider), "another build is live");
@@ -1537,9 +1739,9 @@ mod tests {
         assert!(Build::new(&provider).is_ok());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn build_dropped_without_finish_publishes_nothing() {
-        let provider = provider().await;
+        let provider = provider();
         let before = provider.snapshot();
 
         let mut build = Build::new(&provider).unwrap();
@@ -1549,12 +1751,12 @@ mod tests {
         region.finish().await.unwrap();
         drop(build);
 
-        assert_abandoned(&provider, &before);
+        provider.assert_abandoned(&before);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn build_finish_dropped_without_polling_publishes_nothing() {
-        let provider = provider().await;
+        let provider = provider();
         let before = provider.snapshot();
 
         let mut build = Build::new(&provider).unwrap();
@@ -1563,13 +1765,13 @@ mod tests {
         assert_fails(Build::new(&provider), "another build is live");
         drop(finish);
 
-        assert_abandoned(&provider, &before);
+        provider.assert_abandoned(&before);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn build_finish_publishes_in_place_unless_the_snapshot_is_held() {
-        let provider = provider().await;
-        let mut expected = layout(&provider.snapshot());
+        let provider = provider();
+        let mut expected = provider.snapshot().layout_1d();
 
         // Point 3 at 4 joins list 0, in place.
         let address = Arc::as_ptr(&provider.snapshot());
@@ -1594,11 +1796,11 @@ mod tests {
         build.finish().await.unwrap();
 
         assert!(!Arc::ptr_eq(&provider.snapshot(), &held));
-        assert_eq!(layout(&held), expected);
+        assert_eq!(held.layout_1d(), expected);
         assert_eq!(scan(&search, 1).await.unwrap(), [(2, 16.0)]);
 
         expected[1].2.push(14.0);
-        assert_eq!(layout(&provider.snapshot()), expected);
+        assert_eq!(provider.snapshot().layout_1d(), expected);
         let search = Search::new(&provider, &[14.0]);
         assert_eq!(scan(&search, 1).await.unwrap(), [(2, 16.0), (4, 0.0)]);
     }
@@ -1607,19 +1809,21 @@ mod tests {
     // Search //
     //--------//
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn scan_pushes_every_member_of_the_nearest_lists() {
         // Query 5 is as near list 0 as list 1, so list 0 comes first; list 2 is empty.
         let all = [(0, 25.0), (1, 16.0), (2, 25.0)];
         for (nprobe, expected) in [(1, &all[..2]), (2, &all[..]), (4, &all[..])] {
-            let provider = provider().await;
+            let provider = provider();
             let search = Search::new(&provider, &[5.0]);
             assert_eq!(scan(&search, nprobe).await.unwrap(), expected);
 
-            assert_scans(provider.metrics(), nprobe.min(3), expected.len());
+            provider
+                .metrics()
+                .assert_scans(nprobe.min(3), expected.len());
         }
 
-        let provider = line(&[]).await;
+        let provider = Provider::line(&[]);
         let search = Search::new(&provider, &[5.0]);
         assert!(scan(&search, 1).await.unwrap().is_empty());
     }
@@ -1628,9 +1832,9 @@ mod tests {
     // Metrics and faults //
     //--------------------//
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn metrics_count_every_call_served() {
-        let provider = provider().await;
+        let provider = provider();
 
         // The calls of an abandoned build count, failed ones included.
         let mut build = Build::new(&provider).unwrap();
@@ -1666,11 +1870,11 @@ mod tests {
         assert_eq_verbose!(provider.metrics(), expected);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn with_fault_fails_only_the_nth_call_of_its_kind() {
         // Fill 1 fails, and fills 0 and 2 succeed.
         {
-            let provider = provider().await.with_fault(Call::Fill, 1);
+            let provider = provider().with_fault(Call::Fill, 1);
             let mut build = Build::new(&provider).unwrap();
             build.fill([0].into_iter()).await.unwrap();
             assert_fails(build.fill([0].into_iter()).await, "injected Fill failure");
@@ -1680,11 +1884,11 @@ mod tests {
 
         // A scan stopped by a fault counts the distances of the list it scanned.
         {
-            let provider = provider().await.with_fault(Call::Scan, 1);
+            let provider = provider().with_fault(Call::Scan, 1);
             let search = Search::new(&provider, &[4.0]);
             assert_fails(scan(&search, 2).await, "injected Scan failure");
 
-            assert_scans(provider.metrics(), 2, 2);
+            provider.metrics().assert_scans(2, 2);
         }
     }
 }

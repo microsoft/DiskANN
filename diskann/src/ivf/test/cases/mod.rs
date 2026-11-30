@@ -4,11 +4,11 @@
  */
 
 mod grid_insert;
+mod helpers;
 mod insert;
 mod reassign;
-mod search;
 mod split;
 
-/// Set to `true` and recompile to record and compare centroids and ordered members.
-/// Regenerate grid baselines after changing this flag; list sizes are always checked.
+/// Set to `true` and regenerate grid baselines to include centroids and ordered members.
+/// This only controls serialization; builds are always compared in full across modes.
 const DUMP_IVF_STATE: bool = false;

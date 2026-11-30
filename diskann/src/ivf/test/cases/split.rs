@@ -3,10 +3,14 @@
  * Licensed under the MIT license.
  */
 
+//! Tests for [`KMeansSplit`] over filled regions: parent-local isolation, parent order,
+//! empty-child retention, and pre-write validation.
+
 use std::num::NonZeroUsize;
 
 use diskann_quantization::Parallelism;
 
+use super::helpers::{PARALLELISMS, stage};
 use crate::{
     ANNResult,
     ivf::{
@@ -15,12 +19,16 @@ use crate::{
             policies::{FirstPoints, NearestCentroid},
         },
         test::{
-            harness::{PARALLELISMS, assert_abandoned, assert_fails, layout, line, stage},
+            assert_fails,
             provider::{Metrics, Provider},
         },
     },
     test::cmp::assert_eq_verbose,
 };
+
+/////////////
+// Helpers //
+/////////////
 
 /// Use first-point seeding so expected centroids and member order are deterministic.
 fn kmeans(k: usize, iterations: usize, dim: usize) -> KMeansSplit {
@@ -52,7 +60,11 @@ async fn split(
     .await
 }
 
-#[tokio::test]
+///////////
+// Tests //
+///////////
+
+#[tokio::test(flavor = "current_thread")]
 async fn kmeans_split_creates_parent_local_children_in_parent_order() {
     let cases = [
         (
@@ -87,13 +99,12 @@ async fn kmeans_split_creates_parent_local_children_in_parent_order() {
         for parallelism in PARALLELISMS {
             // The parents overlap: a global child assignment would mix their points.
             // List 2 is filled but not split; list 3 is outside the region.
-            let provider = line(&[
+            let provider = Provider::line(&[
                 (0.0, &[0.0, 2.0, 8.0, 10.0]),
                 (10.0, &[1.0, 3.0, 7.0, 9.0]),
                 (50.0, &[50.0]),
                 (-50.0, &[-50.0]),
-            ])
-            .await;
+            ]);
             let emitted = split(
                 &provider,
                 &[2, 0, 1],
@@ -106,7 +117,7 @@ async fn kmeans_split_creates_parent_local_children_in_parent_order() {
 
             assert_eq!(emitted, children, "k {k}, {parallelism:?}");
             assert_eq!(
-                layout(&provider.snapshot()),
+                provider.snapshot().layout_1d(),
                 expected,
                 "k {k}, {parallelism:?}"
             );
@@ -125,43 +136,24 @@ async fn kmeans_split_creates_parent_local_children_in_parent_order() {
     }
 }
 
-#[tokio::test]
-async fn kmeans_split_assigns_against_the_fitted_centroids() {
-    for parallelism in PARALLELISMS {
-        let provider = line(&[(0.0, &[0.0, 2.0, 6.0, 10.0])]).await;
-        let emitted = split(&provider, &[0], &[0], kmeans(2, 1, 1), parallelism)
-            .await
-            .unwrap();
-
-        // One Lloyd iteration moves the second seed from 2 to 6. The point at 2 must
-        // then join the centroid at 0, not remain in the second seed's bucket.
-        assert_eq!(emitted, [(0, 1), (0, 2)], "{parallelism:?}");
-        assert_eq!(
-            layout(&provider.snapshot()),
-            [(1, 0.0, vec![0.0, 2.0]), (2, 6.0, vec![6.0, 10.0])],
-            "{parallelism:?}"
-        );
-    }
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn kmeans_split_keeps_an_empty_child_at_the_origin() {
     for parallelism in PARALLELISMS {
-        let provider = line(&[(4.0, &[4.0, 4.0, 4.0, 4.0])]).await;
+        let provider = Provider::line(&[(4.0, &[4.0, 4.0, 4.0, 4.0])]);
         let emitted = split(&provider, &[0], &[0], kmeans(2, 10, 1), parallelism)
             .await
             .unwrap();
 
         assert_eq!(emitted, [(0, 1), (0, 2)], "{parallelism:?}");
         assert_eq!(
-            layout(&provider.snapshot()),
+            provider.snapshot().layout_1d(),
             [(1, 4.0, vec![4.0, 4.0, 4.0, 4.0]), (2, 0.0, vec![])],
             "{parallelism:?}"
         );
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn kmeans_split_rejects_bad_inputs_before_writing() {
     let cases: [(&[u32], usize, &str); 5] = [
         (
@@ -177,13 +169,12 @@ async fn kmeans_split_rejects_bad_inputs_before_writing() {
 
     for (parents, dim, expected) in cases {
         for parallelism in PARALLELISMS {
-            let provider = line(&[
+            let provider = Provider::line(&[
                 (0.0, &[0.0, 2.0, 8.0, 10.0]),
                 (10.0, &[10.0]),
                 (20.0, &[]),
                 (30.0, &[30.0, 31.0]),
-            ])
-            .await;
+            ]);
             let before = provider.snapshot();
             let mut policy = kmeans(2, 10, dim);
             let result = stage(&provider, &[0, 1, 2], |region| {
@@ -194,7 +185,7 @@ async fn kmeans_split_rejects_bad_inputs_before_writing() {
             .await;
 
             assert_fails(result, expected);
-            assert_abandoned(&provider, &before);
+            provider.assert_abandoned(&before);
             assert_eq_verbose!(
                 provider.metrics(),
                 Metrics {

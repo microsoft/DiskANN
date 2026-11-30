@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! A reference provider for the IVF index, and the fixtures its tests share.
+//! A reference provider for the IVF index and its test cases.
 
 pub mod provider;
 
@@ -11,4 +11,7 @@ pub mod provider;
 mod cases;
 
 #[cfg(test)]
-mod harness;
+#[track_caller]
+fn assert_fails<T: std::fmt::Debug, E: std::fmt::Display>(result: Result<T, E>, expected: &str) {
+    diskann_utils::assert_contains!(result.unwrap_err().to_string(), expected);
+}

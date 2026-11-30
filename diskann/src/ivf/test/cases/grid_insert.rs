@@ -3,38 +3,41 @@
  * Licensed under the MIT license.
  */
 
-//! Representative grid-insertion baselines followed by limited/full-probe search.
+//! Baseline regression tests for single and batch grid insertion followed by search.
 //!
 //! Every run records list sizes and provider call counts. Full layouts are opt-in via
-//! [`super::DUMP_IVF_STATE`]. A fresh Rayon build must match the Sequential baseline exactly.
+//! [`super::DUMP_IVF_STATE`]. Sequential and Rayon builds must match in memory, even
+//! when their layouts are omitted from the baseline.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use diskann_quantization::Parallelism;
 use diskann_utils::views::rowmajor::Matrix;
 
+use super::{
+    DUMP_IVF_STATE,
+    helpers::{config, run_search},
+    insert::run_insert,
+};
 use crate::{
     graph::test::synthetic::Grid,
     ivf::{
-        Config, InsertStats, ReassignCount,
-        test::{
-            harness::{
-                assert_neighbors, assert_points, assert_protocol, assert_scans, brute_force,
-                config, delta, insert, line, scanned_brute_force, search,
-            },
-            provider::{Metrics, Provider, Snapshot},
-        },
+        Config, ReassignCount,
+        test::provider::{Metrics, Provider, Snapshot},
     },
     test::{
-        TestFormat, TestRoot,
+        TestFormat, TestPath, TestRoot,
         cmp::{assert_eq_verbose, verbose_eq},
         get_or_save_test_results_with_format,
+        tokio::current_thread_runtime,
     },
 };
 
-use super::DUMP_IVF_STATE;
-
 const SIZE: usize = 100;
+
+fn root() -> TestRoot {
+    TestRoot::new("ivf/test/cases/grid_insert")
+}
 
 /////////////
 // Results //
@@ -123,54 +126,33 @@ verbose_eq!(GridInsertBaseline {
 // Helpers //
 /////////////
 
-/// Chunk input into separate builds; `batch_size` is independent of the split threshold.
+/// Chunk input into separate builds, each checked by [`run_insert`], and return the number
+/// of lists split by each. `batch_size` is independent of the split threshold.
 async fn run_build(
     config: &Config,
     provider: &Provider,
     points: &[(u32, &[f32])],
     batch_size: usize,
     parallelism: Parallelism,
-) -> (usize, Vec<usize>) {
-    let mut num_inserted = 0;
+) -> Vec<usize> {
     let mut splits_per_batch = Vec::new();
     for batch in points.chunks(batch_size) {
-        let before = provider.snapshot();
-        let metrics = provider.metrics();
-        let stats = insert(config, provider, batch, parallelism).await.unwrap();
-        let after = provider.snapshot();
-        assert_protocol(
-            &before,
-            &after,
-            *config,
-            &stats,
-            delta(metrics, provider.metrics()),
-        );
-        let InsertStats { inserted, splits } = stats;
-        assert_eq!(inserted, batch.len());
-        num_inserted += inserted;
-        splits_per_batch.push(splits);
+        let result = run_insert(config, provider, batch, parallelism).await;
+        splits_per_batch.push(result.stats.splits);
     }
-    (num_inserted, splits_per_batch)
+    splits_per_batch
 }
 
-async fn run_searches(provider: &Provider, snapshot: &Snapshot) -> Vec<GridSearch> {
+async fn run_searches(provider: &Provider) -> Vec<GridSearch> {
     let k = 10;
+    let snapshot = provider.snapshot();
     let all = snapshot.lists().len();
     let probes: BTreeSet<_> = [1, 2, all].map(|n| n.min(all)).into_iter().collect();
     let mut searches = Vec::new();
     for coordinate in [-1.0, SIZE as f32] {
         let query = vec![coordinate; snapshot.dim()];
         for &nprobe in &probes {
-            let candidates = if nprobe >= all {
-                brute_force(snapshot, &query)
-            } else {
-                scanned_brute_force(snapshot, &query, nprobe)
-            };
-            let before = provider.metrics();
-            let found = search(provider, &query, k, nprobe).await.unwrap();
-            assert_neighbors(&found, &candidates, k);
-            let metrics = delta(before, provider.metrics());
-            assert_scans(metrics, nprobe.min(all), candidates.len());
+            let (found, metrics) = run_search(provider, &query, k, nprobe).await;
             searches.push(GridSearch {
                 query: query.clone(),
                 k,
@@ -191,23 +173,20 @@ async fn run_grid(
     batch_size: usize,
     config: Config,
     parallelism: Parallelism,
-) -> GridInsertBaseline {
+) -> (GridInsertBaseline, Arc<Snapshot>) {
     let data = Grid::One.data(SIZE);
     let points: Vec<_> = data
         .rows()
         .enumerate()
         .map(|(id, vector)| (u32::try_from(id).unwrap(), vector))
         .collect();
-    let provider = line(&[(0.0, &[])]).await;
-    let (num_inserted, splits_per_batch) =
-        run_build(&config, &provider, &points, batch_size, parallelism).await;
+    let provider = Provider::line(&[(0.0, &[])]);
+    let splits_per_batch = run_build(&config, &provider, &points, batch_size, parallelism).await;
 
     let snapshot = provider.snapshot();
-    assert_points(&snapshot, points.iter().copied());
-    assert_eq!(num_inserted, points.len());
     // Capture insertion work before search increments the same provider counters.
     let insert_metrics = provider.metrics();
-    let searches = run_searches(&provider, &snapshot).await;
+    let searches = run_searches(&provider).await;
     let list_sizes = snapshot
         .lists()
         .iter()
@@ -225,7 +204,7 @@ async fn run_grid(
             .collect()
     });
 
-    GridInsertBaseline {
+    let baseline = GridInsertBaseline {
         description: format!(
             "Insert {} grid points in batches of {batch_size}.",
             points.len()
@@ -242,68 +221,158 @@ async fn run_grid(
             },
             split_iterations: config.split_iterations().get(),
         },
-        num_inserted,
+        num_inserted: points.len(),
         splits_per_batch,
         insert_metrics,
         list_sizes,
         searches,
         lists,
-    }
+    };
+    (baseline, snapshot)
 }
 
-async fn grid_insert_impl(batch_size: usize, configurations: &[(usize, usize)]) {
-    for &(split_k, neighbors) in configurations {
-        let config = config(8, split_k, neighbors);
-        let baseline = run_grid(batch_size, config, Parallelism::Sequential).await;
-        let reassign = if neighbors == 0 {
-            "none".to_string()
-        } else {
-            neighbors.to_string()
-        };
-        let name = format!(
-            "insert_{}_{}_batch_{batch_size}/k_{split_k}_reassign_{reassign}",
-            baseline.parameters.grid_dims, baseline.parameters.grid_size,
-        );
-        let mut root = TestRoot::new("ivf/test/cases/grid_insert");
-        let expected = get_or_save_test_results_with_format(
-            &root.path().push(&name),
-            &baseline,
-            TestFormat::InlineNumericPairs,
-        );
-        assert_eq_verbose!(expected, baseline, "{name}");
+////////////////
+// Test logic //
+////////////////
 
-        let rayon = run_grid(batch_size, config, Parallelism::Rayon).await;
-        assert_eq_verbose!(baseline, rayon, "{name}");
-    }
+/// Parameters for a single grid-insertion baseline test.
+struct TestParams {
+    batch_size: usize,
+    split_k: usize,
+    neighbors: usize,
 }
 
-///////////
-// Tests //
-///////////
-
-#[tokio::test]
-async fn single_1d_100() {
-    grid_insert_impl(1, &[(4, 0), (4, 2)]).await;
+fn baseline_name(grid_dims: usize, grid_size: usize, params: &TestParams) -> String {
+    let reassign = if params.neighbors == 0 {
+        "none".to_string()
+    } else {
+        params.neighbors.to_string()
+    };
+    format!(
+        "insert_{grid_dims}_{grid_size}_batch_{}/k_{}_reassign_{reassign}",
+        params.batch_size, params.split_k,
+    )
 }
 
-#[tokio::test]
-async fn batch_10_1d_100() {
-    grid_insert_impl(10, &[(2, 0), (2, 2), (4, 2)]).await;
+fn _grid_build_and_search(params: TestParams, mut parent: TestPath<'_>) {
+    let rt = current_thread_runtime();
+    let cfg = config(8, params.split_k, params.neighbors);
+
+    let (baseline, sequential_state) =
+        rt.block_on(run_grid(params.batch_size, cfg, Parallelism::Sequential));
+    let name = baseline_name(
+        baseline.parameters.grid_dims,
+        baseline.parameters.grid_size,
+        &params,
+    );
+    let expected = get_or_save_test_results_with_format(
+        &parent.push(&name),
+        &baseline,
+        TestFormat::InlineNumericPairs,
+    );
+    assert_eq_verbose!(expected, baseline, "{name}");
+
+    let (rayon, rayon_state) = rt.block_on(run_grid(params.batch_size, cfg, Parallelism::Rayon));
+    assert_eq_verbose!(baseline, rayon, "{name}");
+    assert_eq!(sequential_state, rayon_state, "{name}: published state");
 }
 
-#[tokio::test]
-async fn batch_all_1d_100() {
-    grid_insert_impl(SIZE, &[(4, 0)]).await;
+///////////////////
+// Single-insert //
+///////////////////
+
+#[test]
+fn single_1d_100_k4_reassign_none() {
+    _grid_build_and_search(
+        TestParams {
+            batch_size: 1,
+            split_k: 4,
+            neighbors: 0,
+        },
+        root().path(),
+    );
 }
 
-#[tokio::test]
-async fn grid_searches_use_distinct_available_probe_counts() {
+#[test]
+fn single_1d_100_k4_reassign_2() {
+    _grid_build_and_search(
+        TestParams {
+            batch_size: 1,
+            split_k: 4,
+            neighbors: 2,
+        },
+        root().path(),
+    );
+}
+
+/////////////////////////////
+// Batch-insert (size 10)  //
+/////////////////////////////
+
+#[test]
+fn batch_10_1d_100_k2_reassign_none() {
+    _grid_build_and_search(
+        TestParams {
+            batch_size: 10,
+            split_k: 2,
+            neighbors: 0,
+        },
+        root().path(),
+    );
+}
+
+#[test]
+fn batch_10_1d_100_k2_reassign_2() {
+    _grid_build_and_search(
+        TestParams {
+            batch_size: 10,
+            split_k: 2,
+            neighbors: 2,
+        },
+        root().path(),
+    );
+}
+
+#[test]
+fn batch_10_1d_100_k4_reassign_2() {
+    _grid_build_and_search(
+        TestParams {
+            batch_size: 10,
+            split_k: 4,
+            neighbors: 2,
+        },
+        root().path(),
+    );
+}
+
+///////////////////////////////
+// Batch-insert (all-at-once) //
+///////////////////////////////
+
+#[test]
+fn batch_all_1d_100_k4_reassign_none() {
+    _grid_build_and_search(
+        TestParams {
+            batch_size: SIZE,
+            split_k: 4,
+            neighbors: 0,
+        },
+        root().path(),
+    );
+}
+
+/////////////////////
+// Probe selection //
+/////////////////////
+
+#[test]
+fn grid_searches_use_distinct_available_probe_counts() {
+    let rt = current_thread_runtime();
     let lists: &[(f32, &[f32])] = &[(0.0, &[0.0]), (10.0, &[10.0]), (20.0, &[20.0])];
     let cases: [(usize, &[usize]); 3] = [(1, &[1]), (2, &[1, 2]), (3, &[1, 2, 3])];
     for (count, probes) in cases {
-        let provider = line(&lists[..count]).await;
-        let snapshot = provider.snapshot();
-        let searches = run_searches(&provider, &snapshot).await;
+        let provider = Provider::line(&lists[..count]);
+        let searches = rt.block_on(run_searches(&provider));
         let actual: Vec<_> = searches.into_iter().map(|s| (s.query, s.nprobe)).collect();
         let expected: Vec<_> = [-1.0, SIZE as f32]
             .into_iter()
