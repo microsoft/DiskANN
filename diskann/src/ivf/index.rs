@@ -121,8 +121,8 @@ impl IVFIndex {
     ///
     /// # Errors
     ///
-    /// Fails if the batch is empty, or if a provider call or split fails. Any failure
-    /// abandons the operation: the accessor is dropped without being finished.
+    /// Fails if the batch is empty, or if a provider call, split or reassignment fails.
+    /// Any failure abandons the operation; the accessor is dropped without being `finish`ed.
     pub fn insert_batch<'a, A, B>(
         &'a mut self,
         mut accessor: A,
@@ -189,7 +189,10 @@ impl IVFIndex {
                                 n,
                                 // Skip the child itself and its siblings.
                                 |id| parent_of.get(&id) != Some(&parent),
-                                |id, _| links.link(child, id),
+                                |id, _| {
+                                    links.link(child, id)?;
+                                    Ok(())
+                                },
                             )
                             .await?;
                     }

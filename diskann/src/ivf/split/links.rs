@@ -5,9 +5,11 @@
 
 //! Lists taking part in reassignment and the links between them.
 
-use std::hash::Hash;
+use std::{fmt::Debug, hash::Hash};
 
 use hashbrown::{HashMap, hash_map::Entry};
+
+use crate::ANNError;
 
 /// Distinct lists in insertion order and the symmetric links between them.
 ///
@@ -19,6 +21,24 @@ pub(crate) struct Links<L> {
     positions: HashMap<L, usize>,
     /// Linked indices of every list, in link order.
     links: Vec<Vec<usize>>,
+}
+
+/// Invalid endpoints for a reassignment link.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LinkError<L> {
+    /// The source has not been recorded.
+    #[error("Cannot link from unrecorded list {0:?}")]
+    UnknownSource(L),
+    /// Both endpoints identify the same list.
+    #[error("Cannot link list {0:?} to itself")]
+    SelfLink(L),
+}
+
+impl<L: Debug + Send + Sync + 'static> From<LinkError<L>> for ANNError {
+    #[track_caller]
+    fn from(error: LinkError<L>) -> Self {
+        Self::new(error)
+    }
 }
 
 impl<L> Links<L>
@@ -42,24 +62,31 @@ where
         links
     }
 
-    /// Link `from` and `to` in both directions; a list not seen before is added.
+    /// Link `from` and `to` in both directions, adding `to` if it is new.
     ///
     /// Repeated links are recorded once.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `from` is not recorded, or if `from` and `to` are the same list.
-    pub(crate) fn link(&mut self, from: L, to: L) {
-        let i = self.positions.get(&from).copied();
-        assert!(i.is_some(), "Links can only link from a recorded list");
-        assert!(from != to, "Links cannot link a list to itself");
+    /// Fails if `from` is not recorded or equals `to`, leaving the links unchanged.
+    pub(crate) fn link(&mut self, from: L, to: L) -> Result<(), LinkError<L>> {
+        if from == to {
+            return Err(LinkError::SelfLink(from));
+        }
 
-        let (i, j) = (i.unwrap_or_default(), self.insert(to));
+        let i = self
+            .positions
+            .get(&from)
+            .copied()
+            .ok_or(LinkError::UnknownSource(from))?;
+
+        let j = self.insert(to);
 
         if !self.links[i].contains(&j) {
             self.links[i].push(j);
             self.links[j].push(i);
         }
+        Ok(())
     }
 
     /// The index of `id`, added at the end if it is new.
@@ -136,34 +163,49 @@ mod tests {
     #[test]
     fn link_is_symmetric_and_recorded_once() {
         let mut links = Links::new([1, 2]);
-        links.link(1, 2);
-        links.link(2, 1);
-        links.link(1, 2);
+        links.link(1, 2).unwrap();
+        links.link(2, 1).unwrap();
+        links.link(1, 2).unwrap();
         assert_links(&links, &[(1, vec![2]), (2, vec![1])]);
     }
 
     #[test]
     fn link_appends_new_targets_in_link_order() {
         let mut links = Links::new([1]);
-        links.link(1, 9);
-        links.link(1, 4);
+        links.link(1, 9).unwrap();
+        links.link(1, 4).unwrap();
         assert_links(&links, &[(1, vec![9, 4]), (9, vec![1]), (4, vec![1])]);
 
         // A list that `link` added can then link from.
-        links.link(9, 4);
+        links.link(9, 4).unwrap();
         assert_links(&links, &[(1, vec![9, 4]), (9, vec![1, 4]), (4, vec![1, 9])]);
     }
 
     #[test]
-    #[should_panic(expected = "Links can only link from a recorded list")]
-    fn link_from_unrecorded_list_panics() {
-        Links::new([1u32]).link(2, 1);
+    fn link_rejects_unrecorded_sources_without_mutating() {
+        let mut empty = Links::new([]);
+        assert!(matches!(empty.link(2, 3), Err(LinkError::UnknownSource(2))));
+        assert_links(&empty, &[]);
+
+        let mut links = Links::new([1]);
+        links.link(1, 9).unwrap();
+        for to in [1, 4] {
+            assert!(matches!(
+                links.link(2, to),
+                Err(LinkError::UnknownSource(2))
+            ));
+            assert_links(&links, &[(1, vec![9]), (9, vec![1])]);
+        }
     }
 
     #[test]
-    #[should_panic(expected = "Links cannot link a list to itself")]
-    fn link_to_itself_panics() {
-        Links::new([1u32]).link(1, 1);
+    fn link_rejects_self_without_mutating() {
+        let mut links = Links::new([1]);
+        links.link(1, 9).unwrap();
+        assert!(matches!(links.link(1, 1), Err(LinkError::SelfLink(1))));
+        assert_links(&links, &[(1, vec![9]), (9, vec![1])]);
+        links.link(1, 4).unwrap();
+        assert_links(&links, &[(1, vec![9, 4]), (9, vec![1]), (4, vec![1])]);
     }
 
     /// Compare random links with a vector-based model, preserving first-seen list and edge
@@ -186,7 +228,7 @@ mod tests {
             if from == to {
                 continue;
             }
-            links.link(from, to);
+            links.link(from, to).unwrap();
 
             let j = position(&model, to).unwrap_or_else(|| {
                 model.push((to, Vec::new()));

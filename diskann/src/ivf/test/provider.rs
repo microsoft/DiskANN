@@ -438,7 +438,7 @@ impl<'p, 'b, 'v> traits::BuildAccessor<&'b [(u32, &'v [f32])]> for Build<'p> {
     ) -> impl SendFuture<ANNResult<usize>>
     where
         P: Fn(u32) -> bool + Send,
-        F: FnMut(u32, f32) + Send,
+        F: FnMut(u32, f32) -> ANNResult<()> + Send,
     {
         async move {
             self.provider.enter(Call::Find)?;
@@ -449,7 +449,7 @@ impl<'p, 'b, 'v> traits::BuildAccessor<&'b [(u32, &'v [f32])]> for Build<'p> {
 
             let found = nearest(self.overlay.lists(), &list.centroid, nprobe.get(), pred);
             for &(id, distance) in &found {
-                emit(id, distance);
+                emit(id, distance)?;
             }
             Ok(found.len())
         }
@@ -1001,6 +1001,7 @@ mod tests {
         ANNError,
         ivf::{
             region::Region as _,
+            split::{Links, links::LinkError},
             test::harness::{assert_abandoned, assert_fails, assert_scans, batch, layout, line},
             traits::{BuildAccessor as _, SearchAccessor as _},
         },
@@ -1045,7 +1046,8 @@ mod tests {
         let mut found = Vec::new();
         let count = build
             .find(id, nprobe, pred, |list, distance| {
-                found.push((list, distance))
+                found.push((list, distance));
+                Ok(())
             })
             .await?;
 
@@ -1467,6 +1469,37 @@ mod tests {
         assert_eq!(find(&build, 1, 2, |id| id > 1).await.unwrap(), all[2..]);
 
         assert_fails(find(&build, 4, 1, |_| true).await, "list 4 is not live");
+    }
+
+    #[tokio::test]
+    async fn find_propagates_emit_errors_without_further_callbacks() {
+        let provider = provider().await;
+        let build = Build::new(&provider).unwrap();
+        let all = [0, 1, 2];
+
+        for (i, &stop) in all.iter().enumerate() {
+            let mut links = Links::new([stop]);
+            let mut emitted = Vec::new();
+            let err = build
+                .find(
+                    0,
+                    NonZeroUsize::new(all.len()).unwrap(),
+                    |_| true,
+                    |id, _| {
+                        emitted.push(id);
+                        links.link(stop, id)?;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+
+            assert!(matches!(
+                err.downcast_ref::<LinkError<u32>>(),
+                Some(LinkError::SelfLink(id)) if *id == stop
+            ));
+            assert_eq!(emitted, all[..=i], "stop at list {stop}");
+        }
     }
 
     //-------//

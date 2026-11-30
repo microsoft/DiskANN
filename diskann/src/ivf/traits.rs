@@ -73,7 +73,7 @@ pub trait BuildAccessor<B>: Send + Sized + HasIds {
     ///
     /// # Errors
     ///
-    /// Fails if `id` is not live or the provider cannot complete the lookup.
+    /// Emission stops at the first callback error, which is propagated.
     fn find<P, F>(
         &self,
         id: Self::ListId,
@@ -83,7 +83,7 @@ pub trait BuildAccessor<B>: Send + Sized + HasIds {
     ) -> impl SendFuture<ANNResult<usize>>
     where
         P: Fn(Self::ListId) -> bool + Send,
-        F: FnMut(Self::ListId, f32) + Send;
+        F: FnMut(Self::ListId, f32) -> ANNResult<()> + Send;
 
     /// Stage a batch of `points`, assign each point to a list(s), and return the
     /// number of points staged.
@@ -145,7 +145,11 @@ pub trait SearchAccessor: Send + Sized + HasIds {
 
 impl<I: NeighborPriorityQueueIdType> Accumulator<I> for NeighborPriorityQueue<I> {
     fn empty_like(&self) -> Self {
-        Self::new(self.search_l())
+        if self.is_resizable() {
+            Self::auto_resizable_with_search_param_l(self.search_l())
+        } else {
+            Self::new(self.search_l())
+        }
     }
 
     fn push(&mut self, id: I, distance: f32) {
@@ -153,8 +157,8 @@ impl<I: NeighborPriorityQueueIdType> Accumulator<I> for NeighborPriorityQueue<I>
     }
 
     fn merge(&mut self, other: Self) {
-        for neighbor in other.iter() {
-            self.insert(neighbor);
+        for i in 0..other.size() {
+            self.insert(other.get(i));
         }
     }
 }

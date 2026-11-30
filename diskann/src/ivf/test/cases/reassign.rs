@@ -50,8 +50,8 @@ async fn linked_moves_only_along_links_and_keeps_empty_lists() {
         ])
         .await;
         let mut links = Links::new([1, 0]);
-        links.link(0, 1);
-        links.link(1, 2);
+        links.link(0, 1).unwrap();
+        links.link(1, 2).unwrap();
 
         reassign(&provider, &[3, 2, 0, 1], &links, parallelism)
             .await
@@ -96,7 +96,7 @@ async fn linked_breaks_ties_in_link_order_before_its_own_list() {
 
             let mut links = Links::new([0]);
             for target in targets {
-                links.link(0, target);
+                links.link(0, target).unwrap();
             }
             reassign(&provider, &[0, 1, 2], &links, parallelism)
                 .await
@@ -120,7 +120,7 @@ async fn linked_rejects_unfilled_sources_and_neighbors_before_writing() {
             let before = provider.snapshot();
             let mut links = Links::new([0, 1, 2]);
             for &(from, to) in edges {
-                links.link(from, to);
+                links.link(from, to).unwrap();
             }
 
             assert_fails(
@@ -221,7 +221,7 @@ async fn linked_fuzz_impl(nlists: u32, ntrials: usize, rng: &mut StdRng) {
                 let from = sources[rng.random_range(0..sources.len())];
                 let to = sources[rng.random_range(0..sources.len())];
                 if from != to {
-                    links.link(from, to);
+                    links.link(from, to).unwrap();
                     edges.push((from, to));
                 }
             }
