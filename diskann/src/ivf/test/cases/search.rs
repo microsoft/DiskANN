@@ -6,11 +6,11 @@
 use crate::{
     graph::{IdDistance, SearchOutputBuffer},
     ivf::{
-        IVFIndex, SearchStats,
+        SearchStats,
         test::{
             harness::{
-                assert_fails, assert_neighbors, assert_scans, config, delta, line,
-                scanned_brute_force, search_into,
+                assert_fails, assert_neighbors, assert_scans, delta, line, scanned_brute_force,
+                search_into,
             },
             provider::Call,
         },
@@ -20,10 +20,6 @@ use crate::{
 
 // The exact match at 7.5 is in the farthest list, not the nearest centroid.
 const LISTS: &[(f32, &[f32])] = &[(1.0, &[0.0, 2.0]), (11.0, &[10.0, 12.0]), (100.0, &[7.5])];
-
-fn index() -> IVFIndex {
-    IVFIndex::new(config(usize::MAX, 2, 0)).unwrap()
-}
 
 /// A sentinel that cannot be mistaken for a squared-L2 search result.
 fn prefilled() -> Vec<Neighbor<u32>> {
@@ -36,7 +32,7 @@ async fn check_search(lists: &[(f32, &[f32])], query: f32, k: usize, nprobe: usi
     let snapshot = provider.snapshot();
     let candidates = scanned_brute_force(&snapshot, &[query], nprobe);
     let mut output = prefilled();
-    let stats = search_into(&index(), &provider, &[query], k, nprobe, &mut output)
+    let stats = search_into(&provider, &[query], k, nprobe, &mut output)
         .await
         .unwrap();
 
@@ -72,7 +68,6 @@ async fn search_returns_the_best_k_of_the_scanned_lists() {
 #[tokio::test]
 async fn search_respects_the_remaining_output_capacity() {
     let provider = line(LISTS).await;
-    let index = index();
     let mut ids = [u32::MAX; 3];
     let mut distances = [f32::INFINITY; 3];
     {
@@ -81,7 +76,7 @@ async fn search_respects_the_remaining_output_capacity() {
         // A full output suppresses appends, not the underlying scan.
         for expected in [2, 0] {
             let before = provider.metrics();
-            let stats = search_into(&index, &provider, &[7.5], 4, 2, &mut output)
+            let stats = search_into(&provider, &[7.5], 4, 2, &mut output)
                 .await
                 .unwrap();
             assert_eq!(
@@ -103,7 +98,7 @@ async fn search_respects_the_remaining_output_capacity() {
     let mut output = BackInserter::new(&mut buffer);
     let before = provider.metrics();
     assert_eq!(
-        search_into(&index, &provider, &[7.5], 1, 1, &mut output)
+        search_into(&provider, &[7.5], 1, 1, &mut output)
             .await
             .unwrap(),
         SearchStats {
@@ -133,11 +128,10 @@ async fn search_handles_empty_lists_and_empty_providers() {
 async fn failed_search_at_every_scan_leaves_output_unchanged() {
     for nth in 0..3 {
         let provider = line(LISTS).await.with_fault(Call::Scan, nth);
-        let index = index();
         let snapshot = provider.snapshot();
         let mut output = prefilled();
         assert_fails(
-            search_into(&index, &provider, &[7.5], 3, usize::MAX, &mut output).await,
+            search_into(&provider, &[7.5], 3, usize::MAX, &mut output).await,
             "injected Scan failure",
         );
         assert_eq!(output.len(), 1);
@@ -146,7 +140,7 @@ async fn failed_search_at_every_scan_leaves_output_unchanged() {
         assert_scans(failed, nth + 1, 2 * nth);
 
         let mut found = Vec::new();
-        let stats = search_into(&index, &provider, &[7.5], 3, usize::MAX, &mut found)
+        let stats = search_into(&provider, &[7.5], 3, usize::MAX, &mut found)
             .await
             .unwrap();
         assert_eq!(

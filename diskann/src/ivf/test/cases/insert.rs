@@ -17,7 +17,7 @@ use rand::{
 
 use crate::{
     ivf::{
-        Config, IVFIndex, InsertStats,
+        Config, InsertStats, ReassignCount,
         region::Region as _,
         test::{
             harness::{
@@ -62,8 +62,7 @@ impl InsertCase<'_> {
         for parallelism in PARALLELISMS {
             let provider = line(self.lists).await;
             let before = provider.snapshot();
-            let mut index = IVFIndex::new(self.config).unwrap();
-            let stats = insert(&mut index, &provider, &batch(self.points), parallelism)
+            let stats = insert(&self.config, &provider, &batch(self.points), parallelism)
                 .await
                 .unwrap();
 
@@ -116,9 +115,9 @@ async fn insert_rejects_bad_batches_without_publishing() {
         for parallelism in PARALLELISMS {
             let provider = line(&[(0.0, &[0.0, 1.0]), (10.0, &[10.0])]).await;
             let before = provider.snapshot();
-            let mut index = IVFIndex::new(config(2, 2, 2)).unwrap();
+            let config = config(2, 2, 2);
             assert_fails(
-                insert(&mut index, &provider, &batch(points), parallelism).await,
+                insert(&config, &provider, &batch(points), parallelism).await,
                 expected,
             );
             assert_abandoned(&provider, &before);
@@ -138,9 +137,9 @@ async fn insert_requires_a_live_list() {
     for parallelism in PARALLELISMS {
         let provider = line(&[]).await;
         let before = provider.snapshot();
-        let mut index = IVFIndex::new(config(2, 2, 0)).unwrap();
+        let config = config(2, 2, 0);
         assert_fails(
-            insert(&mut index, &provider, &batch(&[(0, 1.0)]), parallelism).await,
+            insert(&config, &provider, &batch(&[(0, 1.0)]), parallelism).await,
             "there is no list to route point 0 to",
         );
         assert_abandoned(&provider, &before);
@@ -158,7 +157,7 @@ async fn insert_requires_a_live_list() {
 async fn insert_builds_on_published_children() {
     for parallelism in PARALLELISMS {
         let provider = line(&[(0.0, &[0.0, 1.0])]).await;
-        let mut index = IVFIndex::new(config(2, 2, 0)).unwrap();
+        let config = config(2, 2, 0);
         let mut previous = provider.snapshot();
         let initial = Arc::clone(&previous);
         let steps = [
@@ -176,7 +175,7 @@ async fn insert_builds_on_published_children() {
         for (id, x, expected) in steps {
             let before = provider.metrics();
             let old_layout = layout(&previous);
-            let stats = insert(&mut index, &provider, &batch(&[(id, x)]), parallelism)
+            let stats = insert(&config, &provider, &batch(&[(id, x)]), parallelism)
                 .await
                 .unwrap();
             assert_eq!(
@@ -196,7 +195,7 @@ async fn insert_builds_on_published_children() {
             assert_protocol(
                 &previous,
                 &snapshot,
-                *index.config(),
+                config,
                 &stats,
                 delta(before, provider.metrics()),
             );
@@ -367,13 +366,17 @@ async fn insert_abandons_routed_points_when_fitting_fails() {
     for parallelism in PARALLELISMS {
         let provider = line(&[(0.0, &[0.0, 1.0])]).await;
         let before = provider.snapshot();
-        let mut index = IVFIndex::new(Config {
-            dim: NonZeroUsize::new(2).unwrap(),
-            ..config(2, 2, 0)
-        })
+        let config = config(2, 2, 0);
+        let wrong_dim = Config::new(
+            NonZeroUsize::new(2).unwrap(),
+            config.split_threshold(),
+            config.split_k(),
+            config.reassign_count(),
+            config.split_iterations(),
+        )
         .unwrap();
         assert_fails(
-            insert(&mut index, &provider, &batch(&[(2, 2.0)]), parallelism).await,
+            insert(&wrong_dim, &provider, &batch(&[(2, 2.0)]), parallelism).await,
             "Expected dimension 2, got 1",
         );
         assert_abandoned(&provider, &before);
@@ -387,8 +390,7 @@ async fn insert_abandons_routed_points_when_fitting_fails() {
         );
 
         let failed = provider.metrics();
-        let mut index = IVFIndex::new(config(2, 2, 0)).unwrap();
-        let stats = insert(&mut index, &provider, &batch(&[(2, 2.0)]), parallelism)
+        let stats = insert(&config, &provider, &batch(&[(2, 2.0)]), parallelism)
             .await
             .unwrap();
         assert_eq!(
@@ -406,7 +408,7 @@ async fn insert_abandons_routed_points_when_fitting_fails() {
         assert_protocol(
             &before,
             &snapshot,
-            *index.config(),
+            config,
             &stats,
             delta(failed, provider.metrics()),
         );
@@ -438,8 +440,7 @@ async fn failed_insert_at_every_provider_call_can_be_retried() {
 
     for parallelism in PARALLELISMS {
         let golden = line(lists).await;
-        let mut index = IVFIndex::new(config).unwrap();
-        let stats = insert(&mut index, &golden, &points, parallelism)
+        let stats = insert(&config, &golden, &points, parallelism)
             .await
             .unwrap();
         assert_eq!(
@@ -467,9 +468,8 @@ async fn failed_insert_at_every_provider_call_can_be_retried() {
             for nth in 0..count {
                 let provider = line(lists).await.with_fault(call, nth);
                 let before = provider.snapshot();
-                let mut index = IVFIndex::new(config).unwrap();
                 assert_fails(
-                    insert(&mut index, &provider, &points, parallelism).await,
+                    insert(&config, &provider, &points, parallelism).await,
                     &format!("injected {call:?} failure"),
                 );
                 assert_abandoned(&provider, &before);
@@ -485,7 +485,7 @@ async fn failed_insert_at_every_provider_call_can_be_retried() {
                 );
                 assert_eq!(failed.finish, usize::from(call == Call::Finish));
 
-                let stats = insert(&mut index, &provider, &points, parallelism)
+                let stats = insert(&config, &provider, &points, parallelism)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -533,12 +533,18 @@ async fn insert_fuzz_impl(dim: usize, ntrials: usize, rng: &mut StdRng) {
     for trial in 0..ntrials {
         let threshold = rng.random_range(2..=8);
         let k = rng.random_range(2..=4.min(threshold + 1));
-        let config = Config {
-            dim: NonZeroUsize::new(dim).unwrap(),
-            split_iterations: NonZeroUsize::new(rng.random_range(1..=4)).unwrap(),
-            ..config(threshold, k, rng.random_range(0..=3))
-        };
-        let seeding = Provider::new(Snapshot::new(config.dim));
+        let split_iterations = NonZeroUsize::new(rng.random_range(1..=4)).unwrap();
+        let reassign_count = NonZeroUsize::new(rng.random_range(0..=3))
+            .map_or(ReassignCount::None, ReassignCount::Count);
+        let config = Config::new(
+            NonZeroUsize::new(dim).unwrap(),
+            NonZeroUsize::new(threshold).unwrap(),
+            NonZeroUsize::new(k).unwrap(),
+            reassign_count,
+            split_iterations,
+        )
+        .unwrap();
+        let seeding = Provider::new(Snapshot::new(config.dim()));
         let centroids: Vec<Vec<f32>> = (0..rng.random_range(1..=3))
             .map(|_| {
                 (0..dim)
@@ -556,7 +562,6 @@ async fn insert_fuzz_impl(dim: usize, ntrials: usize, rng: &mut StdRng) {
         .unwrap();
         let initial = seeding.snapshot();
         let providers = PARALLELISMS.map(|_| Provider::new(Snapshot::clone(&initial)));
-        let mut indexes = PARALLELISMS.map(|_| IVFIndex::new(config).unwrap());
         let mut vectors: Vec<Vec<f32>> = Vec::new();
 
         for round in 0..6 {
@@ -574,13 +579,13 @@ async fn insert_fuzz_impl(dim: usize, ntrials: usize, rng: &mut StdRng) {
                 .collect();
             let queries = [vec![0.0; dim], vectors[first].clone()];
 
-            for ((parallelism, index), provider) in
-                PARALLELISMS.into_iter().zip(&mut indexes).zip(&providers)
-            {
+            for (parallelism, provider) in PARALLELISMS.into_iter().zip(&providers) {
                 let before = provider.snapshot();
                 let metrics = provider.metrics();
                 let expected = routing_model(&before, &points, threshold);
-                let stats = insert(index, provider, &points, parallelism).await.unwrap();
+                let stats = insert(&config, provider, &points, parallelism)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     stats, expected,
                     "dim {dim}, trial {trial}, round {round}, {parallelism:?}"
@@ -603,7 +608,7 @@ async fn insert_fuzz_impl(dim: usize, ntrials: usize, rng: &mut StdRng) {
                 for query in &queries {
                     let candidates = brute_force(&snapshot, query);
                     for k in [1, 5, vectors.len() + 1] {
-                        let found = search(index, provider, query, k, usize::MAX).await.unwrap();
+                        let found = search(provider, query, k, usize::MAX).await.unwrap();
                         assert_neighbors(&found, &candidates, k);
                     }
                 }

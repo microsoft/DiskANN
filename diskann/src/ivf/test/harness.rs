@@ -23,7 +23,7 @@ use crate::{
     ANNResult,
     graph::SearchOutputBuffer,
     ivf::{
-        Config, IVFIndex, InsertStats, ReassignCount, SearchStats,
+        self, Config, InsertStats, ReassignCount, SearchStats,
         region::Region as _,
         test::provider::{Build, Metrics, Provider, Region, Search, Snapshot},
         traits::BuildAccessor as _,
@@ -37,14 +37,14 @@ pub(super) const PARALLELISMS: [Parallelism; 2] = [Parallelism::Sequential, Para
 
 /// One-dimensional configuration with ten Lloyd iterations; zero `neighbors` skips reassignment.
 pub(super) fn config(split_threshold: usize, split_k: usize, neighbors: usize) -> Config {
-    Config {
-        dim: ONE,
-        split_threshold: NonZeroUsize::new(split_threshold).unwrap(),
-        split_k: NonZeroUsize::new(split_k).unwrap(),
-        reassign_count: NonZeroUsize::new(neighbors)
-            .map_or(ReassignCount::None, ReassignCount::Count),
-        split_iterations: NonZeroUsize::new(10).unwrap(),
-    }
+    Config::new(
+        ONE,
+        NonZeroUsize::new(split_threshold).unwrap(),
+        NonZeroUsize::new(split_k).unwrap(),
+        NonZeroUsize::new(neighbors).map_or(ReassignCount::None, ReassignCount::Count),
+        NonZeroUsize::new(10).unwrap(),
+    )
+    .unwrap()
 }
 
 /// Seed one-dimensional `(centroid, points)` lists with exact memberships and zero counters.
@@ -108,20 +108,17 @@ pub(super) fn batch(points: &[(u32, f32)]) -> Vec<(u32, &[f32])> {
 
 /// Insert `points` through a fresh build.
 pub(super) async fn insert(
-    index: &mut IVFIndex,
+    config: &Config,
     provider: &Provider,
     points: &[(u32, &[f32])],
     parallelism: Parallelism,
 ) -> ANNResult<InsertStats> {
-    index
-        .insert_batch(Build::new(provider)?, points, parallelism)
-        .await
+    ivf::insert_batch(config, Build::new(provider)?, points, parallelism).await
 }
 
 /// Check that search does not publish, reports appended counts on success, and leaves
 /// output length unchanged on failure.
 pub(super) async fn search_into(
-    index: &IVFIndex,
     provider: &Provider,
     query: &[f32],
     k: usize,
@@ -130,14 +127,13 @@ pub(super) async fn search_into(
 ) -> ANNResult<SearchStats> {
     let before = output.current_len();
     let published = provider.snapshot();
-    let result = index
-        .search(
-            Search::new(provider, query),
-            NonZeroUsize::new(k).unwrap(),
-            NonZeroUsize::new(nprobe).unwrap(),
-            output,
-        )
-        .await;
+    let result = ivf::search(
+        Search::new(provider, query),
+        NonZeroUsize::new(k).unwrap(),
+        NonZeroUsize::new(nprobe).unwrap(),
+        output,
+    )
+    .await;
     assert!(
         Arc::ptr_eq(&provider.snapshot(), &published),
         "search must not publish a new snapshot"
@@ -159,14 +155,13 @@ pub(super) async fn search_into(
 }
 
 pub(super) async fn search(
-    index: &IVFIndex,
     provider: &Provider,
     query: &[f32],
     k: usize,
     nprobe: usize,
 ) -> ANNResult<Vec<Neighbor<u32>>> {
     let mut output = Vec::new();
-    search_into(index, provider, query, k, nprobe, &mut output).await?;
+    search_into(provider, query, k, nprobe, &mut output).await?;
     Ok(output)
 }
 
@@ -313,8 +308,8 @@ pub(super) fn assert_protocol(
     stats: &InsertStats,
     metrics: Metrics,
 ) {
-    let children = stats.splits * config.split_k.get();
-    let neighbors = match config.reassign_count {
+    let children = stats.splits * config.split_k().get();
+    let neighbors = match config.reassign_count() {
         ReassignCount::Count(n) if stats.splits != 0 => n.get(),
         ReassignCount::None | ReassignCount::Count(_) => 0,
     };
@@ -325,7 +320,7 @@ pub(super) fn assert_protocol(
         let first = before.next_list();
         let family = |id: u32| {
             id.checked_sub(first)
-                .map(|offset| offset as usize / config.split_k.get())
+                .map(|offset| offset as usize / config.split_k().get())
         };
         let mut linked: BTreeSet<u32> = after.lists().range(first..).map(|(&id, _)| id).collect();
         assert_eq!(linked.len(), children);

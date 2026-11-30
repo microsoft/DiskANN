@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! [`IVFIndex`] and its configuration.
+//! Incremental IVF insertion, search, and build configuration.
 
 use std::num::NonZeroUsize;
 
@@ -29,6 +29,10 @@ use super::{
     traits::BuildAccessor,
 };
 
+////////////
+// Config //
+////////////
+
 /// Number of nearby lists each child of a split considers doing re-assignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReassignCount {
@@ -38,22 +42,76 @@ pub enum ReassignCount {
     Count(NonZeroUsize),
 }
 
-/// Configuration of an [`IVFIndex`].
+/// Configuration for IVF build operations.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     /// Dimension of the vectors and centroids that providers fill.
-    pub dim: NonZeroUsize,
+    dim: NonZeroUsize,
     /// Split a list when routing leaves it with more than this many members.
-    pub split_threshold: NonZeroUsize,
+    split_threshold: NonZeroUsize,
     /// Number of children that replace each split list.
-    pub split_k: NonZeroUsize,
+    split_k: NonZeroUsize,
     /// Number of nearby lists each child considers for re-assignment after a split.
-    pub reassign_count: ReassignCount,
+    reassign_count: ReassignCount,
     /// Number of Lloyd iterations that fit the children of each split list.
-    pub split_iterations: NonZeroUsize,
+    split_iterations: NonZeroUsize,
 }
 
-/// Error returned by [`IVFIndex::new`] for an invalid [`Config`].
+impl Config {
+    /// Construct a validated build configuration.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `split_k` is less than 2, or greater than `split_threshold` plus one.
+    pub fn new(
+        dim: NonZeroUsize,
+        split_threshold: NonZeroUsize,
+        split_k: NonZeroUsize,
+        reassign_count: ReassignCount,
+        split_iterations: NonZeroUsize,
+    ) -> Result<Self, ConfigError> {
+        let (k, threshold) = (split_k.get(), split_threshold.get());
+        if k < 2 {
+            return Err(ConfigError::TooFewChildren(k));
+        }
+        if k - 1 > threshold {
+            return Err(ConfigError::TooManyChildren {
+                split_k: k,
+                split_threshold: threshold,
+            });
+        }
+
+        Ok(Self {
+            dim,
+            split_threshold,
+            split_k,
+            reassign_count,
+            split_iterations,
+        })
+    }
+
+    pub fn dim(&self) -> NonZeroUsize {
+        self.dim
+    }
+
+    pub fn split_threshold(&self) -> NonZeroUsize {
+        self.split_threshold
+    }
+
+    pub fn split_k(&self) -> NonZeroUsize {
+        self.split_k
+    }
+
+    pub fn reassign_count(&self) -> ReassignCount {
+        self.reassign_count
+    }
+
+    pub fn split_iterations(&self) -> NonZeroUsize {
+        self.split_iterations
+    }
+}
+
+/// Error returned by [`Config::new`] for invalid split parameters.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// [`Config::split_k`] is 1, so splitting would not shrink a list.
@@ -66,6 +124,10 @@ pub enum ConfigError {
         split_threshold: usize,
     },
 }
+
+///////////
+// Stats //
+///////////
 
 /// Work successfully published by one insertion.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -87,178 +149,147 @@ pub struct SearchStats {
     pub result_count: usize,
 }
 
-/// An incremental IVF index.
+////////////
+// Insert //
+////////////
+
+/// Insert a batch as one build operation.
 ///
-/// Providers shared by several indexes must still keep build operations apart, for example by
-/// allowing one live [`BuildAccessor`] at a time.
-#[derive(Debug)]
-pub struct IVFIndex {
-    config: Config,
+/// After routing and inserting points, split each touched list with more than
+/// [`Config::split_threshold`] members once, then reassign if
+/// [`Config::reassign_count`] is [`ReassignCount::Count`].
+///
+/// Providers must keep build operations apart, for example by allowing one live
+/// [`BuildAccessor`] at a time.
+///
+/// # Errors
+///
+/// Fails if the batch is empty, or if a provider call, split or reassignment fails.
+/// Any failure abandons the operation; the accessor is dropped without being `finish`ed.
+pub fn insert_batch<A, B>(
+    config: &Config,
+    mut accessor: A,
+    points: B,
+    parallelism: Parallelism,
+) -> impl SendFuture<ANNResult<InsertStats>>
+where
+    A: for<'b> BuildAccessor<B, VectorsRef<'b>: AsMatRef<'b, f32>>,
+    B: Send + Sync,
+{
+    let config = *config;
+
+    async move {
+        let mut parents = BTreeSet::new();
+
+        let inserted = accessor
+            .route(points, |list, size| {
+                if size.get() > config.split_threshold().get() {
+                    parents.insert(list);
+                }
+            })
+            .await?;
+
+        if !parents.is_empty() {
+            let parents: Vec<_> = parents.iter().copied().collect();
+
+            // Split: replace every parent with fitted children.
+            let mut children = Vec::new();
+            {
+                let mut region = accessor.fill(parents.iter().copied()).await?;
+
+                KMeansSplit::new(
+                    config.split_k(),
+                    config.split_iterations(),
+                    config.dim(),
+                    policies::NearestCentroid,
+                    policies::FirstPoints,
+                )
+                .split(&mut region, &parents, parallelism, |parent, child| {
+                    children.push((parent, child))
+                })?;
+
+                region.finish().await?;
+            }
+
+            // Reassign: each child potentially exchanges points with its nearest lists, other than
+            // its siblings.
+            if let ReassignCount::Count(n) = config.reassign_count() {
+                // Each child's parent, to recognize siblings.
+                let parent_of: BTreeMap<_, _> = children
+                    .iter()
+                    .map(|&(parent, child)| (child, parent))
+                    .collect();
+
+                let mut links = Links::new(children.iter().map(|&(_, child)| child));
+
+                for (parent, child) in children {
+                    accessor
+                        .find(
+                            child,
+                            n,
+                            // Skip the child itself and its siblings.
+                            |id| parent_of.get(&id) != Some(&parent),
+                            |id, _| {
+                                links.link(child, id)?;
+                                Ok(())
+                            },
+                        )
+                        .await?;
+                }
+
+                let lists = links.lists().iter().copied();
+                let mut region = accessor.fill(lists).await?;
+
+                Linked::new(policies::NearestCentroid).reassign(
+                    &mut region,
+                    &links,
+                    parallelism,
+                )?;
+
+                region.finish().await?;
+            }
+        };
+
+        // Publish the routed points and the changes of both stages.
+        accessor.finish().await?;
+
+        Ok(InsertStats {
+            inserted: inserted.get(),
+            splits: parents.len(),
+        })
+    }
 }
 
-impl IVFIndex {
-    /// Construct an index with `config`.
-    ///
-    /// # Errors
-    ///
-    /// Fails if [`Config::split_k`] is less than 2, or greater than
-    /// [`Config::split_threshold`] plus one.
-    pub fn new(config: Config) -> Result<Self, ConfigError> {
-        let (split_k, split_threshold) = (config.split_k.get(), config.split_threshold.get());
+////////////
+// Search //
+////////////
 
-        if split_k < 2 {
-            return Err(ConfigError::TooFewChildren(split_k));
-        }
-        if split_k - 1 > split_threshold {
-            return Err(ConfigError::TooManyChildren {
-                split_k,
-                split_threshold,
-            });
-        }
+/// Search the `nprobe` lists nearest the accessor's query, and append the best `k` members
+/// found to `output`, nearest first. Return search work and appended-result counts.
+///
+/// # Errors
+///
+/// Fails if the scan fails, leaving `output` unchanged.
+pub fn search<A, OB>(
+    accessor: A,
+    k: NonZeroUsize,
+    nprobe: NonZeroUsize,
+    output: &mut OB,
+) -> impl SendFuture<ANNResult<SearchStats>>
+where
+    A: SearchAccessor,
+    A::Id: NeighborPriorityQueueIdType,
+    OB: SearchOutputBuffer<A::Id> + Send + ?Sized,
+{
+    async move {
+        let mut queue = NeighborPriorityQueue::new(k.get());
+        let stats = accessor.scan(nprobe, &mut queue).await?;
 
-        Ok(Self { config })
-    }
-
-    /// Return the configuration of the index.
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    /// Insert a batch as one build operation.
-    ///
-    /// After routing and inserting points, split each touched list with more than
-    /// [`Config::split_threshold`] members once, then reassign if
-    /// [`Config::reassign_count`] is [`ReassignCount::Count`].
-    ///
-    /// # Errors
-    ///
-    /// Fails if the batch is empty, or if a provider call, split or reassignment fails.
-    /// Any failure abandons the operation; the accessor is dropped without being `finish`ed.
-    pub fn insert_batch<'a, A, B>(
-        &'a mut self,
-        mut accessor: A,
-        points: B,
-        parallelism: Parallelism,
-    ) -> impl SendFuture<ANNResult<InsertStats>>
-    where
-        A: for<'b> BuildAccessor<B, VectorsRef<'b>: AsMatRef<'b, f32>>,
-        B: Send + Sync,
-    {
-        let config = self.config;
-
-        async move {
-            let mut parents = BTreeSet::new();
-
-            let inserted = accessor
-                .route(points, |list, size| {
-                    if size.get() > config.split_threshold.get() {
-                        parents.insert(list);
-                    }
-                })
-                .await?;
-
-            if !parents.is_empty() {
-                let parents: Vec<_> = parents.iter().copied().collect();
-
-                // Split: replace every parent with fitted children.
-                let mut children = Vec::new();
-                {
-                    let mut region = accessor.fill(parents.iter().copied()).await?;
-
-                    KMeansSplit::new(
-                        config.split_k,
-                        config.split_iterations,
-                        config.dim,
-                        policies::NearestCentroid,
-                        policies::FirstPoints,
-                    )
-                    .split(
-                        &mut region,
-                        &parents,
-                        parallelism,
-                        |parent, child| children.push((parent, child)),
-                    )?;
-
-                    region.finish().await?;
-                }
-
-                // Reassign: each child potentially exchanges points with its nearest lists, other than
-                // its siblings.
-                if let ReassignCount::Count(n) = config.reassign_count {
-                    // Each child's parent, to recognize siblings.
-                    let parent_of: BTreeMap<_, _> = children
-                        .iter()
-                        .map(|&(parent, child)| (child, parent))
-                        .collect();
-
-                    let mut links = Links::new(children.iter().map(|&(_, child)| child));
-
-                    for (parent, child) in children {
-                        accessor
-                            .find(
-                                child,
-                                n,
-                                // Skip the child itself and its siblings.
-                                |id| parent_of.get(&id) != Some(&parent),
-                                |id, _| {
-                                    links.link(child, id)?;
-                                    Ok(())
-                                },
-                            )
-                            .await?;
-                    }
-
-                    let lists = links.lists().iter().copied();
-                    let mut region = accessor.fill(lists).await?;
-
-                    Linked::new(policies::NearestCentroid).reassign(
-                        &mut region,
-                        &links,
-                        parallelism,
-                    )?;
-
-                    region.finish().await?;
-                }
-            };
-
-            // Publish the routed points and the changes of both stages.
-            accessor.finish().await?;
-
-            Ok(InsertStats {
-                inserted: inserted.get(),
-                splits: parents.len(),
-            })
-        }
-    }
-
-    /// Search the `nprobe` lists nearest `query`, and append the best `k` members found to
-    /// `output`, nearest first. Return search work and appended-result counts.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the scan fails, leaving `output` unchanged.
-    pub fn search<A, OB>(
-        &self,
-        accessor: A,
-        k: NonZeroUsize,
-        nprobe: NonZeroUsize,
-        output: &mut OB,
-    ) -> impl SendFuture<ANNResult<SearchStats>>
-    where
-        A: SearchAccessor,
-        A::Id: NeighborPriorityQueueIdType,
-        OB: SearchOutputBuffer<A::Id> + Send + ?Sized,
-    {
-        async move {
-            let mut queue = NeighborPriorityQueue::new(k.get());
-            let stats = accessor.scan(nprobe, &mut queue).await?;
-
-            Ok(SearchStats {
-                cmps: stats.cmps,
-                lists_scanned: stats.lists_scanned,
-                result_count: output.extend(queue.iter()),
-            })
-        }
+        Ok(SearchStats {
+            cmps: stats.cmps,
+            lists_scanned: stats.lists_scanned,
+            result_count: output.extend(queue.iter()),
+        })
     }
 }
 
@@ -271,40 +302,36 @@ mod tests {
     use super::*;
     use crate::utils::ONE;
 
-    fn config(split_threshold: usize, split_k: usize) -> Config {
-        Config {
-            dim: ONE,
-            split_threshold: NonZeroUsize::new(split_threshold).unwrap(),
-            split_k: NonZeroUsize::new(split_k).unwrap(),
-            reassign_count: ReassignCount::None,
-            split_iterations: ONE,
-        }
+    fn config(split_threshold: usize, split_k: usize) -> Result<Config, ConfigError> {
+        Config::new(
+            ONE,
+            NonZeroUsize::new(split_threshold).unwrap(),
+            NonZeroUsize::new(split_k).unwrap(),
+            ReassignCount::None,
+            ONE,
+        )
     }
 
     #[test]
     fn new_validates_split_k() {
         // The first oversized list has split_threshold + 1 members, so k must fit it.
-        for (split_threshold, split_k) in [(1, 2), (8, 2), (8, 9)] {
+        for (split_threshold, split_k) in [(1, 2), (8, 2), (8, 9), (usize::MAX, usize::MAX)] {
             assert!(
-                IVFIndex::new(config(split_threshold, split_k)).is_ok(),
+                config(split_threshold, split_k).is_ok(),
                 "split_k {split_k} should be valid with split_threshold {split_threshold}"
             );
         }
 
         for (split_threshold, split_k, expected) in [
             (8, 1, "split_k must be at least 2, got 1"),
-            (
-                1,
-                3,
-                "split_k (3) must be at most split_threshold + 1 (1 + 1)",
-            ),
+            (1, 3, "split_k (3) must be at most split_threshold + 1 (2)"),
             (
                 8,
                 10,
-                "split_k (10) must be at most split_threshold + 1 (8 + 1)",
+                "split_k (10) must be at most split_threshold + 1 (9)",
             ),
         ] {
-            let err = IVFIndex::new(config(split_threshold, split_k)).unwrap_err();
+            let err = config(split_threshold, split_k).unwrap_err();
             assert_eq!(err.to_string(), expected);
         }
     }

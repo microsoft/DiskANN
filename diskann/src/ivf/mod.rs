@@ -11,4 +11,6 @@ pub mod traits;
 #[cfg(any(test, feature = "testing"))]
 pub mod test;
 
-pub use index::{Config, ConfigError, IVFIndex, InsertStats, ReassignCount, SearchStats};
+pub use index::{
+    Config, ConfigError, InsertStats, ReassignCount, SearchStats, insert_batch, search,
+};

@@ -16,7 +16,7 @@ use diskann_utils::views::rowmajor::Matrix;
 use crate::{
     graph::test::synthetic::Grid,
     ivf::{
-        Config, IVFIndex, InsertStats, ReassignCount,
+        Config, InsertStats, ReassignCount,
         test::{
             harness::{
                 assert_neighbors, assert_points, assert_protocol, assert_scans, brute_force,
@@ -125,7 +125,7 @@ verbose_eq!(GridInsertBaseline {
 
 /// Chunk input into separate builds; `batch_size` is independent of the split threshold.
 async fn run_build(
-    index: &mut IVFIndex,
+    config: &Config,
     provider: &Provider,
     points: &[(u32, &[f32])],
     batch_size: usize,
@@ -136,12 +136,12 @@ async fn run_build(
     for batch in points.chunks(batch_size) {
         let before = provider.snapshot();
         let metrics = provider.metrics();
-        let stats = insert(index, provider, batch, parallelism).await.unwrap();
+        let stats = insert(config, provider, batch, parallelism).await.unwrap();
         let after = provider.snapshot();
         assert_protocol(
             &before,
             &after,
-            *index.config(),
+            *config,
             &stats,
             delta(metrics, provider.metrics()),
         );
@@ -153,11 +153,7 @@ async fn run_build(
     (num_inserted, splits_per_batch)
 }
 
-async fn run_searches(
-    index: &IVFIndex,
-    provider: &Provider,
-    snapshot: &Snapshot,
-) -> Vec<GridSearch> {
+async fn run_searches(provider: &Provider, snapshot: &Snapshot) -> Vec<GridSearch> {
     let k = 10;
     let all = snapshot.lists().len();
     let probes: BTreeSet<_> = [1, 2, all].map(|n| n.min(all)).into_iter().collect();
@@ -171,7 +167,7 @@ async fn run_searches(
                 scanned_brute_force(snapshot, &query, nprobe)
             };
             let before = provider.metrics();
-            let found = search(index, provider, &query, k, nprobe).await.unwrap();
+            let found = search(provider, &query, k, nprobe).await.unwrap();
             assert_neighbors(&found, &candidates, k);
             let metrics = delta(before, provider.metrics());
             assert_scans(metrics, nprobe.min(all), candidates.len());
@@ -203,16 +199,15 @@ async fn run_grid(
         .map(|(id, vector)| (u32::try_from(id).unwrap(), vector))
         .collect();
     let provider = line(&[(0.0, &[])]).await;
-    let mut index = IVFIndex::new(config).unwrap();
     let (num_inserted, splits_per_batch) =
-        run_build(&mut index, &provider, &points, batch_size, parallelism).await;
+        run_build(&config, &provider, &points, batch_size, parallelism).await;
 
     let snapshot = provider.snapshot();
     assert_points(&snapshot, points.iter().copied());
     assert_eq!(num_inserted, points.len());
     // Capture insertion work before search increments the same provider counters.
     let insert_metrics = provider.metrics();
-    let searches = run_searches(&index, &provider, &snapshot).await;
+    let searches = run_searches(&provider, &snapshot).await;
     let list_sizes = snapshot
         .lists()
         .iter()
@@ -239,13 +234,13 @@ async fn run_grid(
             grid_dims: data.ncols(),
             grid_size: SIZE,
             batch_size,
-            split_threshold: config.split_threshold.get(),
-            split_k: config.split_k.get(),
-            reassign_count: match config.reassign_count {
+            split_threshold: config.split_threshold().get(),
+            split_k: config.split_k().get(),
+            reassign_count: match config.reassign_count() {
                 ReassignCount::None => None,
                 ReassignCount::Count(n) => Some(n.get()),
             },
-            split_iterations: config.split_iterations.get(),
+            split_iterations: config.split_iterations().get(),
         },
         num_inserted,
         splits_per_batch,
@@ -305,11 +300,10 @@ async fn batch_all_1d_100() {
 async fn grid_searches_use_distinct_available_probe_counts() {
     let lists: &[(f32, &[f32])] = &[(0.0, &[0.0]), (10.0, &[10.0]), (20.0, &[20.0])];
     let cases: [(usize, &[usize]); 3] = [(1, &[1]), (2, &[1, 2]), (3, &[1, 2, 3])];
-    let index = IVFIndex::new(config(8, 2, 0)).unwrap();
     for (count, probes) in cases {
         let provider = line(&lists[..count]).await;
         let snapshot = provider.snapshot();
-        let searches = run_searches(&index, &provider, &snapshot).await;
+        let searches = run_searches(&provider, &snapshot).await;
         let actual: Vec<_> = searches.into_iter().map(|s| (s.query, s.nprobe)).collect();
         let expected: Vec<_> = [-1.0, SIZE as f32]
             .into_iter()
