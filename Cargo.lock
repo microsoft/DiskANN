@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "diskann"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-benchmark"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "bf-tree",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-benchmark-core"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "diskann",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-benchmark-runner"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-benchmark-simd"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "diskann-benchmark-runner",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-bftree"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "bf-tree",
  "bytemuck",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-disk"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "approx",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-inmem"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-label-filter"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "bf-tree",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-linalg"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "approx",
  "cfg-if",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-providers"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "approx",
  "arc-swap",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-quantization"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-record"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-tools"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-utils"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-vector"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "approx",
  "bytemuck",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "diskann-wide"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "bytemuck",
  "cfg-if",
