@@ -1,0 +1,48 @@
+{
+  "search_directories": [
+    "yfcc"
+  ],
+  "output_directory": null,
+  "jobs": [
+    {
+      "type": "partial-integration-test",
+      "content": {
+        "build": {
+          "alpha": 1.2000000476837158,
+          "l_build": 20,
+          "max_degree": 20,
+          "pruned_degree": 16,
+          "insert": "single"
+        },
+        "data": {
+          "data": "yfcc_10k.fbin",
+          "labels": "yfcc_metadata.json",
+          "data_type": "f32",
+          "metric": "l2",
+          "queries": "yfcc_query_100.fbin",
+          "preprocess": []
+        },
+        "search": {
+          "groundtruth": "groundtruth.bin",
+          "searches": [
+            {
+              "beam_width": null,
+              "knn": 10,
+              "search_l": 50
+            },
+            {
+              "beam_width": 3,
+              "knn": 10,
+              "search_l": 50
+            },
+            {
+              "beam_width": 3,
+              "knn": 10,
+              "search_l": 100
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

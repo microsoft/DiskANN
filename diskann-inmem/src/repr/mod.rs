@@ -28,8 +28,13 @@ use diskann::{ANNResult, neighbor::Neighbor};
 
 use crate::{
     counters::LocalCounters,
+    epoch,
     num::{Capacity, IdLimit, MaxDegree},
 };
+
+// Reexport
+#[doc(hidden)]
+pub use crate::neighbors::Snapshot as NeighborSnapshot;
 
 //---------//
 // Modules //
@@ -94,6 +99,27 @@ pub trait Representation: Send + Sync + 'static {
     /// Return `true` if internal ID `i` is currently readable, returning `None` if `i`
     /// is outside `0..self.id_limit()`.
     fn is_readable(&self, i: u32) -> Option<bool>;
+
+    /// Protect the [`Representation`] against recycling IDs.
+    ///
+    /// Holding onto the resulting [`ReadGuard`] prevents ID reuse in the parent and thus
+    /// should be held for as short a duration as possible.
+    fn read_guard(&self) -> ANNResult<ReadGuard<'_>>;
+}
+
+#[derive(Debug)]
+pub struct ReadGuard<'a> {
+    guard: epoch::ReadGuard<'a>,
+}
+
+impl<'a> ReadGuard<'a> {
+    pub(crate) fn new(guard: epoch::ReadGuard<'a>) -> Self {
+        Self { guard }
+    }
+
+    pub(crate) fn into_inner(self) -> epoch::ReadGuard<'a> {
+        self.guard
+    }
 }
 
 /// Attempt to write data into a [`Representation`].
@@ -129,18 +155,23 @@ pub trait Guard {
 }
 
 /// Enable search over vectors defined by a [`Representation`].
-pub trait Search: Send + Sync + 'static {
+pub trait Search: Representation {
     /// The type of the query. This should be equivalent to the generic parameter in
     /// [`Set`], but needs to be replicated here due to limitations in the current trait
     /// design.
     type Query<'a>;
 
     /// Construct a [`crate::provider::SearchAccessor`] for the query.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ReadGuard` did not come from `self`.
     #[doc(hidden)]
     fn search_accessor<'a>(
         &'a self,
         query: Self::Query<'a>,
         provider: &'a (dyn std::any::Any + Send + Sync),
+        guard: Option<ReadGuard<'a>>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::provider::SearchAccessor<'a>>;
 }
@@ -150,14 +181,18 @@ pub trait Search: Send + Sync + 'static {
 /// Note that the bounds for this trait are unnecessarily complicated, but require changes
 /// to [`diskann`] to fully resolve.
 pub trait Insert: Search + for<'a> Set<Self::Query<'a>> {
+    /// # Panics
+    ///
+    /// Panics if `ReadGuard` did not come from `self`.
     #[doc(hidden)]
     fn insert_search_accessor<'a>(
         &'a self,
         query: Self::Query<'a>,
         provider: &'a (dyn std::any::Any + Send + Sync),
+        guard: Option<ReadGuard<'a>>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::provider::SearchAccessor<'a>> {
-        self.search_accessor(query, provider, counters)
+        self.search_accessor(query, provider, guard, counters)
     }
 
     #[doc(hidden)]
@@ -165,6 +200,28 @@ pub trait Insert: Search + for<'a> Set<Self::Query<'a>> {
         &'a self,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::provider::PruneAccessor<'a>>;
+}
+
+//------------------//
+// Temporary Traits //
+//------------------//
+
+// These are crate-private traits that are still used to implement public functionality
+// and work as a bridge to `diskann-disk`'s static build case.
+//
+// These are expected to be removed pending future architectural changes to `diskann`.
+
+/// Like [`Set`], but forces use of the exact internal ID.
+#[doc(hidden)]
+pub(crate) trait SetAt<T>: Set<T> {
+    #[doc(hidden)]
+    fn set_at(&self, id: u32, element: T) -> ANNResult<Self::Guard<'_>>;
+}
+
+#[doc(hidden)]
+pub trait InspectNeighbors {
+    #[doc(hidden)]
+    fn inspect_neighbors(&mut self) -> NeighborSnapshot<'_>;
 }
 
 //-----------------//

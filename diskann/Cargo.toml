@@ -62,8 +62,8 @@ panic = "warn"
 [features]
 default = ["tracing"]
 
-# Enable PiPNN numerical kernels.
-pipnn = ["dep:diskann-linalg"]
+# Enable PiPNN batch graph construction.
+pipnn = ["dep:diskann-linalg", "dep:rayon", "diskann-utils/rayon"]
 
 # Enable clustering for IVF
 ivf = ["dep:diskann-quantization", "diskann-quantization/rayon", "dep:rayon"]
