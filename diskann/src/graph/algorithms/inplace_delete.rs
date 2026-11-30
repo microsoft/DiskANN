@@ -3,6 +3,60 @@
  * Licensed under the MIT license.
  */
 
+//! # Inplace Delete
+//!
+//! The inplace deletion algorithm is meant to be run on a node `v` that is either about
+//! to be deleted or was recently deleted. It is particularly useful when deletion of a
+//! node `v` removes the data for this node, blocking navigation through `v`. The algorithm
+//! patches around `v` in an attempt to preserve navigability.
+//!
+//! It consists of several logical phases:
+//!
+//! 1. Construct three collections of nodes:
+//!
+//!   - A "replacement" set `R`.
+//!   - A collection of "in neighbors" `I` where each entry in `I` (at the time of sampling)
+//!     contains an edge to `v`.
+//!   - A collection of "out neighbors" `O` consisting of all nodes `u` such that there is
+//!     an edge `(v, u)`.
+//!
+//! 2. Given a scalar number of replacements `r`, compute a set of pending graph
+//!    modifications `G` by
+//!    ```math
+//!    G = { (a, b) | a in I, b in R, distance(a, b) is within the top r for b in R }
+//!                                           union
+//!        { (b, a) | a in O, b in R, distance(a, b) is within the top r for b in R }
+//!    ```
+//!
+//! 3. Add all edges in `G` to the graph, grouped by source node, pruning whenever the
+//!    resulting adjacency list would exceed [`Config::max_degree`].
+//!
+//!    Note that `v` is removed from the destination of any adjacency list.
+//!
+//! 4. Clear the adjacency list for `v`.
+//!
+//! Candidate discovery is computed in one of the following ways:
+//!
+//! * [`OneHop`]: The sets `O` and `R` are computed as the live members of `v`'s adjacency
+//!   list. `I` is the subset of `O` with an edge to `v`.
+//!
+//! * [`TwoHopAndOneHop`]: `O` and `R` contain the live members of `v`'s adjacency list.
+//!   The incoming-neighbor candidates `C` are computed as
+//!   ```math
+//!   C = O union { b | there exists an edge (a, b) where a in O and b is live }
+//!   ```
+//!   Finally, `I` is the subset of `C` with an edge to `v`.
+//!
+//! * [`VisitedAndTopK`]: The set `O` contains the live members of `v`'s adjacency list.
+//!   `R` is computed via the top [`VisitedAndTopK::k_value`] candidates after conducting
+//!   a graph search using the data for `v` with [`VisitedAndTopK::l_value`] for the search L.
+//!   `I` is sampled from up to `l_value` live search results before truncation to `k_value`,
+//!   retaining those with an edge to `v`.
+//!
+//!   Note that unlike the other methods, [`VisitedAndTopK`] requires access to `v`'s data
+//!   in order to perform the graph search.
+//!
+
 use std::{borrow::BorrowMut, fmt::Debug, num::NonZeroUsize};
 
 use diskann_utils::{Reborrow, future::SendFuture};
@@ -278,18 +332,6 @@ impl OneHop {
     }
 }
 
-fn assert_send_one_hop<A>(
-    one_hop: OneHop,
-    accessor: &mut A,
-    id: A::Id,
-    scratch: &mut Workspace<A::Id>,
-) -> impl SendFuture<ANNResult<()>>
-where
-    A: Access,
-{
-    async move { one_hop.discover(accessor, id, scratch).await }
-}
-
 //--------//
 // TwoHop //
 //--------//
@@ -327,33 +369,35 @@ impl TwoHopAndOneHop {
         let set = &mut scratch.set;
         set.clear();
 
-        scratch.in_neighbors.clear();
-        let temp = &mut scratch.replace;
-
-        let mut prune = accessor.prune_accessor();
-
         {
+            let mut prune = accessor.prune_accessor();
             let mut neighbors = prune.borrow_mut().neighbors();
             for neighbor in scratch.out_neighbors.iter() {
                 set.insert(*neighbor);
                 neighbors
                     .borrow_mut()
-                    .get_neighbors(*neighbor, temp.as_empty())
+                    .get_neighbors(*neighbor, scratch.in_neighbors.as_empty())
                     .await?;
-                set.extend(temp.iter().copied());
-
-                if temp.contains(id) {
-                    // We can use `push_unique` because this is already coming from an
-                    // adjacency list.
-                    scratch.in_neighbors.push_unique(*neighbor);
-                }
+                set.extend(scratch.in_neighbors.iter().copied());
             }
         }
 
         set.remove(&id);
         scratch
-            .replace
+            .in_neighbors
             .replace_from_iter_unique(set.iter().copied());
+        accessor.keep_live(&mut scratch.in_neighbors).await?;
+
+        let mut prune = accessor.prune_accessor();
+        keep_items_referencing(
+            &mut scratch.in_neighbors,
+            id,
+            prune.borrow_mut().neighbors().borrow_mut(),
+            &mut scratch.replace,
+        )
+        .await?;
+
+        scratch.replace.overwrite_trusted(&scratch.out_neighbors);
 
         FilterCandidates { replacements }
             .filter_candidates(prune.borrow_mut(), scratch)
@@ -407,13 +451,9 @@ impl VisitedAndTopK {
             )
             .await?;
 
-            scratch.replace.replace_from_iter_trusted(
-                search_scratch
-                    .best
-                    .iter()
-                    .take(l_value.get())
-                    .map(|n| *n.id()),
-            );
+            scratch
+                .replace
+                .replace_from_iter_trusted(search_scratch.best.iter().map(|n| *n.id()));
         }
 
         // Get the current out-neighbors and filter out deleted points from the candidate
@@ -429,6 +469,7 @@ impl VisitedAndTopK {
         if !accessor.hint_deleted_already_excluded() {
             accessor.keep_live(&mut scratch.replace).await?;
         }
+        scratch.replace.truncate(l_value.get());
 
         accessor.keep_live(&mut scratch.out_neighbors).await?;
 

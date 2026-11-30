@@ -1487,18 +1487,20 @@ mod tests {
         // Expand Beam - both `evaluate` and `expand_beam` share the same distance computer,
         // so we can just test `evaluate`.
         {
-            let mut expand_beam = <T as FullPrecisionImpl>::make_search_accessor(
+            let expand_beam = <T as FullPrecisionImpl>::make_search_accessor(
                 &full,
                 &query,
                 None,
                 counters.local(),
             )
             .unwrap();
+
             let got = expand_beam
                 .get_expand_beam()
                 .evaluate(start_id)
                 .unwrap()
                 .unwrap();
+
             assert!(
                 approx_eq(expected, got),
                 "{ctx} - expected {expected}, got {got}"

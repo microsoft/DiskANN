@@ -12,7 +12,7 @@
 use std::{num::NonZeroUsize, sync::Arc};
 
 use crate::{
-    graph::test::{self, index::Index, synthetic::Grid},
+    graph::test::{index::Index, synthetic::Grid},
     neighbor::Neighbor,
     test::{
         TestRoot,

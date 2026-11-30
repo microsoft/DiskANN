@@ -302,8 +302,8 @@ async fn run_batch_inplace_delete<I>(
 where
     I: VectorId,
 {
-    // FIXME: Handle errors by scanning over tasks and finding panicked workers.
-    run_batch_happy(commands, discover_responses, ids).await
+    let result = run_batch_happy(commands, discover_responses, ids).await;
+    Ok(crate::tokio::BatchError::join_all(result, tasks).await?)
 }
 
 async fn run_batch_happy<I>(

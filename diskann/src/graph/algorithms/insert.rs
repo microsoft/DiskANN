@@ -6,10 +6,11 @@
 //! # Insertion
 //!
 //! At a high level, a data point `v` is inserted into the graph by computing a set of
-//! neighbors `U` for `v` and adding directed edges:
+//! neighbors `U` for `v` and attempting to add directed edges:
 //!
 //! * `v => u` for all `u in U` (forward edges)
-//! * `u => v` for all `u in U` (backward edges)
+//! * `u => v` for up to [`max_backedges`](Config::max_backedges) nodes `u in U`
+//!   (backward edges, which may be removed by pruning)
 //!
 //! These edges support reaching `v` from its neighbors and navigating from `v` to them.
 //! The algorithm does not guarantee graph reachability.
@@ -24,7 +25,13 @@
 //! exceeds the configured maximum degree, it too is provided to the robust prune algorithm
 //! to bring it back down to a target degree.
 //!
-//! # Parameters
+//! ## Use
+//!
+//! User extension is provided via [`Access`] for configuring search and prune. One-off
+//! insertions can be done via [`insert`]. Alternatively, a [`Workspace`] can be created and
+//! used across multiple calls to [`Workspace::run`] to amortize workspace allocation.
+//!
+//! ## Parameters
 //!
 //! Factors influencing the quality of search:
 //!
@@ -38,13 +45,13 @@
 //!   this be larger than `pruned_degree` is recommended since it provides some buffer room
 //!   for adjacency list lengths to grow during the back edge phase before triggering a prune.
 //!
-//!   Setting this equal to `pruned_degree` will result in a prune for every back edge added,
-//!   which is bad for performance.
+//!   Setting this equal to `pruned_degree` triggers pruning whenever a new back edge
+//!   makes the adjacency list exceed that degree, increasing build time.
 //!
 //!   Standard values include [`crate::graph::config::MaxDegree::default_slack`].
 //!
 //! * [`max_occlusion_size`](Config::max_occlusion_size): The maximum number of candidates
-//!   provided to prune. Since the search phase of candidate generation uses all visited
+//!   provided to prune. Since the search phase of candidate generation uses all expanded
 //!   nodes, a smaller occlusion size can improve performance but may degrade quality.
 //!
 //! * [`prune_kind`](Config::prune_kind): The type of pruning rule that gets applied.
@@ -55,7 +62,12 @@
 //! * [`alpha`](Config::alpha): The ratio used to prune candidates. The default value of
 //!   1.2 is usually sufficient.
 //!
-//! # Concurrency
+//! * [`max_backedges`](Config::max_backedges): An upper bound on the number of candidates
+//!   in `U` that backward edges will be attempted for. Lowering this bound results in
+//!   fewer backward-edge attempts and thus fewer opportunities for pruning. This may reduce
+//!   build time but may come with a reduction in graph quality.
+//!
+//! ## Concurrency
 //!
 //! The algorithms in this module mutate the graph through separate interactions with
 //! [`NeighborAccessorMut`]. Particularly during the backedge phase, other concurrent inserts
@@ -77,12 +89,13 @@
 //!   `u` becomes unavailable during insertion (say due to deletion). This will be fixed in
 //!   the future.
 //!
-//! # Error Handling
+//! ## Error Handling
 //!
 //! Because the default behavior spreads the mutation of the graph across multiple calls,
 //! an error can leave the graph partially modified. This is generally tolerable in small
 //! quantities. The adjacency list for `v` is set first, followed by the back-edges. If
-//! failure occurs during a back-edge operation, the adjacency list for `v` is still navigable.
+//! failure occurs during a back-edge operation, the forward adjacency write for `v` has
+//! already succeeded.
 //!
 //! Implementations that need stronger guarantees can implement [`NeighborAccessorMut`] in
 //! a way that mutations do not eagerly modify the graph. After insertion, the resulting
@@ -117,20 +130,13 @@ use crate::{
     utils::{IntoUsize, VectorId},
 };
 
-pub trait Access: HasId + Send {
-    type SearchAccessor<'a>: SearchAccessor<Id = Self::Id>
-    where
-        Self: 'a;
-
-    type PruneAccessor<'a>: PruneAccessor<Id = Self::Id>
-    where
-        Self: 'a;
-
-    fn search_accessor(&mut self) -> impl std::borrow::BorrowMut<Self::SearchAccessor<'_>> + Send;
-    fn prune_accessor(&mut self) -> impl std::borrow::BorrowMut<Self::PruneAccessor<'_>> + Send;
-}
-
-/// Insert a vector into the index with the given `id` and `vector`.
+/// Insert a vector into the index with the given `id`.
+///
+/// The search accessor must use the value for `id` as its query, and the item must already
+/// be retrievable through the prune accessor.
+///
+/// This allocates a new [`Workspace`] on each call. Use [`Workspace::run`] to reuse scratch
+/// space allocation across multiple inserts.
 pub fn insert<A>(accessor: &mut A, id: A::Id, config: &Config) -> impl SendFuture<ANNResult<()>>
 where
     A: Access,
@@ -138,6 +144,38 @@ where
     async move { Workspace::new().run(accessor, id, config).await }
 }
 
+/// Extension point for [`insert`] with two configuration points:
+///
+/// * [`SearchAccessor`]: Accessor for the graph exploration phase of insertion.
+/// * [`PruneAccessor`]: Accessor for initial candidate pruning and back-edge pruning.
+///
+/// Both accessors must operate on the same graph. The search accessor's query must
+/// represent the item being inserted, which must be retrievable through the prune accessor.
+///
+/// Insertion may make many calls to [`Self::search_accessor`] and [`Self::prune_accessor`].
+/// Implementations should be relatively efficient by either returning a mutable reference
+/// to the requested accessor or by making the relevant accessors cheap to construct.
+pub trait Access: HasId + Send {
+    /// Accessor used for the graph exploration phase.
+    type SearchAccessor<'a>: SearchAccessor<Id = Self::Id>
+    where
+        Self: 'a;
+
+    /// Accessor used for all pruning and graph mutation.
+    type PruneAccessor<'a>: PruneAccessor<Id = Self::Id>
+    where
+        Self: 'a;
+
+    /// Return the [`SearchAccessor`]. This function may be called multiple times during
+    /// a single insertion.
+    fn search_accessor(&mut self) -> impl std::borrow::BorrowMut<Self::SearchAccessor<'_>> + Send;
+
+    /// Return the [`PruneAccessor`]. This function may be called multiple times during
+    /// a single insertion.
+    fn prune_accessor(&mut self) -> impl std::borrow::BorrowMut<Self::PruneAccessor<'_>> + Send;
+}
+
+/// Scratch space for [`insertion`](self).
 #[derive(Debug)]
 pub struct Workspace<I>
 where
@@ -152,6 +190,7 @@ impl<I> Workspace<I>
 where
     I: VectorId,
 {
+    /// Create a new workspace.
     pub fn new() -> Self {
         Self {
             search: SearchScratch::new(PriorityQueueConfiguration::Fixed(0), None),
@@ -160,6 +199,9 @@ where
         }
     }
 
+    /// Run the [`insertion`](self) algorithm on the item referenced by `id`.
+    ///
+    /// The accessor requirements are the same as for [`insert`].
     pub fn run<A>(
         &mut self,
         accessor: &mut A,
@@ -200,7 +242,7 @@ where
         // Number of back edges this insert is allowed to add
         let num_back_edges = config.max_backedges().get();
 
-        // add edges from `new_neighbors` to `internal_id` and prune if necessary
+        // add edges from `new_neighbors` to `id` and prune if necessary
         for source in new_neighbors.iter().take(num_back_edges) {
             add_edge_and_prune(
                 prune.borrow_mut(),
@@ -262,9 +304,14 @@ where
         &mut self.prune
     }
 
-    /// # FIXME
+    /// Perform graph search and pruning using `accessor` to generate the outgoing neighbors `U`
+    /// for `id`.
     ///
-    /// * Get rid of the insert retry loop. No-one uses is.
+    /// # Scratch Usage
+    ///
+    /// * [`Self::prune`] - **Clobbered** - **Output** available in [`Self::candidates`].
+    /// * [`Self::search`] - **Clobbered**.
+    /// * [`Self::additional`] - **Clobbered** (storage for the result of `extras`).
     pub(crate) async fn find_insert_candidates<A, Itr>(
         &mut self,
         accessor: &mut A,
@@ -276,7 +323,7 @@ where
         A: Access<Id = I>,
         Itr: IntoIterator<Item = I>,
     {
-        // Materialize the extras iterator into `candidates` and then drop into the inner
+        // Materialize the extras iterator into `additional` and then drop into the inner
         // method. This avoids some unnecessary monomorphizations for the main work function.
         self.additional.clear();
         self.additional.extend(extras);
@@ -284,11 +331,16 @@ where
             .await
     }
 
-    /// # Implicit Arguments
+    /// # Scratch
     ///
-    /// Requires [`Self::additional`] to be pre-populated with additional candidates to mix
-    /// in with those discovered during search. This can be empty if no such candidates
-    /// are needed.
+    /// * [`Self::additional`] - **Input** for candidates to consider in addition to those
+    ///   discovered during search. Additional candidates are prioritized for retrieval.
+    /// * [`Self::search`] - **Clobbered**.
+    /// * [`Self::prune`] - **Clobbered** - **Output** available in [`prune::Scratch::neighbors`].
+    ///
+    /// # FIXME
+    ///
+    /// Get rid of the insert retry loop. No one uses it.
     async fn find_insert_candidates_inner<A>(
         &mut self,
         accessor: &mut A,
@@ -301,7 +353,7 @@ where
         let insert_retry = config.experimental_insert_retry();
         let num_insert_attempts = insert_retry.map_or(1, |v| v.max_retries().get());
 
-        // This will be over-written in the first iteration of search.
+        // This will be overwritten in the first iteration of search.
         let mut l_build = 0;
 
         for attempt in 0..num_insert_attempts {
@@ -312,7 +364,7 @@ where
                 // Decide whether or not we've sized our scratch data structures.
                 //
                 // This requires access to the `SearchAccessor`, so we wait until the first attempt
-                // to avoid calling `Insert::search_accessor` unnecessarily.
+                // to avoid calling `Access::search_accessor` unnecessarily.
                 if attempt == 0 {
                     let num_start_ids = searcher.borrow_mut().num_starting_points().await?;
 
@@ -373,10 +425,11 @@ where
 
 /// Retain only valid candidates in `list`.
 pub(crate) trait RetainCandidates<I>: Send + Sync {
-    /// Retain only valid candidates in `list`. Return `true` is any item was removed.
+    /// Retain only valid candidates in `list`. Return `true` if any item was removed.
     fn retain_candidates(&self, list: &mut AdjacencyList<I>) -> bool;
 }
 
+/// Implementation of [`RetainCandidates`] that excludes a borrowed item or set of items.
 pub(crate) struct Exclude<'a, I>(&'a I);
 
 impl<'a, I> Exclude<'a, I> {
@@ -407,18 +460,24 @@ where
     }
 }
 
-/// A method to add edges from `source` to `targets`, and prune the adjacency list
-/// `source` if its degree exceeds `degree*graph_slack_factor`.
-/// Uses `append_neighbors` to append the new edge if a prune is not required.
-/// Uses `set_neighbors` to set the new adjacency list of `source` if a prune is required.
-/// This method mutates the adjacency list of the `source` node and no other node.
+/// Add unique edges from `source` to each entry in `targets`. If the result exceeds
+/// [`Config::max_degree`], prune the union of the existing out-edges of `source` and
+/// `targets` to at most [`Config::pruned_degree`].
 ///
-/// * `context` - The index context passed through from upstream to providers.
-/// * `targets` - A list of indices of points to link to from the `source` point
-/// * `source` is the index of the source point
-/// * `scratch_option` is an option with mutable reference to a scratch space that can be reused for intermediate computations
-/// * `working_set` is an option with cache of vectors that can be used to avoid repeated reads
-/// * `to_remove` is an option to remove vectors from the adjacency list before adding the new edges
+/// If `retain` is provided, it will be used to additionally filter candidates from the
+/// union of edges. This is used in deletion algorithms to avoid creating edges to
+/// nodes that will be deleted.
+///
+/// # Concurrency Issues
+///
+/// The current neighbors of `source` are retrieved via [`NeighborAccessor::get_neighbors`]
+/// with mutation facilitated by [`NeighborAccessorMut::set_neighbors`] or
+/// [`NeighborAccessorMut::append_vector`] depending on whether or not pruning is needed.
+///
+/// The time difference between these accesses introduces a race in which the adjacency
+/// list of `source` can change between retrieval and mutation.
+///
+/// This is planned to be addressed in the future.
 pub(crate) fn add_edge_and_prune<A>(
     accessor: &mut A,
     targets: &[A::Id],
@@ -431,6 +490,7 @@ where
     A: PruneAccessor,
 {
     async move {
+        // FIXME: Amortize this allocation.
         let mut adj_list = AdjacencyList::with_capacity(config.max_degree().get());
         accessor
             .neighbors()
@@ -479,21 +539,24 @@ where
                 force_saturate: false,
             };
 
-            robust_prune_list(accessor, source, &adj_list, scratch, options, config)
+            // Skip the final `set` if `robust_prune_list` fails with a transient error.
+            if robust_prune_list(accessor, source, &adj_list, scratch, options, config)
                 .await
-                .allow_transient("vector may already be unavailable in hard-delete providers")?;
+                .allow_transient("vector may already be unavailable in hard-delete providers")?
+                .is_some()
+            {
+                tracked_trace!(
+                    "Setting new AdjList for vector_id {} to {:?}.",
+                    source,
+                    scratch.neighbors
+                );
 
-            tracked_trace!(
-                "Setting new AdjList for vector_id {} to {:?}.",
-                source,
-                scratch.neighbors
-            );
-
-            accessor
-                .neighbors()
-                .borrow_mut()
-                .set_neighbors(source, &scratch.neighbors)
-                .await?;
+                accessor
+                    .neighbors()
+                    .borrow_mut()
+                    .set_neighbors(source, &scratch.neighbors)
+                    .await?;
+            }
         }
 
         Ok(())
@@ -545,21 +608,21 @@ where
     }
 }
 
-/// A specialization of [`Self::robust_prune`] that prunes the IDs in an [`AdjacencyList`].
+/// A specialization of [`robust_prune`] that prunes the IDs in an [`AdjacencyList`].
 ///
-/// The resulting candidates list will be placed into `scratch`'s
+/// The resulting candidate list will be placed into `scratch`'s
 /// [`prune::Scratch::neighbors`] field.
 ///
 /// All other fields of `scratch` are clobbered.
 ///
-/// This works by first retrieving `location` and all ids in `list` via
+/// For a nonempty `list`, this first retrieves `location` and all IDs in `list` via
 /// [`PruneAccessor::fill`] and then computing distances to populate the candidate pool.
 ///
 /// # Errors
 ///
-/// Forwards errors from [`PruneAccessor::fill`]. If `location` was not made available
-/// during [`PruneAccessor::fill`], [`prune::ListError::FailedVectorRetrieval`] is
-/// returned to delegate escalation to the caller.
+/// Forwards errors from [`PruneAccessor::fill`]. If `list` is nonempty and `location` was
+/// not made available during [`PruneAccessor::fill`],
+/// [`prune::ListError::FailedVectorRetrieval`] is returned to delegate escalation to the caller.
 pub(super) fn robust_prune_list<A>(
     accessor: &mut A,
     location: A::Id,
@@ -621,32 +684,35 @@ where
     }
 }
 
-/// A specialization of [`Self::robust_prune`] that prunes using a search record and
+/// A specialization of [`robust_prune`] that prunes using recorded search candidates and
 /// optional extra candidates.
 ///
-/// The resulting candidates list will be placed into `scratch`'s
+/// The resulting candidate list will be placed into `scratch`'s
 /// [`prune::Scratch::neighbors`] field.
 ///
 /// All other fields of `scratch` are clobbered.
 ///
-/// This works by filling `working_set` with `internal_id`, `extras`, and the visited
-/// candidates from `record`, capped at [`Self::max_occlusion_size`]. Items are filled in
-/// priority order: `internal_id` first, then `extras`, then `record` candidates.
+/// If `extras` is empty, this delegates to [`robust_prune`] using `scratch.pool`.
 ///
-/// If `extras` is non-empty, distances from `internal_id` to each extra are computed and
-/// pushed into `record` before pruning. This allows batch neighbors to participate in
-/// the candidate pool alongside search results.
+/// Otherwise, this requests a view through [`PruneAccessor::fill`], yielding `id` first,
+/// then `extras`, then the candidates in `scratch.pool`. The entire retrieval sequence,
+/// including `id`, is capped at [`Config::max_occlusion_size`].
+///
+/// Distances from `id` to each available extra are computed and pushed into `scratch.pool`
+/// before pruning. This allows batch neighbors to participate alongside search results.
+/// The combined pool is sorted by distance and truncated to [`Config::max_occlusion_size`]
+/// before pruning; retrieval priority does not give extras priority in that ordering.
 ///
 /// # Errors
 ///
-/// Forwards errors from [`PruneAccessor::fill`]. If `internal_id` cannot be retrieved,
-/// [`prune::ListError::FailedVectorRetrieval`] is returned.
+/// Forwards errors from [`PruneAccessor::fill`]. If `extras` is nonempty and `id` cannot
+/// be retrieved, [`prune::ListError::FailedVectorRetrieval`] is returned.
 ///
 /// # FIXME
 ///
 /// This method is awkward since it manually uses [`PruneAccessor::fill`] to populate extra
-/// distances. This functionality should be rolled into a prune trait to both move it behind
-/// the user controlled for efficiency and make the intent clearer and to avoid fetching `id`.
+/// distances. Moving this functionality into a prune trait would put it under caller
+/// control for efficiency, clarify the intent, and avoid fetching `id`.
 pub(super) fn robust_prune_with<A>(
     accessor: &mut A,
     id: A::Id,
@@ -714,29 +780,27 @@ where
 
 /// Private implementation of the DiskANN pruning algorithm.
 ///
-/// Run the pruning algorithm using [`prune::Context::pool`] as the list of candidate.
+/// Run the pruning algorithm using [`prune::Context::pool`] as the list of candidates.
 /// The `computer` will be used to perform distance computations, pulling elements
 /// from `map`. The closure `exclude` can be used to filter out unwanted ids from
-/// the candidates list.
+/// the candidate list.
 ///
 /// # Output
 ///
-/// After returning, the pruned neighbors can be found in [`prune::Context::neighbors`]
+/// After returning, the pruned neighbors can be found in [`prune::Context::neighbors`].
 ///
 /// ## Clobbers
 ///
 /// Clobbers the following scratch fields:
 ///
 /// * [`prune::Context::states`]
+/// * [`prune::Context::neighbors`] - This is used for the output.
 ///
 /// ## Note
 ///
 /// The API for this function is a little awkward in an effort to minimize
 /// allocations. Non-trivial inputs, scratch space, and output all reside within
 /// [`prune::Context`].
-///
-/// After `occlude_list` returns, the pruned neighbors can be found in
-/// [`prune::Context::neighbors`].
 ///
 /// # Options
 ///
@@ -781,7 +845,7 @@ pub(super) fn occlude_list<M, I, C, F>(
     // into an auxiliary vector which can be accessed linearly.
     //
     // Iteration preserves the pool's nearest-first order. Pruning stores results
-    // by cache position and resolves each position to `local_id` afterward.
+    // by cache position and resolves each position to its ID afterward.
     let mut storage = Vec::with_capacity(pool.len());
     let cache = pool.map_in(
         &mut storage,

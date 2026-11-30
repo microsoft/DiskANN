@@ -63,10 +63,12 @@ async fn basic_single() {
             .unwrap();
     }
 
-    index
+    let succeeded = index
         .delete(3, OneHop::new(THREE).into(), &options)
         .await
         .unwrap();
+
+    assert!(succeeded.get());
 }
 
 /// Test that `multi_inplace_delete()` succeeds on a simple index. The test provider will refuse to
@@ -103,10 +105,12 @@ async fn delete_node_3_and_validate(method: InplaceDeleteMethod) {
     let adjacency_lists = generate_2d_square_adjacency_list();
     let index = setup_2d_square(adjacency_lists, 4);
 
-    index
+    let succeeded = index
         .delete(3, method, &test::index::Options::new())
         .await
         .unwrap();
+
+    assert!(succeeded.get());
 
     let neighbors = &mut index.neighbors();
     validate_graph_rebuild_for_simple_graph_after_3_delete(neighbors).await;
@@ -307,7 +311,7 @@ async fn delete_isolated_node() {
         before.push(list.iter().copied().collect());
     }
 
-    index
+    let succeeded = index
         .delete(
             2,
             OneHop {
@@ -318,6 +322,8 @@ async fn delete_isolated_node() {
         )
         .await
         .unwrap(); // shouldn't panic
+
+    assert!(succeeded.get());
 
     for (i, node) in [0u32, 1, 3, 4].iter().enumerate() {
         accessor
@@ -337,7 +343,7 @@ async fn inplace_delete_two_hop_and_one_hop_wider_topology() {
     let start_id = u32::MAX;
     let index = setup_2d_square_using_synthetics_grid(3, start_id, 4);
 
-    index
+    let succeeded = index
         .delete(
             4,
             TwoHopAndOneHop {
@@ -348,6 +354,8 @@ async fn inplace_delete_two_hop_and_one_hop_wider_topology() {
         )
         .await
         .unwrap();
+
+    assert!(succeeded.get());
 
     let mut accessor = index.neighbors();
     let mut list = AdjacencyList::new();

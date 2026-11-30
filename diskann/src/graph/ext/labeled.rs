@@ -307,7 +307,7 @@ mod tests {
         let provider = Index::grid(Grid::Two, 4).unwrap();
         let filter = EvenFilter;
 
-        let inner = test::index::Accessor::new(&provider, &[0.0, 0.0]).unwrap();
+        let inner = test::index::accessors::Search::new(&provider, &[0.0, 0.0]).unwrap();
         let mut accessor = FilteredAccessor::new(inner, &filter);
 
         // -- starting_points: u32::MAX is odd, should be Reject --

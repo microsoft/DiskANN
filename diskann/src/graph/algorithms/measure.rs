@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Algorithms measuring statistics about a graph.
+//! Algorithms for measuring graph statistics.
 
 use std::collections::VecDeque;
 
@@ -16,9 +16,18 @@ use crate::{
 
 /// Count the number of distinct nodes reachable from the start points.
 ///
-/// Let `N` be the number of reachable nodes. This algorithm has a memory consumption roughly
-/// on the order of `(2 * N).next_power_of(2)` and will make `N` calls to
-/// [`NeighborAccessor::get_neighbors`].
+/// The count includes the start points themselves. Duplicate start points are ignored,
+/// and an empty `start` returns zero.
+///
+/// Let `N` be the number of reachable nodes. This algorithm uses `O(N)` auxiliary memory
+/// and retrieves each reachable node's neighbors once.
+///
+/// Unless `accessor` provides a consistent snapshot, concurrent graph mutations may cause
+/// the result to differ from the reachable-node count at any single point in time.
+///
+/// # Errors
+///
+/// Returns the first error from [`NeighborAccessor::get_neighbors`].
 pub async fn reachable_from<A>(accessor: &mut A, start: &[A::Id]) -> ANNResult<usize>
 where
     A: NeighborAccessor,

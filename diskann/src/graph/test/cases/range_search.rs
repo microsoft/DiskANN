@@ -15,7 +15,7 @@ use crate::{
     graph::{
         algorithms::SearchStats,
         search::Range,
-        test::{self, index::Index, synthetic::Grid},
+        test::{index::Index, synthetic::Grid},
     },
     neighbor::Neighbor,
     test::{

@@ -11,6 +11,12 @@
 pub struct Bool(bool);
 
 impl Bool {
+    /// True.
+    pub const TRUE: Self = Self::new(true);
+
+    /// False.
+    pub const FALSE: Self = Self::new(false);
+
     /// Create a new [`Bool`].
     #[inline]
     pub const fn new(value: bool) -> Self {

@@ -582,7 +582,7 @@ mod tests {
     };
     use diskann_vector::distance::Metric;
 
-    use crate::{num::Capacity, poll::poll};
+    use crate::num::Capacity;
 
     /// The true tests live in the integration tests for this repo.
     ///

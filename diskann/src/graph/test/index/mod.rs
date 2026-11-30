@@ -6,7 +6,6 @@
 //! A pedantic provider implementation used for testing alorithmic logic.
 
 use std::{
-    borrow::BorrowMut,
     collections::{HashMap, HashSet},
     mem::ManuallyDrop,
     num::NonZeroUsize,
@@ -18,24 +17,34 @@ use diskann_utils::{
     lazy_format,
     views::rowmajor::{self, Matrix},
 };
-use diskann_vector::{PreprocessedDistanceFunction, distance::Metric};
+use diskann_vector::distance::Metric;
 use thiserror::Error;
 
 use crate::{
-    ANNResult, convert_error, default_post_processor,
+    ANNResult, convert_error,
     error::message,
     graph::{
-        self, AdjacencyList, SearchOutputBuffer, adjacencylist::Empty, algorithms, ext::labeled,
-        glue, search::PagedSearch, test::synthetic, workingset,
+        self, AdjacencyList, SearchOutputBuffer, adjacencylist::Empty, ext::labeled, glue,
+        search::PagedSearch, test::synthetic, workingset,
     },
-    id::has_id,
-    internal::counter::{Counter, LocalCounter},
+    internal::counter::Counter,
     neighbor::Neighbor,
-    utils::{Bool, VectorRepr},
+    utils::Bool,
 };
 
 #[cfg(any(test, feature = "testing"))]
 use crate::ANNError;
+
+//-------------//
+// Sub-modules //
+//-------------//
+
+pub mod accessors;
+pub(super) mod alg;
+
+//------//
+// Impl //
+//------//
 
 /// A starting point for graph search algorithms.
 ///
@@ -123,7 +132,6 @@ impl Config {
     where
         I: IntoIterator<Item = StartPoint>,
     {
-        let max_degree = graph.max_degree();
         let mut dim: Option<NonZeroUsize> = None;
         let mut count = 0;
         let start_points = start_points
@@ -433,8 +441,8 @@ impl Index {
     }
 
     /// Return a [`provider::NeighborAccessor`] for this provider.
-    pub fn neighbors(&self) -> NeighborAccessor<'_> {
-        NeighborAccessor::new(self)
+    pub fn neighbors(&self) -> accessors::Neighbors<'_> {
+        accessors::Neighbors::new(self)
     }
 
     /// Return the adjacency lists in `self` as `source -> { destinations ... }` pairs.
@@ -501,8 +509,8 @@ impl Index {
     }
 
     /// Return a search accesor.
-    pub fn search_accessor(&self, query: &[f32]) -> Result<Accessor<'_>, DimMismatch> {
-        Accessor::new(self, query)
+    pub fn search_accessor(&self, query: &[f32]) -> Result<accessors::Search<'_>, DimMismatch> {
+        accessors::Search::new(self, query)
     }
 
     /// Return a prune accessor.
@@ -510,7 +518,7 @@ impl Index {
         &'a self,
         options: &'a Options,
         overlay: Option<&workingset::map::Overlay<u32, workingset::map::Ref<[f32]>>>,
-    ) -> PruneAccessor<'a> {
+    ) -> accessors::Prune<'a> {
         let cap = if options.working_set_reuse {
             workingset::map::Capacity::Default
         } else {
@@ -525,7 +533,7 @@ impl Index {
         };
 
         let set = builder.build(self.config.graph.max_occlusion_size().get());
-        PruneAccessor::new(self, set)
+        accessors::Prune::new(self, set)
     }
 
     /// Run the provided closure on the associated term.
@@ -637,7 +645,7 @@ impl Index {
         &'a self,
         vector: &'a [f32],
         l_value: NonZeroUsize,
-    ) -> ANNResult<PagedSearch<Accessor<'a>>> {
+    ) -> ANNResult<PagedSearch<accessors::Search<'a>>> {
         let accessor = self.search_accessor(vector)?;
         PagedSearch::new(accessor, l_value).await
     }
@@ -671,11 +679,11 @@ impl Index {
         vector: &'a [f32],
         options: &'a Options,
         overlay: Option<&workingset::map::Overlay<u32, workingset::map::Ref<[f32]>>>,
-    ) -> Result<Insert<'a>, DimMismatch> {
-        Ok(Insert {
-            search: self.search_accessor(vector)?,
-            prune: self.prune_accessor(options, overlay),
-        })
+    ) -> Result<alg::Insert<'a>, DimMismatch> {
+        Ok(alg::Insert::new(
+            self.search_accessor(vector)?,
+            self.prune_accessor(options, overlay),
+        ))
     }
 
     pub async fn insert(&self, vector: &[f32], id: u32, options: &Options) -> ANNResult<()> {
@@ -683,7 +691,7 @@ impl Index {
         let guard = self.set(vector, id)?;
 
         // Step 2 - run the insertion algorithm.
-        algorithms::insert::insert(
+        graph::algorithms::insert::insert(
             &mut self.insert_accessor(vector, options, None)?,
             id,
             &self.config.graph,
@@ -717,10 +725,8 @@ impl Index {
         let counter = Counter::new();
         let spawner = CountSpawns::new(&counter, handle);
         let overlay = workingset::map::Overlay::from_batch(data.clone(), ids.iter().cloned());
-        algorithms::batch::insert::standard(&spawner, ids, &self.config.graph, || BatchInsert {
-            provider: self.clone(),
-            overlay: overlay.clone(),
-            options: options.clone(),
+        graph::algorithms::batch::insert::standard(&spawner, ids, &self.config.graph, || {
+            alg::BatchInsert::new(self.clone(), overlay.clone(), options.clone())
         })
         .await?;
 
@@ -730,7 +736,7 @@ impl Index {
     }
 
     pub(super) async fn prune_id(&self, id: u32) -> ANNResult<()> {
-        let mut workspace = algorithms::insert::Workspace::new();
+        let mut workspace = graph::algorithms::insert::Workspace::new();
         let options = Options::default();
         let mut accessor = self.prune_accessor(&options, None);
         workspace
@@ -745,17 +751,17 @@ impl Index {
     pub async fn delete(
         &self,
         id: u32,
-        kind: algorithms::inplace_delete::InplaceDeleteMethod,
+        kind: graph::algorithms::inplace_delete::InplaceDeleteMethod,
         options: &Options,
     ) -> ANNResult<Bool> {
-        use algorithms::inplace_delete::{self, InplaceDeleteMethod as IDM};
+        use graph::algorithms::inplace_delete::{self, InplaceDeleteMethod as IDM};
 
         // Try to protect the item we are going to delete.
         let Some(guard) = self.try_protect(id)? else {
             return Ok(false.into());
         };
 
-        let mut access = InplaceDelete::new(self.prune_accessor(options, None));
+        let mut access = alg::InplaceDelete::new(self.prune_accessor(options, None));
         let mut workspace = inplace_delete::Workspace::new();
 
         match kind {
@@ -771,7 +777,7 @@ impl Index {
             }
             IDM::VisitedAndTopK(kind) => {
                 let search = self.search_accessor(guard.data())?;
-                let mut accessor = TopKInplaceDelete::new(access, search);
+                let mut accessor = alg::TopKInplaceDelete::new(access, search);
                 workspace
                     .visited_and_topk(&kind, &mut accessor, id, &self.config.graph)
                     .await?;
@@ -785,7 +791,7 @@ impl Index {
     pub async fn batch_delete(
         self: &Arc<Self>,
         ids: Arc<[u32]>,
-        kind: algorithms::inplace_delete::InplaceDeleteMethod,
+        kind: graph::algorithms::inplace_delete::InplaceDeleteMethod,
         options: &Options,
         handle: &tokio::runtime::Handle,
     ) -> ANNResult<SpawnCount> {
@@ -809,15 +815,11 @@ impl Index {
         // With all the guards now held, run the batch algorithm.
         let counter = Counter::new();
         let spawner = CountSpawns::new(&counter, handle);
-        algorithms::batch::inplace_delete::standard(
+        graph::algorithms::batch::inplace_delete::standard(
             &spawner,
             ids.clone(),
             &self.config.graph,
-            || BatchInplaceDelete {
-                index: self.clone(),
-                kind: kind.clone(),
-                options: options.clone(),
-            },
+            || alg::BatchInplaceDelete::new(self.clone(), kind.clone(), options.clone()),
         )
         .await?;
 
@@ -836,19 +838,28 @@ impl Index {
         &self,
         id: u32,
         options: &Options,
-    ) -> ANNResult<algorithms::consolidate::ConsolidateKind> {
+    ) -> ANNResult<graph::algorithms::consolidate::ConsolidateKind> {
         // FIXME: We do not aquire any kind of protection guard because the consolidate
         // algorithm needs to be tested in the presence of trying to access a deleted ID.
 
-        let mut consolidate = Consolidate {
-            parent: self,
-            prune: self.prune_accessor(options, None),
-        };
+        let mut consolidate = self.consolidator(options);
 
-        algorithms::consolidate::Workspace::new()
-            .run(&mut consolidate, id, &self.config.graph)
-            .await
+        graph::algorithms::consolidate::consolidate(&mut consolidate, id, &self.config.graph).await
     }
+
+    pub(super) fn consolidator<'a>(&'a self, options: &'a Options) -> alg::Consolidate<'a> {
+        alg::Consolidate::new(self, self.prune_accessor(options, None))
+    }
+
+    //------//
+    // Test //
+    //------//
+
+    #[cfg(test)]
+    pub(crate) fn graph_config(&self) -> &graph::Config {
+        &self.config.graph
+    }
+
 }
 
 //--------//
@@ -976,252 +987,6 @@ impl crate::tokio::Spawn for CountSpawns<'_> {
     {
         self.counter.increment();
         self.handle.spawn(future)
-    }
-}
-
-//--------//
-// Insert //
-//--------//
-
-#[derive(Debug)]
-struct Insert<'a> {
-    search: Accessor<'a>,
-    prune: PruneAccessor<'a>,
-}
-
-has_id!(Insert<'_> = u32);
-
-impl<'a> algorithms::insert::Access for Insert<'a> {
-    type SearchAccessor<'b>
-        = Accessor<'a>
-    where
-        Self: 'b;
-
-    type PruneAccessor<'b>
-        = PruneAccessor<'a>
-    where
-        Self: 'b;
-
-    fn search_accessor(&mut self) -> impl BorrowMut<Accessor<'a>> + Send {
-        &mut self.search
-    }
-    fn prune_accessor(&mut self) -> impl BorrowMut<PruneAccessor<'a>> + Send {
-        &mut self.prune
-    }
-}
-
-//-------------//
-// BatchInsert //
-//-------------//
-
-#[derive(Debug)]
-struct BatchInsert {
-    provider: Arc<Index>,
-    overlay: workingset::map::Overlay<u32, workingset::map::Ref<[f32]>>,
-    options: Options,
-}
-
-has_id!(BatchInsert = u32);
-
-impl algorithms::batch::insert::Standard for BatchInsert {
-    type InsertAccessor<'a> = Insert<'a>;
-    type PruneAccessor<'a> = PruneAccessor<'a>;
-
-    fn insert_accessor(
-        &mut self,
-        id: u32,
-    ) -> ANNResult<impl std::borrow::BorrowMut<Self::InsertAccessor<'_>> + Send> {
-        let Some(vector) = self.overlay.get(&id) else {
-            return Err(ANNError::message(format!(
-                "id {id} is not part of the batch"
-            )));
-        };
-
-        Ok(self
-            .provider
-            .insert_accessor(vector, &self.options, Some(&self.overlay))?)
-    }
-
-    fn prune_accessor(
-        &mut self,
-    ) -> ANNResult<impl std::borrow::BorrowMut<Self::PruneAccessor<'_>> + Send> {
-        Ok(self
-            .provider
-            .prune_accessor(&self.options, Some(&self.overlay)))
-    }
-}
-
-//-------------//
-// Consolidate //
-//-------------//
-
-#[derive(Debug)]
-struct Consolidate<'a> {
-    parent: &'a Index,
-    prune: PruneAccessor<'a>,
-}
-
-has_id!(Consolidate<'_> = u32);
-
-impl<'a> algorithms::consolidate::Access for Consolidate<'a> {
-    type PruneAccessor<'b>
-        = PruneAccessor<'a>
-    where
-        Self: 'b;
-
-    fn prune_accessor(&mut self) -> impl BorrowMut<Self::PruneAccessor<'_>> + Send {
-        &mut self.prune
-    }
-
-    async fn neighbors(&mut self, id: u32, neighbors: Empty<'_, u32>) -> ANNResult<Bool> {
-        match self.parent.get_neighbors(id, neighbors) {
-            Ok(is_valid) => Ok(is_valid.into()),
-            Err(AccessedInvalidId(_)) => Ok(false.into()),
-        }
-    }
-
-    async fn partition_live(
-        &mut self,
-        ids: &mut AdjacencyList<u32>,
-        deleted: Option<Empty<'_, u32>>,
-    ) -> ANNResult<()> {
-        self.parent.partition_live(ids, deleted);
-        Ok(())
-    }
-}
-
-//----------------//
-// Inplace Delete //
-//----------------//
-
-#[derive(Debug)]
-struct InplaceDelete<'a> {
-    prune: PruneAccessor<'a>,
-}
-
-impl<'a> InplaceDelete<'a> {
-    fn new(prune: PruneAccessor<'a>) -> Self {
-        Self { prune }
-    }
-}
-
-has_id!(InplaceDelete<'_> = u32);
-
-impl<'a> algorithms::inplace_delete::Access for InplaceDelete<'a> {
-    type PruneAccessor<'x>
-        = PruneAccessor<'a>
-    where
-        Self: 'x;
-
-    fn prune_accessor(&mut self) -> impl BorrowMut<PruneAccessor<'a>> + Send {
-        &mut self.prune
-    }
-
-    async fn keep_live(&mut self, ids: &mut AdjacencyList<u32>) -> ANNResult<()> {
-        self.prune.provider().partition_live(ids, None);
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-struct TopKInplaceDelete<'a> {
-    inplace: InplaceDelete<'a>,
-    search: Accessor<'a>,
-}
-
-impl<'a> TopKInplaceDelete<'a> {
-    fn new(inplace: InplaceDelete<'a>, search: Accessor<'a>) -> Self {
-        Self { inplace, search }
-    }
-}
-
-has_id!(TopKInplaceDelete<'_> = u32);
-
-impl<'a> algorithms::inplace_delete::Access for TopKInplaceDelete<'a> {
-    type PruneAccessor<'x>
-        = PruneAccessor<'a>
-    where
-        Self: 'x;
-
-    fn prune_accessor(&mut self) -> impl BorrowMut<PruneAccessor<'a>> + Send {
-        self.inplace.prune_accessor()
-    }
-
-    async fn keep_live(&mut self, ids: &mut AdjacencyList<u32>) -> ANNResult<()> {
-        self.inplace.keep_live(ids).await
-    }
-}
-
-impl<'a> algorithms::inplace_delete::TopKAccess for TopKInplaceDelete<'a> {
-    type SearchAccessor<'x>
-        = Accessor<'a>
-    where
-        Self: 'x;
-
-    fn search_accessor(&mut self) -> impl BorrowMut<Accessor<'a>> + Send {
-        &mut self.search
-    }
-}
-
-//--------------------//
-// BatchInplaceDelete //
-//--------------------//
-
-#[derive(Debug)]
-struct BatchInplaceDelete {
-    index: Arc<Index>,
-    kind: algorithms::inplace_delete::InplaceDeleteMethod,
-    options: Options,
-}
-
-has_id!(BatchInplaceDelete = u32);
-
-impl algorithms::batch::inplace_delete::Standard for BatchInplaceDelete {
-    type PruneAccessor<'a> = PruneAccessor<'a>;
-
-    async fn discover(
-        &mut self,
-        id: u32,
-        workspace: &mut algorithms::batch::inplace_delete::Workspace<u32>,
-        edges: &mut algorithms::batch::inplace_delete::Edges<u32>,
-        config: &graph::Config,
-    ) -> ANNResult<()> {
-        use algorithms::inplace_delete::InplaceDeleteMethod as IDM;
-
-        let mut access = InplaceDelete::new(self.index.prune_accessor(&self.options, None));
-        match &self.kind {
-            IDM::OneHop(one_hop) => {
-                workspace
-                    .find_one_hop(edges, &mut access, one_hop, id)
-                    .await?;
-            }
-            IDM::TwoHopAndOneHop(two_hop) => {
-                workspace
-                    .find_two_hop_and_one_hop(edges, &mut access, two_hop, id)
-                    .await?;
-            }
-            IDM::VisitedAndTopK(topk) => {
-                // Attempt to retrieve the data to create a search accessor.
-                //
-                // Contractually, these ids should be protected so we expect retrieval to
-                // succeed.
-                let Some(data) = self.index.get(id, |v| -> Box<[_]> { v.into() })? else {
-                    return Err(ANNError::message(
-                        "expected batch inplace delete IDs to be protected",
-                    ));
-                };
-                let search = self.index.search_accessor(&data)?;
-                let mut access = TopKInplaceDelete::new(access, search);
-                workspace
-                    .find_visited_and_top_k(edges, &mut access, topk, id, config)
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-
-    fn prune_accessor(&mut self) -> ANNResult<impl BorrowMut<Self::PruneAccessor<'_>> + Send> {
-        Ok(self.index.prune_accessor(&self.options, None))
     }
 }
 
@@ -1429,227 +1194,6 @@ pub enum InvalidId {
 crate::always_escalate!(InvalidId);
 convert_error!(InvalidId);
 
-//////////////////////
-// NeighborAccessor //
-//////////////////////
-
-#[derive(Debug, Clone, Copy, Error)]
-#[error("Attempt to access an invalid id: {0}")]
-pub struct AccessedInvalidId(u32);
-
-crate::always_escalate!(AccessedInvalidId);
-convert_error!(AccessedInvalidId);
-
-/// View into the neighbors for [`Index`].
-#[derive(Debug, Clone, Copy)]
-pub struct NeighborAccessor<'a> {
-    provider: &'a Index,
-}
-
-impl<'a> NeighborAccessor<'a> {
-    pub fn new(provider: &'a Index) -> Self {
-        Self { provider }
-    }
-}
-
-has_id!(NeighborAccessor<'_> = u32);
-
-impl glue::NeighborAccessor for NeighborAccessor<'_> {
-    async fn get_neighbors(
-        &mut self,
-        id: Self::Id,
-        neighbors: Empty<'_, Self::Id>,
-    ) -> ANNResult<()> {
-        self.provider.get_neighbors(id, neighbors)?;
-        Ok(())
-    }
-}
-
-impl glue::NeighborAccessorMut for NeighborAccessor<'_> {
-    async fn set_neighbors(&mut self, id: Self::Id, neighbors: &[Self::Id]) -> ANNResult<()> {
-        if neighbors.len() > self.provider.max_degree() {
-            return Err(message!(
-                "trying to assign neighbors with length {} when max degree is {}",
-                neighbors.len(),
-                self.provider.max_degree()
-            ));
-        }
-
-        match self.provider.terms.get_mut(&id) {
-            Some(mut term) => {
-                term.neighbors.clear();
-                term.neighbors.extend_from_slice(neighbors);
-
-                // Even if we return an error due to duplicate neighbors, the assignment
-                // still sticks. Since it doesn't exceed the graph degree, it's still a valid
-                // assignment.
-                self.provider.set_neighbors.increment();
-
-                // Check whether or not the input slice was unique. We can do this with
-                // a length check because `extend_from_slice` deduplicates.
-                //
-                // If `neighbors` did have duplicates, then the final length of `v` will
-                // be smaller.
-                if term.neighbors.len() != neighbors.len() {
-                    Err(message!("duplicate neighbors detected"))
-                } else {
-                    Ok(())
-                }
-            }
-            None => Err(ANNError::new(AccessedInvalidId(id))),
-        }
-    }
-
-    async fn append_vector(&mut self, id: Self::Id, neighbors: &[Self::Id]) -> ANNResult<()> {
-        match self.provider.terms.get_mut(&id) {
-            Some(mut term) => {
-                // Do not allow `append_vector` to exceed the max degree.
-                if let Some(estimate) = term.neighbors.len().checked_add(neighbors.len()) {
-                    if estimate > self.provider.max_degree() {
-                        return Err(message!(
-                            "append neighbors to {} will exceed the max degree",
-                            id
-                        ));
-                    }
-                } else {
-                    return Err(message!("the number of neighbors is way too high"));
-                }
-
-                let added = term.neighbors.extend_from_slice(neighbors);
-                self.provider.append_neighbors.increment();
-                if added != neighbors.len() {
-                    Err(message!("duplicate ids in append-vector"))
-                } else {
-                    Ok(())
-                }
-            }
-            None => Err(ANNError::new(AccessedInvalidId(id))),
-        }
-    }
-}
-
-///////////////////
-// PruneAccessor //
-///////////////////
-
-#[derive(Debug)]
-pub struct PruneAccessor<'a> {
-    provider: &'a Index,
-    get_vector: LocalCounter<'a>,
-    distance: <f32 as VectorRepr>::Distance,
-    set: WorkingSet,
-}
-
-type WorkingSet = workingset::Map<u32, Box<[f32]>, workingset::map::Ref<[f32]>>;
-type View<'a> = workingset::map::View<'a, u32, Box<[f32]>, workingset::map::Ref<[f32]>>;
-
-impl<'a> PruneAccessor<'a> {
-    fn new(provider: &'a Index, set: WorkingSet) -> Self {
-        Self {
-            provider,
-            get_vector: provider.get_vector.local(),
-            distance: f32::distance(provider.distance_metric(), Some(provider.dim())),
-            set,
-        }
-    }
-
-    fn provider(&self) -> &Index {
-        self.provider
-    }
-}
-
-has_id!(PruneAccessor<'_> = u32);
-
-impl glue::PruneAccessor for PruneAccessor<'_> {
-    type ElementRef<'a> = &'a [f32];
-
-    type View<'a>
-        = View<'a>
-    where
-        Self: 'a;
-
-    type Distance<'a>
-        = <f32 as VectorRepr>::Distance
-    where
-        Self: 'a;
-
-    type Neighbors<'a>
-        = NeighborAccessor<'a>
-    where
-        Self: 'a;
-
-    async fn fill<Itr>(&mut self, itr: Itr) -> ANNResult<(Self::View<'_>, Self::Distance<'_>)>
-    where
-        Itr: ExactSizeIterator<Item = Self::Id> + Clone + Send + Sync,
-    {
-        let view = self.set.fill(itr, |i| -> Result<_, AccessedInvalidId> {
-            let f = |data: &[f32]| -> Box<[f32]> {
-                self.get_vector.increment();
-                data.into()
-            };
-
-            self.provider.get(i, f)
-        })?;
-
-        Ok((view, self.distance))
-    }
-
-    fn neighbors(&mut self) -> impl BorrowMut<Self::Neighbors<'_>> + Send {
-        NeighborAccessor::new(self.provider)
-    }
-}
-
-//////////////
-// Accessor //
-//////////////
-
-#[derive(Debug)]
-pub struct Accessor<'a> {
-    provider: &'a Index,
-    get_vector: LocalCounter<'a>,
-    distance: <f32 as VectorRepr>::QueryDistance,
-    neighbors: AdjacencyList<u32>,
-}
-
-impl<'a> Accessor<'a> {
-    /// Return the underlying [`Index`] reference.
-    pub fn provider(&self) -> &'a Index {
-        self.provider
-    }
-
-    /// Return the number of `get_vector` calls made by this accessor (local, not yet
-    /// flushed to the provider).
-    pub fn get_vector_count(&self) -> usize {
-        self.get_vector.value()
-    }
-
-    /// Creates an accessor with no flaky behavior (backward-compatible).
-    pub fn new(provider: &'a Index, query: &[f32]) -> Result<Self, DimMismatch> {
-        if query.len() != provider.dim() {
-            Err(DimMismatch {
-                got: query.len(),
-                expected: provider.dim(),
-            })
-        } else {
-            Ok(Self {
-                provider,
-                get_vector: provider.get_vector.local(),
-                distance: f32::query_distance(query, provider.distance_metric()),
-                neighbors: AdjacencyList::new(),
-            })
-        }
-    }
-
-    fn get_distance(&mut self, id: u32) -> Result<Option<f32>, AccessedInvalidId> {
-        let f = |data: &[f32]| -> f32 {
-            self.get_vector.increment();
-            self.distance.evaluate_similarity(data)
-        };
-
-        self.provider.get(id, f)
-    }
-}
-
 #[derive(Debug, Clone, Copy, Error)]
 #[error("query has dim {} but the provider expected {}", self.got, self.expected)]
 pub struct DimMismatch {
@@ -1659,54 +1203,12 @@ pub struct DimMismatch {
 
 convert_error!(DimMismatch);
 
-has_id!(Accessor<'_> = u32);
+#[derive(Debug, Clone, Copy, Error)]
+#[error("Attempt to access an invalid id: {0}")]
+pub struct AccessedInvalidId(u32);
 
-impl glue::SearchAccessor for Accessor<'_> {
-    fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<u32>>> + Send {
-        futures_util::future::ok(self.provider.start_point_ids().collect())
-    }
-
-    async fn start_point_distances<F>(&mut self, mut f: F) -> ANNResult<()>
-    where
-        F: FnMut(Self::Id, f32) + Send,
-    {
-        for i in self.provider().start_point_ids() {
-            match self.get_distance(i)? {
-                Some(distance) => f(i, distance),
-                None => return Err(ANNError::message("start points must exist")),
-            }
-        }
-        Ok(())
-    }
-
-    async fn expand_beam<Itr, P, F>(
-        &mut self,
-        ids: Itr,
-        mut pred: P,
-        mut on_neighbors: F,
-    ) -> ANNResult<()>
-    where
-        Itr: Iterator<Item = Self::Id> + Send,
-        P: glue::HybridPredicate<Self::Id> + Send + Sync,
-        F: FnMut(Self::Id, f32) + Send,
-    {
-        // Temporarily pilfer `neighbors` so we can call `self.get_distance` while
-        // iterating over `neighbors` and not run into a borrowing conflict.
-        //
-        // We put it back when we're done.
-        let mut neighbors = std::mem::take(&mut self.neighbors);
-        for id in ids {
-            self.provider().get_neighbors(id, neighbors.as_empty())?;
-            for &n in neighbors.iter().filter(|i| pred.eval_mut(i)) {
-                if let Some(distance) = self.get_distance(n)? {
-                    on_neighbors(n, distance)
-                }
-            }
-        }
-        self.neighbors = neighbors;
-        Ok(())
-    }
-}
+crate::always_escalate!(AccessedInvalidId);
+convert_error!(AccessedInvalidId);
 
 /////////////
 // Options //
@@ -1735,10 +1237,6 @@ impl Default for Options {
     fn default() -> Self {
         Self::new()
     }
-}
-
-impl glue::DefaultPostProcessor<u32> for Accessor<'_> {
-    default_post_processor!(glue::Pipeline<glue::FilterStartPoints, glue::CopyIds>);
 }
 
 ///////////

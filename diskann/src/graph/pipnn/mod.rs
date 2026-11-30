@@ -741,7 +741,6 @@ mod construction_tests {
             search::Knn,
             test::{self, index::Index},
         },
-        neighbor::{BackInserter, Neighbor},
         test::tokio::current_thread_runtime,
     };
     use diskann_utils::{

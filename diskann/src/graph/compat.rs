@@ -493,41 +493,48 @@ impl<DP> DiskANNIndex<DP> {
                 return Ok(());
             }
 
-            // Capture queries before logical deletion can invalidate their external mapping.
-            let mut elements = HashMap::new();
-            if matches!(kind, inplace_delete::InplaceDeleteMethod::VisitedAndTopK(_)) {
-                for &id in &internal_ids {
-                    let element = strategy
-                        .get_delete_element(self.provider(), context, id)
-                        .await
-                        .into_ann_result()?;
-                    elements.insert(id, element);
+            let strategy = Arc::new(strategy);
+            let chunk_size = self.config.max_minibatch_par().get();
+            for (ids, internal_ids) in ids.chunks(chunk_size).zip(internal_ids.chunks(chunk_size)) {
+                // Capture queries before logical deletion can invalidate their external mapping.
+                let mut elements = HashMap::new();
+                if matches!(kind, inplace_delete::InplaceDeleteMethod::VisitedAndTopK(_)) {
+                    for &id in internal_ids {
+                        let element = strategy
+                            .get_delete_element(self.provider(), context, id)
+                            .await
+                            .into_ann_result()?;
+                        elements.insert(id, element);
+                    }
                 }
+
+                let prune = strategy.prune_strategy();
+                for id in ids {
+                    self.provider
+                        .delete(context, id)
+                        .await
+                        .escalate("`multi_inplace_delete` requires successful deletes")?;
+                }
+
+                let worker = Arc::new(BatchInplaceDelete {
+                    index: self.clone(),
+                    context: context.clone(),
+                    strategy: strategy.clone(),
+                    prune,
+                    kind: kind.clone(),
+                    elements,
+                });
+                // Finish repairing this minibatch before deleting potential bridges in the next.
+                algorithms::batch::inplace_delete::standard(
+                    &ScopedSpawn(context),
+                    internal_ids.into(),
+                    &self.config,
+                    || worker.clone(),
+                )
+                .await?;
             }
 
-            let prune = strategy.prune_strategy();
-            for id in ids.iter() {
-                self.provider
-                    .delete(context, id)
-                    .await
-                    .escalate("`multi_inplace_delete` requires successful deletes")?;
-            }
-
-            let worker = Arc::new(BatchInplaceDelete {
-                index: self.clone(),
-                context: context.clone(),
-                strategy,
-                prune,
-                kind,
-                elements,
-            });
-            algorithms::batch::inplace_delete::standard(
-                &ScopedSpawn(context),
-                internal_ids.into(),
-                &self.config,
-                || worker.clone(),
-            )
-            .await
+            Ok(())
         }
     }
 
@@ -883,7 +890,7 @@ where
 {
     index: Arc<DiskANNIndex<DP>>,
     context: DP::Context,
-    strategy: S,
+    strategy: Arc<S>,
     prune: S::PruneStrategy,
     kind: inplace_delete::InplaceDeleteMethod,
     elements: HashMap<DP::InternalId, S::DeleteElementGuard>,

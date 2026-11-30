@@ -460,8 +460,8 @@ async fn run_batch_insert<I>(
 where
     I: VectorId,
 {
-    // FIXME: Handle errors by scanning over tasks and finding panicked workers.
-    run_batch_happy(commands, forward_responses, config).await
+    let result = run_batch_happy(commands, forward_responses, config).await;
+    Ok(crate::tokio::BatchError::join_all(result, tasks).await?)
 }
 
 async fn run_batch_happy<I>(
