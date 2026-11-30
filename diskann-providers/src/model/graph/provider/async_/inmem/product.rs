@@ -7,6 +7,7 @@ use std::{borrow::BorrowMut, future::Future};
 
 use diskann::default_post_processor;
 use diskann::{
+    HasId,
     ANNError, ANNResult,
     error::IntoANNResult,
     graph::{
@@ -18,7 +19,6 @@ use diskann::{
         glue::{self, DefaultPostProcessor},
         workingset,
     },
-    provider::HasId,
     utils::{IntoUsize, VectorRepr},
 };
 use diskann_utils::future::AsyncFriendly;
@@ -289,11 +289,11 @@ where
     Ctx: ExecutionContext,
     T: AsyncFriendly,
 {
-    fn starting_points(&self) -> impl Future<Output = ANNResult<Vec<u32>>> {
+    fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<u32>>> {
         std::future::ready(self.provider.starting_points())
     }
 
-    fn num_starting_points(&self) -> impl Future<Output = ANNResult<usize>> {
+    fn num_starting_points(&mut self) -> impl Future<Output = ANNResult<usize>> {
         std::future::ready(Ok(self.provider.num_start_points()))
     }
 

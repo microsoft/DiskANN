@@ -7,6 +7,7 @@ use std::{borrow::BorrowMut, future::Future, sync::Mutex};
 
 use crate::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann::{
+    HasId,
     ANNError, ANNResult, default_post_processor,
     error::IntoANNResult,
     graph::{
@@ -17,7 +18,6 @@ use diskann::{
         glue::{self, DefaultPostProcessor, FilterStartPoints, Pipeline},
         workingset,
     },
-    provider::HasId,
     utils::{IntoUsize, VectorRepr},
 };
 use diskann_quantization::{
@@ -520,11 +520,11 @@ where
     QueryComputer<NBITS>: for<'a> PreprocessedDistanceFunction<CVRef<'a, NBITS>, f32>,
     T: AsyncFriendly,
 {
-    fn starting_points(&self) -> impl Future<Output = ANNResult<Vec<u32>>> {
+    fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<u32>>> {
         std::future::ready(self.provider.starting_points())
     }
 
-    fn num_starting_points(&self) -> impl Future<Output = ANNResult<usize>> {
+    fn num_starting_points(&mut self) -> impl Future<Output = ANNResult<usize>> {
         std::future::ready(Ok(self.provider.num_start_points()))
     }
 

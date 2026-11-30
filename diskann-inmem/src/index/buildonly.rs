@@ -13,7 +13,7 @@ use crate::{
     counters::{Counters, LocalCounters},
     epoch,
     index::{accessors, algorithms},
-    num::{Capacity, IdLimit, MaxDegree},
+    num::{Capacity, IdLimit, MaxDegree, Range},
     poll::{poll, ready},
     repr,
 };
@@ -231,6 +231,23 @@ where
             diskann::graph::algorithms::insert::insert(&mut access, internal, &self.index.graph);
 
         poll(fut)
+    }
+
+    pub fn prune_range(&self, range: Range) -> ANNResult<()>
+    where
+        R: repr::Insert,
+    {
+        if range.end() > self.index.id_limit().value() {
+            return Err(ANNError::message("range exceeds the id-limit"));
+        }
+
+        let mut prune = self.prune_accessor()?;
+        let mut workspace = diskann::graph::algorithms::insert::Workspace::new();
+        for id in range {
+            let fut = workspace.prune_node(&mut prune, id, &self.index.graph);
+            poll(fut)?;
+        }
+        Ok(())
     }
 
     /// Construct an [`algorithms::Insert`] with `vector`.

@@ -14,8 +14,8 @@ use diskann::{
             DataProvider, DefaultAccessor, DefaultContext, Delete, ElementStatus, ExecutionContext,
             NoopGuard, SetElement,
         },
+        glue::{NeighborAccessor, NeighborAccessorMut},
     },
-    provider::{NeighborAccessor, NeighborAccessorMut},
     utils::{IntoUsize, ONE, VectorRepr},
 };
 use diskann_utils::{future::AsyncFriendly, lazy_format};

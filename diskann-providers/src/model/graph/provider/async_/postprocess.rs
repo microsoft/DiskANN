@@ -6,9 +6,9 @@
 //! Shared search post-processing.
 
 use diskann::{
+    HasId,
     graph::{SearchOutputBuffer, glue},
     neighbor::Neighbor,
-    provider::HasId,
 };
 
 /// A bridge allowing `Accessors` to opt-in to [`RemoveDeletedIdsAndCopy`] by delegating to

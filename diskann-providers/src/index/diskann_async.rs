@@ -151,12 +151,11 @@ pub(crate) mod tests {
             },
             config::IntraBatchCandidates,
             ext::labeled::QueryLabelProvider,
-            glue::{self, DefaultPostProcessor},
+            glue::{self, DefaultPostProcessor, NeighborAccessor, NeighborAccessorMut},
             search::Range,
             search_output_buffer,
         },
         neighbor::{self, Neighbor},
-        provider::{NeighborAccessor, NeighborAccessorMut},
         utils::{IntoUsize, ONE},
     };
     use diskann_quantization::scalar::train::ScalarQuantizationParameters;

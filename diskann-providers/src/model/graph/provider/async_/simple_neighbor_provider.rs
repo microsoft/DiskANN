@@ -7,9 +7,9 @@ use std::sync::RwLock;
 
 use crate::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann::{
+    HasId,
     ANNError, ANNResult,
     graph::{AdjacencyList, stats::DegreeStats},
-    provider::HasId,
 };
 use diskann_utils::lazy_format;
 use diskann_vector::contains::ContainsSimd;

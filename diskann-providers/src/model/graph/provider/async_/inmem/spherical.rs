@@ -8,7 +8,7 @@
 use std::{borrow::BorrowMut, future::Future, sync::Mutex};
 
 use diskann::{
-    ANNError, ANNResult, convert_error, default_post_processor,
+    HasId, ANNError, ANNResult, convert_error, default_post_processor,
     graph::{
         AdjacencyList,
         compat::{
@@ -17,7 +17,6 @@ use diskann::{
         glue::{self, DefaultPostProcessor, FilterStartPoints, Pipeline},
         workingset,
     },
-    provider::HasId,
     utils::{IntoUsize, VectorRepr},
 };
 use diskann_quantization::{
@@ -389,11 +388,11 @@ where
     Ctx: ExecutionContext,
     T: AsyncFriendly,
 {
-    fn starting_points(&self) -> impl Future<Output = ANNResult<Vec<u32>>> {
+    fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<u32>>> {
         std::future::ready(self.provider.starting_points())
     }
 
-    fn num_starting_points(&self) -> impl Future<Output = ANNResult<usize>> {
+    fn num_starting_points(&mut self) -> impl Future<Output = ANNResult<usize>> {
         std::future::ready(Ok(self.provider.num_start_points()))
     }
 

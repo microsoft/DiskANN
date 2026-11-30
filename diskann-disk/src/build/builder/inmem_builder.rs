@@ -231,11 +231,10 @@ where
         range: core::ops::Range<u32>,
     ) -> Pin<Box<dyn SendFuture<ANNResult<()>> + '_>> {
         Box::pin(async move {
+            if let Some(range) = di::num::Range::new(range.start, range.end) {
+                self.index.write()?.prune_range(range)?;
+            }
             Ok(())
-            // FIXME: restore
-            // self.index
-            //     .prune_range(&di::Strategy, &di::Context, range)
-            //     .await
         })
     }
 
@@ -354,10 +353,9 @@ where
         range: core::ops::Range<u32>,
     ) -> Pin<Box<dyn SendFuture<ANNResult<()>> + '_>> {
         Box::pin(async move {
-            // FIXME: Restore
-            // self.index
-            //     .prune_range(&di::Strategy, &di::Context, range)
-            //     .await
+            if let Some(range) = di::num::Range::new(range.start, range.end) {
+                self.index.write()?.prune_range(range)?;
+            }
             Ok(())
         })
     }

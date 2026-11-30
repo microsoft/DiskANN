@@ -15,7 +15,7 @@ use std::{
 
 use crate::data_model::GraphDataType;
 use diskann::{
-    ANNError, ANNResult,
+    ANNError, ANNResult, HasId,
     error::IntoANNResult,
     flat::{DistancesUnordered, SearchStats as FlatSearchStats, knn_search as flat_knn_search},
     graph::{
@@ -26,7 +26,6 @@ use diskann::{
         search_output_buffer::{self, BufferState, IdDistanceAssociatedData},
     },
     neighbor::{self, Neighbor},
-    provider::HasId,
     utils::{IntoUsize, VectorRepr},
 };
 use diskann_providers::storage::StorageReadProvider;
@@ -804,7 +803,7 @@ where
     Data: GraphDataType<VectorIdType = u32>,
     VP: VertexProvider<Data>,
 {
-    async fn starting_points(&self) -> ANNResult<Vec<u32>> {
+    async fn starting_points(&mut self) -> ANNResult<Vec<u32>> {
         let start_vertex_id = self.provider.graph_header.metadata().medoid as u32;
         Ok(vec![start_vertex_id])
     }
@@ -1029,7 +1028,6 @@ where
     ) -> ANNResult<Self> {
         let graph_header = vertex_provider_factory.get_header()?;
         let metadata = graph_header.metadata();
-        let max_degree = graph_header.max_degree::<Data::VectorDataType>()? as u32;
 
         let graph_header = vertex_provider_factory.get_header()?;
         let pq_data = disk_index_reader.get_pq_data();
@@ -2124,7 +2122,8 @@ mod disk_provider_tests {
         let mut accessor =
             DiskAccessor::new(&search_engine.provider, query_vector, &strategy).unwrap();
         let post_processor = accessor.default_post_processor();
-        graph::search::SearchFor::search_for(
+
+        graph::search::Search::search(
             recorded_search,
             &mut accessor,
             post_processor,
@@ -2322,7 +2321,7 @@ mod disk_provider_tests {
                 self.attributes.insert(id, attribute);
             }
         }
-        impl diskann::provider::HasId for TestAttributeProvider {
+        impl diskann::HasId for TestAttributeProvider {
             type Id = u32;
         }
 
@@ -2385,17 +2384,17 @@ mod disk_provider_tests {
 
         let diverse_search =
             diskann::graph::search::Diverse::new(search_params, diverse_params).unwrap();
-        let stats = search_engine
-            .index
-            .search(
-                diverse_search,
-                &strategy,
-                &DefaultContext,
-                query_vector.as_slice(),
-                &mut result_output_buffer,
-            )
-            .await
-            .unwrap();
+
+        let mut accessor =
+            DiskAccessor::new(&search_engine.provider, &query_vector, &strategy).unwrap();
+
+        let post_process = accessor.default_post_processor();
+        let stats = <_ as diskann::graph::search::Search<_>>::search(
+            diverse_search,
+            &mut accessor,
+            post_process,
+            &mut result_output_buffer,
+        ).await.unwrap();
 
         // Verify that search was performed and returned some results
         assert!(
@@ -2422,21 +2421,32 @@ mod disk_provider_tests {
         let io_tracker2 = IOTracker::default();
         let strategy2 =
             search_engine.search_strategy(&io_tracker2, PostprocessStrategy::AcceptAll, false);
-        let search_params2 = Knn::new(search_list_size as usize, None).unwrap();
 
+        let search_params2 = Knn::new(search_list_size as usize, None).unwrap();
         let diverse_search2 =
             diskann::graph::search::Diverse::new(search_params2, diverse_params).unwrap();
-        let stats = search_engine
-            .index
-            .search(
-                diverse_search2,
-                &strategy2,
-                &DefaultContext,
-                query_vector.as_slice(),
-                &mut result_output_buffer2,
-            )
-            .await
-            .unwrap();
+
+        let mut accessor =
+            DiskAccessor::new(&search_engine.provider, &query_vector, &strategy2).unwrap();
+
+        let stats = <_ as diskann::graph::search::Search<_>>::search(
+            diverse_search2,
+            &mut accessor,
+            post_process,
+            &mut result_output_buffer2,
+        ).await.unwrap();
+
+        // let stats = search_engine
+        //     .index
+        //     .search(
+        //         diverse_search2,
+        //         &strategy2,
+        //         &DefaultContext,
+        //         query_vector.as_slice(),
+        //         &mut result_output_buffer2,
+        //     )
+        //     .await
+        //     .unwrap();
 
         // Verify results
         assert!(
@@ -2988,7 +2998,7 @@ mod disk_provider_tests {
         let mut accessor =
             DiskAccessor::new(&search_engine.provider, query_vector, &strategy).unwrap();
         let post_processor = accessor.default_post_processor();
-        graph::search::SearchFor::search_for(
+        <_ as graph::search::Search<_>>::search(
             recorded_search,
             &mut accessor,
             post_processor,

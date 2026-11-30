@@ -16,7 +16,7 @@
 use std::{future::Future, sync::Arc};
 
 use diskann::{
-    ANNResult,
+    HasId, ANNResult,
     error::StandardError,
     graph::{
         SearchOutputBuffer,
@@ -25,7 +25,6 @@ use diskann::{
         glue::{self, SearchPostProcessStep},
     },
     neighbor::Neighbor,
-    provider::HasId,
     utils::VectorId,
 };
 
@@ -203,7 +202,7 @@ impl<Inner> glue::SearchAccessor for BetaAccessor<Inner>
 where
     Inner: glue::SearchAccessor,
 {
-    fn starting_points(&self) -> impl Future<Output = ANNResult<Vec<Inner::Id>>> + Send {
+    fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<Inner::Id>>> + Send {
         self.inner.starting_points()
     }
 
