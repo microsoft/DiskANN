@@ -128,6 +128,15 @@ pub trait Accumulator<I>: Send + Sized {
     fn merge(&mut self, other: Self);
 }
 
+/// Work performed while selecting and scanning lists for one query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    /// Distance evaluations from scanning lists.
+    pub cmps: usize,
+    /// Lists scanned.
+    pub lists_scanned: usize,
+}
+
 /// Selects and scans lists for one query.
 pub trait SearchAccessor: Send + Sized + HasIds {
     /// Scan the `nprobe` lists nearest the accessor's query, pushing **every** member's
@@ -137,8 +146,13 @@ pub trait SearchAccessor: Send + Sized + HasIds {
     ///
     /// Implementations can specialize their implementation
     /// and use [`Accumulator::empty_like`] to use indepedently accumulators that they merge into
-    /// `results`.
-    fn scan<A>(&self, nprobe: NonZeroUsize, results: &mut A) -> impl SendFuture<ANNResult<()>>
+    /// `results`. Returned statistics must include list selection and all partial scans,
+    /// not just candidates retained in `results`.
+    fn scan<A>(
+        &self,
+        nprobe: NonZeroUsize,
+        results: &mut A,
+    ) -> impl SendFuture<ANNResult<ScanStats>>
     where
         A: Accumulator<Self::Id>;
 }

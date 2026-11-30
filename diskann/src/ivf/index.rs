@@ -60,7 +60,7 @@ pub enum ConfigError {
     #[error("split_k must be at least 2, got {0}")]
     TooFewChildren(usize),
     /// [`Config::split_k`] exceeds the smallest size of a split list.
-    #[error("split_k ({split_k}) must be at most split_threshold + 1 ({split_threshold} + 1)")]
+    #[error("split_k ({}) must be at most split_threshold + 1 ({})", split_k, split_threshold + 1)]
     TooManyChildren {
         split_k: usize,
         split_threshold: usize,
@@ -74,6 +74,17 @@ pub struct InsertStats {
     pub inserted: usize,
     /// Number of lists split.
     pub splits: usize,
+}
+
+/// Work performed and results appended by one search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchStats {
+    /// Distance evaluations from scanning lists.
+    pub cmps: usize,
+    /// Lists scanned.
+    pub lists_scanned: usize,
+    /// Results appended to the output buffer.
+    pub result_count: usize,
 }
 
 /// An incremental IVF index.
@@ -221,7 +232,7 @@ impl IVFIndex {
     }
 
     /// Search the `nprobe` lists nearest `query`, and append the best `k` members found to
-    /// `output`, nearest first. Return the number of results appended.
+    /// `output`, nearest first. Return search work and appended-result counts.
     ///
     /// # Errors
     ///
@@ -232,7 +243,7 @@ impl IVFIndex {
         k: NonZeroUsize,
         nprobe: NonZeroUsize,
         output: &mut OB,
-    ) -> impl SendFuture<ANNResult<usize>>
+    ) -> impl SendFuture<ANNResult<SearchStats>>
     where
         A: SearchAccessor,
         A::Id: NeighborPriorityQueueIdType,
@@ -240,9 +251,13 @@ impl IVFIndex {
     {
         async move {
             let mut queue = NeighborPriorityQueue::new(k.get());
-            accessor.scan(nprobe, &mut queue).await?;
+            let stats = accessor.scan(nprobe, &mut queue).await?;
 
-            Ok(output.extend(queue.iter()))
+            Ok(SearchStats {
+                cmps: stats.cmps,
+                lists_scanned: stats.lists_scanned,
+                result_count: output.extend(queue.iter()),
+            })
         }
     }
 }

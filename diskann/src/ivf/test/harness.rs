@@ -23,7 +23,7 @@ use crate::{
     ANNResult,
     graph::SearchOutputBuffer,
     ivf::{
-        Config, IVFIndex, InsertStats, ReassignCount,
+        Config, IVFIndex, InsertStats, ReassignCount, SearchStats,
         region::Region as _,
         test::provider::{Build, Metrics, Provider, Region, Search, Snapshot},
         traits::BuildAccessor as _,
@@ -127,7 +127,7 @@ pub(super) async fn search_into(
     k: usize,
     nprobe: usize,
     output: &mut (impl SearchOutputBuffer<u32> + Send),
-) -> ANNResult<usize> {
+) -> ANNResult<SearchStats> {
     let before = output.current_len();
     let published = provider.snapshot();
     let result = index
@@ -143,9 +143,9 @@ pub(super) async fn search_into(
         "search must not publish a new snapshot"
     );
     match result {
-        Ok(count) => {
-            assert_eq!(output.current_len(), before + count);
-            Ok(count)
+        Ok(stats) => {
+            assert_eq!(output.current_len(), before + stats.result_count);
+            Ok(stats)
         }
         Err(err) => {
             assert_eq!(

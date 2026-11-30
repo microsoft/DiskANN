@@ -6,11 +6,11 @@
 use crate::{
     graph::{IdDistance, SearchOutputBuffer},
     ivf::{
-        IVFIndex,
+        IVFIndex, SearchStats,
         test::{
             harness::{
                 assert_fails, assert_neighbors, assert_scans, config, delta, line,
-                scanned_brute_force, search, search_into,
+                scanned_brute_force, search_into,
             },
             provider::Call,
         },
@@ -36,14 +36,18 @@ async fn check_search(lists: &[(f32, &[f32])], query: f32, k: usize, nprobe: usi
     let snapshot = provider.snapshot();
     let candidates = scanned_brute_force(&snapshot, &[query], nprobe);
     let mut output = prefilled();
-    let count = search_into(&index(), &provider, &[query], k, nprobe, &mut output)
+    let stats = search_into(&index(), &provider, &[query], k, nprobe, &mut output)
         .await
         .unwrap();
 
     assert_eq!(output[0].as_tuple(), (42, -1.0));
     assert_eq!(
-        count,
-        k.min(candidates.len()),
+        stats,
+        SearchStats {
+            cmps: snapshot.lists().len() + candidates.len(),
+            lists_scanned: nprobe.min(snapshot.lists().len()),
+            result_count: k.min(candidates.len()),
+        },
         "query {query}, k {k}, nprobe {nprobe}"
     );
     assert_neighbors(&output[1..], &candidates, k);
@@ -77,10 +81,17 @@ async fn search_respects_the_remaining_output_capacity() {
         // A full output suppresses appends, not the underlying scan.
         for expected in [2, 0] {
             let before = provider.metrics();
-            let count = search_into(&index, &provider, &[7.5], 4, 2, &mut output)
+            let stats = search_into(&index, &provider, &[7.5], 4, 2, &mut output)
                 .await
                 .unwrap();
-            assert_eq!(count, expected);
+            assert_eq!(
+                stats,
+                SearchStats {
+                    cmps: 7,
+                    lists_scanned: 2,
+                    result_count: expected,
+                }
+            );
             assert_eq!(output.current_len(), 3);
             assert_scans(delta(before, provider.metrics()), 2, 4);
         }
@@ -95,7 +106,11 @@ async fn search_respects_the_remaining_output_capacity() {
         search_into(&index, &provider, &[7.5], 1, 1, &mut output)
             .await
             .unwrap(),
-        0
+        SearchStats {
+            cmps: 5,
+            lists_scanned: 1,
+            result_count: 0,
+        }
     );
     assert_scans(delta(before, provider.metrics()), 1, 2);
 }
@@ -130,9 +145,18 @@ async fn failed_search_at_every_scan_leaves_output_unchanged() {
         let failed = provider.metrics();
         assert_scans(failed, nth + 1, 2 * nth);
 
-        let found = search(&index, &provider, &[7.5], 3, usize::MAX)
+        let mut found = Vec::new();
+        let stats = search_into(&index, &provider, &[7.5], 3, usize::MAX, &mut found)
             .await
             .unwrap();
+        assert_eq!(
+            stats,
+            SearchStats {
+                cmps: 8,
+                lists_scanned: 3,
+                result_count: 3,
+            }
+        );
         let candidates = scanned_brute_force(&snapshot, &[7.5], usize::MAX);
         assert_neighbors(&found, &candidates, 3);
         assert_scans(delta(failed, provider.metrics()), 3, 5);

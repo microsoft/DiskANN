@@ -217,6 +217,11 @@ where
 {
     type Error = ANNError;
 
+    /// Split each parent _independently_ with k-means lloyd's iteration,
+    /// then assign its points to its children using `A`.
+    ///
+    /// The callback `emit` is called on each new (child, parent)
+    /// tuple for processing.
     fn split<F>(
         &mut self,
         region: &mut R,

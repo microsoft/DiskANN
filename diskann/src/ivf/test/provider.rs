@@ -29,7 +29,7 @@ use crate::{
     internal::counter::Counter,
     ivf::{
         region::{self, List},
-        traits::{self, Accumulator},
+        traits::{self, Accumulator, ScanStats},
     },
 };
 
@@ -41,7 +41,6 @@ use crate::{
 ///
 /// * Only one build can be live; successful finish publishes its changes atomically.
 /// * Searches keep the snapshot captured when their accessor was created.
-/// * Centroids are ranked by squared L2 distance, then list ID.
 ///
 /// Regions enforce filled-list access; see [`Region`] for read/write visibility.
 /// Use [`Snapshot::is_consistent`] to check the final state.
@@ -861,6 +860,7 @@ impl Filled {
             let list = overlay
                 .list(id)
                 .ok_or_else(|| message!("list {id} is not live"))?;
+
             for &point in &list.members {
                 let vector = overlay
                     .vector(point)
@@ -917,12 +917,20 @@ impl traits::HasIds for Search<'_> {
 }
 
 impl traits::SearchAccessor for Search<'_> {
-    fn scan<A>(&self, nprobe: NonZeroUsize, results: &mut A) -> impl SendFuture<ANNResult<()>>
+    fn scan<A>(
+        &self,
+        nprobe: NonZeroUsize,
+        results: &mut A,
+    ) -> impl SendFuture<ANNResult<ScanStats>>
     where
         A: Accumulator<Self::Id>,
     {
         async move {
             let Snapshot { lists, vectors, .. } = &*self.snapshot;
+            let mut stats = ScanStats {
+                cmps: lists.len(),
+                lists_scanned: 0,
+            };
             let mut distances = self.provider.counters.distances.local();
             for (id, _) in nearest(lists, &self.query, nprobe.get(), |_| true) {
                 self.provider.enter(Call::Scan)?;
@@ -931,8 +939,10 @@ impl traits::SearchAccessor for Search<'_> {
                     results.push(member, distance(&self.query, &vectors[&member]));
                 }
                 distances.increment_by(members.len());
+                stats.cmps += members.len();
+                stats.lists_scanned += 1;
             }
-            Ok(())
+            Ok(stats)
         }
     }
 }

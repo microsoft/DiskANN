@@ -60,7 +60,14 @@ pub(crate) trait Assign<V, T>: Sync {
         I: Copy;
 }
 
-/// Naive double-loop assignment of each point to its nearest candidate by squared L2.
+/// Naive double-loop assignment of each point to its nearest
+/// candidate by squared L2.
+///
+/// # Note
+///
+/// For the IVF index, even when searched with the inner-product
+/// metric, assigning points by squared L2 distance when clustering
+/// is better for grouping points by clusters.  
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct NearestCentroid;
 
