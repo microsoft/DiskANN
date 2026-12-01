@@ -16,7 +16,7 @@
 use std::{future::Future, sync::Arc};
 
 use diskann::{
-    HasId, ANNResult,
+    ANNResult, HasId,
     error::StandardError,
     graph::{
         SearchOutputBuffer,

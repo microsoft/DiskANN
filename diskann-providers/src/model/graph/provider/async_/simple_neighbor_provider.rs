@@ -7,8 +7,7 @@ use std::sync::RwLock;
 
 use crate::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann::{
-    HasId,
-    ANNError, ANNResult,
+    ANNError, ANNResult, HasId,
     graph::{AdjacencyList, stats::DegreeStats},
 };
 use diskann_utils::lazy_format;

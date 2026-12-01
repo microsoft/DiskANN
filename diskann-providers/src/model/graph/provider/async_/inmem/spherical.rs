@@ -8,7 +8,7 @@
 use std::{borrow::BorrowMut, future::Future, sync::Mutex};
 
 use diskann::{
-    HasId, ANNError, ANNResult, convert_error, default_post_processor,
+    ANNError, ANNResult, HasId, convert_error, default_post_processor,
     graph::{
         AdjacencyList,
         compat::{

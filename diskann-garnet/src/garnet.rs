@@ -14,7 +14,6 @@ use std::{
     },
 };
 
-use diskann::provider::ExecutionContext;
 use thiserror::Error;
 
 /// Bitmask for extracting the Term bits from a Context.
@@ -102,8 +101,6 @@ impl Context {
         self.state.insert_is_update.store(true, Ordering::Release);
     }
 }
-
-impl ExecutionContext for Context {}
 
 pub(crate) type ReadCallback =
     unsafe extern "C" fn(u64, u32, u32, *const u8, usize, ReadDataCallback, *mut c_void);

@@ -859,7 +859,6 @@ impl Index {
     pub(crate) fn graph_config(&self) -> &graph::Config {
         &self.config.graph
     }
-
 }
 
 //--------//

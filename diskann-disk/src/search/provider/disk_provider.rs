@@ -2394,7 +2394,9 @@ mod disk_provider_tests {
             &mut accessor,
             post_process,
             &mut result_output_buffer,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
 
         // Verify that search was performed and returned some results
         assert!(
@@ -2434,7 +2436,9 @@ mod disk_provider_tests {
             &mut accessor,
             post_process,
             &mut result_output_buffer2,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
 
         // let stats = search_engine
         //     .index

@@ -31,11 +31,7 @@ impl DegreeStats {
     }
 
     pub fn minimum(&self) -> usize {
-        if self.count() == 0 {
-            0
-        } else {
-            self.minimum
-        }
+        if self.count() == 0 { 0 } else { self.minimum }
     }
 
     pub fn sum(&self) -> usize {

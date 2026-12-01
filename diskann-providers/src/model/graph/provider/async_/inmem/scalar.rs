@@ -7,8 +7,7 @@ use std::{borrow::BorrowMut, future::Future, sync::Mutex};
 
 use crate::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann::{
-    HasId,
-    ANNError, ANNResult, default_post_processor,
+    ANNError, ANNResult, HasId, default_post_processor,
     error::IntoANNResult,
     graph::{
         AdjacencyList,

@@ -7,8 +7,7 @@ use std::{borrow::BorrowMut, future::Future};
 
 use diskann::default_post_processor;
 use diskann::{
-    HasId,
-    ANNError, ANNResult,
+    ANNError, ANNResult, HasId,
     error::IntoANNResult,
     graph::{
         AdjacencyList,

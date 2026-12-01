@@ -25,7 +25,6 @@ use diskann::{
     neighbor::Neighbor,
     utils::VectorRepr,
 };
-use diskann_providers::index::wrapped_async::DiskANNIndex;
 use diskann_quantization::alloc::Poly;
 use diskann_vector::distance::Metric;
 
@@ -259,14 +258,20 @@ fn create_index_impl<T: VectorRepr>(
     callbacks: Callbacks,
     context: Context,
 ) -> Result<(Arc<Index>, bool), GarnetProviderError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("failed to create tokio runtime");
+
     let provider = GarnetProvider::<T>::new(
         dim,
         quant_type,
         metric_type,
         max_degree,
         start_point_id,
+        config,
         callbacks,
         &context,
+        runtime,
     )?;
     let state = if provider.start_points_exist() {
         AtomicUsize::new(IndexState::Ready as usize)
@@ -289,9 +294,7 @@ fn create_index_impl<T: VectorRepr>(
 
     Ok((
         Arc::new(Index {
-            inner: Box::new(DiskANNIndex::new_with_current_thread_runtime(
-                config, provider,
-            )),
+            inner: Box::new(provider),
             quant_type,
             state,
         }),
