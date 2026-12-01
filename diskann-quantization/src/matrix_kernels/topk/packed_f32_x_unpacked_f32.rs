@@ -9,7 +9,11 @@
 use std::num::NonZeroUsize;
 
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
-use diskann_vector::topk::{Candidate, insert_sorted};
+use diskann_vector::{
+    Norm,
+    norm::FastL2NormSquared,
+    topk::{Candidate, insert_sorted},
+};
 use diskann_wide::{Architecture, SIMDFloat, SIMDMask, arch::Scalar};
 
 diskann_wide::alias!(f32x4<A> = f32x4);
@@ -27,31 +31,70 @@ use crate::{
         maxsim::packed_f32_x_unpacked_f32::{ExtraWide, dot_tile},
         num::{Bytes, DimK},
     },
-    multi_vector::BlockTransposedRef,
+    multi_vector::{BlockTransposed, BlockTransposedRef, Overflow},
 };
 
+/// Immutable matrix storage and squared row norms prepared from the same input.
+/// Packed storage includes one norm for every physical row, with zero padding.
+/// Zero-dimensional matrices need no norm storage and never enter a nonempty scan.
+#[derive(Debug)]
+pub(crate) struct WithNorms<M> {
+    matrix: M,
+    norms: Vec<f32>,
+}
+
+impl<'a> WithNorms<rowmajor::Ref<'a, f32>> {
+    pub(crate) fn new(matrix: rowmajor::Ref<'a, f32>) -> Self {
+        Self {
+            matrix,
+            norms: squared_norms(matrix, matrix.nrows()),
+        }
+    }
+
+    pub(crate) fn matrix(&self) -> rowmajor::Ref<'a, f32> {
+        self.matrix
+    }
+
+    pub(crate) fn norms(&self) -> &[f32] {
+        &self.norms
+    }
+}
+
+impl<const MR: usize> WithNorms<BlockTransposed<f32, MR>> {
+    pub(crate) fn try_pack(matrix: rowmajor::Ref<'_, f32>) -> Result<Self, Overflow> {
+        let packed = BlockTransposed::try_from_matrix_view(matrix)?;
+        let norms = squared_norms(matrix, packed.padded_nrows());
+        Ok(Self {
+            matrix: packed,
+            norms,
+        })
+    }
+}
+
+fn squared_norms(matrix: rowmajor::Ref<'_, f32>, padded_rows: usize) -> Vec<f32> {
+    if matrix.ncols() == 0 {
+        return Vec::new();
+    }
+    let mut norms = Vec::with_capacity(padded_rows);
+    norms.extend(matrix.rows().map(|r| FastL2NormSquared.evaluate(r)));
+    norms.resize(padded_rows, 0.0);
+    norms
+}
+
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Scoring<N> {
+enum Scoring<N> {
     InnerProduct,
     L2(N),
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Norms<'a> {
-    pub a: &'a [f32],
-    pub b: &'a [f32],
+struct Norms<'a> {
+    a: &'a [f32],
+    b: &'a [f32],
 }
 
 impl Scoring<Norms<'_>> {
-    #[inline]
-    pub(crate) fn distance(self, i: usize, j: usize, dot: f32) -> f32 {
-        match self {
-            Self::InnerProduct => -dot,
-            Self::L2(n) => (n.a[i] + n.b[j]) - 2.0 * dot,
-        }
-    }
-
-    pub(crate) fn params<const MR: usize, const NR: usize>(
+    fn params<const MR: usize, const NR: usize>(
         self,
         cache: Cache,
         dim: usize,
@@ -76,7 +119,15 @@ impl Scoring<Norms<'_>> {
     }
 }
 
-pub(crate) trait Kernel<const MR: usize>: ExtraWide<MR> + Architecture {
+#[expect(
+    private_bounds,
+    reason = "callers need a backend bound, not the private SIMD selection interface"
+)]
+pub(crate) trait Kernel<const MR: usize>: SelectionKernel<MR> {}
+
+impl<A: SelectionKernel<MR>, const MR: usize> Kernel<MR> for A {}
+
+trait SelectionKernel<const MR: usize>: ExtraWide<MR> + Architecture {
     fn offer(
         self,
         column: Self::Wide,
@@ -89,7 +140,7 @@ pub(crate) trait Kernel<const MR: usize>: ExtraWide<MR> + Architecture {
 /// Candidate rows and their contiguous cutoffs are initialized and updated together.
 /// Subviews retain a whole number of nonempty rows and padding only in cutoffs.
 /// Each logical cutoff equals its candidate row's last distance; padded cutoffs stay infinite.
-pub(crate) struct SelectionRows<'a> {
+struct SelectionRows<'a> {
     candidates: &'a mut [Candidate],
     cutoffs: &'a mut [f32],
     width: NonZeroUsize,
@@ -185,7 +236,7 @@ fn offer<V, const N: usize>(
 
 macro_rules! kernel {
     ($arch:ty, $mr:literal, $lanes:literal, $vector:ty) => {
-        impl Kernel<$mr> for $arch {
+        impl SelectionKernel<$mr> for $arch {
             #[inline(always)]
             fn offer(
                 self,
@@ -264,12 +315,56 @@ impl<A: Kernel<MR>, const MR: usize, const NR: usize> unpacked::PanelVisitor<f32
     }
 }
 
+/// Inner-product scan; cache tiling is derived internally before touching output.
+pub(crate) fn compute_ip<A: Kernel<MR>, const MR: usize, const NR: usize>(
+    arch: A,
+    a: BlockTransposedRef<'_, f32, MR>,
+    b: rowmajor::Ref<'_, f32>,
+    output: rowmajor::Mut<'_, Candidate>,
+) -> Result<(), Overflow> {
+    compute_with_scoring::<_, MR, NR>(arch, a, b, output, Scoring::InnerProduct)
+}
+
+/// Squared-L2 scan over matrices whose row norms and padding are bound at construction.
+pub(crate) fn compute_l2<A: Kernel<MR>, const MR: usize, const NR: usize>(
+    arch: A,
+    a: &WithNorms<BlockTransposed<f32, MR>>,
+    b: &WithNorms<rowmajor::Ref<'_, f32>>,
+    output: rowmajor::Mut<'_, Candidate>,
+) -> Result<(), Overflow> {
+    compute_with_scoring::<_, MR, NR>(
+        arch,
+        a.matrix.as_view(),
+        b.matrix,
+        output,
+        Scoring::L2(Norms {
+            a: &a.norms,
+            b: &b.norms,
+        }),
+    )
+}
+
+fn compute_with_scoring<A: Kernel<MR>, const MR: usize, const NR: usize>(
+    arch: A,
+    a: BlockTransposedRef<'_, f32, MR>,
+    b: rowmajor::Ref<'_, f32>,
+    output: rowmajor::Mut<'_, Candidate>,
+    score: Scoring<Norms<'_>>,
+) -> Result<(), Overflow> {
+    let width = output.ncols();
+    let params = score
+        .params::<MR, NR>(Cache::detect(), a.ncols(), width)
+        .ok_or_else(|| Overflow::for_type::<Candidate>(MR, width))?;
+    compute::<_, MR, NR>(arch, a, b, output, score, params);
+    Ok(())
+}
+
 /// Nonempty scan. Check the logical shapes before erasing dimensions in the panel views.
 #[expect(
     clippy::expect_used,
     reason = "nonempty checked matrices and in-bounds panel ranges"
 )]
-pub(crate) fn compute<A: Kernel<MR>, const MR: usize, const NR: usize>(
+fn compute<A: Kernel<MR>, const MR: usize, const NR: usize>(
     arch: A,
     a: BlockTransposedRef<'_, f32, MR>,
     b: rowmajor::Ref<'_, f32>,
@@ -280,28 +375,8 @@ pub(crate) fn compute<A: Kernel<MR>, const MR: usize, const NR: usize>(
     const { assert!(NR != 0) };
     assert_eq!(a.ncols(), b.ncols());
     assert_eq!(a.nrows(), output.nrows());
-    assert_eq!(output.nrows().div_ceil(MR), a.num_blocks());
     assert!(b.nrows() <= u32::MAX as usize);
-    if let Scoring::L2(norms) = score {
-        assert_eq!(norms.a.len(), a.nrows(), "one norm per A row");
-        assert_eq!(norms.b.len(), b.nrows(), "one norm per B row");
-    }
     let dim = DimK::new(NonZeroUsize::new(a.ncols()).expect("nonempty dimension"));
-    let padded_norms;
-    let score = match score {
-        Scoring::L2(norms) if norms.a.len() != a.padded_nrows() => {
-            padded_norms = {
-                let mut padded = norms.a.to_vec();
-                padded.resize(a.padded_nrows(), 0.0);
-                padded
-            };
-            Scoring::L2(Norms {
-                a: &padded_norms,
-                b: norms.b,
-            })
-        }
-        _ => score,
-    };
     let mut cutoffs = vec![0.0; a.padded_nrows()];
     let mut selection = SelectionRows::new::<MR>(output, &mut cutoffs);
     let a = packed::View::from_block_transposed(a).expect("nonempty query");
@@ -353,7 +428,6 @@ pub(crate) fn compute<A: Kernel<MR>, const MR: usize, const NR: usize>(
 mod tests {
     use super::*;
     use crate::multi_vector::BlockTransposed;
-    use diskann_vector::{Norm, norm::FastL2NormSquared};
     use diskann_wide::arch::Scalar;
 
     #[test]
@@ -399,23 +473,27 @@ mod tests {
         let count = 19;
         let q = rowmajor::Owned::from_fn(rows, dim, |pos| 18.0 + pos.row as f32 / 32.0);
         let d = rowmajor::Owned::from_fn(count, dim, |pos| pos.row as f32);
-        let packed = BlockTransposed::<f32, MR>::try_from_matrix_view(q.as_view()).unwrap();
-        let norms = |row: &[f32]| FastL2NormSquared.evaluate(row);
-        let a: Vec<_> = q.rows().map(norms).collect();
-        let b: Vec<_> = d.rows().map(norms).collect();
+        let packed = WithNorms::<BlockTransposed<f32, MR>>::try_pack(q.as_view()).unwrap();
+        let candidates = WithNorms::new(d.as_view());
         // Under the interpreter retain a partial A panel, B remainders and multiple B blocks.
         let (widths, blocks): (&[usize], &[usize]) = if cfg!(miri) {
             (&[3], &[7])
         } else {
             (&[1, 2, 3, 4, 8, 10, 21], &[1, 5, 6, 7])
         };
-        for score in [Scoring::InnerProduct, Scoring::L2(Norms { a: &a, b: &b })] {
+        for score in [
+            Scoring::InnerProduct,
+            Scoring::L2(Norms {
+                a: &packed.norms,
+                b: candidates.norms(),
+            }),
+        ] {
             for &width in widths {
                 for &b_block in blocks {
                     let mut out = rowmajor::Owned::from_element(rows, width, Candidate::EMPTY);
                     compute::<_, MR, NR>(
                         arch,
-                        packed.as_view(),
+                        packed.matrix.as_view(),
                         d.as_view(),
                         out.as_view_mut(),
                         score,
@@ -466,24 +544,17 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "one norm per A row")]
-    fn top_k_rejects_missing_norm_for_partial_panel() {
-        let a = BlockTransposed::<f32, 8>::try_new(9, 1).unwrap();
-        let b = rowmajor::Ref::column_vector(&[1.0f32]);
-        let mut output = rowmajor::Owned::from_element(9, 2, Candidate::EMPTY);
-        let score = Scoring::L2(Norms {
-            a: &[0.0; 8],
-            b: &[1.0],
-        });
-        let params = score.params::<8, 2>(Cache::detect(), 1, 2).unwrap();
-        compute::<_, 8, 2>(
-            Scalar::new(),
-            a.as_view(),
-            b,
-            output.as_view_mut(),
-            score,
-            params,
-        );
+    fn l2_preparation_binds_norms_to_rows_and_pads_partial_panels() {
+        let queries = rowmajor::Owned::from_fn(9, 2, |pos| (pos.row + pos.col) as f32);
+        let packed = WithNorms::<BlockTransposed<f32, 8>>::try_pack(queries.as_view()).unwrap();
+        let unpacked = WithNorms::new(queries.as_view());
+        assert_eq!(packed.matrix.nrows(), queries.nrows());
+        assert_eq!(packed.norms.len(), packed.matrix.padded_nrows());
+        assert_eq!(&packed.norms[..9], unpacked.norms());
+        assert!(packed.norms[9..].iter().all(|&x| x == 0.0));
+        for (row, &norm) in queries.rows().zip(unpacked.norms()) {
+            assert_eq!(norm, row.iter().map(|x| x * x).sum::<f32>());
+        }
     }
 
     #[test]

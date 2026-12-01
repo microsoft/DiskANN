@@ -10,19 +10,32 @@
 
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use diskann_vector::{
-    Norm, PureDistanceFunction,
+    PureDistanceFunction,
     distance::{InnerProduct, Metric},
-    norm::FastL2NormSquared,
     topk::{Candidate, insert_sorted},
 };
 use thiserror::Error;
 
 use super::isa::{MaxSimIsa, NotSupported, RuntimeArch};
 use crate::{
-    matrix_kernels::{self as mk, topk::packed_f32_x_unpacked_f32 as f32_kernel},
+    matrix_kernels::topk::packed_f32_x_unpacked_f32::{self as f32_kernel, WithNorms},
     multi_vector::{BlockTransposed, Overflow},
 };
-use f32_kernel::{Norms, Scoring};
+
+#[derive(Debug)]
+enum Candidates<'a> {
+    InnerProduct(rowmajor::Ref<'a, f32>),
+    L2(WithNorms<rowmajor::Ref<'a, f32>>),
+}
+
+impl<'a> Candidates<'a> {
+    fn matrix(&self) -> rowmajor::Ref<'a, f32> {
+        match self {
+            Self::InnerProduct(matrix) => *matrix,
+            Self::L2(matrix) => matrix.matrix(),
+        }
+    }
+}
 
 /// Failure to bind candidates or select a TopK backend.
 #[derive(Debug, Error)]
@@ -52,8 +65,7 @@ pub enum TopKError {
 #[derive(Debug)]
 pub struct TopKKernel<'a> {
     arch: RuntimeArch,
-    candidates: rowmajor::Ref<'a, f32>,
-    score: Scoring<Vec<f32>>,
+    candidates: Candidates<'a>,
 }
 
 impl<'a> TopKKernel<'a> {
@@ -99,16 +111,12 @@ impl<'a> TopKKernel<'a> {
             return Err(BuildTopKError::CandidateCount(candidates.nrows()));
         }
         let arch = RuntimeArch::resolve(isa)?;
-        let score = match metric {
-            Metric::InnerProduct => Scoring::InnerProduct,
-            Metric::L2 => Scoring::L2(squared_norms(candidates)),
+        let candidates = match metric {
+            Metric::InnerProduct => Candidates::InnerProduct(candidates),
+            Metric::L2 => Candidates::L2(WithNorms::new(candidates)),
             _ => return Err(BuildTopKError::UnsupportedMetric(metric)),
         };
-        Ok(Self {
-            arch,
-            candidates,
-            score,
-        })
+        Ok(Self { arch, candidates })
     }
 
     /// Write the nearest candidate row IDs and distances for each query, nearest first.
@@ -130,20 +138,18 @@ impl<'a> TopKKernel<'a> {
         if output.nrows() != queries.nrows() {
             return Err(TopKError::OutputRows(output.nrows(), queries.nrows()));
         }
-        if queries.ncols() != self.candidates.ncols() {
-            return Err(TopKError::UnequalDim(
-                queries.ncols(),
-                self.candidates.ncols(),
-            ));
+        let candidates = self.candidates.matrix();
+        if queries.ncols() != candidates.ncols() {
+            return Err(TopKError::UnequalDim(queries.ncols(), candidates.ncols()));
         }
         if output.nrows() == 0 || output.ncols() == 0 {
             return Ok(());
         }
-        let count = self.candidates.nrows();
+        let count = candidates.nrows();
         if count == 0 || queries.ncols() == 0 {
-            let distance = match self.score {
-                Scoring::InnerProduct => -0.0,
-                Scoring::L2(_) => 0.0,
+            let distance = match self.candidates {
+                Candidates::InnerProduct(_) => -0.0,
+                Candidates::L2(_) => 0.0,
             };
             for row in output.rows_mut() {
                 row.fill(Candidate::EMPTY);
@@ -153,68 +159,74 @@ impl<'a> TopKKernel<'a> {
             }
             return Ok(());
         }
-        let query_norms;
-        let score = match &self.score {
-            Scoring::InnerProduct => Scoring::InnerProduct,
-            Scoring::L2(b) => {
-                query_norms = squared_norms(queries);
-                Scoring::L2(Norms { a: &query_norms, b })
-            }
-        };
         match self.arch {
-            RuntimeArch::Scalar(a) => native::<_, 8, 2>(a, queries, self.candidates, score, output),
+            RuntimeArch::Scalar(a) => native::<_, 8, 2>(a, queries, &self.candidates, output),
             #[cfg(target_arch = "x86_64")]
-            RuntimeArch::V3(a) => native::<_, 16, 6>(a, queries, self.candidates, score, output),
+            RuntimeArch::V3(a) => native::<_, 16, 6>(a, queries, &self.candidates, output),
             #[cfg(target_arch = "x86_64")]
-            RuntimeArch::V4(a) => native::<_, 32, 6>(a, queries, self.candidates, score, output),
+            RuntimeArch::V4(a) => native::<_, 32, 6>(a, queries, &self.candidates, output),
             #[cfg(target_arch = "aarch64")]
-            RuntimeArch::Neon(a) => native::<_, 8, 6>(a, queries, self.candidates, score, output),
+            RuntimeArch::Neon(a) => native::<_, 8, 6>(a, queries, &self.candidates, output),
             RuntimeArch::Reference => {
-                reference(queries, self.candidates, score, output);
+                reference(queries, &self.candidates, output);
                 Ok(())
             }
         }
     }
 }
 
-fn squared_norms(matrix: rowmajor::Ref<'_, f32>) -> Vec<f32> {
-    if matrix.ncols() == 0 {
-        return Vec::new();
-    }
-    matrix
-        .rows()
-        .map(|r| FastL2NormSquared.evaluate(r))
-        .collect()
-}
-
 fn native<A: f32_kernel::Kernel<MR>, const MR: usize, const NR: usize>(
     arch: A,
     queries: rowmajor::Ref<'_, f32>,
-    candidates: rowmajor::Ref<'_, f32>,
-    score: Scoring<Norms<'_>>,
+    candidates: &Candidates<'_>,
     output: rowmajor::Mut<'_, Candidate>,
 ) -> Result<(), TopKError> {
-    let width = output.ncols();
-    let params = score
-        .params::<MR, NR>(mk::Cache::detect(), queries.ncols(), width)
-        .ok_or_else(|| Overflow::for_type::<Candidate>(MR, width))?;
-    let packed = BlockTransposed::<f32, MR>::try_from_matrix_view(queries)?;
-    f32_kernel::compute::<_, MR, NR>(arch, packed.as_view(), candidates, output, score, params);
+    match candidates {
+        Candidates::InnerProduct(candidates) => {
+            let packed = BlockTransposed::<f32, MR>::try_from_matrix_view(queries)?;
+            f32_kernel::compute_ip::<_, MR, NR>(arch, packed.as_view(), *candidates, output)?;
+        }
+        Candidates::L2(candidates) => {
+            let packed = WithNorms::<BlockTransposed<f32, MR>>::try_pack(queries)?;
+            f32_kernel::compute_l2::<_, MR, NR>(arch, &packed, candidates, output)?;
+        }
+    }
     Ok(())
 }
 
 fn reference(
     queries: rowmajor::Ref<'_, f32>,
+    candidates: &Candidates<'_>,
+    output: rowmajor::Mut<'_, Candidate>,
+) {
+    match candidates {
+        Candidates::InnerProduct(candidates) => {
+            reference_with(queries, *candidates, output, |_, _, neg_dot| neg_dot);
+        }
+        Candidates::L2(candidates) => {
+            let queries = WithNorms::new(queries);
+            reference_with(
+                queries.matrix(),
+                candidates.matrix(),
+                output,
+                |i, id, neg_dot| (queries.norms()[i] + candidates.norms()[id]) - 2.0 * -neg_dot,
+            );
+        }
+    }
+}
+
+fn reference_with(
+    queries: rowmajor::Ref<'_, f32>,
     candidates: rowmajor::Ref<'_, f32>,
-    score: Scoring<Norms<'_>>,
     mut output: rowmajor::Mut<'_, Candidate>,
+    distance: impl Fn(usize, usize, f32) -> f32,
 ) {
     for (i, (query, nearest)) in queries.rows().zip(output.rows_mut()).enumerate() {
         nearest.fill(Candidate::EMPTY);
         let mut kth = f32::INFINITY;
         for (id, doc) in candidates.rows().enumerate() {
             let neg_dot: f32 = InnerProduct::evaluate(query, doc);
-            let distance = score.distance(i, id, -neg_dot);
+            let distance = distance(i, id, neg_dot);
             if distance < kth {
                 kth = insert_sorted(nearest, Candidate::new(id as u32, distance));
             }
@@ -466,7 +478,7 @@ mod tests {
     #[test]
     fn top_k_empty_paths_do_not_require_padded_storage() {
         for isa in isas() {
-            let kernel = TopKKernel::new(isa, Metric::L2, view(&[], 1, 0)).unwrap();
+            let kernel = TopKKernel::new(isa, Metric::L2, view(&[], u32::MAX as usize, 0)).unwrap();
             let mut output = rowmajor::Owned::from_element(usize::MAX, 0, Candidate::EMPTY);
             kernel
                 .compute_top_k(view(&[], usize::MAX, 0), output.as_view_mut())

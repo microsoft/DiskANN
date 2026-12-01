@@ -368,6 +368,9 @@ unsafe fn micro_kernel<W, const MR: usize, const NR: usize>(
     W: ExtraWide<MR>,
     Folder: Fold<NR>,
 {
+    bounds::check_eq!(a.k(), k, "contraction dimensions do not agree");
+    bounds::check_eq!(b.k(), k, "contraction dimensions do not agree");
+
     // SAFETY: The caller establishes the panel dimensions required by `dot_tile`.
     let acc = unsafe { dot_tile(wide, a, b, k) };
     wide.max_into(Folder::fold(acc, W::max), c);
@@ -443,7 +446,9 @@ macro_rules! micro_kernel {
 
 micro_kernel!(Scalar, 8, { 2, 1 });
 
-pub(crate) trait ExtraWide<const ELEMENTS: usize>: Copy {
+pub(in crate::matrix_kernels) trait ExtraWide<const ELEMENTS: usize>:
+    Copy
+{
     type Wide: Copy;
     type Splat: Copy;
 
