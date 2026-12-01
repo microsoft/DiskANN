@@ -274,12 +274,28 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
+
+        // Sequence:
+        //
+        // 1. Reserve the external ID to prevent concurrent modifications.
+        // 2. Get the current internal ID for the external ID.
+        // 3. Create the necessary accessors.
+        // 4. Delete the itme.
+        // 5. Run the inplace-delete algorithm.
+        //
+        // Potential concerns:
+        //
+        // 1. If `two_hop_and_one_hop` fails, `id` may not be completely patched around.
+        //    However, since it is deleted first, it will still be removed from the dataset.
+        //
+        // 2. The external ID is reserved for the duration of this call, but not necessarily
+        //    the internal ID. An insert operation reusing the internal ID *could* conflict
+        //    with inplace-delete. This is not a major concern since inplace-delete will not
+        //    form edges to `id` - but this could result in silently dropping some otherwise
+        //    valid edges.
         self.run(async {
             let _pending = self.reserve_external_id(id).await?;
-
-            // Mark this entry as deleted. The inplace delete algorithm will be best-effort
-            // to patch around the delete.
-            self.delete(context, id)?;
+            let internal_id = self.to_internal_id(context, id)?;
 
             let kind = TwoHopAndOneHop {
                 replacements: REPLACEMENTS,
@@ -288,10 +304,11 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
             let mut access = self.inplace_delete_access(context)?;
             let mut workspace = Workspace::new();
 
-            let id = self.to_internal_id(context, id)?;
-
+            // Mark this entry as deleted. The inplace delete algorithm will be best-effort
+            // to patch around the delete.
+            self.delete(context, id)?;
             workspace
-                .two_hop_and_one_hop(&kind, &mut access, id, self.graph_config())
+                .two_hop_and_one_hop(&kind, &mut access, internal_id, self.graph_config())
                 .await
         })
     }

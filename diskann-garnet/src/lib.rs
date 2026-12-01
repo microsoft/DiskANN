@@ -31,7 +31,7 @@ use diskann_vector::distance::Metric;
 use crate::{
     alloc::AlignToEight,
     garnet::{FilterCallback, LogCallback, Term},
-    provider::{GarnetProvider, GarnetProviderError},
+    provider::{GarnetProvider, GarnetProviderError, Runtime},
 };
 use crate::{
     dyn_index::DynIndex,
@@ -258,10 +258,6 @@ fn create_index_impl<T: VectorRepr>(
     callbacks: Callbacks,
     context: Context,
 ) -> Result<(Arc<Index>, bool), GarnetProviderError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("failed to create tokio runtime");
-
     let provider = GarnetProvider::<T>::new(
         dim,
         quant_type,
@@ -271,7 +267,7 @@ fn create_index_impl<T: VectorRepr>(
         config,
         callbacks,
         &context,
-        runtime,
+        Runtime::new_current_thread(),
     )?;
     let state = if provider.start_points_exist() {
         AtomicUsize::new(IndexState::Ready as usize)

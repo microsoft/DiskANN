@@ -288,6 +288,54 @@ impl Drop for InsertGuard {
     }
 }
 
+/// `diskann-garnet` has a limited number of actual suspension points
+/// (e.g. [`GarnetProvider::reserve_external_id`]). While these still exist, an actual
+/// runtime is needed to support resumption.
+///
+/// Always creating a new owned runtime runs afoul of `tokio::test` since runtimes cannot
+/// be dropped in asynchronous contexts. While these suspension points still exist, we need
+/// a way to either use an owned runtime or a handle to the current, scoped runtime.
+///
+/// This enum provides that functionality. In release builds, the single variant enum has
+/// no overhead relative to the contained item. However in test builds, we have the
+/// capability of using the current runtime instead.
+#[derive(Debug)]
+pub(crate) enum Runtime {
+    Owned(tokio::runtime::Runtime),
+    #[cfg(test)]
+    Handle(tokio::runtime::Handle),
+}
+
+impl Runtime {
+    /// Construct a new [`Runtime`] using [`tokio::runtime::Builder::new_current_thread`].
+    pub(crate) fn new_current_thread() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        Self::Owned(runtime)
+    }
+
+    /// Construct a new [`Runtime`] using a handle to the current [`tokio::runtime::Runtime`].
+    ///
+    /// See: [`tokio::runtime::Handle::current`].
+    #[cfg(test)]
+    fn in_current_runtime() -> Self {
+        Self::Handle(tokio::runtime::Handle::current())
+    }
+
+    /// Run the future to completion, blocking the current thread.
+    ///
+    /// See: [`tokio::runtime::Runtime::block_on`].
+    fn block_on<F>(&self, fut: F) -> F::Output
+    where
+        F: core::future::Future
+    {
+        match self {
+            Self::Owned(runtime) => runtime.block_on(fut),
+            #[cfg(test)]
+            Self::Handle(handle) => handle.block_on(fut),
+        }
+    }
+}
+
 /// The Garnet DataProvider implementation.
 pub(crate) struct GarnetProvider<T: VectorRepr> {
     /// Dimension of the full precision vectors
@@ -344,7 +392,7 @@ pub(crate) struct GarnetProvider<T: VectorRepr> {
     /// Free space map to track internal IDs
     fsm: Arc<FreeSpaceMap>,
     /// Runtime used to execute futures.
-    runtime: tokio::runtime::Runtime,
+    runtime: Runtime,
     _phantom: PhantomData<T>,
 }
 
@@ -358,7 +406,7 @@ impl<T: VectorRepr> GarnetProvider<T> {
         graph_config: diskann::graph::Config,
         callbacks: Callbacks,
         context: &Context,
-        runtime: tokio::runtime::Runtime,
+        runtime: Runtime,
     ) -> Result<Self, GarnetProviderError> {
         let parallelism = std::thread::available_parallelism().unwrap().get() * 2;
         let id_buffer_pool =
@@ -1987,15 +2035,6 @@ impl<T: VectorRepr> GarnetProvider<T> {
 
         Ok(status)
     }
-
-    fn status_by_external_id(
-        &self,
-        context: &Context,
-        gid: &GarnetId,
-    ) -> Result<ElementStatus, GarnetProviderError> {
-        let id = self.to_internal_id(context, gid)?;
-        self.status_by_internal_id(context, id)
-    }
 }
 
 pub(crate) struct DynamicAccessor<'a, T: VectorRepr> {
@@ -2831,35 +2870,12 @@ impl<T: VectorRepr> GarnetProvider<T> {
     }
 }
 
-// impl<'a, T: VectorRepr> SearchStrategy<'a, GarnetProvider<T>, &'a [T]> for DynamicQuantization {
-//     type SearchAccessor = DynamicAccessor<'a, T>;
-//     type SearchAccessorError = GarnetProviderError;
-//
-//     fn search_accessor(
-//         &'a self,
-//         provider: &'a GarnetProvider<T>,
-//         context: &'a <GarnetProvider<T> as DataProvider>::Context,
-//         query: &'a [T],
-//     ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-//         let quantized = provider.is_quantized();
-//         DynamicAccessor::new(provider, context, query, quantized)
-//     }
-// }
-
 impl<'a, T: VectorRepr> DefaultPostProcessor<GarnetId> for DynamicAccessor<'a, T> {
     default_post_processor!(
         glue::Pipeline<glue::FilterStartPoints, glue::Pipeline<Rerank, CopyExternalIds>>
     );
 }
 
-// impl<'a, T: VectorRepr> DefaultPostProcessor<'a, GarnetProvider<T>, &'a [T], GarnetId>
-//     for DynamicQuantization
-// {
-//     default_post_processor!(
-//         glue::Pipeline<glue::FilterStartPoints, glue::Pipeline<Rerank, CopyExternalIds>>
-//     );
-// }
-//
 impl<T: VectorRepr> GarnetProvider<T> {
     fn prune_accessor<'a>(
         &'a self,
@@ -2874,21 +2890,6 @@ impl<T: VectorRepr> GarnetProvider<T> {
         )
     }
 }
-
-// impl<T: VectorRepr> PruneStrategy<GarnetProvider<T>> for DynamicQuantization {
-//     type PruneAccessor<'a> = PruneAccessor<'a, T>;
-//     type PruneAccessorError = GarnetProviderError;
-//
-//     fn prune_accessor<'a>(
-//         &'a self,
-//         provider: &'a GarnetProvider<T>,
-//         context: &'a <GarnetProvider<T> as DataProvider>::Context,
-//         capacity: usize,
-//     ) -> Result<Self::PruneAccessor<'a>, Self::PruneAccessorError> {
-//         let quantized = provider.is_quantized();
-//         PruneAccessor::new(provider, context, quantized, capacity)
-//     }
-// }
 
 impl<T: VectorRepr> GarnetProvider<T> {
     pub(crate) fn insert_access<'a>(
@@ -2929,52 +2930,25 @@ impl<'a, T: VectorRepr> diskann::graph::algorithms::inplace_delete::Access
         &mut self.prune
     }
 
+    // TODO: Faster bulk deletion checks.
     async fn keep_live(&mut self, ids: &mut AdjacencyList<Self::Id>) -> ANNResult<()> {
-        todo!();
+        let mut result: ANNResult<()> = Ok(());
+        ids.retain(|id| {
+            if result.is_ok() {
+                match self.prune.provider.status_by_internal_id(self.prune.context, *id) {
+                    Ok(status) => status.is_valid(),
+                    Err(err) => {
+                        result = Err(err.into());
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        });
+        result
     }
 }
-
-// #[derive(Debug)]
-// struct TopKInplaceDelete<'a, T: VectorRepr> {
-//     inplace: InplaceDelete<'a, T>,
-//     search: SearchAccessor<'a, T>,
-// }
-//
-// impl<'a, T: VectorRepr> TopKInplaceDelete<'a, T> {
-//     fn new(inplace: InplaceDelete<'a, T>, search: SearchAccessor<'a, T>) -> Self {
-//         Self { inplace, search }
-//     }
-// }
-//
-// impl<'a, T: VectorRepr> diskann::graph::algorithms::inplace_delete::Access
-//     for TopKInplaceDelete<'a, T>
-// {
-//     type PruneAccessor<'x>
-//         = PruneAccessor<'a, T>
-//     where
-//         Self: 'x;
-//
-//     fn prune_accessor(&mut self) -> impl BorrowMut<PruneAccessor<'a, T>> + Send {
-//         self.inplace.prune_accessor()
-//     }
-//
-//     fn keep_live(&mut self, ids: &mut AdjacencyList<Self::Id>) -> impl SendFuture<ANNResult<()>> {
-//         self.inplace.keep_alive()
-//     }
-// }
-
-// impl<'a, T: VectorRepr> diskann::graph::algorithms::inplace_delete::TopKAccess
-//     for TopKInplaceDelete<'a, T>
-// {
-//     type SearchAccessor<'x>
-//         = DynamicAccessor<'a, T>
-//     where
-//         Self: 'x;
-//
-//     fn search_accessor(&mut self) -> impl BorrowMut<Self::SearchAccessor<'_>> + Send {
-//         &mut self.search
-//     }
-// }
 
 impl<T: VectorRepr> GarnetProvider<T> {
     pub(crate) fn inplace_delete_access<'a>(
@@ -2983,54 +2957,7 @@ impl<T: VectorRepr> GarnetProvider<T> {
     ) -> Result<InplaceDelete<'a, T>, GarnetProviderError> {
         Ok(InplaceDelete::new(self.prune_accessor(context)?))
     }
-
-    // fn topk_inplace_delete_access<'a>(
-    //     &'a self,
-    //     context: &'a Context,
-    //     vector: &'a [T],
-    // ) -> Result<TopKInplaceDelete<'a>, GarnetProviderError> {
-    //     let inplace = self.inplace_delete_access(context)?;
-    //     let search = self.search_accessor(context, &vector)?;
-    //     Ok(TopKInplaceDelete::new(inplace, search))
-    // }
 }
-
-// impl<T: VectorRepr> InplaceDeleteStrategy<GarnetProvider<T>> for DynamicQuantization {
-//     type DeleteElement<'a> = &'a [T];
-//     type DeleteElementGuard = Box<[T]>;
-//     type DeleteElementError = GarnetProviderError;
-//
-//     type PruneStrategy = Self;
-//     type DeleteSearchAccessor<'a> = DynamicAccessor<'a, T>;
-//     type SearchPostProcessor = glue::CopyIds;
-//     type SearchStrategy = Self;
-//
-//     fn prune_strategy(&self) -> Self::PruneStrategy {
-//         Self
-//     }
-//
-//     fn search_strategy(&self) -> Self::SearchStrategy {
-//         Self
-//     }
-//
-//     fn search_post_processor(&self) -> Self::SearchPostProcessor {
-//         glue::CopyIds
-//     }
-//
-//     fn get_delete_element<'a>(
-//         &'a self,
-//         provider: &'a GarnetProvider<T>,
-//         context: &'a <GarnetProvider<T> as DataProvider>::Context,
-//         id: <GarnetProvider<T> as DataProvider>::InternalId,
-//     ) -> impl Future<Output = Result<Self::DeleteElementGuard, Self::DeleteElementError>> + Send
-//     {
-//         let mut v = vec![T::default(); provider.dim];
-//         if !provider.callbacks.read_single_iid(context, id, &mut v) {
-//             return future::ready(Err(GarnetError::Read.into()));
-//         }
-//         future::ready(Ok(v.into()))
-//     }
-// }
 
 #[cfg(test)]
 mod tests {
@@ -3067,11 +2994,23 @@ mod tests {
         },
         provider::{
             DEFAULT_START_POINT_ID, GarnetProvider, GarnetProviderError, QUANT_STATE_KEY,
-            RESERVATION_RETRY_LIMIT,
+            RESERVATION_RETRY_LIMIT, Runtime
         },
         quantization::{GarnetQuantizer, Spherical1Bit},
         test_utils::{LOGS, Store, q8_state_with_identity_transform},
     };
+
+    /// A simplified builder for [`diskann::graph::Config`].
+    fn graph_config(max_degree: usize, metric: Metric) -> diskann::graph::Config {
+        config::Builder::new(
+            (max_degree as f32 / GRAPH_SLACK_FACTOR) as usize,
+            config::MaxDegree::Value(max_degree),
+            max_degree,
+            metric.into(),
+        )
+        .build()
+        .unwrap()
+    }
 
     #[test]
     fn simple_insert_delete() {
@@ -3086,7 +3025,7 @@ mod tests {
             graph_config(10, Metric::L2),
             store.callbacks(),
             &ctx,
-            current_thread_runtime(),
+            Runtime::new_current_thread(),
         )
         .unwrap();
 
@@ -3449,52 +3388,54 @@ mod tests {
         true
     }
 
-    // #[test]
-    // fn concurrent_finish_import_serializes() {
-    //     let context = ParallelContext::new(Arc::new(DashMap::new()));
-    //     let ctx = context.context();
-    //     let provider = GarnetProvider::<f32>::new(
-    //         2,
-    //         VectorQuantType::NoQuant,
-    //         Metric::L2,
-    //         10,
-    //         DEFAULT_START_POINT_ID,
-    //         ParallelContext::callbacks(),
-    //         &ctx,
-    //     )
-    //     .unwrap();
-    //     for (term, value) in [
-    //         (Term::Vector, bytemuck::cast_slice(&[0.0f32; 2])),
-    //         (Term::Neighbors, bytemuck::cast_slice(&[0u32; 11])),
-    //     ] {
-    //         assert!(provider.import_term(&ctx, term, &DEFAULT_START_POINT_ID.to_ne_bytes(), value));
-    //     }
+    #[test]
+    fn concurrent_finish_import_serializes() {
+        let context = ParallelContext::new(Arc::new(DashMap::new()));
+        let ctx = context.context();
+        let provider = GarnetProvider::<f32>::new(
+            2,
+            VectorQuantType::NoQuant,
+            Metric::L2,
+            10,
+            DEFAULT_START_POINT_ID,
+            graph_config(10, Metric::L2),
+            ParallelContext::callbacks(),
+            &ctx,
+            Runtime::new_current_thread(),
+        )
+        .unwrap();
+        for (term, value) in [
+            (Term::Vector, bytemuck::cast_slice(&[0.0f32; 2])),
+            (Term::Neighbors, bytemuck::cast_slice(&[0u32; 11])),
+        ] {
+            assert!(provider.import_term(&ctx, term, &DEFAULT_START_POINT_ID.to_ne_bytes(), value));
+        }
 
-    //     let (entered_tx, entered_rx) = mpsc::channel();
-    //     let (resume_tx, resume_rx) = mpsc::channel();
-    //     context.control.lock().pause = Some((Term::Metadata as u64, entered_tx, resume_rx));
-    //     let (finished_tx, finished_rx) = mpsc::channel();
-    //     thread::scope(|scope| {
-    //         let first = scope.spawn(|| provider.finish_import(&ctx));
-    //         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    //         // Check lock ownership while the first caller is persisting completion.
-    //         let holds_finalization_lock = provider.import_finalized.try_lock().is_none();
-    //         let second = scope.spawn(|| {
-    //             finished_tx.send(provider.finish_import(&ctx)).unwrap();
-    //         });
-    //         let early_completion = finished_rx.recv_timeout(Duration::from_millis(50));
-    //         resume_tx.send(()).unwrap();
-    //         assert!(first.join().unwrap());
-    //         second.join().unwrap();
-    //         assert!(holds_finalization_lock);
-    //         assert!(matches!(
-    //             early_completion,
-    //             Err(mpsc::RecvTimeoutError::Timeout)
-    //         ));
-    //         assert!(finished_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-    //     });
-    //     assert!(!provider.can_import(&ctx));
-    // }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        context.control.lock().pause = Some((Term::Metadata as u64, entered_tx, resume_rx));
+        let (finished_tx, finished_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let first = scope.spawn(|| provider.finish_import(&ctx));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Check lock ownership while the first caller is persisting completion.
+            let holds_finalization_lock = provider.import_finalized.try_lock().is_none();
+            let second = scope.spawn(|| {
+                finished_tx.send(provider.finish_import(&ctx)).unwrap();
+            });
+            let early_completion = finished_rx.recv_timeout(Duration::from_millis(50));
+            resume_tx.send(()).unwrap();
+            assert!(first.join().unwrap());
+            second.join().unwrap();
+            assert!(holds_finalization_lock);
+            assert!(matches!(
+                early_completion,
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(finished_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        });
+        assert!(!provider.can_import(&ctx));
+    }
 
     #[test]
     fn import_admission_serializes_initial_transition() {
@@ -4084,125 +4025,129 @@ mod tests {
         concurrent_insert_outcomes(true, true);
     }
 
-    // #[tokio::test]
-    // async fn pending_external_ids_serialize_and_wake_waiters() {
-    //     use std::{future::Future, pin::pin, task::Poll};
+    #[tokio::test]
+    async fn pending_external_ids_serialize_and_wake_waiters() {
+        use std::{future::Future, pin::pin, task::Poll};
 
-    //     let store = Store::new();
-    //     let ctx = Context::new(0);
-    //     let provider = GarnetProvider::<f32>::new(
-    //         2,
-    //         VectorQuantType::NoQuant,
-    //         Metric::L2,
-    //         10,
-    //         DEFAULT_START_POINT_ID,
-    //         store.callbacks(),
-    //         &ctx,
-    //     )
-    //     .unwrap();
-    //     let id = GarnetId::from(&b"same"[..]);
-    //     let other_id = GarnetId::from(&b"other"[..]);
-    //     let id_hash = provider.pending_external_ids.hasher().hash_one(&id[..]);
-    //     let receiver_count = || {
-    //         provider
-    //             .pending_external_ids
-    //             .get(&id_hash)
-    //             .unwrap()
-    //             .receiver_count()
-    //     };
-    //     // Reserve one ID and register two waiters; a different ID remains available.
-    //     let owner = provider.reserve_external_id(&id).await.unwrap();
-    //     assert_eq!(receiver_count(), 0);
-    //     let mut second = pin!(provider.reserve_external_id(&id));
-    //     let mut third = pin!(provider.reserve_external_id(&id));
-    //     let mut task = std::task::Context::from_waker(std::task::Waker::noop());
-    //     assert!(second.as_mut().poll(&mut task).is_pending());
-    //     assert!(third.as_mut().poll(&mut task).is_pending());
-    //     assert_eq!(receiver_count(), 2);
-    //     drop(provider.reserve_external_id(&other_id).await.unwrap());
+        let store = Store::new();
+        let ctx = Context::new(0);
+        let provider = GarnetProvider::<f32>::new(
+            2,
+            VectorQuantType::NoQuant,
+            Metric::L2,
+            10,
+            DEFAULT_START_POINT_ID,
+            graph_config(10, Metric::L2),
+            store.callbacks(),
+            &ctx,
+            Runtime::in_current_runtime(),
+        )
+        .unwrap();
+        let id = GarnetId::from(&b"same"[..]);
+        let other_id = GarnetId::from(&b"other"[..]);
+        let id_hash = provider.pending_external_ids.hasher().hash_one(&id[..]);
+        let receiver_count = || {
+            provider
+                .pending_external_ids
+                .get(&id_hash)
+                .unwrap()
+                .receiver_count()
+        };
+        // Reserve one ID and register two waiters; a different ID remains available.
+        let owner = provider.reserve_external_id(&id).await.unwrap();
+        assert_eq!(receiver_count(), 0);
+        let mut second = pin!(provider.reserve_external_id(&id));
+        let mut third = pin!(provider.reserve_external_id(&id));
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(second.as_mut().poll(&mut task).is_pending());
+        assert!(third.as_mut().poll(&mut task).is_pending());
+        assert_eq!(receiver_count(), 2);
+        drop(provider.reserve_external_id(&other_id).await.unwrap());
 
-    //     // Release owners in turn; only one waiter can hold the ID at a time.
-    //     drop(owner);
-    //     let Poll::Ready(Ok(second_owner)) = second.as_mut().poll(&mut task) else {
-    //         panic!("second waiter did not acquire the released ID");
-    //     };
-    //     assert!(third.as_mut().poll(&mut task).is_pending());
-    //     assert_eq!(receiver_count(), 1);
-    //     drop(second_owner);
-    //     drop(third.await.unwrap());
-    //     assert!(provider.pending_external_ids.is_empty());
+        // Release owners in turn; only one waiter can hold the ID at a time.
+        drop(owner);
+        let Poll::Ready(Ok(second_owner)) = second.as_mut().poll(&mut task) else {
+            panic!("second waiter did not acquire the released ID");
+        };
+        assert!(third.as_mut().poll(&mut task).is_pending());
+        assert_eq!(receiver_count(), 1);
+        drop(second_owner);
+        drop(third.await.unwrap());
+        assert!(provider.pending_external_ids.is_empty());
 
-    //     // Cancelling a waiter removes its subscription without releasing the owner's ID.
-    //     let owner = provider.reserve_external_id(&id).await.unwrap();
-    //     let mut cancelled = Box::pin(provider.reserve_external_id(&id));
-    //     assert!(cancelled.as_mut().poll(&mut task).is_pending());
-    //     assert_eq!(receiver_count(), 1);
-    //     drop(cancelled);
-    //     assert_eq!(receiver_count(), 0);
-    //     drop(owner);
-    //     drop(provider.reserve_external_id(&id).await.unwrap());
-    //     assert!(provider.pending_external_ids.is_empty());
-    // }
+        // Cancelling a waiter removes its subscription without releasing the owner's ID.
+        let owner = provider.reserve_external_id(&id).await.unwrap();
+        let mut cancelled = Box::pin(provider.reserve_external_id(&id));
+        assert!(cancelled.as_mut().poll(&mut task).is_pending());
+        assert_eq!(receiver_count(), 1);
+        drop(cancelled);
+        assert_eq!(receiver_count(), 0);
+        drop(owner);
+        drop(provider.reserve_external_id(&id).await.unwrap());
+        assert!(provider.pending_external_ids.is_empty());
+    }
 
-    // #[tokio::test]
-    // async fn external_id_reservation_retry_limit() {
-    //     use std::{future::Future, pin::pin, task::Poll};
+    #[tokio::test]
+    async fn external_id_reservation_retry_limit() {
+        use std::{future::Future, pin::pin, task::Poll};
 
-    //     let store = Store::new();
-    //     let ctx = Context::new(0);
-    //     let provider = GarnetProvider::<f32>::new(
-    //         2,
-    //         VectorQuantType::NoQuant,
-    //         Metric::L2,
-    //         10,
-    //         DEFAULT_START_POINT_ID,
-    //         store.callbacks(),
-    //         &ctx,
-    //     )
-    //     .unwrap();
-    //     let id = GarnetId::from(&b"contended"[..]);
-    //     let id_hash = provider.pending_external_ids.hasher().hash_one(&id[..]);
-    //     let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        let store = Store::new();
+        let ctx = Context::new(0);
+        let provider = GarnetProvider::<f32>::new(
+            2,
+            VectorQuantType::NoQuant,
+            Metric::L2,
+            10,
+            DEFAULT_START_POINT_ID,
+            graph_config(10, Metric::L2),
+            store.callbacks(),
+            &ctx,
+            Runtime::in_current_runtime(),
+        )
+        .unwrap();
+        let id = GarnetId::from(&b"contended"[..]);
+        let id_hash = provider.pending_external_ids.hasher().hash_one(&id[..]);
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
 
-    //     // Exercise both acquisition and continued contention on the final allowed retry.
-    //     for acquire_on_last_retry in [false, true] {
-    //         let mut owner = provider.reserve_external_id(&id).await.unwrap();
-    //         let mut waiter = pin!(provider.reserve_external_id(&id));
-    //         assert!(waiter.as_mut().poll(&mut task).is_pending());
+        // Exercise both acquisition and continued contention on the final allowed retry.
+        for acquire_on_last_retry in [false, true] {
+            let mut owner = provider.reserve_external_id(&id).await.unwrap();
+            let mut waiter = pin!(provider.reserve_external_id(&id));
+            assert!(waiter.as_mut().poll(&mut task).is_pending());
 
-    //         // Reacquire the ID before polling the waiter to force repeated contention.
-    //         for _ in 1..RESERVATION_RETRY_LIMIT {
-    //             drop(owner);
-    //             owner = provider.reserve_external_id(&id).await.unwrap();
-    //             assert!(waiter.as_mut().poll(&mut task).is_pending());
-    //         }
+            // Reacquire the ID before polling the waiter to force repeated contention.
+            for _ in 1..RESERVATION_RETRY_LIMIT {
+                drop(owner);
+                owner = provider.reserve_external_id(&id).await.unwrap();
+                assert!(waiter.as_mut().poll(&mut task).is_pending());
+            }
 
-    //         drop(owner);
-    //         if acquire_on_last_retry {
-    //             let Poll::Ready(Ok(guard)) = waiter.as_mut().poll(&mut task) else {
-    //                 panic!("last reservation retry did not acquire the released ID");
-    //             };
-    //             drop(guard);
-    //         } else {
-    //             // Exhaustion removes the waiter but leaves the current owner's reservation.
-    //             let owner = provider.reserve_external_id(&id).await.unwrap();
-    //             assert!(matches!(
-    //                 waiter.as_mut().poll(&mut task),
-    //                 Poll::Ready(Err(GarnetProviderError::ReservationRetryLimit))
-    //             ));
-    //             assert_eq!(
-    //                 provider
-    //                     .pending_external_ids
-    //                     .get(&id_hash)
-    //                     .unwrap()
-    //                     .receiver_count(),
-    //                 0
-    //             );
-    //             drop(owner);
-    //         }
-    //         assert!(provider.pending_external_ids.is_empty());
-    //     }
-    // }
+            drop(owner);
+            if acquire_on_last_retry {
+                let Poll::Ready(Ok(guard)) = waiter.as_mut().poll(&mut task) else {
+                    panic!("last reservation retry did not acquire the released ID");
+                };
+                drop(guard);
+            } else {
+                // Exhaustion removes the waiter but leaves the current owner's reservation.
+                let owner = provider.reserve_external_id(&id).await.unwrap();
+                assert!(matches!(
+                    waiter.as_mut().poll(&mut task),
+                    Poll::Ready(Err(GarnetProviderError::ReservationRetryLimit))
+                ));
+                assert_eq!(
+                    provider
+                        .pending_external_ids
+                        .get(&id_hash)
+                        .unwrap()
+                        .receiver_count(),
+                    0
+                );
+                drop(owner);
+            }
+            assert!(provider.pending_external_ids.is_empty());
+        }
+    }
 
     #[test]
     fn member_mutations_wait_for_insert_owner() {
@@ -4270,430 +4215,416 @@ mod tests {
         }
     }
 
-    // #[tokio::test]
-    // async fn update_reuses_id_and_preserves_entry_on_write_failure() {
-    //     unsafe extern "C" fn fail_write(
-    //         _context: u64,
-    //         _key: *const u8,
-    //         _key_len: usize,
-    //         _value: *const u8,
-    //         _value_len: usize,
-    //     ) -> bool {
-    //         false
-    //     }
+    #[test]
+    fn update_reuses_id_and_preserves_entry_on_write_failure() {
+        unsafe extern "C" fn fail_write(
+            _context: u64,
+            _key: *const u8,
+            _key_len: usize,
+            _value: *const u8,
+            _value_len: usize,
+        ) -> bool {
+            false
+        }
 
-    //     unsafe extern "C" fn fail_after_vector_write(
-    //         context: u64,
-    //         key: *const u8,
-    //         key_len: usize,
-    //         value: *const u8,
-    //         value_len: usize,
-    //     ) -> bool {
-    //         context & TERM_BITMASK == Term::Vector as u64
-    //             && unsafe {
-    //                 (Store::attach().callbacks().write_callback())(
-    //                     context, key, key_len, value, value_len,
-    //                 )
-    //             }
-    //     }
+        unsafe extern "C" fn fail_after_vector_write(
+            context: u64,
+            key: *const u8,
+            key_len: usize,
+            value: *const u8,
+            value_len: usize,
+        ) -> bool {
+            context & TERM_BITMASK == Term::Vector as u64
+                && unsafe {
+                    (Store::attach().callbacks().write_callback())(
+                        context, key, key_len, value, value_len,
+                    )
+                }
+        }
 
-    //     for quant_type in [
-    //         VectorQuantType::NoQuant,
-    //         VectorQuantType::Bin,
-    //         VectorQuantType::Q8,
-    //     ] {
-    //         let store = Store::new();
-    //         let ctx = Context::new(0);
-    //         let mut provider = GarnetProvider::<f32>::new(
-    //             2,
-    //             quant_type,
-    //             Metric::L2,
-    //             10,
-    //             DEFAULT_START_POINT_ID,
-    //             store.callbacks(),
-    //             &ctx,
-    //         )
-    //         .unwrap();
-    //         let id = GarnetId::from(bytemuck::bytes_of(&42u32));
-    //         let original = [0.0f32, 1.0];
-    //         provider.maybe_set_start_point(&ctx, &original).unwrap();
-    //         provider
-    //             .set_element(&ctx, &id, (&original, b"old"))
-    //             .await
-    //             .unwrap()
-    //             .complete()
-    //             .await;
-    //         let internal_id = store.get(ctx.term(Term::IntMap).get(), &id).unwrap();
-    //         let max_id = provider.fsm.max_id();
-    //         let total_used = provider.fsm.total_used();
+        for quant_type in [
+            VectorQuantType::NoQuant,
+            VectorQuantType::Bin,
+            VectorQuantType::Q8,
+        ] {
+            let store = Store::new();
+            let ctx = Context::new(0);
+            let mut provider = GarnetProvider::<f32>::new(
+                2,
+                quant_type,
+                Metric::L2,
+                10,
+                DEFAULT_START_POINT_ID,
+                graph_config(10, Metric::L2),
+                store.callbacks(),
+                &ctx,
+                Runtime::new_current_thread(),
+            )
+            .unwrap();
+            let id = GarnetId::from(bytemuck::bytes_of(&42u32));
+            let original = [0.0f32, 1.0];
+            provider.maybe_set_start_point(&ctx, &original).unwrap();
+            provider
+                .set_element(&ctx, &id, (&original, b"old"))
+                .unwrap()
+                .complete();
+            let internal_id = store.get(ctx.term(Term::IntMap).get(), &id).unwrap();
+            let max_id = provider.fsm.max_id();
+            let total_used = provider.fsm.total_used();
 
-    //         let updated = [1.0f32, 0.0];
-    //         provider
-    //             .set_element(&ctx, &id, (&updated, b"new"))
-    //             .await
-    //             .unwrap()
-    //             .complete()
-    //             .await;
-    //         assert!(ctx.insert_is_update());
-    //         assert_eq!(provider.fsm.max_id(), max_id);
-    //         assert_eq!(provider.fsm.total_used(), total_used);
-    //         assert_eq!(
-    //             store.get(ctx.term(Term::IntMap).get(), &id),
-    //             Some(internal_id.clone())
-    //         );
-    //         assert_eq!(
-    //             store.get(ctx.term(Term::ExtMap).get(), &internal_id),
-    //             Some(id.to_vec())
-    //         );
-    //         assert_eq!(
-    //             store.get(ctx.term(Term::Vector).get(), &internal_id),
-    //             Some(bytemuck::cast_slice::<f32, u8>(&updated).to_vec())
-    //         );
-    //         assert_eq!(
-    //             store.get(ctx.term(Term::Attributes).get(), &internal_id),
-    //             Some(b"new".to_vec())
-    //         );
-    //         if let Some(quantizer) = &provider.quantizer
-    //             && quantizer.is_trained()
-    //         {
-    //             let mut expected = vec![0u8; quantizer.bytes()];
-    //             quantizer.compress(&updated, &mut expected).unwrap();
-    //             assert_eq!(
-    //                 store.get(ctx.term(Term::Quantized).get(), &internal_id),
-    //                 Some(expected)
-    //             );
-    //         }
+            let updated = [1.0f32, 0.0];
+            provider
+                .set_element(&ctx, &id, (&updated, b"new"))
+                .unwrap()
+                .complete();
 
-    //         let quantized_before = store.get(ctx.term(Term::Quantized).get(), &internal_id);
-    //         let guard = provider
-    //             .set_element(&ctx, &id, (&original, b"discarded"))
-    //             .await
-    //             .unwrap();
-    //         store.clear_read_counts();
-    //         drop(guard);
-    //         assert_eq!(store.full_reads(), 0);
-    //         if quantized_before.is_some() {
-    //             assert_eq!(store.quant_reads(), 0);
-    //         }
-    //         assert_eq!(
-    //             store.get(ctx.term(Term::Vector).get(), &internal_id),
-    //             Some(bytemuck::cast_slice::<f32, u8>(&updated).to_vec())
-    //         );
-    //         assert_eq!(
-    //             store.get(ctx.term(Term::Attributes).get(), &internal_id),
-    //             Some(b"new".to_vec())
-    //         );
-    //         assert_eq!(
-    //             store.get(ctx.term(Term::Quantized).get(), &internal_id),
-    //             quantized_before
-    //         );
+            assert!(ctx.insert_is_update());
+            assert_eq!(provider.fsm.max_id(), max_id);
+            assert_eq!(provider.fsm.total_used(), total_used);
+            assert_eq!(
+                store.get(ctx.term(Term::IntMap).get(), &id),
+                Some(internal_id.clone())
+            );
+            assert_eq!(
+                store.get(ctx.term(Term::ExtMap).get(), &internal_id),
+                Some(id.to_vec())
+            );
+            assert_eq!(
+                store.get(ctx.term(Term::Vector).get(), &internal_id),
+                Some(bytemuck::cast_slice::<f32, u8>(&updated).to_vec())
+            );
+            assert_eq!(
+                store.get(ctx.term(Term::Attributes).get(), &internal_id),
+                Some(b"new".to_vec())
+            );
+            if let Some(quantizer) = &provider.quantizer
+                && quantizer.is_trained()
+            {
+                let mut expected = vec![0u8; quantizer.bytes()];
+                quantizer.compress(&updated, &mut expected).unwrap();
+                assert_eq!(
+                    store.get(ctx.term(Term::Quantized).get(), &internal_id),
+                    Some(expected)
+                );
+            }
 
-    //         for write_callback in [
-    //             fail_write as WriteCallback,
-    //             fail_after_vector_write as WriteCallback,
-    //         ] {
-    //             let callbacks = store.callbacks();
-    //             provider.callbacks = Callbacks::new(
-    //                 callbacks.read_callback(),
-    //                 write_callback,
-    //                 callbacks.delete_callback(),
-    //                 callbacks.rmw_callback(),
-    //                 callbacks.filter_callback(),
-    //                 callbacks.log_callback(),
-    //             );
-    //             let error = provider
-    //                 .set_element(&ctx, &id, (&original, b"failed"))
-    //                 .await
-    //                 .unwrap_err();
-    //             assert!(matches!(
-    //                 error,
-    //                 GarnetProviderError::Garnet(GarnetError::Write)
-    //             ));
-    //             assert!(provider.backfill_lock.lock().is_empty());
-    //             assert_eq!(provider.fsm.max_id(), max_id);
-    //             assert_eq!(provider.fsm.total_used(), total_used);
-    //             assert_eq!(
-    //                 store.get(ctx.term(Term::IntMap).get(), &id),
-    //                 Some(internal_id.clone())
-    //             );
-    //             assert_eq!(
-    //                 store.get(ctx.term(Term::ExtMap).get(), &internal_id),
-    //                 Some(id.to_vec())
-    //             );
-    //             assert_eq!(
-    //                 store.get(ctx.term(Term::Vector).get(), &internal_id),
-    //                 Some(bytemuck::cast_slice::<f32, u8>(&updated).to_vec())
-    //             );
-    //             assert_eq!(
-    //                 store.get(ctx.term(Term::Quantized).get(), &internal_id),
-    //                 quantized_before
-    //             );
-    //             assert_eq!(
-    //                 store.get(ctx.term(Term::Attributes).get(), &internal_id),
-    //                 Some(b"new".to_vec())
-    //             );
-    //         }
-    //     }
-    // }
+            let quantized_before = store.get(ctx.term(Term::Quantized).get(), &internal_id);
+            let guard = provider
+                .set_element(&ctx, &id, (&original, b"discarded"))
+                .unwrap();
+            store.clear_read_counts();
+            drop(guard);
+            assert_eq!(store.full_reads(), 0);
+            if quantized_before.is_some() {
+                assert_eq!(store.quant_reads(), 0);
+            }
+            assert_eq!(
+                store.get(ctx.term(Term::Vector).get(), &internal_id),
+                Some(bytemuck::cast_slice::<f32, u8>(&updated).to_vec())
+            );
+            assert_eq!(
+                store.get(ctx.term(Term::Attributes).get(), &internal_id),
+                Some(b"new".to_vec())
+            );
+            assert_eq!(
+                store.get(ctx.term(Term::Quantized).get(), &internal_id),
+                quantized_before
+            );
 
-    // #[tokio::test]
-    // async fn quantization_threshold_excludes_start_point() {
-    //     let store = Store::new();
-    //     let ctx = Context::new(0);
-    //     let provider = GarnetProvider::<f32>::new(
-    //         2,
-    //         VectorQuantType::Bin,
-    //         Metric::L2,
-    //         10,
-    //         DEFAULT_START_POINT_ID,
-    //         store.callbacks(),
-    //         &ctx,
-    //     )
-    //     .unwrap();
-    //     provider.maybe_set_start_point(&ctx, &[1.0, -1.0]).unwrap();
-    //     assert_eq!(provider.total_used(), 0);
-    //     assert_eq!(
-    //         provider
-    //             .status_by_internal_id(&ctx, provider.start_point_id)
-    //             .unwrap(),
-    //         ElementStatus::Valid
-    //     );
-
-    //     let required = Spherical1Bit::new(Metric::L2, 2).required_vectors();
-    //     for id in 1..required as u32 {
-    //         let external_id = GarnetId::from(&id.to_ne_bytes()[..]);
-    //         let vector = [(id % 17) as f32, (id % 31) as f32];
-    //         provider
-    //             .set_element(&ctx, &external_id, (&vector, &[]))
-    //             .await
-    //             .unwrap()
-    //             .complete()
-    //             .await;
-    //     }
-    //     assert!(!ctx.quantizer_ready());
-    //     let external_id = GarnetId::from(&(required as u32).to_ne_bytes()[..]);
-    //     provider
-    //         .set_element(&ctx, &external_id, (&[1.0, -1.0], &[]))
-    //         .await
-    //         .unwrap()
-    //         .complete()
-    //         .await;
-    //     assert!(ctx.quantizer_ready());
-    //     assert_eq!(provider.total_used(), required);
-    //     assert!(provider.train_quantizer(&ctx));
-    //     assert!(provider.backfill_quant_vectors(&ctx, 0, 1));
-    //     assert!(provider.is_quantized());
-    //     assert!(provider.callbacks.exists_iid(
-    //         &ctx.term(Term::Quantized),
-    //         provider.start_point_id,
-    //         provider.quant_vector_size(),
-    //     ));
-    // }
-
-    // #[test]
-    // fn import_start_point_terms() {
-    //     for start_point_id in [DEFAULT_START_POINT_ID, 0, 2] {
-    //         for quant_type in [VectorQuantType::NoQuant, VectorQuantType::Q8] {
-    //             let store = Store::new();
-    //             let ctx = Context::new(0);
-    //             let create_provider = || {
-    //                 GarnetProvider::<f32>::new(
-    //                     2,
-    //                     quant_type,
-    //                     Metric::L2,
-    //                     10,
-    //                     start_point_id,
-    //                     store.callbacks(),
-    //                     &ctx,
-    //                 )
-    //                 .unwrap()
-    //             };
-    //             let provider = create_provider();
-    //             assert_eq!(
-    //                 store.get(
-    //                     ctx.term(Term::Metadata).get(),
-    //                     &super::IMPORT_STATUS_KEY.to_ne_bytes(),
-    //                 ),
-    //                 Some(vec![u8::from(quant_type == VectorQuantType::NoQuant)])
-    //             );
-    //             if let Some(quantizer) = provider.quantizer() {
-    //                 assert!(provider.set_quant_state(&ctx, &quantizer.serialize().unwrap()));
-    //             }
-
-    //             let id_bytes = start_point_id.to_ne_bytes();
-    //             let point = [1.0f32, 2.0];
-    //             assert!(provider.import_term(
-    //                 &ctx,
-    //                 Term::Vector,
-    //                 &id_bytes,
-    //                 bytemuck::cast_slice(&point)
-    //             ));
-    //             drop(provider);
-    //             let provider = create_provider();
-    //             assert!(provider.can_import(&ctx));
-    //             assert!(!provider.start_points_exist());
-    //             if let Some(quantizer) = provider.quantizer() {
-    //                 let state = quantizer.serialize().unwrap();
-    //                 assert!(!provider.set_quant_state(&ctx, &q8_state_with_identity_transform(2)));
-    //                 assert_eq!(quantizer.serialize().unwrap(), state);
-    //             }
-    //             assert!(provider.import_term(
-    //                 &ctx,
-    //                 Term::Neighbors,
-    //                 &id_bytes,
-    //                 bytemuck::cast_slice(&[0u32; 11])
-    //             ));
-    //             if let Some(quantizer) = provider.quantizer() {
-    //                 let mut quantized = vec![0u8; quantizer.bytes()];
-    //                 quantizer.compress(&point, &mut quantized).unwrap();
-    //                 assert!(provider.import_term(&ctx, Term::Quantized, &id_bytes, &quantized));
-    //             } else {
-    //                 assert!(!provider.import_term(&ctx, Term::Quantized, &id_bytes, &[0u8]));
-    //             }
-
-    //             assert!(!provider.import_term(&ctx, Term::Attributes, &id_bytes, b"attrs"));
-    //             assert!(!provider.import_term(&ctx, Term::ExtMap, &id_bytes, b"external"));
-    //             assert!(!provider.import_term(&ctx, Term::IntMap, b"external", &id_bytes));
-    //             for term in [Term::Attributes, Term::ExtMap] {
-    //                 assert!(store.get(ctx.term(term).get(), &id_bytes).is_none());
-    //             }
-    //             assert!(
-    //                 store
-    //                     .get(ctx.term(Term::IntMap).get(), b"external")
-    //                     .is_none()
-    //             );
-    //             assert_eq!(provider.fsm.total_used(), 0);
-    //             assert_eq!(provider.fsm.max_id(), 0);
-    //             assert!(!provider.start_points_exist());
-    //             for term in [Term::Attributes, Term::ExtMap] {
-    //                 store.set(ctx.term(term).get(), &id_bytes, b"unexpected");
-    //                 assert!(!provider.verify_import(&ctx, 0, 1));
-    //                 assert!(provider.can_import(&ctx));
-    //                 assert!(!provider.disable_import(&ctx));
-    //                 assert!(store.delete(ctx.term(term).get(), &id_bytes));
-    //             }
-    //             assert!(provider.verify_import(&ctx, 0, 1));
-    //             assert!(provider.finish_import(&ctx));
-    //             assert!(provider.start_points_exist());
-    //             assert_eq!(
-    //                 provider.get_full_vector(&ctx, start_point_id).unwrap(),
-    //                 point
-    //             );
-    //             assert_eq!(provider.fsm.total_used(), 0);
-    //         }
-    //     }
-    // }
-
-    // #[test]
-    // fn finish_import_requires_start_point_terms() {
-    //     for missing_term in 0..3 {
-    //         let store = Store::new();
-    //         let ctx = Context::new(0);
-    //         let provider = GarnetProvider::<f32>::new(
-    //             2,
-    //             VectorQuantType::Q8,
-    //             Metric::L2,
-    //             10,
-    //             DEFAULT_START_POINT_ID,
-    //             store.callbacks(),
-    //             &ctx,
-    //         )
-    //         .unwrap();
-    //         let quantizer = provider.quantizer().unwrap();
-    //         assert!(provider.set_quant_state(&ctx, &quantizer.serialize().unwrap()));
-    //         let point = [1.0f32, 2.0];
-    //         let neighbors = [0u32; 11];
-    //         let mut quantized = vec![0u8; quantizer.bytes()];
-    //         quantizer.compress(&point, &mut quantized).unwrap();
-    //         for (term_index, (term, value)) in [
-    //             (Term::Vector, bytemuck::cast_slice(&point)),
-    //             (Term::Neighbors, bytemuck::cast_slice(&neighbors)),
-    //             (Term::Quantized, quantized.as_slice()),
-    //         ]
-    //         .into_iter()
-    //         .enumerate()
-    //         {
-    //             if term_index != missing_term {
-    //                 assert!(provider.import_term(
-    //                     &ctx,
-    //                     term,
-    //                     &DEFAULT_START_POINT_ID.to_ne_bytes(),
-    //                     value
-    //                 ));
-    //             }
-    //         }
-
-    //         assert!(provider.verify_import(&ctx, 1, 4));
-    //         assert!(!provider.verify_import(&ctx, 0, 4));
-    //         assert!(!provider.finish_import(&ctx));
-    //         let term = [Term::Vector, Term::Neighbors, Term::Quantized][missing_term];
-    //         store.set(
-    //             ctx.term(term).get(),
-    //             &DEFAULT_START_POINT_ID.to_ne_bytes(),
-    //             &[0u8],
-    //         );
-    //         assert!(!provider.verify_import(&ctx, 0, 4));
-    //         assert!(!provider.finish_import(&ctx));
-    //     }
-    // }
-
-    // #[test]
-    // fn finish_import_checks_start_point_neighbors() {
-    //     for (neighbor_count, expected_success) in [(11, false), (10, true)] {
-    //         let store = Store::new();
-    //         let ctx = Context::new(0);
-    //         let provider = GarnetProvider::<f32>::new(
-    //             2,
-    //             VectorQuantType::NoQuant,
-    //             Metric::L2,
-    //             10,
-    //             DEFAULT_START_POINT_ID,
-    //             store.callbacks(),
-    //             &ctx,
-    //         )
-    //         .unwrap();
-    //         let mut neighbors = [0u32; 11];
-    //         // No ordinary vectors are imported; dangling and self-references are allowed.
-    //         neighbors[1] = DEFAULT_START_POINT_ID;
-    //         neighbors[10] = neighbor_count;
-    //         let id = DEFAULT_START_POINT_ID.to_ne_bytes();
-    //         assert!(provider.import_term(
-    //             &ctx,
-    //             Term::Vector,
-    //             &id,
-    //             bytemuck::cast_slice(&[1.0f32, 2.0])
-    //         ));
-    //         let imported =
-    //             provider.import_term(&ctx, Term::Neighbors, &id, bytemuck::cast_slice(&neighbors));
-    //         assert_eq!(imported, expected_success);
-    //         if !imported {
-    //             // Exercise finalization's check for malformed data already in storage.
-    //             store.set(
-    //                 ctx.term(Term::Neighbors).get(),
-    //                 &id,
-    //                 bytemuck::cast_slice(&neighbors),
-    //             );
-    //         }
-
-    //         assert_eq!(provider.verify_import(&ctx, 0, 1), expected_success);
-    //         assert_eq!(provider.finish_import(&ctx), expected_success);
-    //         assert_eq!(provider.start_points_exist(), expected_success);
-    //     }
-    // }
-
-    fn graph_config(max_degree: usize, metric: Metric) -> diskann::graph::Config {
-        config::Builder::new(
-            (max_degree as f32 / GRAPH_SLACK_FACTOR) as usize,
-            config::MaxDegree::Value(max_degree),
-            max_degree,
-            metric.into(),
-        )
-        .build()
-        .unwrap()
+            for write_callback in [
+                fail_write as WriteCallback,
+                fail_after_vector_write as WriteCallback,
+            ] {
+                let callbacks = store.callbacks();
+                provider.callbacks = Callbacks::new(
+                    callbacks.read_callback(),
+                    write_callback,
+                    callbacks.delete_callback(),
+                    callbacks.rmw_callback(),
+                    callbacks.filter_callback(),
+                    callbacks.log_callback(),
+                );
+                let error = provider
+                    .set_element(&ctx, &id, (&original, b"failed"))
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    GarnetProviderError::Garnet(GarnetError::Write)
+                ));
+                assert!(provider.backfill_lock.lock().is_empty());
+                assert_eq!(provider.fsm.max_id(), max_id);
+                assert_eq!(provider.fsm.total_used(), total_used);
+                assert_eq!(
+                    store.get(ctx.term(Term::IntMap).get(), &id),
+                    Some(internal_id.clone())
+                );
+                assert_eq!(
+                    store.get(ctx.term(Term::ExtMap).get(), &internal_id),
+                    Some(id.to_vec())
+                );
+                assert_eq!(
+                    store.get(ctx.term(Term::Vector).get(), &internal_id),
+                    Some(bytemuck::cast_slice::<f32, u8>(&updated).to_vec())
+                );
+                assert_eq!(
+                    store.get(ctx.term(Term::Quantized).get(), &internal_id),
+                    quantized_before
+                );
+                assert_eq!(
+                    store.get(ctx.term(Term::Attributes).get(), &internal_id),
+                    Some(b"new".to_vec())
+                );
+            }
+        }
     }
 
-    fn current_thread_runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread().build().unwrap()
+    #[test]
+    fn quantization_threshold_excludes_start_point() {
+        let store = Store::new();
+        let ctx = Context::new(0);
+        let provider = GarnetProvider::<f32>::new(
+            2,
+            VectorQuantType::Bin,
+            Metric::L2,
+            10,
+            DEFAULT_START_POINT_ID,
+            graph_config(10, Metric::L2),
+            store.callbacks(),
+            &ctx,
+            Runtime::new_current_thread(),
+        )
+        .unwrap();
+        provider.maybe_set_start_point(&ctx, &[1.0, -1.0]).unwrap();
+        assert_eq!(provider.total_used(), 0);
+        assert_eq!(
+            provider
+                .status_by_internal_id(&ctx, provider.start_point_id)
+                .unwrap(),
+            ElementStatus::Valid
+        );
+
+        let required = Spherical1Bit::new(Metric::L2, 2).required_vectors();
+        for id in 1..required as u32 {
+            let external_id = GarnetId::from(&id.to_ne_bytes()[..]);
+            let vector = [(id % 17) as f32, (id % 31) as f32];
+            provider
+                .set_element(&ctx, &external_id, (&vector, &[]))
+                .unwrap()
+                .complete()
+        }
+        assert!(!ctx.quantizer_ready());
+        let external_id = GarnetId::from(&(required as u32).to_ne_bytes()[..]);
+        provider
+            .set_element(&ctx, &external_id, (&[1.0, -1.0], &[]))
+            .unwrap()
+            .complete();
+        assert!(ctx.quantizer_ready());
+        assert_eq!(provider.total_used(), required);
+        assert!(provider.train_quantizer(&ctx));
+        assert!(provider.backfill_quant_vectors(&ctx, 0, 1));
+        assert!(provider.is_quantized());
+        assert!(provider.callbacks.exists_iid(
+            &ctx.term(Term::Quantized),
+            provider.start_point_id,
+            provider.quant_vector_size(),
+        ));
+    }
+
+    #[test]
+    fn import_start_point_terms() {
+        for start_point_id in [DEFAULT_START_POINT_ID, 0, 2] {
+            for quant_type in [VectorQuantType::NoQuant, VectorQuantType::Q8] {
+                let store = Store::new();
+                let ctx = Context::new(0);
+                let create_provider = || {
+                    GarnetProvider::<f32>::new(
+                        2,
+                        quant_type,
+                        Metric::L2,
+                        10,
+                        start_point_id,
+                        graph_config(10, Metric::L2),
+                        store.callbacks(),
+                        &ctx,
+                        Runtime::new_current_thread(),
+                    )
+                    .unwrap()
+                };
+                let provider = create_provider();
+                assert_eq!(
+                    store.get(
+                        ctx.term(Term::Metadata).get(),
+                        &super::IMPORT_STATUS_KEY.to_ne_bytes(),
+                    ),
+                    Some(vec![u8::from(quant_type == VectorQuantType::NoQuant)])
+                );
+                if let Some(quantizer) = provider.quantizer() {
+                    assert!(provider.set_quant_state(&ctx, &quantizer.serialize().unwrap()));
+                }
+
+                let id_bytes = start_point_id.to_ne_bytes();
+                let point = [1.0f32, 2.0];
+                assert!(provider.import_term(
+                    &ctx,
+                    Term::Vector,
+                    &id_bytes,
+                    bytemuck::cast_slice(&point)
+                ));
+                drop(provider);
+                let provider = create_provider();
+                assert!(provider.can_import(&ctx));
+                assert!(!provider.start_points_exist());
+                if let Some(quantizer) = provider.quantizer() {
+                    let state = quantizer.serialize().unwrap();
+                    assert!(!provider.set_quant_state(&ctx, &q8_state_with_identity_transform(2)));
+                    assert_eq!(quantizer.serialize().unwrap(), state);
+                }
+                assert!(provider.import_term(
+                    &ctx,
+                    Term::Neighbors,
+                    &id_bytes,
+                    bytemuck::cast_slice(&[0u32; 11])
+                ));
+                if let Some(quantizer) = provider.quantizer() {
+                    let mut quantized = vec![0u8; quantizer.bytes()];
+                    quantizer.compress(&point, &mut quantized).unwrap();
+                    assert!(provider.import_term(&ctx, Term::Quantized, &id_bytes, &quantized));
+                } else {
+                    assert!(!provider.import_term(&ctx, Term::Quantized, &id_bytes, &[0u8]));
+                }
+
+                assert!(!provider.import_term(&ctx, Term::Attributes, &id_bytes, b"attrs"));
+                assert!(!provider.import_term(&ctx, Term::ExtMap, &id_bytes, b"external"));
+                assert!(!provider.import_term(&ctx, Term::IntMap, b"external", &id_bytes));
+                for term in [Term::Attributes, Term::ExtMap] {
+                    assert!(store.get(ctx.term(term).get(), &id_bytes).is_none());
+                }
+                assert!(
+                    store
+                        .get(ctx.term(Term::IntMap).get(), b"external")
+                        .is_none()
+                );
+                assert_eq!(provider.fsm.total_used(), 0);
+                assert_eq!(provider.fsm.max_id(), 0);
+                assert!(!provider.start_points_exist());
+                for term in [Term::Attributes, Term::ExtMap] {
+                    store.set(ctx.term(term).get(), &id_bytes, b"unexpected");
+                    assert!(!provider.verify_import(&ctx, 0, 1));
+                    assert!(provider.can_import(&ctx));
+                    assert!(!provider.disable_import(&ctx));
+                    assert!(store.delete(ctx.term(term).get(), &id_bytes));
+                }
+                assert!(provider.verify_import(&ctx, 0, 1));
+                assert!(provider.finish_import(&ctx));
+                assert!(provider.start_points_exist());
+                assert_eq!(
+                    provider.get_full_vector(&ctx, start_point_id).unwrap(),
+                    point
+                );
+                assert_eq!(provider.fsm.total_used(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn finish_import_requires_start_point_terms() {
+        for missing_term in 0..3 {
+            let store = Store::new();
+            let ctx = Context::new(0);
+            let provider = GarnetProvider::<f32>::new(
+                2,
+                VectorQuantType::Q8,
+                Metric::L2,
+                10,
+                DEFAULT_START_POINT_ID,
+                graph_config(10, Metric::L2),
+                store.callbacks(),
+                &ctx,
+                Runtime::new_current_thread(),
+            )
+            .unwrap();
+            let quantizer = provider.quantizer().unwrap();
+            assert!(provider.set_quant_state(&ctx, &quantizer.serialize().unwrap()));
+            let point = [1.0f32, 2.0];
+            let neighbors = [0u32; 11];
+            let mut quantized = vec![0u8; quantizer.bytes()];
+            quantizer.compress(&point, &mut quantized).unwrap();
+            for (term_index, (term, value)) in [
+                (Term::Vector, bytemuck::cast_slice(&point)),
+                (Term::Neighbors, bytemuck::cast_slice(&neighbors)),
+                (Term::Quantized, quantized.as_slice()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if term_index != missing_term {
+                    assert!(provider.import_term(
+                        &ctx,
+                        term,
+                        &DEFAULT_START_POINT_ID.to_ne_bytes(),
+                        value
+                    ));
+                }
+            }
+
+            assert!(provider.verify_import(&ctx, 1, 4));
+            assert!(!provider.verify_import(&ctx, 0, 4));
+            assert!(!provider.finish_import(&ctx));
+            let term = [Term::Vector, Term::Neighbors, Term::Quantized][missing_term];
+            store.set(
+                ctx.term(term).get(),
+                &DEFAULT_START_POINT_ID.to_ne_bytes(),
+                &[0u8],
+            );
+            assert!(!provider.verify_import(&ctx, 0, 4));
+            assert!(!provider.finish_import(&ctx));
+        }
+    }
+
+    #[test]
+    fn finish_import_checks_start_point_neighbors() {
+        for (neighbor_count, expected_success) in [(11, false), (10, true)] {
+            let store = Store::new();
+            let ctx = Context::new(0);
+            let provider = GarnetProvider::<f32>::new(
+                2,
+                VectorQuantType::NoQuant,
+                Metric::L2,
+                10,
+                DEFAULT_START_POINT_ID,
+                graph_config(10, Metric::L2),
+                store.callbacks(),
+                &ctx,
+                Runtime::new_current_thread(),
+            )
+            .unwrap();
+            let mut neighbors = [0u32; 11];
+            // No ordinary vectors are imported; dangling and self-references are allowed.
+            neighbors[1] = DEFAULT_START_POINT_ID;
+            neighbors[10] = neighbor_count;
+            let id = DEFAULT_START_POINT_ID.to_ne_bytes();
+            assert!(provider.import_term(
+                &ctx,
+                Term::Vector,
+                &id,
+                bytemuck::cast_slice(&[1.0f32, 2.0])
+            ));
+            let imported =
+                provider.import_term(&ctx, Term::Neighbors, &id, bytemuck::cast_slice(&neighbors));
+            assert_eq!(imported, expected_success);
+            if !imported {
+                // Exercise finalization's check for malformed data already in storage.
+                store.set(
+                    ctx.term(Term::Neighbors).get(),
+                    &id,
+                    bytemuck::cast_slice(&neighbors),
+                );
+            }
+
+            assert_eq!(provider.verify_import(&ctx, 0, 1), expected_success);
+            assert_eq!(provider.finish_import(&ctx), expected_success);
+            assert_eq!(provider.start_points_exist(), expected_success);
+        }
     }
 
     fn create_2d_f32_index(
@@ -4729,479 +4660,473 @@ mod tests {
             config,
             callbacks,
             ctx,
-            current_thread_runtime(),
+            Runtime::new_current_thread(),
         )
         .unwrap()
     }
 
-    // #[tokio::test]
-    // async fn start_point_is_frozen_and_untracked() {
-    //     for start_point_id in [DEFAULT_START_POINT_ID, 0, 2] {
-    //         for quant_type in [VectorQuantType::NoQuant, VectorQuantType::Q8] {
-    //             let store = Store::new();
-    //             let ctx = Context::new(0);
-    //             let create_provider = || {
-    //                 GarnetProvider::<f32>::new(
-    //                     2,
-    //                     quant_type,
-    //                     Metric::L2,
-    //                     10,
-    //                     start_point_id,
-    //                     store.callbacks(),
-    //                     &ctx,
-    //                 )
-    //                 .unwrap()
-    //             };
-    //             let provider = create_provider();
-    //             let point = [1.0f32, 2.0];
+    #[test]
+    fn start_point_is_frozen_and_untracked() {
+        for start_point_id in [DEFAULT_START_POINT_ID, 0, 2] {
+            for quant_type in [VectorQuantType::NoQuant, VectorQuantType::Q8] {
+                let store = Store::new();
+                let ctx = Context::new(0);
+                let create_provider = || {
+                    GarnetProvider::<f32>::new(
+                        2,
+                        quant_type,
+                        Metric::L2,
+                        10,
+                        start_point_id,
+                        graph_config(10, Metric::L2),
+                        store.callbacks(),
+                        &ctx,
+                        Runtime::new_current_thread(),
+                    )
+                    .unwrap()
+                };
+                let provider = create_provider();
+                let point = [1.0f32, 2.0];
 
-    //             assert!(!provider.start_points_exist());
-    //             assert!(!provider.vector_iid_exists(&ctx, start_point_id));
-    //             assert!(matches!(
-    //                 provider.status_by_internal_id(&ctx, start_point_id).await,
-    //                 Err(GarnetProviderError::StartPoint)
-    //             ));
-    //             assert!(provider.disable_import(&ctx));
-    //             provider.maybe_set_start_point(&ctx, &point).unwrap();
-    //             assert!(provider.start_points_exist());
-    //             assert!(provider.vector_iid_exists(&ctx, start_point_id));
-    //             assert_eq!(provider.fsm.total_used(), 0);
-    //             assert_eq!(provider.max_internal_id(), 0);
-    //             assert!(provider.fsm.is_free(&ctx, start_point_id).is_err());
-    //             assert_eq!(
-    //                 provider
-    //                     .status_by_internal_id(&ctx, start_point_id)
-    //                     .await
-    //                     .unwrap(),
-    //                 ElementStatus::Valid
-    //             );
+                assert!(!provider.start_points_exist());
+                assert!(!provider.vector_iid_exists(&ctx, start_point_id));
+                assert!(matches!(
+                    provider.status_by_internal_id(&ctx, start_point_id),
+                    Err(GarnetProviderError::StartPoint)
+                ));
+                assert!(provider.disable_import(&ctx));
+                provider.maybe_set_start_point(&ctx, &point).unwrap();
+                assert!(provider.start_points_exist());
+                assert!(provider.vector_iid_exists(&ctx, start_point_id));
+                assert_eq!(provider.fsm.total_used(), 0);
+                assert_eq!(provider.max_internal_id(), 0);
+                assert!(provider.fsm.is_free(&ctx, start_point_id).is_err());
+                assert_eq!(
+                    provider
+                        .status_by_internal_id(&ctx, start_point_id)
+                        .unwrap(),
+                    ElementStatus::Valid
+                );
 
-    //             provider.maybe_set_start_point(&ctx, &[9.0, 9.0]).unwrap();
-    //             assert_eq!(
-    //                 provider.get_full_vector(&ctx, start_point_id).unwrap(),
-    //                 point
-    //             );
-    //             drop(provider);
+                provider.maybe_set_start_point(&ctx, &[9.0, 9.0]).unwrap();
+                assert_eq!(
+                    provider.get_full_vector(&ctx, start_point_id).unwrap(),
+                    point
+                );
+                drop(provider);
 
-    //             let provider = create_provider();
-    //             assert!(provider.start_points_exist());
-    //             assert_eq!(provider.total_used(), 0);
-    //             assert_eq!(
-    //                 provider.get_full_vector(&ctx, start_point_id).unwrap(),
-    //                 point
-    //             );
-    //             assert!(provider.to_external_id(&ctx, start_point_id).is_err());
-    //             for term in [Term::Attributes, Term::ExtMap, Term::IntMap] {
-    //                 assert!(
-    //                     store
-    //                         .get(ctx.term(term).get(), bytemuck::bytes_of(&start_point_id))
-    //                         .is_none()
-    //                 );
-    //             }
-    //             if let Some(quantizer) = provider.quantizer() {
-    //                 let mut quantized = vec![0u8; quantizer.bytes()];
-    //                 quantizer.compress(&point, &mut quantized).unwrap();
-    //                 let cached = provider
-    //                     .start_point_quant_cache
-    //                     .get(&start_point_id)
-    //                     .unwrap();
-    //                 assert_eq!(&**cached, quantized.as_slice());
-    //             }
-    //         }
-    //     }
-    // }
+                let provider = create_provider();
+                assert!(provider.start_points_exist());
+                assert_eq!(provider.total_used(), 0);
+                assert_eq!(
+                    provider.get_full_vector(&ctx, start_point_id).unwrap(),
+                    point
+                );
+                assert!(provider.to_external_id(&ctx, start_point_id).is_err());
+                for term in [Term::Attributes, Term::ExtMap, Term::IntMap] {
+                    assert!(
+                        store
+                            .get(ctx.term(term).get(), bytemuck::bytes_of(&start_point_id))
+                            .is_none()
+                    );
+                }
+                if let Some(quantizer) = provider.quantizer() {
+                    let mut quantized = vec![0u8; quantizer.bytes()];
+                    quantizer.compress(&point, &mut quantized).unwrap();
+                    let cached = provider
+                        .start_point_quant_cache
+                        .get(&start_point_id)
+                        .unwrap();
+                    assert_eq!(&**cached, quantized.as_slice());
+                }
+            }
+        }
+    }
 
-    // /// Test that restarts during phase one quant bootstrap work.
-    // /// Phase one is all index activity before the index has the required
-    // /// number of vectors to begin quantization.
-    // #[test]
-    // fn restart_during_quant_bootstrap_phase_one() {
-    //     let store = Store::new();
-    //     let ctx = Context::new(0);
-    //     let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-    //     let provider = index.inner.provider();
-    //     let required_vecs = Spherical1Bit::new(Metric::L2, 2).required_vectors();
+    /// Test that restarts during phase one quant bootstrap work.
+    /// Phase one is all index activity before the index has the required
+    /// number of vectors to begin quantization.
+    #[test]
+    fn restart_during_quant_bootstrap_phase_one() {
+        let store = Store::new();
+        let ctx = Context::new(0);
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
+        let required_vecs = Spherical1Bit::new(Metric::L2, 2).required_vectors();
 
-    //     let mut rng = rand::rng();
+        let mut rng = rand::rng();
 
-    //     let mut last_inserted_id = 0;
-    //     let mut first_insert = true;
-    //     for id in 0..required_vecs as u32 / 2 {
-    //         let v = [rng.random(), rng.random()];
+        let mut last_inserted_id = 0;
+        let mut first_insert = true;
+        for id in 0..required_vecs as u32 / 2 {
+            let v = [rng.random(), rng.random()];
 
-    //         if first_insert {
-    //             provider.maybe_set_start_point(&ctx, &v).unwrap();
-    //             first_insert = false;
-    //         }
+            if first_insert {
+                provider.maybe_set_start_point(&ctx, &v).unwrap();
+                first_insert = false;
+            }
 
-    //         DynIndex::insert(
-    //             &index,
-    //             &ctx,
-    //             &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
-    //             bytemuck::cast_slice::<f32, u8>(&v),
-    //             &[],
-    //         )
-    //         .unwrap();
-    //         last_inserted_id = id;
-    //     }
+            DynIndex::insert(
+                &provider,
+                &ctx,
+                &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
+                bytemuck::cast_slice::<f32, u8>(&v),
+                &[],
+            )
+            .unwrap();
+            last_inserted_id = id;
+        }
 
-    //     assert!(!provider.is_quantized());
-    //     let max_id = provider.max_internal_id();
-    //     assert_eq!(max_id, last_inserted_id);
+        assert!(!provider.is_quantized());
+        let max_id = provider.max_internal_id();
+        assert_eq!(max_id, last_inserted_id);
 
-    //     // There should be no saved quant state.
-    //     assert!(
-    //         !provider.callbacks.exists_iid(
-    //             &ctx.term(Term::Metadata),
-    //             QUANT_STATE_KEY,
-    //             provider.quant_state_size()
-    //         ),
-    //         "quant state should not be stored yet"
-    //     );
+        // There should be no saved quant state.
+        assert!(
+            !provider.callbacks.exists_iid(
+                &ctx.term(Term::Metadata),
+                QUANT_STATE_KEY,
+                provider.quant_state_size()
+            ),
+            "quant state should not be stored yet"
+        );
 
-    //     // Quantization is not needed yet
-    //     assert!(!provider.quantization_needed());
+        // Quantization is not needed yet
+        assert!(!provider.quantization_needed());
 
-    //     let params = search::Knn::new(10, None).unwrap();
-    //     let mut output_ids = vec![0u8; mem::size_of::<u32>() * 2 * 10];
-    //     let mut output_dists = vec![0f32; 10];
-    //     let mut output = SearchResults::new(
-    //         10,
-    //         output_ids.as_mut_ptr(),
-    //         output_ids.len(),
-    //         output_dists.as_mut_ptr(),
-    //         output_dists.len(),
-    //     );
-    //     let query = [0.0f32, 0.0f32];
-    //     let results = DynIndex::search_vector(
-    //         &index,
-    //         &ctx,
-    //         bytemuck::cast_slice::<f32, u8>(&query),
-    //         params,
-    //         &mut output,
-    //     )
-    //     .unwrap();
+        let params = search::Knn::new(10, None).unwrap();
+        let mut output_ids = vec![0u8; mem::size_of::<u32>() * 2 * 10];
+        let mut output_dists = vec![0f32; 10];
+        let mut output = SearchResults::new(
+            10,
+            output_ids.as_mut_ptr(),
+            output_ids.len(),
+            output_dists.as_mut_ptr(),
+            output_dists.len(),
+        );
+        let query = [0.0f32, 0.0f32];
+        let results = DynIndex::search_vector(
+            &provider,
+            &ctx,
+            bytemuck::cast_slice::<f32, u8>(&query),
+            params,
+            &mut output,
+        )
+        .unwrap();
 
-    //     assert_eq!(results.result_count, 10);
-    // }
+        assert_eq!(results.result_count, 10);
+    }
 
-    // /// Test that restarts during phase two quant bootstrap work.
-    // /// Phase two starts when there are enough vectors to begin quantizing, and
-    // /// lasts until quant vector backfill is complete.
-    // #[test]
-    // fn restart_during_quant_bootstrap_phase_two() {
-    //     let store = Store::new();
-    //     let ctx = Context::new(0);
-    //     let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-    //     let provider = index.inner.provider();
-    //     let required_vecs = Spherical1Bit::new(Metric::L2, 2).required_vectors();
+    /// Test that restarts during phase two quant bootstrap work.
+    /// Phase two starts when there are enough vectors to begin quantizing, and
+    /// lasts until quant vector backfill is complete.
+    #[test]
+    fn restart_during_quant_bootstrap_phase_two() {
+        let store = Store::new();
+        let ctx = Context::new(0);
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
+        let required_vecs = Spherical1Bit::new(Metric::L2, 2).required_vectors();
 
-    //     let mut rng = rand::rng();
+        let mut rng = rand::rng();
 
-    //     let mut last_inserted_id = 0;
-    //     let mut first_insert = true;
-    //     for id in 0..required_vecs as u32 + 100 {
-    //         let v = [rng.random(), rng.random()];
+        let mut last_inserted_id = 0;
+        let mut first_insert = true;
+        for id in 0..required_vecs as u32 + 100 {
+            let v = [rng.random(), rng.random()];
 
-    //         if first_insert {
-    //             provider.maybe_set_start_point(&ctx, &v).unwrap();
-    //             first_insert = false;
-    //         }
+            if first_insert {
+                provider.maybe_set_start_point(&ctx, &v).unwrap();
+                first_insert = false;
+            }
 
-    //         DynIndex::insert(
-    //             &index,
-    //             &ctx,
-    //             &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
-    //             bytemuck::cast_slice::<f32, u8>(&v),
-    //             &[],
-    //         )
-    //         .unwrap();
-    //         last_inserted_id = id;
-    //     }
+            DynIndex::insert(
+                &provider,
+                &ctx,
+                &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
+                bytemuck::cast_slice::<f32, u8>(&v),
+                &[],
+            )
+            .unwrap();
+            last_inserted_id = id;
+        }
 
-    //     // Train the quantizer
-    //     assert!(provider.train_quantizer(&ctx));
+        // Train the quantizer
+        assert!(provider.train_quantizer(&ctx));
 
-    //     // is_quantized won't be true until backfill is complete
-    //     assert!(!provider.is_quantized());
-    //     let max_id = provider.max_internal_id();
-    //     assert_eq!(max_id, last_inserted_id);
+        // is_quantized won't be true until backfill is complete
+        assert!(!provider.is_quantized());
+        let max_id = provider.max_internal_id();
+        assert_eq!(max_id, last_inserted_id);
 
-    //     // There should be saved quant state.
-    //     assert!(
-    //         provider.callbacks.exists_iid(
-    //             &ctx.term(Term::Metadata),
-    //             QUANT_STATE_KEY,
-    //             provider.quant_state_size()
-    //         ),
-    //         "quant state missing"
-    //     );
+        // There should be saved quant state.
+        assert!(
+            provider.callbacks.exists_iid(
+                &ctx.term(Term::Metadata),
+                QUANT_STATE_KEY,
+                provider.quant_state_size()
+            ),
+            "quant state missing"
+        );
 
-    //     let tqs = provider
-    //         .callbacks
-    //         .read_varsize_iid::<u8>(&ctx.term(Term::Metadata), QUANT_STATE_KEY)
-    //         .unwrap();
-    //     assert!(tqs.len() > 1, "quant state too small");
-    //     assert_eq!(tqs[0], 0, "quant state should be pre-backfill");
+        let tqs = provider
+            .callbacks
+            .read_varsize_iid::<u8>(&ctx.term(Term::Metadata), QUANT_STATE_KEY)
+            .unwrap();
+        assert!(tqs.len() > 1, "quant state too small");
+        assert_eq!(tqs[0], 0, "quant state should be pre-backfill");
 
-    //     // Drop and re-create the index, keeping the same backing store
-    //     let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-    //     let provider = index.inner.provider();
+        // Drop and re-create the index, keeping the same backing store
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
 
-    //     assert!(!provider.is_quantized());
-    //     let max_id = provider.max_internal_id();
-    //     assert_eq!(max_id, last_inserted_id);
+        assert!(!provider.is_quantized());
+        let max_id = provider.max_internal_id();
+        assert_eq!(max_id, last_inserted_id);
 
-    //     // Quant should be needed now, since backfill has never run
-    //     assert!(provider.quantization_needed());
+        // Quant should be needed now, since backfill has never run
+        assert!(provider.quantization_needed());
 
-    //     // Quant state should be deserialized and able to compress
-    //     let tv = [1.0f32, -1.0];
-    //     let mut tqv = vec![
-    //         0u8;
-    //         provider
-    //             .quantizer
-    //             .as_ref()
-    //             .expect("quantizer_missing")
-    //             .bytes()
-    //     ];
-    //     assert!(
-    //         provider
-    //             .quantizer
-    //             .as_ref()
-    //             .expect("quantizer missing")
-    //             .compress(&tv, &mut tqv)
-    //             .is_ok(),
-    //         "quant compression failed"
-    //     );
+        // Quant state should be deserialized and able to compress
+        let tv = [1.0f32, -1.0];
+        let mut tqv = vec![
+            0u8;
+            provider
+                .quantizer
+                .as_ref()
+                .expect("quantizer_missing")
+                .bytes()
+        ];
+        assert!(
+            provider
+                .quantizer
+                .as_ref()
+                .expect("quantizer missing")
+                .compress(&tv, &mut tqv)
+                .is_ok(),
+            "quant compression failed"
+        );
 
-    //     let inserted_id = last_inserted_id + 1;
-    //     DynIndex::insert(
-    //         &index,
-    //         &ctx,
-    //         &GarnetId::from(bytemuck::bytes_of(&inserted_id)),
-    //         bytemuck::cast_slice(&tv),
-    //         &[],
-    //     )
-    //     .unwrap();
-    //     assert!(provider.callbacks.exists_iid(
-    //         &ctx.term(Term::Quantized),
-    //         max_id + 1,
-    //         provider.quant_vector_size()
-    //     ));
-    //     assert_eq!(provider.fsm.max_id_for_backfill(), max_id);
+        let inserted_id = last_inserted_id + 1;
+        DynIndex::insert(
+            &provider,
+            &ctx,
+            &GarnetId::from(bytemuck::bytes_of(&inserted_id)),
+            bytemuck::cast_slice(&tv),
+            &[],
+        )
+        .unwrap();
+        assert!(provider.callbacks.exists_iid(
+            &ctx.term(Term::Quantized),
+            max_id + 1,
+            provider.quant_vector_size()
+        ));
+        assert_eq!(provider.fsm.max_id_for_backfill(), max_id);
 
-    //     for job_id in 0..4 {
-    //         assert!(provider.backfill_quant_vectors(&ctx, job_id, 4));
-    //     }
-    //     assert!(provider.is_quantized());
+        for job_id in 0..4 {
+            assert!(provider.backfill_quant_vectors(&ctx, job_id, 4));
+        }
+        assert!(provider.is_quantized());
 
-    //     for id in 0..=max_id + 1 {
-    //         assert!(provider.callbacks.exists_iid(
-    //             &ctx.term(Term::Quantized),
-    //             id,
-    //             provider.quant_vector_size()
-    //         ));
-    //     }
-    // }
+        for id in 0..=max_id + 1 {
+            assert!(provider.callbacks.exists_iid(
+                &ctx.term(Term::Quantized),
+                id,
+                provider.quant_vector_size()
+            ));
+        }
+    }
 
-    // /// Test that restarts during phase three quant bootstrap work.
-    // /// Phase three starts once backfill is complete and lasts for the remaining
-    // /// life of the index.
-    // #[test]
-    // fn restart_during_quant_bootstrap_phase_three() {
-    //     let store = Store::new();
-    //     let ctx = Context::new(0);
-    //     let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-    //     let provider = index.inner.provider();
-    //     let required_vecs = Spherical1Bit::new(Metric::L2, 2).required_vectors();
+    /// Test that restarts during phase three quant bootstrap work.
+    /// Phase three starts once backfill is complete and lasts for the remaining
+    /// life of the index.
+    #[test]
+    fn restart_during_quant_bootstrap_phase_three() {
+        let store = Store::new();
+        let ctx = Context::new(0);
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
+        let required_vecs = Spherical1Bit::new(Metric::L2, 2).required_vectors();
 
-    //     let mut rng = rand::rng();
+        let mut rng = rand::rng();
 
-    //     let mut last_inserted_id = 0;
-    //     let mut first_insert = true;
-    //     for id in 0..required_vecs as u32 + 100 {
-    //         let v = [rng.random(), rng.random()];
+        let mut last_inserted_id = 0;
+        let mut first_insert = true;
+        for id in 0..required_vecs as u32 + 100 {
+            let v = [rng.random(), rng.random()];
 
-    //         if first_insert {
-    //             provider.maybe_set_start_point(&ctx, &v).unwrap();
-    //             first_insert = false;
-    //         }
+            if first_insert {
+                provider.maybe_set_start_point(&ctx, &v).unwrap();
+                first_insert = false;
+            }
 
-    //         DynIndex::insert(
-    //             &index,
-    //             &ctx,
-    //             &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
-    //             bytemuck::cast_slice::<f32, u8>(&v),
-    //             &[],
-    //         )
-    //         .unwrap();
-    //         last_inserted_id = id;
-    //     }
+            DynIndex::insert(
+                &provider,
+                &ctx,
+                &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
+                bytemuck::cast_slice::<f32, u8>(&v),
+                &[],
+            )
+            .unwrap();
+            last_inserted_id = id;
+        }
 
-    //     // Train the quantizer
-    //     assert!(provider.train_quantizer(&ctx));
+        // Train the quantizer
+        assert!(provider.train_quantizer(&ctx));
 
-    //     // Run backfill
-    //     for job_id in 0..4 {
-    //         assert!(provider.backfill_quant_vectors(&ctx, job_id, 4));
-    //     }
+        // Run backfill
+        for job_id in 0..4 {
+            assert!(provider.backfill_quant_vectors(&ctx, job_id, 4));
+        }
 
-    //     // Drop and re-create the index, keeping the same backing store
-    //     let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-    //     let provider = index.inner.provider();
+        // Drop and re-create the index, keeping the same backing store
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
 
-    //     // Index should think it is fully quantized
-    //     assert!(provider.is_quantized());
+        // Index should think it is fully quantized
+        assert!(provider.is_quantized());
 
-    //     // Quantization should not be needed anymore
-    //     assert!(!provider.quantization_needed());
+        // Quantization should not be needed anymore
+        assert!(!provider.quantization_needed());
 
-    //     // There should be saved quant state.
-    //     assert!(
-    //         provider.callbacks.exists_iid(
-    //             &ctx.term(Term::Metadata),
-    //             QUANT_STATE_KEY,
-    //             provider.quant_state_size()
-    //         ),
-    //         "quant state missing"
-    //     );
+        // There should be saved quant state.
+        assert!(
+            provider.callbacks.exists_iid(
+                &ctx.term(Term::Metadata),
+                QUANT_STATE_KEY,
+                provider.quant_state_size()
+            ),
+            "quant state missing"
+        );
 
-    //     // all quantized state should match index
-    //     let tqs = provider
-    //         .callbacks
-    //         .read_varsize_iid::<u8>(&ctx.term(Term::Metadata), QUANT_STATE_KEY)
-    //         .unwrap();
-    //     assert!(tqs.len() > 1, "quant state too small");
-    //     assert_eq!(tqs[0], 1, "quant state should be post-backfill");
+        // all quantized state should match index
+        let tqs = provider
+            .callbacks
+            .read_varsize_iid::<u8>(&ctx.term(Term::Metadata), QUANT_STATE_KEY)
+            .unwrap();
+        assert!(tqs.len() > 1, "quant state too small");
+        assert_eq!(tqs[0], 1, "quant state should be post-backfill");
 
-    //     // Every quant vector should be present in the store
-    //     for id in 0..last_inserted_id {
-    //         assert!(provider.callbacks.exists_iid(
-    //             &ctx.term(Term::Quantized),
-    //             id,
-    //             provider.quant_vector_size()
-    //         ));
-    //     }
+        // Every quant vector should be present in the store
+        for id in 0..last_inserted_id {
+            assert!(provider.callbacks.exists_iid(
+                &ctx.term(Term::Quantized),
+                id,
+                provider.quant_vector_size()
+            ));
+        }
 
-    //     // Searches should still work and use quantized vectors
-    //     let params = search::Knn::new(10, None).unwrap();
-    //     let mut output_ids = vec![0u8; mem::size_of::<u32>() * 2 * 10];
-    //     let mut output_dists = vec![0f32; 10];
-    //     let mut output = SearchResults::new(
-    //         10,
-    //         output_ids.as_mut_ptr(),
-    //         output_ids.len(),
-    //         output_dists.as_mut_ptr(),
-    //         output_dists.len(),
-    //     );
-    //     let query = [0.0f32, 0.0f32];
+        // Searches should still work and use quantized vectors
+        let params = search::Knn::new(10, None).unwrap();
+        let mut output_ids = vec![0u8; mem::size_of::<u32>() * 2 * 10];
+        let mut output_dists = vec![0f32; 10];
+        let mut output = SearchResults::new(
+            10,
+            output_ids.as_mut_ptr(),
+            output_ids.len(),
+            output_dists.as_mut_ptr(),
+            output_dists.len(),
+        );
+        let query = [0.0f32, 0.0f32];
 
-    //     store.clear_read_counts();
+        store.clear_read_counts();
 
-    //     let results = DynIndex::search_vector(
-    //         &index,
-    //         &ctx,
-    //         bytemuck::cast_slice::<f32, u8>(&query),
-    //         params,
-    //         &mut output,
-    //     )
-    //     .unwrap();
+        let results = DynIndex::search_vector(
+            &provider,
+            &ctx,
+            bytemuck::cast_slice::<f32, u8>(&query),
+            params,
+            &mut output,
+        )
+        .unwrap();
 
-    //     assert_eq!(results.result_count, 10);
+        assert_eq!(results.result_count, 10);
 
-    //     // Should be some full reads for reranking, but most reads should be
-    //     // quantized
-    //     assert!(store.full_reads() < store.quant_reads());
-    // }
+        // Should be some full reads for reranking, but most reads should be
+        // quantized
+        assert!(store.full_reads() < store.quant_reads());
+    }
 
-    // /// Test that restarts during phase three quant bootstrap work.
-    // /// Phase three starts once backfill is complete and lasts for the remaining
-    // /// life of the index.
-    // #[test]
-    // fn restart_q8() {
-    //     let store = Store::new();
-    //     let ctx = Context::new(0);
-    //     let index = create_2d_f32_index(VectorQuantType::Q8, Metric::L2, &store, &ctx);
-    //     let provider = index.inner.provider();
+    /// Test that restarts during phase three quant bootstrap work.
+    /// Phase three starts once backfill is complete and lasts for the remaining
+    /// life of the index.
+    #[test]
+    fn restart_q8() {
+        let store = Store::new();
+        let ctx = Context::new(0);
+        let provider = create_2d_f32_index(VectorQuantType::Q8, Metric::L2, &store, &ctx);
 
-    //     let mut rng = rand::rng();
+        let mut rng = rand::rng();
 
-    //     let mut first_insert = true;
-    //     for id in 0..10 {
-    //         let v = [rng.random(), rng.random()];
+        let mut first_insert = true;
+        for id in 0..10 {
+            let v = [rng.random(), rng.random()];
 
-    //         if first_insert {
-    //             provider.maybe_set_start_point(&ctx, &v).unwrap();
-    //             first_insert = false;
-    //         }
+            if first_insert {
+                provider.maybe_set_start_point(&ctx, &v).unwrap();
+                first_insert = false;
+            }
 
-    //         DynIndex::insert(
-    //             &index,
-    //             &ctx,
-    //             &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
-    //             bytemuck::cast_slice::<f32, u8>(&v),
-    //             &[],
-    //         )
-    //         .unwrap();
-    //     }
+            DynIndex::insert(
+                &provider,
+                &ctx,
+                &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
+                bytemuck::cast_slice::<f32, u8>(&v),
+                &[],
+            )
+            .unwrap();
+        }
 
-    //     let state = provider.quantizer().unwrap().serialize().unwrap();
-    //     let replacement = q8_state_with_identity_transform(2);
-    //     assert!(!provider.set_quant_state(&ctx, &replacement));
-    //     assert_eq!(provider.quantizer().unwrap().serialize().unwrap(), state);
+        let state = provider.quantizer().unwrap().serialize().unwrap();
+        let replacement = q8_state_with_identity_transform(2);
+        assert!(!provider.set_quant_state(&ctx, &replacement));
+        assert_eq!(provider.quantizer().unwrap().serialize().unwrap(), state);
 
-    //     // Drop and re-create the index, keeping the same backing store
-    //     let index = create_2d_f32_index(VectorQuantType::Q8, Metric::L2, &store, &ctx);
-    //     let provider = index.inner.provider();
-    //     assert!(!provider.set_quant_state(&ctx, &replacement));
-    //     assert_eq!(
-    //         store.get(
-    //             ctx.term(Term::Metadata).get(),
-    //             bytemuck::bytes_of(&QUANT_STATE_KEY)
-    //         ),
-    //         Some(state.to_vec())
-    //     );
+        // Drop and re-create the index, keeping the same backing store
+        let provider = create_2d_f32_index(VectorQuantType::Q8, Metric::L2, &store, &ctx);
+        assert!(!provider.set_quant_state(&ctx, &replacement));
+        assert_eq!(
+            store.get(
+                ctx.term(Term::Metadata).get(),
+                bytemuck::bytes_of(&QUANT_STATE_KEY)
+            ),
+            Some(state.to_vec())
+        );
 
-    //     // There should be saved quant state.
-    //     assert!(
-    //         provider.callbacks.exists_iid(
-    //             &ctx.term(Term::Metadata),
-    //             QUANT_STATE_KEY,
-    //             provider.quant_state_size()
-    //         ),
-    //         "quant state missing"
-    //     );
+        // There should be saved quant state.
+        assert!(
+            provider.callbacks.exists_iid(
+                &ctx.term(Term::Metadata),
+                QUANT_STATE_KEY,
+                provider.quant_state_size()
+            ),
+            "quant state missing"
+        );
 
-    //     // Vectors should serialize identically
+        // Vectors should serialize identically
 
-    //     let quantizer = provider.quantizer.as_ref().expect("missing quantizer");
-    //     let mut fv = vec![0f32; 2];
-    //     let mut orig_qv = vec![0u8; quantizer.bytes()];
-    //     let mut qv = vec![0u8; quantizer.bytes()];
+        let quantizer = provider.quantizer.as_ref().expect("missing quantizer");
+        let mut fv = vec![0f32; 2];
+        let mut orig_qv = vec![0u8; quantizer.bytes()];
+        let mut qv = vec![0u8; quantizer.bytes()];
 
-    //     let gid = GarnetId::from(bytemuck::bytes_of::<u32>(&0));
-    //     let mut iid = 0u32;
-    //     assert!(provider.callbacks.read_single_eid(
-    //         &ctx.term(Term::IntMap),
-    //         &gid,
-    //         bytemuck::bytes_of_mut(&mut iid),
-    //     ));
+        let gid = GarnetId::from(bytemuck::bytes_of::<u32>(&0));
+        let mut iid = 0u32;
+        assert!(provider.callbacks.read_single_eid(
+            &ctx.term(Term::IntMap),
+            &gid,
+            bytemuck::bytes_of_mut(&mut iid),
+        ));
 
-    //     assert!(provider.callbacks.read_single_iid(
-    //         &ctx.term(Term::Vector),
-    //         iid,
-    //         bytemuck::cast_slice_mut::<f32, u8>(&mut fv),
-    //     ));
+        assert!(provider.callbacks.read_single_iid(
+            &ctx.term(Term::Vector),
+            iid,
+            bytemuck::cast_slice_mut::<f32, u8>(&mut fv),
+        ));
 
-    //     quantizer.compress(&fv, &mut qv).unwrap();
+        quantizer.compress(&fv, &mut qv).unwrap();
 
-    //     assert!(
-    //         provider
-    //             .callbacks
-    //             .read_single_iid(&ctx.term(Term::Quantized), iid, &mut orig_qv)
-    //     );
+        assert!(
+            provider
+                .callbacks
+                .read_single_iid(&ctx.term(Term::Quantized), iid, &mut orig_qv)
+        );
 
-    //     assert_eq!(orig_qv, qv, "quant vectors mismatched");
-    // }
+        assert_eq!(orig_qv, qv, "quant vectors mismatched");
+    }
 }

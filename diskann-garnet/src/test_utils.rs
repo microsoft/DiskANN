@@ -302,53 +302,66 @@ mod tests {
         assert_eq!(val, b"0rmw");
     }
 
-    // #[test]
-    // fn garnet_provider_with_store_callbacks() {
-    //     use crate::provider::{DEFAULT_START_POINT_ID, GarnetProvider};
-    //     use diskann_vector::distance::Metric;
+    #[test]
+    fn garnet_provider_with_store_callbacks() {
+        use crate::provider::{DEFAULT_START_POINT_ID, GarnetProvider, Runtime};
+        use diskann_vector::distance::Metric;
+        use diskann::graph;
 
-    //     let store: Store = Store::new();
-    //     let callbacks = store.callbacks();
-    //     let ctx: Context = Context::new(0);
+        let store: Store = Store::new();
+        let callbacks = store.callbacks();
+        let ctx: Context = Context::new(0);
 
-    //     // Create a u8 GarnetProvider with the test Store callbacks
-    //     let dim = 8;
-    //     let max_degree = 32;
-    //     let provider = GarnetProvider::<u8>::new(
-    //         dim,
-    //         VectorQuantType::NoQuant,
-    //         Metric::L2,
-    //         max_degree,
-    //         DEFAULT_START_POINT_ID,
-    //         callbacks,
-    //         &ctx,
-    //     );
+        // Create a u8 GarnetProvider with the test Store callbacks
+        let dim = 8;
+        let max_degree = 32;
 
-    //     // Provider should be created successfully
-    //     assert!(provider.is_ok());
-    //     let provider = provider.unwrap();
+        let graph_config = graph::config::Builder::new(
+            28,
+            graph::config::MaxDegree::new(max_degree),
+            10,
+            (Metric::L2).into(),
+        ).build().unwrap();
 
-    //     // Verify basic provider properties
-    //     assert_eq!(provider.max_internal_id(), 0); // No vectors yet
+        let provider = GarnetProvider::<u8>::new(
+            dim,
+            VectorQuantType::NoQuant,
+            Metric::L2,
+            max_degree,
+            DEFAULT_START_POINT_ID,
+            graph_config.clone(),
+            callbacks,
+            &ctx,
+            Runtime::new_current_thread(),
+        );
 
-    //     // Create a u8 GarnetProvider with the test Store callbacks
-    //     let dim = 8;
-    //     let max_degree = 32;
-    //     let provider = GarnetProvider::<f32>::new(
-    //         dim,
-    //         VectorQuantType::NoQuant,
-    //         Metric::L2,
-    //         max_degree,
-    //         DEFAULT_START_POINT_ID,
-    //         callbacks,
-    //         &ctx,
-    //     );
+        // Provider should be created successfully
+        assert!(provider.is_ok());
+        let provider = provider.unwrap();
 
-    //     // Provider should be created successfully
-    //     assert!(provider.is_ok());
-    //     let provider = provider.unwrap();
+        // Verify basic provider properties
+        assert_eq!(provider.max_internal_id(), 0); // No vectors yet
 
-    //     // Verify basic provider properties
-    //     assert_eq!(provider.max_internal_id(), 0); // No vectors yet
-    // }
+        // Create a u8 GarnetProvider with the test Store callbacks
+        let dim = 8;
+        let max_degree = 32;
+        let provider = GarnetProvider::<f32>::new(
+            dim,
+            VectorQuantType::NoQuant,
+            Metric::L2,
+            max_degree,
+            DEFAULT_START_POINT_ID,
+            graph_config,
+            callbacks,
+            &ctx,
+            Runtime::new_current_thread(),
+        );
+
+        // Provider should be created successfully
+        assert!(provider.is_ok());
+        let provider = provider.unwrap();
+
+        // Verify basic provider properties
+        assert_eq!(provider.max_internal_id(), 0); // No vectors yet
+    }
 }
