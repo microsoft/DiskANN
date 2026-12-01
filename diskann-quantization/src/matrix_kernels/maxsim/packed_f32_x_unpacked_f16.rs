@@ -13,14 +13,14 @@ use half::f16;
 
 use crate::matrix_kernels::{
     Cache,
-    blocks::{packed, unpacked},
+    blocks::{packed, packed_x_unpacked::Params, unpacked},
     bounds, driver,
     num::DimK,
     ptr::{MutSlice, Slice},
     util::{self, Convert, Converter},
 };
 
-use super::packed_f32_x_unpacked_f32::{PanelKernel, Params};
+use super::packed_f32_x_unpacked_f32::PanelKernel;
 
 /// A driver for prepacked by unpacked "maxsim" computations.
 ///

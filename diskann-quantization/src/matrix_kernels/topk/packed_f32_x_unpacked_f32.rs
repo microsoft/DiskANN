@@ -19,8 +19,12 @@ diskann_wide::alias!(f32x16<A> = f32x16);
 use crate::{
     matrix_kernels::{
         Cache,
-        blocks::{packed, unpacked},
-        maxsim::packed_f32_x_unpacked_f32::{ExtraWide, Params, dot_tile, visit_tiles},
+        blocks::{
+            packed,
+            packed_x_unpacked::{Params, visit_tiles},
+            unpacked,
+        },
+        maxsim::packed_f32_x_unpacked_f32::{ExtraWide, dot_tile},
         num::{Bytes, DimK},
     },
     multi_vector::BlockTransposedRef,
@@ -316,7 +320,7 @@ pub(crate) fn compute<A: Kernel<MR>, const MR: usize, const NR: usize>(
                     dim,
                     #[inline(always)]
                     |a, b, block, first_b| {
-                        let first_a = block * MR;
+                        let first_a = block.value() * MR;
                         let score = match score {
                             Scoring::InnerProduct => Scoring::InnerProduct,
                             Scoring::L2(norms) => Scoring::L2(Norms {
@@ -329,7 +333,7 @@ pub(crate) fn compute<A: Kernel<MR>, const MR: usize, const NR: usize>(
                             a,
                             selection: selection.sub_rows(first_a, MR),
                             score,
-                            first_b,
+                            first_b: first_b.value(),
                             dim,
                         };
                         if let Some(tail) = b.visit_panels::<NR>(dim, &mut tile) {

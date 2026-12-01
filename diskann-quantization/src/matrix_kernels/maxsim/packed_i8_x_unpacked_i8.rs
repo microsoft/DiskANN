@@ -18,14 +18,12 @@ use diskann_wide::{SIMDDotProduct, SIMDMinMax, SIMDReinterpret, SIMDVector};
 
 use crate::matrix_kernels::{
     Cache,
-    blocks::{packed, unpacked},
+    blocks::{packed, packed_x_unpacked::Params, unpacked},
     bounds, driver,
     num::{DimK, Elements},
     ptr::{MutSlice, Slice},
     util::{self, Fold, Folder},
 };
-
-use super::packed_f32_x_unpacked_f32::Params;
 
 diskann_wide::alias!(i8x16<A> = i8x16);
 diskann_wide::alias!(i8x64<A> = i8x64);

@@ -27,7 +27,7 @@ use crate::{
     bits::{Representation, Unsigned},
     matrix_kernels::{
         Cache,
-        blocks::{packed, unpacked},
+        blocks::{packed, packed_x_unpacked::Params, unpacked},
         bounds, driver,
         num::{Bytes, DimK, Elements},
         ptr::Slice,
@@ -36,8 +36,6 @@ use crate::{
     minmax::{Coefficients, DataRef, MinMaxMeta},
     multi_vector::{BlockTransposed, MatRef, Overflow},
 };
-
-use super::packed_f32_x_unpacked_f32::Params;
 
 diskann_wide::alias!(i8x32<W> = i8x32);
 diskann_wide::alias!(i8x64<W> = i8x64);
