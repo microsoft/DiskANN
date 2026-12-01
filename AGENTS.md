@@ -187,7 +187,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Repository-specific rules for the Clippy check:
-- [`clippy.toml`](clippy.toml): disallowed methods and their alternatives, including explicit Rayon thread-pool use and repository random helpers.
+- [`clippy.toml`](clippy.toml): shared restrictions on random and storage helpers.
+- [`diskann-providers/.clippy.toml`](diskann-providers/.clippy.toml): the same shared rules, plus Rayon restrictions that require explicit thread-pool use in that crate.
 - [`Cargo.toml`](Cargo.toml): workspace lints, including unsafe-block documentation.
 
 ---
