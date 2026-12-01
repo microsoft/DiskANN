@@ -4,17 +4,21 @@
  */
 
 use super::{
-    Assignment, AssignmentBackend, EmeansConfig, EmeansError,
-    assignment::AssignmentBatch,
+    EmeansConfig,
     config::{ResolvedParameters, scheduled_step_size},
     revival::{REVIVAL_CHECK_INTERVAL, REVIVAL_DISABLED_MAX_DIMENSION, revive_underused_clusters},
 };
-use crate::{algorithms::kmeans::square_norm, cancel::Cancelation};
+use crate::{
+    algorithms::kmeans::{lloyds::distances_in_place, square_norm},
+    cancel::Cancelation,
+    multi_vector::BlockTransposed,
+};
 use diskann_utils::{
     strided::Strided,
     views::rowmajor::{self, Matrix, MatrixMut},
 };
 use rand::{Rng, seq::SliceRandom};
+use thiserror::Error;
 
 // Give each seed a small weight before its first assignment.
 const INITIAL_CLUSTER_MASS: f64 = 1.0 / 65_536.0;
@@ -23,6 +27,23 @@ const INITIAL_CLUSTER_MASS: f64 = 1.0 / 65_536.0;
 // Leave headroom for rounding and cluster splits.
 const MAX_SQUARED_NORM: f32 = f32::MAX / 8.0;
 const CANCELLATION_POLL_ROWS: usize = 4096;
+
+/// Failures specific to e-means training.
+#[derive(Debug, Error)]
+pub enum EmeansError {
+    #[error("invalid e-means configuration: {0}")]
+    InvalidConfig(&'static str),
+    #[error(
+        "e-means requires nonempty matrices with equal, nonzero dimensions and 1 <= k <= min(n, u32::MAX)"
+    )]
+    InvalidShape,
+    #[error("e-means workspace or update count overflows its supported size")]
+    SizeOverflow,
+    #[error("e-means requires finite coordinates and squared row norms <= f32::MAX / 8")]
+    NumericalRange,
+    #[error("e-means training was canceled")]
+    Canceled,
+}
 
 /// Assignments and resolved recipe for a completed run.
 #[derive(Debug)]
@@ -62,8 +83,7 @@ fn prepare_training(
     centers: rowmajor::Ref<'_, f32>,
     config: &EmeansConfig,
     cancel: &(impl Cancelation + ?Sized),
-    mut norms: Option<&mut Vec<f32>>,
-) -> Result<ResolvedParameters, EmeansError> {
+) -> Result<(ResolvedParameters, Vec<f32>), EmeansError> {
     check_canceled(cancel)?;
     let (n, k, d) = (data.nrows(), centers.nrows(), data.ncols());
     if n == 0 || k == 0 || k > n || k > u32::MAX as usize || d == 0 || d != centers.ncols() {
@@ -75,41 +95,32 @@ fn prepare_training(
         return Err(EmeansError::SizeOverflow);
     }
     let recipe = config.resolve_parameters(n, k, d)?;
-    if let Some(norms) = &mut norms {
-        norms.reserve_exact(n);
-    }
+    let mut norms = Vec::with_capacity(n);
     for (i, row) in data.rows().enumerate() {
         if i.is_multiple_of(CANCELLATION_POLL_ROWS) {
             check_canceled(cancel)?;
         }
-        let norm = checked_squared_norm(row)?;
-        if let Some(norms) = &mut norms {
-            norms.push(norm);
-        }
+        norms.push(checked_squared_norm(row)?);
     }
-    Ok(recipe)
+    Ok((recipe, norms))
 }
 
 /// Train from a uniform sample of distinct input rows, writing centers in place.
 ///
-/// The row count of `centers` sets the number of clusters. Pass [`AssignmentBackend::SIMD`]
-/// for the built-in kernel or [`AssignmentBackend::custom`] to supply your own backend.
-/// For a warm start, use [`emeans_from_centers`].
+/// The row count of `centers` sets the number of clusters. For a warm start, use
+/// [`emeans_from_centers`].
 ///
 /// # Errors
 /// Returns an error for invalid shapes or configuration, unsupported sizes or numeric
-/// ranges, and cancellation. Backend failures retain their source in [`EmeansError::Assignment`].
-/// Invalid or unwritten labels return [`EmeansError::InvalidAssignment`].
-/// Errors can leave partially trained centers.
-pub fn emeans<'a, A: Assignment + ?Sized>(
+/// ranges, or cancellation. Errors can leave partially trained centers.
+pub fn emeans<'a>(
     data: impl Into<Strided<'a, f32>>,
     centers: rowmajor::Mut<'_, f32>,
     config: &EmeansConfig,
-    backend: AssignmentBackend<'_, A>,
     rng: &mut (impl Rng + ?Sized),
     cancel: &(impl Cancelation + ?Sized),
-) -> Result<EmeansResult, EmeansError<A::Error>> {
-    train(data.into(), centers, config, backend, rng, cancel, true)
+) -> Result<EmeansResult, EmeansError> {
+    train(data.into(), centers, config, rng, cancel, true)
 }
 
 /// Refine caller-supplied centers, for warm starts or matched-initialization comparisons.
@@ -120,48 +131,14 @@ pub fn emeans<'a, A: Assignment + ?Sized>(
 ///
 /// # Errors
 /// Same as [emeans], additionally checking the supplied centers' numeric range.
-pub fn emeans_from_centers<'a, A: Assignment + ?Sized>(
+pub fn emeans_from_centers<'a>(
     data: impl Into<Strided<'a, f32>>,
     centers: rowmajor::Mut<'_, f32>,
     config: &EmeansConfig,
-    backend: AssignmentBackend<'_, A>,
     rng: &mut (impl Rng + ?Sized),
     cancel: &(impl Cancelation + ?Sized),
-) -> Result<EmeansResult, EmeansError<A::Error>> {
-    train(data.into(), centers, config, backend, rng, cancel, false)
-}
-
-fn train<A: Assignment + ?Sized>(
-    data: Strided<'_, f32>,
-    mut centers: rowmajor::Mut<'_, f32>,
-    config: &EmeansConfig,
-    backend: AssignmentBackend<'_, A>,
-    rng: &mut (impl Rng + ?Sized),
-    cancel: &(impl Cancelation + ?Sized),
-    sample_initial_centers: bool,
-) -> Result<EmeansResult, EmeansError<A::Error>> {
-    let mut norms = Vec::new();
-    let recipe = prepare_training(
-        data,
-        centers.as_view(),
-        config,
-        cancel,
-        backend.custom.is_none().then_some(&mut norms),
-    )
-    .map_err(EmeansError::with_assignment_error)?;
-    if sample_initial_centers {
-        initialize_centers(data, centers.as_view_mut(), rng);
-    } else {
-        validate_centers(centers.as_view()).map_err(EmeansError::with_assignment_error)?;
-    }
-
-    match backend.custom {
-        None => train_default(data, centers, config, recipe, &norms, rng, cancel)
-            .map_err(EmeansError::with_assignment_error),
-        Some(assignment) => {
-            train_with_assignment(data, centers, config, recipe, assignment, rng, cancel)
-        }
-    }
+) -> Result<EmeansResult, EmeansError> {
+    train(data.into(), centers, config, rng, cancel, false)
 }
 
 fn initialize_centers(
@@ -180,71 +157,6 @@ fn validate_centers(centers: rowmajor::Ref<'_, f32>) -> Result<(), EmeansError> 
         checked_squared_norm(center)?;
     }
     Ok(())
-}
-
-fn train_default(
-    data: Strided<'_, f32>,
-    centers: rowmajor::Mut<'_, f32>,
-    config: &EmeansConfig,
-    recipe: ResolvedParameters,
-    norms: &[f32],
-    rng: &mut (impl Rng + ?Sized),
-    cancel: &(impl Cancelation + ?Sized),
-) -> Result<EmeansResult, EmeansError> {
-    let mut full_batch = AssignmentBatch::new(recipe.batch_size, data.ncols())?;
-    let mut remainder_batch = AssignmentBatch::new(data.nrows() % recipe.batch_size, data.ncols())?;
-    emeans_inner(
-        data,
-        centers,
-        config,
-        recipe,
-        rng,
-        cancel,
-        |indices, centers, center_norms, labels| {
-            let batch = if indices.len() == recipe.batch_size {
-                &mut full_batch
-            } else {
-                &mut remainder_batch
-            };
-            batch.assign(data, indices, norms, centers, center_norms, labels);
-            Ok(())
-        },
-    )
-}
-
-fn train_with_assignment<A: Assignment + ?Sized>(
-    data: Strided<'_, f32>,
-    centers: rowmajor::Mut<'_, f32>,
-    config: &EmeansConfig,
-    recipe: ResolvedParameters,
-    assignment: &mut A,
-    rng: &mut (impl Rng + ?Sized),
-    cancel: &(impl Cancelation + ?Sized),
-) -> Result<EmeansResult, EmeansError<A::Error>> {
-    let mut full_batch = rowmajor::Owned::try_from_element(recipe.batch_size, data.ncols(), 0.0)
-        .map_err(|_| EmeansError::<A::Error>::SizeOverflow)?;
-    let mut remainder_batch =
-        rowmajor::Owned::try_from_element(data.nrows() % recipe.batch_size, data.ncols(), 0.0)
-            .map_err(|_| EmeansError::<A::Error>::SizeOverflow)?;
-    emeans_inner(
-        data,
-        centers,
-        config,
-        recipe,
-        rng,
-        cancel,
-        |indices, centers, _, labels| {
-            let batch = if indices.len() == recipe.batch_size {
-                &mut full_batch
-            } else {
-                &mut remainder_batch
-            };
-            for (row, &index) in batch.rows_mut().zip(indices) {
-                row.copy_from_slice(data.row(index));
-            }
-            assignment.assign(batch.as_view(), centers, labels)
-        },
-    )
 }
 
 fn update_centroids(
@@ -268,20 +180,25 @@ fn update_centroids(
     }
 }
 
-fn emeans_inner<E, F>(
+fn train(
     data: Strided<'_, f32>,
     mut centers: rowmajor::Mut<'_, f32>,
     config: &EmeansConfig,
-    recipe: ResolvedParameters,
     rng: &mut (impl Rng + ?Sized),
     cancel: &(impl Cancelation + ?Sized),
-    mut assign: F,
-) -> Result<EmeansResult, EmeansError<E>>
-where
-    F: FnMut(&[usize], rowmajor::Ref<'_, f32>, &[f32], &mut [u32]) -> Result<(), E>,
-{
+    sample_initial_centers: bool,
+) -> Result<EmeansResult, EmeansError> {
+    let (recipe, data_norms) = prepare_training(data, centers.as_view(), config, cancel)?;
+    if sample_initial_centers {
+        initialize_centers(data, centers.as_view_mut(), rng);
+    } else {
+        validate_centers(centers.as_view())?;
+    }
+
     let (n, k, d) = (data.nrows(), centers.nrows(), data.ncols());
-    let mut labels = vec![u32::MAX; recipe.batch_size];
+    let mut full_batch = AssignmentBatch::new(recipe.batch_size, d)?;
+    let mut remainder_batch = AssignmentBatch::new(n % recipe.batch_size, d)?;
+    let mut labels = vec![0; recipe.batch_size];
     let mut order: Vec<_> = (0..n).collect();
     let mut assignments = vec![0; n];
     let mut center_norms = vec![0.0; k];
@@ -293,30 +210,34 @@ where
     let mut step = 0;
     let mut revived_clusters = 0;
     for epoch in 0..config.epochs {
-        check_canceled(cancel).map_err(EmeansError::with_assignment_error)?;
+        check_canceled(cancel)?;
         order.shuffle(rng);
         let is_last_epoch = epoch == config.epochs - 1;
         for indices in order.chunks(recipe.batch_size) {
-            check_canceled(cancel).map_err(EmeansError::with_assignment_error)?;
+            check_canceled(cancel)?;
             for (norm, row) in center_norms.iter_mut().zip(centers.rows()) {
-                *norm = checked_squared_norm(row).map_err(EmeansError::with_assignment_error)?;
+                *norm = checked_squared_norm(row)?;
             }
             let labels = &mut labels[..indices.len()];
-            labels.fill(u32::MAX);
-            assign(indices, centers.as_view(), &center_norms, labels)
-                .map_err(EmeansError::Assignment)?;
+            let batch = if indices.len() == recipe.batch_size {
+                &mut full_batch
+            } else {
+                &mut remainder_batch
+            };
+            batch.assign(
+                data,
+                indices,
+                &data_norms,
+                centers.as_view(),
+                &center_norms,
+                labels,
+            );
             counts.fill(0);
             sums.as_mut_slice().fill(0.0);
             for (&index, &label) in indices.iter().zip(labels.iter()) {
                 let cluster = label as usize;
-                if cluster >= k {
-                    return Err(EmeansError::InvalidAssignment {
-                        row: index,
-                        label,
-                        clusters: k,
-                    });
-                }
-                counts[cluster] += 1;
+                // The SIMD kernel returns u32::MAX if no distance wins its minimum.
+                *counts.get_mut(cluster).ok_or(EmeansError::NumericalRange)? += 1;
                 for (sum, &value) in sums.row_mut(cluster).iter_mut().zip(data.row(index)) {
                     *sum += f64::from(value);
                 }
@@ -354,7 +275,7 @@ where
             }
         }
     }
-    check_canceled(cancel).map_err(EmeansError::with_assignment_error)?;
+    check_canceled(cancel)?;
     for (j, (center, sum)) in centers.rows_mut().zip(last_epoch_sums.rows()).enumerate() {
         if last_epoch_counts[j] != 0 {
             for (value, &sum) in center.iter_mut().zip(sum) {
@@ -369,4 +290,58 @@ where
         updates: step,
         revived_clusters,
     })
+}
+
+// Required by lloyds::distances_in_place's transposed layout, not a tuning parameter.
+const ASSIGNMENT_BLOCK_ROWS: usize = 16;
+
+struct AssignmentBatch {
+    transpose: BlockTransposed<f32, ASSIGNMENT_BLOCK_ROWS>,
+    norms: Vec<f32>,
+}
+
+impl AssignmentBatch {
+    fn new(n: usize, d: usize) -> Result<Self, EmeansError> {
+        Ok(Self {
+            transpose: BlockTransposed::try_new(n, d).map_err(|_| EmeansError::SizeOverflow)?,
+            norms: vec![0.0; n],
+        })
+    }
+
+    fn assign(
+        &mut self,
+        data: Strided<'_, f32>,
+        indices: &[usize],
+        norms: &[f32],
+        centers: rowmajor::Ref<'_, f32>,
+        center_norms: &[f32],
+        labels: &mut [u32],
+    ) {
+        // Gather directly into reusable SIMD blocks; no shuffled n*d copy or B*k matrix.
+        let d = data.ncols();
+        for (block, rows) in self
+            .transpose
+            .as_mut_slice()
+            .chunks_mut(ASSIGNMENT_BLOCK_ROWS * d)
+            .zip(indices.chunks(ASSIGNMENT_BLOCK_ROWS))
+        {
+            for (lane, &index) in rows.iter().enumerate() {
+                for (coordinate, &value) in data.row(index).iter().enumerate() {
+                    block[ASSIGNMENT_BLOCK_ROWS * coordinate + lane] = value;
+                }
+            }
+        }
+        for (dst, &index) in self.norms.iter_mut().zip(indices) {
+            *dst = norms[index];
+        }
+        // The kernel also computes an f32 residual; it is deliberately not reported because
+        // it refers to moving centers and its reduction can overflow on very large datasets.
+        distances_in_place(
+            self.transpose.as_view(),
+            &self.norms,
+            centers,
+            center_norms,
+            labels,
+        );
+    }
 }

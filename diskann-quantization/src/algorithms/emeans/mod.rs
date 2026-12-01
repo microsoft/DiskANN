@@ -7,14 +7,13 @@
 //! [Bessa et al.](https://arxiv.org/abs/2611.09501).
 //!
 //! Training runs sequentially with the caller's RNG and accumulates cluster statistics in `f64`.
-//! Strided inputs such as PQ partitions are packed one batch at a time for the
-//! default SIMD kernel or a custom [`Assignment`] backend.
+//! Strided inputs such as PQ partitions are packed one batch at a time for SIMD assignment.
 //!
 //! # Example
 //!
 //! ```rust
 //! use diskann_quantization::{
-//!     algorithms::emeans::{AssignmentBackend, EmeansConfig, emeans},
+//!     algorithms::emeans::{EmeansConfig, emeans},
 //!     cancel::DontCancel,
 //!     random::{RngBuilder, StdRngBuilder},
 //! };
@@ -27,7 +26,6 @@
 //!     data.as_view(),
 //!     centers.as_view_mut(),
 //!     &EmeansConfig::default(),
-//!     AssignmentBackend::SIMD,
 //!     &mut rng,
 //!     &DontCancel,
 //! )?;
@@ -36,16 +34,12 @@
 //! # }
 //! ```
 
-mod assignment;
 mod config;
-mod error;
 mod revival;
 mod train;
 
 #[cfg(test)]
 mod tests;
 
-pub use assignment::{Assignment, AssignmentBackend};
 pub use config::{BatchSizePolicy, EmeansConfig};
-pub use error::EmeansError;
-pub use train::{EmeansResult, emeans, emeans_from_centers};
+pub use train::{EmeansError, EmeansResult, emeans, emeans_from_centers};

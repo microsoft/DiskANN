@@ -17,43 +17,8 @@ use crate::cancel::{Cancelation, DontCancel};
 
 use super::*;
 
-#[derive(Default)]
-struct ReferenceAssignment {
-    batch_sizes: Vec<usize>,
-    observed_centers: Vec<Vec<f32>>,
-}
-
-impl Assignment for ReferenceAssignment {
-    type Error = std::convert::Infallible;
-
-    fn assign(
-        &mut self,
-        batch: rowmajor::Ref<'_, f32>,
-        centers: rowmajor::Ref<'_, f32>,
-        labels: &mut [u32],
-    ) -> Result<(), Self::Error> {
-        self.batch_sizes.push(batch.nrows());
-        self.observed_centers.push(centers.as_slice().to_vec());
-        for (row, label) in batch.rows().zip(labels) {
-            let mut best = (f64::INFINITY, 0);
-            for (j, center) in centers.rows().enumerate() {
-                let distance: f64 = row
-                    .iter()
-                    .zip(center)
-                    .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
-                    .sum();
-                if distance < best.0 {
-                    best = (distance, j);
-                }
-            }
-            *label = best.1 as u32;
-        }
-        Ok(())
-    }
-}
-
 #[test]
-fn strided_input_and_trait_objects_match_contiguous_simd_training() -> TestResult {
+fn strided_input_matches_contiguous_training() -> TestResult {
     let (n, d, stride) = (67, 3, 7);
     let mut storage = rowmajor::Owned::from_element(n, stride, f32::NAN);
     let packed = rowmajor::Owned::from_fn(n, d, |rc| {
@@ -80,281 +45,17 @@ fn strided_input_and_trait_objects_match_contiguous_simd_training() -> TestResul
         packed.as_view(),
         baseline.as_view_mut(),
         &config,
-        AssignmentBackend::SIMD,
         &mut StdRng::seed_from_u64(13),
         cancel,
     )?;
-    let mut native = initial.clone();
+    let mut native = initial;
     let mut native_rng = StdRng::seed_from_u64(13);
     let native_rng: &mut dyn rand::RngCore = &mut native_rng;
-    let native_result = emeans_from_centers(
-        strided,
-        native.as_view_mut(),
-        &config,
-        AssignmentBackend::SIMD,
-        native_rng,
-        cancel,
-    )?;
+    let native_result =
+        emeans_from_centers(strided, native.as_view_mut(), &config, native_rng, cancel)?;
     assert_eq!(native.as_slice(), baseline.as_slice());
     assert_eq!(native_result.assignments, expected.assignments);
-
-    let mut backend = ReferenceAssignment::default();
-    let mut custom = initial;
-    let mut rng = StdRng::seed_from_u64(13);
-    let rng: &mut dyn rand::RngCore = &mut rng;
-    let result = emeans_from_centers(
-        strided,
-        custom.as_view_mut(),
-        &config,
-        AssignmentBackend::custom(
-            &mut backend as &mut dyn Assignment<Error = std::convert::Infallible>,
-        ),
-        rng,
-        cancel,
-    )?;
-    assert_eq!(result.assignments, expected.assignments);
-    assert_eq!(custom.as_slice(), baseline.as_slice());
-    assert_eq!(backend.batch_sizes.len(), 15);
-    assert_eq!(
-        backend
-            .batch_sizes
-            .iter()
-            .filter(|&&size| size == 3)
-            .count(),
-        3
-    );
-    assert_ne!(backend.observed_centers[0], backend.observed_centers[1]);
     Ok(())
-}
-
-#[test]
-fn sampled_custom_backend_matches_default_and_supports_reuse() -> TestResult {
-    let mut data_rng = StdRng::seed_from_u64(3);
-    let mut backend = ReferenceAssignment::default();
-    for (n, d, k, batch_size) in [(79, 6, 7, 11), (35, 3, 4, 16)] {
-        let data = rowmajor::Owned::from_fn(n, d, |_| data_rng.random_range(-2.0_f32..2.0));
-        let mut native = rowmajor::Owned::from_element(k, d, f32::NAN);
-        let mut custom = rowmajor::Owned::from_element(k, d, f32::NAN);
-        let config = EmeansConfig {
-            epochs: 3,
-            batch_size: Some(batch_size),
-            ..Default::default()
-        };
-        let a = emeans(
-            data.as_view(),
-            native.as_view_mut(),
-            &config,
-            AssignmentBackend::SIMD,
-            &mut StdRng::seed_from_u64(9),
-            &DontCancel,
-        )?;
-        let b = emeans(
-            data.as_view(),
-            custom.as_view_mut(),
-            &config,
-            AssignmentBackend::custom(&mut backend),
-            &mut StdRng::seed_from_u64(9),
-            &DontCancel,
-        )?;
-        assert_eq!(a.assignments, b.assignments);
-        assert_eq!(a.revived_clusters, b.revived_clusters);
-        assert_eq!(native.as_slice(), custom.as_slice());
-    }
-    Ok(())
-}
-
-struct FailingAssignment {
-    calls: usize,
-}
-
-impl Assignment for FailingAssignment {
-    type Error = std::io::Error;
-    fn assign(
-        &mut self,
-        _: rowmajor::Ref<'_, f32>,
-        _: rowmajor::Ref<'_, f32>,
-        _: &mut [u32],
-    ) -> Result<(), Self::Error> {
-        self.calls += 1;
-        Err(std::io::Error::other("assignment unavailable"))
-    }
-}
-
-#[test]
-fn assignment_failure_retains_source() {
-    let data = rowmajor::Owned::from_element(4, 3, 1.0);
-    let mut centers = rowmajor::Owned::from_element(2, 3, 0.0);
-    let mut backend = FailingAssignment { calls: 0 };
-    let error = emeans_from_centers(
-        data.as_view(),
-        centers.as_view_mut(),
-        &EmeansConfig::default(),
-        AssignmentBackend::custom(&mut backend),
-        &mut StdRng::seed_from_u64(0),
-        &DontCancel,
-    )
-    .unwrap_err();
-    assert!(matches!(error, EmeansError::Assignment(_)));
-    assert_eq!(
-        std::error::Error::source(&error).unwrap().to_string(),
-        "assignment unavailable"
-    );
-    assert_eq!(backend.calls, 1);
-    assert!(centers.as_slice().iter().all(|&x| x == 0.0));
-}
-
-#[test]
-fn invalid_and_unwritten_assignments_are_errors() {
-    struct InvalidAssignment {
-        write: bool,
-        calls: usize,
-    }
-    impl Assignment for InvalidAssignment {
-        type Error = std::convert::Infallible;
-        fn assign(
-            &mut self,
-            _: rowmajor::Ref<'_, f32>,
-            centers: rowmajor::Ref<'_, f32>,
-            labels: &mut [u32],
-        ) -> Result<(), Self::Error> {
-            if self.write {
-                labels.fill(centers.nrows() as u32);
-            } else if self.calls == 0 {
-                labels.fill(0);
-            }
-            self.calls += 1;
-            Ok(())
-        }
-    }
-    let data = rowmajor::Owned::from_element(4, 3, 1.0);
-    for write in [false, true] {
-        let mut centers = rowmajor::Owned::from_element(2, 3, 0.0);
-        let mut backend = InvalidAssignment { write, calls: 0 };
-        let error = emeans_from_centers(
-            data.as_view(),
-            centers.as_view_mut(),
-            &EmeansConfig {
-                batch_size: Some(1),
-                ..Default::default()
-            },
-            AssignmentBackend::custom(&mut backend),
-            &mut StdRng::seed_from_u64(0),
-            &DontCancel,
-        )
-        .unwrap_err();
-        let EmeansError::InvalidAssignment {
-            row,
-            label,
-            clusters,
-        } = error
-        else {
-            panic!("expected invalid assignment, got {error}");
-        };
-        assert!(row < data.nrows());
-        assert_eq!(clusters, 2);
-        assert_eq!(label, if write { 2 } else { u32::MAX });
-        assert_eq!(backend.calls, if write { 1 } else { 2 });
-    }
-}
-
-#[test]
-fn custom_backend_validation_and_cancellation_precede_assignment() {
-    let data = rowmajor::Owned::from_element(4, 3, 1.0);
-    let mut centers = rowmajor::Owned::from_element(2, 3, 0.0);
-    let mut backend = FailingAssignment { calls: 0 };
-    let mut empty_centers = rowmajor::Owned::from_element(0, 3, 0.0);
-    assert!(matches!(
-        emeans(
-            data.as_view(),
-            empty_centers.as_view_mut(),
-            &EmeansConfig::default(),
-            AssignmentBackend::custom(&mut backend),
-            &mut StdRng::seed_from_u64(0),
-            &DontCancel
-        ),
-        Err(EmeansError::InvalidShape)
-    ));
-    let overflow = EmeansConfig {
-        epochs: usize::MAX,
-        batch_size: Some(1),
-        ..Default::default()
-    };
-    assert!(matches!(
-        emeans(
-            data.as_view(),
-            centers.as_view_mut(),
-            &overflow,
-            AssignmentBackend::custom(&mut backend),
-            &mut StdRng::seed_from_u64(0),
-            &DontCancel
-        ),
-        Err(EmeansError::SizeOverflow)
-    ));
-    let config = EmeansConfig {
-        epochs: 0,
-        ..Default::default()
-    };
-    assert!(matches!(
-        emeans(
-            data.as_view(),
-            centers.as_view_mut(),
-            &config,
-            AssignmentBackend::custom(&mut backend),
-            &mut StdRng::seed_from_u64(0),
-            &DontCancel
-        ),
-        Err(EmeansError::InvalidConfig(_))
-    ));
-    let canceled = CancelAfter {
-        polls: Cell::new(0),
-        allowed: 0,
-    };
-    let cancel: &dyn crate::cancel::Cancelation = &canceled;
-    assert!(matches!(
-        emeans(
-            data.as_view(),
-            centers.as_view_mut(),
-            &EmeansConfig::default(),
-            AssignmentBackend::custom(&mut backend),
-            &mut StdRng::seed_from_u64(0),
-            cancel
-        ),
-        Err(EmeansError::Canceled)
-    ));
-    let invalid = rowmajor::Owned::from_element(4, 3, f32::NAN);
-    assert!(matches!(
-        emeans(
-            invalid.as_view(),
-            centers.as_view_mut(),
-            &EmeansConfig::default(),
-            AssignmentBackend::custom(&mut backend),
-            &mut StdRng::seed_from_u64(0),
-            &DontCancel
-        ),
-        Err(EmeansError::NumericalRange)
-    ));
-    assert_eq!(backend.calls, 0);
-    assert!(centers.as_slice().iter().all(|&x| x == 0.0));
-
-    let mut backend = ReferenceAssignment::default();
-    let canceled = CancelAfter {
-        polls: Cell::new(0),
-        allowed: 4,
-    };
-    let cancel: &dyn Cancelation = &canceled;
-    assert!(matches!(
-        emeans_from_centers(
-            data.as_view(),
-            centers.as_view_mut(),
-            &EmeansConfig::default(),
-            AssignmentBackend::custom(&mut backend),
-            &mut StdRng::seed_from_u64(0),
-            cancel
-        ),
-        Err(EmeansError::Canceled)
-    ));
-    assert_eq!(backend.batch_sizes.len(), 1);
-    assert!(centers.as_slice().iter().any(|&x| x != 0.0));
 }
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -462,7 +163,6 @@ fn matches_scalar_ema_with_tail_batches() -> TestResult {
                 data.as_view(),
                 centers.as_view_mut(),
                 &config,
-                AssignmentBackend::SIMD,
                 &mut StdRng::seed_from_u64(29),
                 &DontCancel,
             )?;
@@ -492,7 +192,6 @@ fn final_means_use_original_order_including_last_short_batch() -> TestResult {
         data.as_view(),
         centers.as_view_mut(),
         &config,
-        AssignmentBackend::SIMD,
         &mut StdRng::seed_from_u64(72),
         &DontCancel,
     )?;
@@ -543,7 +242,6 @@ fn pq_sized_revival_preserves_final_means_with_a_tail_batch() -> TestResult {
         data.as_view(),
         centers.as_view_mut(),
         &config,
-        AssignmentBackend::SIMD,
         &mut StdRng::seed_from_u64(72),
         &DontCancel,
     )?;
@@ -597,7 +295,6 @@ fn full_batch_one_epoch_equals_lloyd_update() -> TestResult {
         data.as_view(),
         centers.as_view_mut(),
         &config,
-        AssignmentBackend::SIMD,
         &mut StdRng::seed_from_u64(15),
         &DontCancel,
     )?;
@@ -620,7 +317,6 @@ fn native_initialization_is_reproducible_and_ignores_output_contents() -> TestRe
         data.as_view(),
         first.as_view_mut(),
         &config,
-        AssignmentBackend::SIMD,
         &mut StdRng::seed_from_u64(9),
         &DontCancel,
     )?;
@@ -628,7 +324,6 @@ fn native_initialization_is_reproducible_and_ignores_output_contents() -> TestRe
         data.as_view(),
         second.as_view_mut(),
         &config,
-        AssignmentBackend::SIMD,
         &mut StdRng::seed_from_u64(9),
         &DontCancel,
     )?;
@@ -647,7 +342,6 @@ fn single_point_all_centers_and_duplicate_rows() -> TestResult {
             data.as_view(),
             centers.as_view_mut(),
             &EmeansConfig::default(),
-            AssignmentBackend::SIMD,
             &mut StdRng::seed_from_u64(8),
             &DontCancel,
         )?;
@@ -664,7 +358,6 @@ fn single_point_all_centers_and_duplicate_rows() -> TestResult {
         data.as_view(),
         centers.as_view_mut(),
         &EmeansConfig::default(),
-        AssignmentBackend::SIMD,
         &mut StdRng::seed_from_u64(8),
         &DontCancel,
     )?;
@@ -689,7 +382,6 @@ fn rejects_invalid_shapes_and_configs() {
             data.as_view(),
             centers.as_view_mut(),
             &EmeansConfig::default(),
-            AssignmentBackend::SIMD,
             &mut StdRng::seed_from_u64(0),
             &DontCancel,
         );
@@ -711,9 +403,18 @@ fn rejects_invalid_shapes_and_configs() {
             ..Default::default()
         });
     }
+    let data = rowmajor::Owned::from_element(10, 3, 1.0);
+    let mut centers = rowmajor::Owned::from_element(2, 3, 0.0);
+    let mut rng = StdRng::seed_from_u64(0);
     for config in invalid {
         assert!(matches!(
-            config.resolve_parameters(10, 2, 3),
+            emeans(
+                data.as_view(),
+                centers.as_view_mut(),
+                &config,
+                &mut rng,
+                &DontCancel
+            ),
             Err(EmeansError::InvalidConfig(_))
         ));
     }
@@ -723,9 +424,16 @@ fn rejects_invalid_shapes_and_configs() {
         ..Default::default()
     };
     assert!(matches!(
-        overflow.resolve_parameters(2, 1, 1),
+        emeans(
+            data.as_view(),
+            centers.as_view_mut(),
+            &overflow,
+            &mut rng,
+            &DontCancel
+        ),
         Err(EmeansError::SizeOverflow)
     ));
+    assert!(centers.as_slice().iter().all(|&x| x == 0.0));
 }
 
 #[test]
@@ -737,7 +445,6 @@ fn rejects_nonfinite_and_overflowing_norms_before_training() {
             data.as_view(),
             centers.as_view_mut(),
             &EmeansConfig::default(),
-            AssignmentBackend::SIMD,
             &mut StdRng::seed_from_u64(0),
             &DontCancel,
         );
@@ -749,7 +456,6 @@ fn rejects_nonfinite_and_overflowing_norms_before_training() {
             data.as_view(),
             centers.as_view_mut(),
             &EmeansConfig::default(),
-            AssignmentBackend::SIMD,
             &mut StdRng::seed_from_u64(0),
             &DontCancel,
         );
@@ -787,7 +493,6 @@ fn cancellation_is_observed_before_and_during_training() {
             data.as_view(),
             centers.as_view_mut(),
             &config,
-            AssignmentBackend::SIMD,
             &mut StdRng::seed_from_u64(3),
             &cancel,
         );
