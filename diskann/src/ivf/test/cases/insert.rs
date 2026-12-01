@@ -338,29 +338,19 @@ async fn insert_builds_on_published_children() {
     for parallelism in PARALLELISMS {
         let provider = Provider::line(&[(0.0, &[0.0, 1.0])]);
         let config = config(2, 2, 0);
-        let mut previous = provider.snapshot();
-        let initial = Arc::clone(&previous);
         let steps = [(2, 2.0, [0.0, 1.5]), (3, 3.0, [1.0, 2.5])];
         for (id, x, expected_centroids) in steps {
-            let old_lists = previous.lists().clone();
+            let first_child = provider.with_snapshot(Snapshot::next_list);
             let result = run_insert(&config, &provider, &batch(&[(id, x)]), parallelism).await;
             assert_eq!(result.stats.splits, 1);
-            assert_eq!(
-                previous.lists(),
-                &old_lists,
-                "published snapshots must stay immutable"
-            );
             let centroids: Vec<_> = result
                 .snapshot
                 .lists()
-                .range(previous.next_list()..)
+                .range(first_child..)
                 .map(|(_, list)| list.centroid()[0])
                 .collect();
             assert_eq!(centroids, expected_centroids);
-            previous = result.snapshot;
         }
-        assert_eq!(initial.lists()[&0].members(), [0, 1]);
-        assert_eq!(initial.lists()[&0].centroid(), [0.0]);
     }
 }
 

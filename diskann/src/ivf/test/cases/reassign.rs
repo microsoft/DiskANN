@@ -136,24 +136,19 @@ async fn linked_fuzz_impl(nlists: u32, ntrials: usize, rng: &mut StdRng) {
                 .await
                 .unwrap();
 
-            let snapshot = provider.snapshot();
-            snapshot.is_consistent().unwrap();
-            let actual: BTreeMap<_, _> = snapshot
-                .lists()
-                .iter()
-                .map(|(&id, list)| (id, list.members().to_vec()))
-                .collect();
-            assert_eq!(
-                actual, expected,
-                "lists {nlists}, trial {trial}, {parallelism:?}"
-            );
-            for (&id, list) in before.lists() {
-                assert_eq!(
-                    snapshot.lists()[&id].centroid(),
-                    list.centroid(),
-                    "list {id}"
-                );
-            }
+            provider.with_snapshot(|snapshot| {
+                snapshot.is_consistent().unwrap();
+                assert_eq!(snapshot.lists().len(), expected.len());
+                for (&id, members) in &expected {
+                    let list = &snapshot.lists()[&id];
+                    assert_eq!(
+                        list.members(),
+                        members,
+                        "list {id}, trial {trial}, {parallelism:?}"
+                    );
+                    assert_eq!(list.centroid(), before.lists()[&id].centroid(), "list {id}");
+                }
+            });
             assert_eq_verbose!(
                 provider.metrics(),
                 Metrics {
@@ -194,7 +189,7 @@ async fn linked_moves_only_along_links_and_keeps_empty_lists() {
         // Point 19 cannot go straight from list 0 to list 2; point 30 cannot reach
         // the unlinked list 3. Incoming points follow source and member order.
         assert_eq!(
-            provider.snapshot().layout_1d(),
+            provider.with_snapshot(Snapshot::layout_1d),
             [
                 (0, 0.0, vec![]),
                 (1, 10.0, vec![19.0, 10.0, 9.0]),
@@ -224,7 +219,7 @@ async fn linked_breaks_ties_in_link_order_before_its_own_list() {
         for parallelism in PARALLELISMS {
             // Point 5 is equally near both linked centroids and its own centroid.
             let provider = Provider::line(&[(0.0, &[5.0]), (10.0, &[]), (10.0, &[])]);
-            let mut expected = provider.snapshot().layout_1d();
+            let mut expected = provider.with_snapshot(Snapshot::layout_1d);
             expected[0].2.clear();
             expected[targets[0] as usize].2.push(5.0);
 
@@ -237,7 +232,7 @@ async fn linked_breaks_ties_in_link_order_before_its_own_list() {
                 .unwrap();
 
             assert_eq!(
-                provider.snapshot().layout_1d(),
+                provider.with_snapshot(Snapshot::layout_1d),
                 expected,
                 "targets {targets:?}, {parallelism:?}"
             );

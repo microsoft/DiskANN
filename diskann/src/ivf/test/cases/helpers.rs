@@ -8,7 +8,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
-    sync::Arc,
 };
 
 use diskann_quantization::Parallelism;
@@ -61,7 +60,8 @@ pub(super) async fn run_search(
     k: usize,
     nprobe: usize,
 ) -> (Vec<Neighbor<u32>>, Metrics) {
-    let snapshot = provider.snapshot();
+    let (lists, candidates) =
+        provider.with_snapshot(|s| (s.lists().len(), scanned_brute_force(s, query, nprobe)));
     let before = provider.metrics();
     let mut found = Vec::new();
     let stats = ivf::search(
@@ -73,15 +73,9 @@ pub(super) async fn run_search(
     .await
     .unwrap();
 
-    assert!(
-        Arc::ptr_eq(&provider.snapshot(), &snapshot),
-        "search must not publish a new snapshot"
-    );
-    let candidates = scanned_brute_force(&snapshot, query, nprobe);
     assert_neighbors(&found, &candidates, k);
 
     let metrics = provider.metrics().since(before);
-    let lists = snapshot.lists().len();
     metrics.assert_scans(nprobe.min(lists), candidates.len());
     // The provider scores every centroid, then every member of the scanned lists.
     assert_eq!(
@@ -131,6 +125,7 @@ fn scanned_brute_force(snapshot: &Snapshot, query: &[f32], nprobe: usize) -> Vec
 fn assert_neighbors(actual: &[Neighbor<u32>], candidates: &[Neighbor<u32>], k: usize) {
     let distances =
         |neighbors: &[Neighbor<u32>]| neighbors.iter().map(|n| *n.distance()).collect::<Vec<_>>();
+
     assert_eq!(
         distances(actual),
         distances(&candidates[..k.min(candidates.len())])
@@ -140,7 +135,9 @@ fn assert_neighbors(actual: &[Neighbor<u32>], candidates: &[Neighbor<u32>], k: u
         .iter()
         .map(|n| (*n.id(), *n.distance()))
         .collect();
+
     let mut seen = BTreeSet::new();
+
     for neighbor in actual {
         let id = *neighbor.id();
         assert!(seen.insert(id), "point {id} was returned twice");

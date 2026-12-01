@@ -11,7 +11,7 @@ use std::{
     num::NonZeroUsize,
     ops::Range,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, PoisonError, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -40,7 +40,7 @@ use crate::{
 /// A reference provider for IVF algorithm tests.
 ///
 /// * Only one build can be live; successful finish publishes its changes atomically.
-/// * Searches keep the snapshot captured when their accessor was created.
+/// * Each scan reads one published state. Publication waits for active scans.
 ///
 /// Regions enforce filled-list access; see [`Region`] for read/write visibility.
 /// Use [`Snapshot::is_consistent`] to check the final state.
@@ -48,7 +48,7 @@ use crate::{
 /// Counters and one-shot faults support protocol and recovery assertions.
 #[derive(Debug)]
 pub struct Provider {
-    published: Mutex<Arc<Snapshot>>,
+    published: RwLock<Snapshot>,
     building: AtomicBool,
     counters: Counters,
     fault: Option<Fault>,
@@ -60,7 +60,7 @@ impl Provider {
     /// All counters will be initialized to zero.
     pub fn new(snapshot: Snapshot) -> Self {
         Self {
-            published: Mutex::new(Arc::new(snapshot)),
+            published: RwLock::new(snapshot),
             building: AtomicBool::new(false),
             counters: Counters::new(),
             fault: None,
@@ -86,9 +86,16 @@ impl Provider {
         }
     }
 
-    /// Return the published snapshot.
+    /// Inspect the published state without copying it. The read lock lasts only for `inspect`;
+    /// do not re-enter the provider from the callback.
+    pub fn with_snapshot<T>(&self, inspect: impl FnOnce(&Snapshot) -> T) -> T {
+        inspect(&self.read())
+    }
+
+    /// Copy the published state for a caller that needs to keep it across a build.
+    /// Prefer [`Self::with_snapshot`] for a short-lived inspection.
     pub fn snapshot(&self) -> Arc<Snapshot> {
-        self.published().clone()
+        Arc::new(self.with_snapshot(Snapshot::clone))
     }
 
     /// Return the calls served so far, including failed ones and those of abandoned builds.
@@ -108,16 +115,17 @@ impl Provider {
         }
     }
 
-    /// Publish over the leased base, copying only if another snapshot owner remains.
+    /// Wait for current readers, then apply the entire build in place.
     fn publish(&self, changes: Changes) {
-        Arc::make_mut(&mut self.published()).apply(changes);
+        self.published
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(changes);
     }
 
-    /// Lock the published snapshot. Nothing panics while holding the lock, so poisoning is
-    /// ignored.
-    fn published(&self) -> MutexGuard<'_, Arc<Snapshot>> {
+    fn read(&self) -> RwLockReadGuard<'_, Snapshot> {
         self.published
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -141,10 +149,11 @@ impl Provider {
     }
 
     #[track_caller]
-    pub(super) fn assert_abandoned(&self, before: &Arc<Snapshot>) {
-        assert!(
-            Arc::ptr_eq(&self.snapshot(), before),
-            "an abandoned build must not publish"
+    pub(super) fn assert_abandoned(&self, before: &Snapshot) {
+        assert_eq!(
+            &*self.read(),
+            before,
+            "an abandoned build must not change the index"
         );
         drop(Build::new(self).expect("an abandoned build must release its lease"));
     }
@@ -550,26 +559,26 @@ impl StoredList {
     }
 }
 
-/// An exclusive build with unpublished copy-on-write edits.
+/// An exclusive build with unpublished edits.
 ///
 /// [`traits::BuildAccessor::finish`] publishes all edits while retaining the lease in its
 /// returned future. Dropping the build or the future abandons unpublished edits and
-/// releases the lease. Publication reuses the snapshot unless another reader holds it.
+/// releases the lease. No lock is held between build stages.
 #[derive(Debug)]
 pub struct Build<'p> {
     provider: &'p Provider,
-    overlay: Overlay,
+    changes: Changes,
     _lease: Lease<'p>,
 }
 
 impl<'p> Build<'p> {
     /// Begin a build over the published snapshot, failing while another build is live.
     pub fn new(provider: &'p Provider) -> Result<Self, BuildIsLive> {
-        // Take the lease first, so that no other build publishes over the snapshot read.
+        // The lease keeps the published base stable between this build's reads.
         let lease = Lease::take(&provider.building)?;
         Ok(Self {
             provider,
-            overlay: Overlay::new(provider.snapshot()),
+            changes: Changes::new(provider.read().next_list()),
             _lease: lease,
         })
     }
@@ -601,15 +610,27 @@ impl<'p, 'b, 'v> traits::BuildAccessor<&'b [(u32, &'v [f32])]> for Build<'p> {
     {
         async move {
             self.provider.enter(Call::Find)?;
-            let list = self
-                .overlay
-                .list(id)
-                .ok_or_else(|| message!("list {id} is not live"))?;
 
-            let found = nearest(self.overlay.lists(), &list.centroid, nprobe.get(), pred);
+            let found = {
+                let base = self.provider.read();
+
+                let list = self
+                    .changes
+                    .list(&base, id)
+                    .ok_or_else(|| message!("list {id} is not live"))?;
+
+                nearest(
+                    self.changes.lists(&base),
+                    &list.centroid,
+                    nprobe.get(),
+                    pred,
+                )
+            };
+
             for &(id, distance) in &found {
                 emit(id, distance)?;
             }
+
             Ok(found.len())
         }
     }
@@ -627,7 +648,7 @@ impl<'p, 'b, 'v> traits::BuildAccessor<&'b [(u32, &'v [f32])]> for Build<'p> {
             let count = NonZeroUsize::new(points.len())
                 .ok_or_else(|| message!("cannot insert an empty batch"))?;
 
-            self.overlay.route(points, emit)?;
+            self.changes.route(&self.provider.read(), points, emit)?;
             Ok(count)
         }
     }
@@ -638,7 +659,7 @@ impl<'p, 'b, 'v> traits::BuildAccessor<&'b [(u32, &'v [f32])]> for Build<'p> {
     {
         async move {
             self.provider.enter(Call::Fill)?;
-            Region::new(self.provider, &mut self.overlay, lists)
+            Region::new(self.provider, &mut self.changes, lists)
         }
     }
 
@@ -646,7 +667,7 @@ impl<'p, 'b, 'v> traits::BuildAccessor<&'b [(u32, &'v [f32])]> for Build<'p> {
         async move {
             let _lease = self._lease;
             self.provider.enter(Call::Finish)?;
-            self.provider.publish(self.overlay.into_changes());
+            self.provider.publish(self.changes);
             Ok(())
         }
     }
@@ -685,10 +706,10 @@ pub struct BuildIsLive;
 convert_error!(BuildIsLive);
 
 //---------//
-// Overlay //
+// Changes //
 //---------//
 
-/// The changes of a build over the snapshot it began from.
+/// Unpublished edits of one build. On reads, edits take precedence over the leased base.
 #[derive(Debug)]
 struct Changes {
     lists: Edits,
@@ -696,83 +717,66 @@ struct Changes {
     next_id: u32,
 }
 
-/// A read-through view where build edits take precedence over the base snapshot.
-#[derive(Debug)]
-struct Overlay {
-    base: Arc<Snapshot>,
-    changes: Changes,
-}
-
-impl Overlay {
-    fn new(base: Arc<Snapshot>) -> Self {
-        let changes = Changes {
+impl Changes {
+    fn new(next_id: u32) -> Self {
+        Self {
             lists: Edits::default(),
             vectors: BTreeMap::new(),
-            next_id: base.next_id,
-        };
-        Self { base, changes }
-    }
-
-    fn dim(&self) -> usize {
-        self.base.dim
+            next_id,
+        }
     }
 
     /// Return live list `id`, as the build has changed it.
-    fn list(&self, id: u32) -> Option<&StoredList> {
-        match self.changes.lists.get(id) {
+    fn list<'a>(&'a self, base: &'a Snapshot, id: u32) -> Option<&'a StoredList> {
+        match self.lists.get(id) {
             Some(edited) => edited,
-            None => self.base.lists.get(&id),
+            None => base.lists.get(&id),
         }
     }
 
     /// Return each live list once, preferring edits over the base snapshot.
-    fn lists(&self) -> impl Iterator<Item = (&u32, &StoredList)> {
-        let edits = &self.changes.lists;
-        let unedited = self
-            .base
+    fn lists<'a>(&'a self, base: &'a Snapshot) -> impl Iterator<Item = (&'a u32, &'a StoredList)> {
+        let unedited = base
             .lists
             .iter()
-            .filter(|&(&id, _)| !edits.contains(id));
-        unedited.chain(edits.live())
+            .filter(|&(&id, _)| !self.lists.contains(id));
+
+        unedited.chain(self.lists.live())
     }
 
-    fn vector(&self, id: u32) -> Option<&[f32]> {
-        let vector = self.changes.vectors.get(&id);
-        vector
-            .or_else(|| self.base.vectors.get(&id))
+    fn vector<'a>(&'a self, base: &'a Snapshot, id: u32) -> Option<&'a [f32]> {
+        self.vectors
+            .get(&id)
+            .or_else(|| base.vectors.get(&id))
             .map(Vec::as_slice)
-    }
-
-    /// Return live list `id` to change, copying it into the changes on the first change.
-    fn list_mut(&mut self, id: u32) -> Option<&mut StoredList> {
-        let base = &self.base.lists;
-        self.changes.lists.write(id, || base.get(&id).cloned())
     }
 
     /// Add each of `points` to the list with the closest centroid, and call `emit` with every
     /// list that receives points and its new size.
     fn route(
         &mut self,
+        base: &Snapshot,
         points: &[(u32, &[f32])],
         mut emit: impl FnMut(u32, NonZeroUsize),
     ) -> ANNResult<()> {
         let mut routed = BTreeMap::<u32, Vec<u32>>::new();
         let mut batch = BTreeSet::new();
         for &(id, vector) in points {
-            if self.vector(id).is_some() || !batch.insert(id) {
+            if self.vector(base, id).is_some() || !batch.insert(id) {
                 return Err(message!("point {id} already exists"));
             }
-            let list = closest(self.lists(), vector)
+            let list = closest(self.lists(base), vector)
                 .ok_or_else(|| message!("there is no list to route point {id} to"))?;
             routed.entry(list).or_default().push(id);
         }
 
         let vectors = points.iter().map(|&(id, vector)| (id, vector.to_vec()));
-        self.changes.vectors.extend(vectors);
+        self.vectors.extend(vectors);
 
         for (id, ids) in routed {
             let list = self
-                .list_mut(id)
+                .lists
+                .write(id, || base.lists.get(&id).cloned())
                 .ok_or_else(|| message!("list {id} is not live"))?;
             list.members.extend(ids);
             if let Some(size) = NonZeroUsize::new(list.members.len()) {
@@ -783,21 +787,11 @@ impl Overlay {
     }
 
     fn next_list_id(&mut self) -> ANNResult<u32> {
-        let id = self.changes.next_id;
-        self.changes.next_id = id
+        let id = self.next_id;
+        self.next_id = id
             .checked_add(1)
             .ok_or_else(|| message!("list IDs are exhausted"))?;
         Ok(id)
-    }
-
-    fn merge(&mut self, edits: Edits) {
-        self.changes.lists.extend(edits);
-    }
-
-    /// Return the changes, dropping the reference to the base so that publishing can change
-    /// it in place.
-    fn into_changes(self) -> Changes {
-        self.changes
     }
 }
 
@@ -876,51 +870,32 @@ impl Edits {
 #[derive(Debug)]
 pub struct Region<'a> {
     provider: &'a Provider,
-    overlay: &'a mut Overlay,
+    changes: &'a mut Changes,
     filled: Filled,
     drafts: Edits,
 }
 
 impl<'a> Region<'a> {
-    /// Fill `lists` from `overlay`, failing if a list is not live or a member has no vector.
+    /// Gather the fill-time state before releasing the read lock.
     fn new(
         provider: &'a Provider,
-        overlay: &'a mut Overlay,
+        changes: &'a mut Changes,
         lists: impl Iterator<Item = u32>,
     ) -> ANNResult<Self> {
-        let filled = Filled::new(overlay, lists)?;
+        let filled = Filled::new(&provider.read(), changes, lists)?;
         Ok(Self {
             provider,
-            overlay,
+            changes,
             filled,
             drafts: Edits::default(),
         })
     }
 
-    /// Return list `id` as filled, or `None` if it was not filled.
-    fn get(&self, id: u32) -> Option<&StoredList> {
-        if self.filled.contains(id) {
-            self.overlay.list(id)
-        } else {
-            None
-        }
-    }
-
-    /// Fail unless list `id` was filled.
-    fn check_filled(&self, id: u32) -> ANNResult<()> {
-        if self.filled.contains(id) {
-            Ok(())
-        } else {
-            Err(message!("list {id} was not filled"))
-        }
-    }
-
     /// Return the draft of list `id`, copying the list as filled on the first write.
     fn draft(&mut self, id: u32) -> ANNResult<&mut StoredList> {
-        self.check_filled(id)?;
-        let overlay = &*self.overlay;
+        let list = self.filled.require_list(id)?;
         self.drafts
-            .write(id, || overlay.list(id).cloned())
+            .write(id, || Some(list.clone()))
             .ok_or_else(|| message!("list {id} is retired"))
     }
 }
@@ -934,7 +909,7 @@ impl region::Region<u32, u32> for Region<'_> {
         Self: 'a;
 
     fn get_list(&self, id: u32) -> Option<List<'_, u32>> {
-        self.get(id).map(|list| List {
+        self.filled.list(id).map(|list| List {
             centroid: &list.centroid,
             members: &list.members,
         })
@@ -946,7 +921,7 @@ impl region::Region<u32, u32> for Region<'_> {
 
     fn create(&mut self, centroid: &[f32], members: &[u32]) -> ANNResult<u32> {
         self.provider.enter(Call::Create)?;
-        let id = self.overlay.next_list_id()?;
+        let id = self.changes.next_list_id()?;
         let list = StoredList {
             centroid: centroid.to_vec(),
             members: members.to_vec(),
@@ -957,7 +932,7 @@ impl region::Region<u32, u32> for Region<'_> {
 
     fn retire(&mut self, list: u32) -> ANNResult<()> {
         self.provider.enter(Call::Retire)?;
-        self.check_filled(list)?;
+        self.filled.require_list(list)?;
         if self.drafts.retire(list) {
             Ok(())
         } else {
@@ -991,7 +966,7 @@ impl region::Region<u32, u32> for Region<'_> {
     fn finish(self) -> impl SendFuture<ANNResult<()>> {
         async move {
             self.provider.enter(Call::RegionFinish)?;
-            self.overlay.merge(self.drafts);
+            self.changes.lists.extend(self.drafts);
             Ok(())
         }
     }
@@ -1001,49 +976,51 @@ impl region::Region<u32, u32> for Region<'_> {
 // Filled //
 //--------//
 
-/// The lists filled into a region, with their vectors gathered into one matrix.
+/// A region owns its filled lists and vector rows, so it can lend both without a lock.
 #[derive(Debug)]
 struct Filled {
-    /// The rows of each filled list in `vectors`.
-    rows: BTreeMap<u32, Range<usize>>,
+    lists: BTreeMap<u32, (StoredList, Range<usize>)>,
     vectors: rowmajor::Owned<f32>,
 }
 
 impl Filled {
-    /// Gather the vectors of `lists` from `overlay`, failing if a list is not live or a
-    /// member has no vector.
-    fn new(overlay: &Overlay, lists: impl Iterator<Item = u32>) -> ANNResult<Self> {
-        let mut rows = BTreeMap::new();
+    fn new(base: &Snapshot, changes: &Changes, ids: impl Iterator<Item = u32>) -> ANNResult<Self> {
+        let mut lists = BTreeMap::new();
         let mut data = Vec::new();
         let mut end = 0;
-        for id in lists {
-            let list = overlay
-                .list(id)
+        for id in ids {
+            let list = changes
+                .list(base, id)
                 .ok_or_else(|| message!("list {id} is not live"))?;
 
             for &point in &list.members {
-                let vector = overlay
-                    .vector(point)
+                let vector = changes
+                    .vector(base, point)
                     .ok_or_else(|| message!("point {point} has no vector"))?;
                 data.extend_from_slice(vector);
             }
 
             let start = end;
             end += list.members.len();
-            rows.insert(id, start..end);
+            lists.insert(id, (list.clone(), start..end));
         }
 
-        let vectors = rowmajor::Owned::try_from_data(data.into(), end, overlay.dim())
+        let vectors = rowmajor::Owned::try_from_data(data.into(), end, base.dim())
             .map_err(|err| message!("cannot gather the vectors of the filled lists: {err}"))?;
-        Ok(Self { rows, vectors })
+        Ok(Self { lists, vectors })
     }
 
-    fn contains(&self, id: u32) -> bool {
-        self.rows.contains_key(&id)
+    fn list(&self, id: u32) -> Option<&StoredList> {
+        self.lists.get(&id).map(|(list, _)| list)
+    }
+
+    fn require_list(&self, id: u32) -> ANNResult<&StoredList> {
+        self.list(id)
+            .ok_or_else(|| message!("list {id} was not filled"))
     }
 
     fn vectors(&self, id: u32) -> Option<rowmajor::Ref<'_, f32>> {
-        let rows = self.rows.get(&id)?;
+        let (_, rows) = self.lists.get(&id)?;
         self.vectors.subview(rows.clone())
     }
 }
@@ -1052,20 +1029,18 @@ impl Filled {
 // Search //
 ////////////
 
-/// A search pinned to the snapshot captured at construction.
+/// A query over the state published when each scan begins.
 #[derive(Debug)]
 pub struct Search<'p> {
     provider: &'p Provider,
-    snapshot: Arc<Snapshot>,
     query: Vec<f32>,
 }
 
 impl<'p> Search<'p> {
-    /// Begin a search for `query` over the published snapshot.
+    /// Prepare a search without taking a read lock.
     pub fn new(provider: &'p Provider, query: &[f32]) -> Self {
         Self {
             provider,
-            snapshot: provider.snapshot(),
             query: query.to_vec(),
         }
     }
@@ -1086,7 +1061,8 @@ impl traits::SearchAccessor for Search<'_> {
         A: Accumulator<Self::Id>,
     {
         async move {
-            let Snapshot { lists, vectors, .. } = &*self.snapshot;
+            let published = self.provider.read();
+            let Snapshot { lists, vectors, .. } = &*published;
             let mut stats = ScanStats {
                 cmps: lists.len(),
                 lists_scanned: 0,
@@ -1227,21 +1203,27 @@ mod tests {
         Ok(found)
     }
 
-    /// An accumulator that records every push, in order.
-    #[derive(Debug, Default)]
-    struct Pushes(Vec<(u32, f32)>);
+    /// Record emissions in order, optionally running a check inside the first push.
+    #[derive(Default)]
+    struct Pushes<'a> {
+        points: Vec<(u32, f32)>,
+        on_first: Option<&'a mut (dyn FnMut() + Send)>,
+    }
 
-    impl Accumulator<u32> for Pushes {
+    impl Accumulator<u32> for Pushes<'_> {
         fn empty_like(&self) -> Self {
             Self::default()
         }
 
         fn push(&mut self, id: u32, distance: f32) {
-            self.0.push((id, distance));
+            if let Some(on_first) = self.on_first.take() {
+                on_first();
+            }
+            self.points.push((id, distance));
         }
 
         fn merge(&mut self, other: Self) {
-            self.0.extend(other.0);
+            self.points.extend(other.points);
         }
     }
 
@@ -1250,7 +1232,7 @@ mod tests {
         let nprobe = NonZeroUsize::new(nprobe).unwrap();
         let mut pushes = Pushes::default();
         search.scan(nprobe, &mut pushes).await?;
-        Ok(pushes.0)
+        Ok(pushes.points)
     }
 
     //----------//
@@ -1261,7 +1243,7 @@ mod tests {
     fn from_lists_populates_prescribed_lists_with_zero_metrics() {
         // Routing would put point 0 at 6 in list 1, and point 2 at 1 in list 0.
         let provider = Provider::line(&[(0.0, &[6.0, -1.0]), (10.0, &[]), (20.0, &[1.0])]);
-        let snapshot = provider.snapshot();
+        let snapshot = provider.read();
 
         assert_eq!(
             snapshot.layout_1d(),
@@ -1285,7 +1267,7 @@ mod tests {
             "seeding should not count"
         );
 
-        assert!(Provider::line(&[]).snapshot().layout_1d().is_empty());
+        assert!(Provider::line(&[]).read().layout_1d().is_empty());
 
         // Dimension mismatches fail validation.
         assert_fails(
@@ -1361,7 +1343,7 @@ mod tests {
 
         build.finish().await.unwrap();
         assert_eq!(
-            provider.snapshot().layout_1d(),
+            provider.read().layout_1d(),
             [
                 (0, 0.0, vec![0.0, 1.0, 5.0, -1.0]),
                 (1, 10.0, vec![10.0, 9.0]),
@@ -1373,7 +1355,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn route_rejects_bad_batches_without_changes() {
         let provider = provider();
-        let before = provider.snapshot().layout_1d();
+        let before = provider.read().layout_1d();
 
         let cases: [(&[(u32, f32)], &str); 3] = [
             (&[], "cannot insert an empty batch"),
@@ -1385,7 +1367,7 @@ mod tests {
             assert_fails(route(&mut build, points).await, expected);
 
             build.finish().await.unwrap();
-            assert_eq!(provider.snapshot().layout_1d(), before);
+            assert_eq!(provider.read().layout_1d(), before);
         }
 
         let provider = Provider::line(&[]);
@@ -1521,7 +1503,7 @@ mod tests {
         region.finish().await.unwrap();
         build.finish().await.unwrap();
 
-        let snapshot = provider.snapshot();
+        let snapshot = provider.read();
         assert_eq!(
             snapshot.layout_1d(),
             [
@@ -1621,7 +1603,7 @@ mod tests {
         // Finishing the build publishes the changes.
         build.finish().await.unwrap();
         assert_eq!(
-            provider.snapshot().layout_1d(),
+            provider.read().layout_1d(),
             [
                 (1, 10.0, vec![10.0]),
                 (2, 20.0, vec![]),
@@ -1633,7 +1615,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn region_dropped_without_finish_discards_its_changes() {
         let provider = provider();
-        let before = provider.snapshot().layout_1d();
+        let before = provider.read().layout_1d();
         let mut build = Build::new(&provider).unwrap();
         let mut region = build.fill([0, 1].into_iter()).await.unwrap();
         region.remove_members(0, &[1]).unwrap();
@@ -1649,7 +1631,7 @@ mod tests {
         assert_fails(build.fill([3].into_iter()).await, "list 3 is not live");
 
         build.finish().await.unwrap();
-        let snapshot = provider.snapshot();
+        let snapshot = provider.read();
         assert_eq!(snapshot.layout_1d(), before);
         assert_eq!(
             snapshot.next_list(),
@@ -1768,41 +1750,62 @@ mod tests {
         provider.assert_abandoned(&before);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn build_finish_publishes_in_place_unless_the_snapshot_is_held() {
-        let provider = provider();
-        let mut expected = provider.snapshot().layout_1d();
+    #[test]
+    fn build_publishes_in_place_between_scans_on_the_same_accessor() {
+        use std::{sync::mpsc, thread, time::Duration};
 
-        // Point 3 at 4 joins list 0, in place.
-        let address = Arc::as_ptr(&provider.snapshot());
+        let rt = crate::test::tokio::current_thread_runtime();
+        let provider = provider();
+        let search = Search::new(&provider, &[14.0]);
+        let existing_vector = provider.read().vector(2).unwrap().as_ptr();
+
         let mut build = Build::new(&provider).unwrap();
-        route(&mut build, &[(3, 4.0)]).await.unwrap();
+        rt.block_on(route(&mut build, &[(3, 4.0), (4, 14.0)]))
+            .unwrap();
         let finish = build.finish();
         assert_fails(Build::new(&provider), "another build is live");
-        finish.await.unwrap();
-        expected[0].2.push(4.0);
-        assert_eq!(
-            Arc::as_ptr(&provider.snapshot()),
-            address,
-            "publishing should not copy"
+
+        assert!(
+            provider.published.try_write().is_ok(),
+            "an idle search must not block publication"
         );
 
-        // Point 4 at 14 joins list 1, in a copy: the held snapshot, and a search begun
-        // before, keep the lists they had.
-        let held = provider.snapshot();
-        let search = Search::new(&provider, &[14.0]);
-        let mut build = Build::new(&provider).unwrap();
-        route(&mut build, &[(4, 14.0)]).await.unwrap();
-        build.finish().await.unwrap();
+        // Start a real publish on another thread while the scan is emitting point 2.
+        thread::scope(|scope| {
+            let (start, ready) = mpsc::sync_channel(0);
+            let (done, published) = mpsc::channel();
+            let handle = rt.handle();
+            let writer = scope.spawn(move || {
+                ready.recv().unwrap();
+                handle.block_on(finish).unwrap();
+                done.send(()).unwrap();
+            });
+            let mut during_scan = move || {
+                start.send(()).unwrap();
+                assert_eq!(
+                    published.recv_timeout(Duration::from_millis(50)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "publication must wait for the active scan"
+                );
+            };
+            let mut pushes = Pushes {
+                on_first: Some(&mut during_scan),
+                ..Pushes::default()
+            };
+            rt.block_on(search.scan(ONE, &mut pushes)).unwrap();
+            assert_eq!(pushes.points, [(2, 16.0)]);
+            writer.join().unwrap();
+        });
 
-        assert!(!Arc::ptr_eq(&provider.snapshot(), &held));
-        assert_eq!(held.layout_1d(), expected);
-        assert_eq!(scan(&search, 1).await.unwrap(), [(2, 16.0)]);
-
-        expected[1].2.push(14.0);
-        assert_eq!(provider.snapshot().layout_1d(), expected);
-        let search = Search::new(&provider, &[14.0]);
-        assert_eq!(scan(&search, 1).await.unwrap(), [(2, 16.0), (4, 0.0)]);
+        assert_eq!(
+            rt.block_on(scan(&search, 1)).unwrap(),
+            [(2, 16.0), (4, 0.0)]
+        );
+        assert_eq!(
+            provider.read().vector(2).unwrap().as_ptr(),
+            existing_vector,
+            "publication must not copy existing vectors"
+        );
     }
 
     //--------//

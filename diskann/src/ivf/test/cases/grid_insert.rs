@@ -145,12 +145,11 @@ async fn run_build(
 
 async fn run_searches(provider: &Provider) -> Vec<GridSearch> {
     let k = 10;
-    let snapshot = provider.snapshot();
-    let all = snapshot.lists().len();
+    let (all, dim) = provider.with_snapshot(|s| (s.lists().len(), s.dim()));
     let probes: BTreeSet<_> = [1, 2, all].map(|n| n.min(all)).into_iter().collect();
     let mut searches = Vec::new();
     for coordinate in [-1.0, SIZE as f32] {
-        let query = vec![coordinate; snapshot.dim()];
+        let query = vec![coordinate; dim];
         for &nprobe in &probes {
             let (found, metrics) = run_search(provider, &query, k, nprobe).await;
             searches.push(GridSearch {

@@ -20,7 +20,7 @@ use crate::{
         },
         test::{
             assert_fails,
-            provider::{Metrics, Provider},
+            provider::{Metrics, Provider, Snapshot},
         },
     },
     test::cmp::assert_eq_verbose,
@@ -117,7 +117,7 @@ async fn kmeans_split_creates_parent_local_children_in_parent_order() {
 
             assert_eq!(emitted, children, "k {k}, {parallelism:?}");
             assert_eq!(
-                provider.snapshot().layout_1d(),
+                provider.with_snapshot(Snapshot::layout_1d),
                 expected,
                 "k {k}, {parallelism:?}"
             );
@@ -146,7 +146,7 @@ async fn kmeans_split_keeps_an_empty_child_at_the_origin() {
 
         assert_eq!(emitted, [(0, 1), (0, 2)], "{parallelism:?}");
         assert_eq!(
-            provider.snapshot().layout_1d(),
+            provider.with_snapshot(Snapshot::layout_1d),
             [(1, 4.0, vec![4.0, 4.0, 4.0, 4.0]), (2, 0.0, vec![])],
             "{parallelism:?}"
         );
