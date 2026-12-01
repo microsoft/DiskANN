@@ -120,7 +120,7 @@ use crate::{
         internal::prune,
         search::{
             record,
-            scratch::{PriorityQueueConfiguration, SearchScratch},
+            scratch::{self, PriorityQueueConfiguration, SearchScratch},
         },
         workingset::View,
     },
@@ -370,6 +370,12 @@ where
 
                     self.search.clear();
                     self.search.resize(config.l_build().get() + num_start_ids);
+                    self.search
+                        .visited
+                        .reserve(scratch::estimate_node_visited_set_size(
+                            config.max_degree().get(),
+                            config.l_build().get(),
+                        ));
                     l_build = self.search.best.search_l();
 
                     self.prune

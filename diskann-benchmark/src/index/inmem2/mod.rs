@@ -12,11 +12,8 @@ mod quantized;
 
 mod common;
 
-/// The [`diskann_inmem::Provider`] used throughout inmem benchmarks.
-type Provider<T> = diskann_inmem::Provider<T, u32>;
-
-/// The [`diskann::graph::DiskANNIndex`] used throughout inmem benchmarks.
-type Index<T> = diskann::graph::DiskANNIndex<Provider<T>>;
+/// The [`diskann_inmem::Index`] used throughout inmem benchmarks.
+type Index<R> = diskann_inmem::Index<R, u32>;
 
 //--------------//
 // Registration //

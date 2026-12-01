@@ -55,7 +55,7 @@ pub mod streaming;
 
 // Rayon utilities
 #[cfg(feature = "sync")]
-mod rayon;
+pub mod rayon;
 
 /// # Notes on Testing
 ///

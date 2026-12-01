@@ -13,9 +13,8 @@ use std::{io::Write, num::NonZeroUsize, sync::Arc};
 use diskann::{
     flat::{knn_search, DistancesUnordered},
     graph::{glue::CopyIds, SearchOutputBuffer},
-    provider::HasId,
     utils::VectorRepr,
-    ANNResult,
+    ANNResult, HasId,
 };
 use diskann_benchmark_core::{self as benchmark_core, recall::GroundTruthMode, search};
 use diskann_benchmark_runner::{

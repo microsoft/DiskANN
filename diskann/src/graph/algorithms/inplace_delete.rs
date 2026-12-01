@@ -23,10 +23,12 @@
 //! 2. Given a scalar number of replacements `r`, compute a set of pending graph
 //!    modifications `G` by
 //!    ```math
-//!    G = { (a, b) | a in I, b in R, distance(a, b) is within the top r for b in R }
-//!                                           union
-//!        { (b, a) | a in O, b in R, distance(a, b) is within the top r for b in R }
+//!    G = { (a, b) | a ∈ I, b ∈ R, distance(a, b) is within the top r for b ∈ R }
+//!                                        union
+//!        { (b, a) | a ∈ O, b ∈ R, distance(a, b) is within the top r for b ∈ R }
 //!    ```
+//!    In other words, the in-neighbors set `I` get routed to the replacement set `R`, and
+//!    the replacement set `R` gets routed to the out-neighbors set `O`.
 //!
 //! 3. Add all edges in `G` to the graph, grouped by source node, pruning whenever the
 //!    resulting adjacency list would exceed [`Config::max_degree`].
@@ -43,7 +45,7 @@
 //! * [`TwoHopAndOneHop`]: `O` and `R` contain the live members of `v`'s adjacency list.
 //!   The incoming-neighbor candidates `C` are computed as
 //!   ```math
-//!   C = O union { b | there exists an edge (a, b) where a in O and b is live }
+//!   C = O ∪ { b | ∃ an edge (a, b) where a ∈ O and b is live }
 //!   ```
 //!   Finally, `I` is the subset of `C` with an edge to `v`.
 //!
@@ -146,7 +148,6 @@ where
 {
     /// Output: The delta to apply as a result of running the algorithm.
     edges: HashMap<I, BackedgeBuffer<I>>,
-
     prune: prune::Scratch<I>,
     pool: Vec<Neighbor<I>>,
     out_neighbors: AdjacencyList<I>,
@@ -311,6 +312,7 @@ impl OneHop {
     {
         let Self { replacements } = self.clone();
 
+        // Get the valid `out_neighbors`.
         accessor
             .prune_accessor()
             .borrow_mut()
@@ -321,6 +323,9 @@ impl OneHop {
 
         accessor.keep_live(&mut scratch.out_neighbors).await?;
 
+        // Compute the `in_neighbors` as the members of `out_neighbors` with an edge to `id`.
+        //
+        // Temporarily use `scratch.replace` as scratch space.
         scratch.in_neighbors.clear();
         scratch
             .in_neighbors
@@ -339,7 +344,7 @@ impl OneHop {
         )
         .await?;
 
-        // The candidates are just the filtered `out_neighbors`.
+        // The `replacement` candidates are just the filtered `out_neighbors`.
         //
         // We can reuse `buf` as the target to save an allocation.
         scratch.replace.overwrite_trusted(&scratch.out_neighbors);
@@ -377,6 +382,8 @@ impl TwoHopAndOneHop {
         A: Access,
     {
         let Self { replacements } = self.clone();
+
+        // Get the valid `out_neighbors`.
         accessor
             .prune_accessor()
             .borrow_mut()
@@ -387,6 +394,9 @@ impl TwoHopAndOneHop {
 
         accessor.keep_live(&mut scratch.out_neighbors).await?;
 
+        // Compute the two-hop expansion. During the initial exploration, we defer
+        // partitioning of the live nodes until after the two hop expansion to make just
+        // a single call to `keep_live`.
         let set = &mut scratch.set;
         set.clear();
 
@@ -403,23 +413,26 @@ impl TwoHopAndOneHop {
             }
         }
 
+        // Remove edges to `id` and keep just the live members of the two-hop expansion.
         set.remove(&id);
         scratch
             .in_neighbors
             .replace_from_iter_unique(set.iter().copied());
         accessor.keep_live(&mut scratch.in_neighbors).await?;
 
+        // Compute `in_neighbors` as those in the two hop expansion with a edge to `id`.
         let mut prune = accessor.prune_accessor();
+        let temp = &mut scratch.replace;
         keep_items_referencing(
             &mut scratch.in_neighbors,
             id,
             prune.borrow_mut().neighbors().borrow_mut(),
-            &mut scratch.replace,
+            temp,
         )
         .await?;
 
+        // Replacement candidates are the same as the out-neighbors.
         scratch.replace.overwrite_trusted(&scratch.out_neighbors);
-
         FilterCandidates { replacements }
             .filter_candidates(prune.borrow_mut(), scratch)
             .await?;

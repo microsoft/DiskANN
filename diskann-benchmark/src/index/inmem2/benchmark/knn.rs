@@ -35,7 +35,7 @@ use diskann_benchmark_runner::{
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::{self, Matrix};
 
-use crate::{index::inmem2::common::FromRawWith, utils::nz};
+use crate::{index::inmem2::{Index, common::FromRawWith}, utils::nz};
 
 pub(in crate::index::inmem2) mod dto {
     use super::*;
@@ -255,16 +255,16 @@ impl Plan {
     /// Run each search point in `self` over `index` aggregating all results.
     ///
     /// Queries must be non-empty and have the same row count as `groundtruth`.
-    pub(in crate::index::inmem2) fn search<T, S>(
+    pub(in crate::index::inmem2) fn search<T, R>(
         &self,
-        index: Arc<S>,
-        queries: Arc<rowmajor::Owned<T>>,
+        index: &Index<R>,
+        queries: rowmajor::Ref<'_, T>,
         groundtruth: &dyn dbc::recall::Rows<u32>,
         output: Option<&mut dyn dbr::Output>,
     ) -> anyhow::Result<Stats>
     where
-        T: Send + Sync + 'static,
-        S: Search<T>,
+        R: for<'a> di::repr::Search<Query<'a> = &'a [T]>,
+        T: Sync,
     {
         anyhow::ensure!(queries.nrows() != 0, "search queries cannot be empty");
         anyhow::ensure!(
@@ -274,10 +274,13 @@ impl Plan {
             groundtruth.nrows(),
         );
 
-        let searcher = Searcher { index, queries };
+        let searcher = Searcher {
+            index: index.read()?,
+            queries,
+        };
 
-        let raw = dbc::search::search_all(
-            Arc::new(searcher),
+        let raw = dbc::search::sync::search_all(
+            &searcher,
             self.sweep.iter().cloned(),
             Aggregator::new(groundtruth, dbc::recall::GroundTruthMode::Fixed),
         )?;
@@ -350,18 +353,18 @@ impl Knn {
     }
 
     /// Run a Knn search on `index`. Queries and groundtruth will be loaded from disk.
-    pub(in crate::index::inmem2) fn search<T, S>(
+    pub(in crate::index::inmem2) fn search<T, R>(
         &self,
-        index: Arc<S>,
+        index: &Index<R>,
         output: Option<&mut dyn dbr::Output>,
     ) -> anyhow::Result<Stats>
     where
-        T: bytemuck::Pod + Send + Sync + 'static,
-        S: Search<T>,
+        T: bytemuck::Pod + Sync,
+        R: for<'a> di::repr::Search<Query<'a> = &'a [T]>,
     {
         let queries = self.queries_arc::<T>()?;
         let groundtruth = self.groundtruth()?;
-        self.plan.search(index, queries, &groundtruth, output)
+        self.plan.search(index, queries.as_view(), &groundtruth, output)
     }
 }
 
@@ -422,7 +425,7 @@ pub(in crate::index::inmem2) struct Counters {
 }
 
 impl Counters {
-    fn new(stats: &diskann::graph::index::SearchStats) -> Self {
+    fn new(stats: &diskann::graph::algorithms::SearchStats) -> Self {
         Self {
             cmps: stats.cmps.into_usize(),
             hops: stats.hops.into_usize(),
@@ -430,30 +433,16 @@ impl Counters {
     }
 }
 
-/// We use this with [`Searcher`] to implement [`dbc::search::Search`].
-pub(in crate::index::inmem2) trait Search<T>:
-    Send + Sync + 'static
-{
-    fn knn<B>(
-        &self,
-        parameters: &Parameters,
-        query: &[T],
-        buffer: &mut B,
-    ) -> impl Future<Output = ANNResult<Counters>> + Send
-    where
-        B: diskann::graph::SearchOutputBuffer<u32> + Send;
-}
-
 /// New-type adaptor for [`dbc::search::Search`].
-struct Searcher<K, T> {
-    index: Arc<K>,
-    queries: Arc<rowmajor::Owned<T>>,
+struct Searcher<'a, R, T> {
+    index: di::index::Read<'a, R, u32>,
+    queries: rowmajor::Ref<'a, T>,
 }
 
-impl<K, T> dbc::search::Search for Searcher<K, T>
+impl<R, T> dbc::search::sync::Search for Searcher<'_, R, T>
 where
-    K: Search<T>,
-    T: Send + Sync + 'static,
+    R: for<'a> di::repr::Search<Query<'a> = &'a [T]>,
+    T: Sync,
 {
     type Id = u32;
     type Parameters = Parameters;
@@ -472,49 +461,11 @@ where
         parameters: &Parameters,
         buffer: &mut B,
         index: usize,
-    ) -> impl Future<Output = ANNResult<Counters>> + Send
-    where
-        B: diskann::graph::SearchOutputBuffer<u32> + Send,
-    {
-        self.index.knn(parameters, self.queries.row(index), buffer)
-    }
-}
-
-impl<T> Search<T> for diskann::graph::DiskANNIndex<di::Provider<di::repr::Full<T>, u32>>
-where
-    T: di::repr::FullPrecision,
-{
-    async fn knn<B>(
-        &self,
-        parameters: &Parameters,
-        query: &[T],
-        buffer: &mut B,
     ) -> ANNResult<Counters>
     where
         B: diskann::graph::SearchOutputBuffer<u32> + Send,
     {
-        let stats = self
-            .search(parameters.knn, &di::Strategy, &di::Context, query, buffer)
-            .await?;
-
-        Ok(Counters::new(&stats))
-    }
-}
-
-impl Search<f32> for diskann::graph::DiskANNIndex<di::Provider<di::repr::Quantized, u32>> {
-    async fn knn<B>(
-        &self,
-        parameters: &Parameters,
-        query: &[f32],
-        buffer: &mut B,
-    ) -> ANNResult<Counters>
-    where
-        B: diskann::graph::SearchOutputBuffer<u32> + Send,
-    {
-        let stats = self
-            .search(parameters.knn, &di::Strategy, &di::Context, query, buffer)
-            .await?;
-
+        let stats = self.index.search(self.queries.row(index), parameters.knn, buffer)?;
         Ok(Counters::new(&stats))
     }
 }

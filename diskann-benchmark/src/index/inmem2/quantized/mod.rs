@@ -253,12 +253,11 @@ fn run_quantized(
         },
     )?;
 
-    let provider = di::Provider::<di::repr::Quantized, u32>::new(config)?;
-    let engine = build.engine(provider)?;
+    let engine = build.engine(config)?;
 
     // Run benchmarks.
     let build = engine.build(dataset, Some(output))?;
-    let search = search.search::<f32, _>(engine.index().clone(), Some(output))?;
+    let search = search.search::<f32, _>(&engine.index(), Some(output))?;
 
     Ok(inmem2::benchmark::BuildAndSearchStats { build, search })
 }

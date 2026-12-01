@@ -451,7 +451,6 @@ where
 #[derive(Debug)]
 pub struct Write<'a, R, M>
 where
-    R: repr::Representation, // FIXME: Remove structural bounds
     M: Id,
 {
     index: &'a Index<R, M>,
@@ -460,7 +459,6 @@ where
 
 impl<'a, R, M> Write<'a, R, M>
 where
-    R: repr::Representation, // FIXME: Remove structural bounds
     M: Id,
 {
     // FIXME: Add a proper roll-back guard.

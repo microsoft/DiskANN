@@ -251,6 +251,10 @@ impl glue::SearchAccessor for Search<'_> {
     {
         ready(move || self.expand_beam(ids, |i| pred.eval_mut(i), on_neighbors))
     }
+
+    fn max_degree_hint(&self) -> Option<std::num::NonZeroUsize> {
+        std::num::NonZeroUsize::new(self.neighbors.max_degree().value())
+    }
 }
 
 //-----------------//

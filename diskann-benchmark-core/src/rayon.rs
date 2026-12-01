@@ -6,8 +6,7 @@
 use std::num::NonZeroUsize;
 
 /// Create a generic multi-threaded pool with `num_threads`.
-#[cfg(test)]
-pub(crate) fn runtime(num_threads: NonZeroUsize) -> anyhow::Result<rayon::ThreadPool>
+pub fn runtime(num_threads: NonZeroUsize) -> anyhow::Result<rayon::ThreadPool>
 where
 {
     runtime_with(num_threads, |x| x)

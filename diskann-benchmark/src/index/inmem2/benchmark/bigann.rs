@@ -27,6 +27,7 @@ use std::{
 use diskann_benchmark_core::{
     self as dbc,
     streaming::{executors::bigann, Executor},
+    build::ids::{ToId, ToIdSized},
 };
 use diskann_benchmark_runner::{
     self as dbr,
@@ -34,15 +35,17 @@ use diskann_benchmark_runner::{
     utils::{
         datatype::{AsDataType, DataType},
         percentiles, MicroSeconds,
+        fmt::KeyValue,
     },
 };
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::{self as dv};
+use diskann::ANNResult;
 
 use crate::{
     index::{
-        inmem2::{self, common::FromRawWith, Provider},
+        inmem2::{self, common::FromRawWith, Index},
         streaming::stats::GenericStats,
     },
     utils::{nz, SimilarityMeasure},
@@ -85,20 +88,14 @@ pub(in crate::index::inmem2) mod dto {
         pub(super) build: inmem2::benchmark::build::dto::Config,
         pub(super) search: inmem2::benchmark::knn::dto::StreamingKnn,
         pub(super) runbook: RunBook,
-        pub(super) delete_method: crate::inputs::graph_index::InplaceDeleteMethod,
-        pub(super) delete_num_to_replace: NonZeroUsize,
     }
 
     impl Streaming {
         pub(in crate::index::inmem2) fn example() -> Self {
-            nz!(TO_REPLACE = 3);
-
             Self {
                 build: inmem2::benchmark::build::dto::Config::example(),
                 search: inmem2::benchmark::knn::dto::StreamingKnn::example(),
                 runbook: RunBook::example(),
-                delete_method: crate::inputs::graph_index::InplaceDeleteMethod::TwoHopAndOneHop,
-                delete_num_to_replace: TO_REPLACE,
             }
         }
     }
@@ -200,14 +197,11 @@ impl std::fmt::Display for RunBook {
 /// * Index build parameters.
 /// * Index search parameters for all search points.
 /// * Runbook with data, queries, and groundtruth.
-/// * Inplace Deletion parameters.
 #[derive(Debug)]
 pub(in crate::index::inmem2) struct Streaming {
     build: inmem2::benchmark::build::Config,
     search: inmem2::benchmark::knn::Plan,
     runbook: RunBook,
-    delete_method: diskann::graph::InplaceDeleteMethod,
-    delete_num_to_replace: NonZeroUsize,
 }
 
 impl Streaming {
@@ -255,22 +249,20 @@ impl Streaming {
     }
 
     /// Create an [`Engine`] for the build, delete, and search steps.
-    pub(in crate::index::inmem2) fn engine<R>(
+    pub(in crate::index::inmem2) fn engine<C>(
         &self,
-        provider: Provider<R>,
-    ) -> anyhow::Result<Engine<'_, R>>
+        repr_config: C,
+    ) -> anyhow::Result<Engine<'_, C::Representation>>
     where
-        R: di::repr::Representation,
+        C: di::repr::RepresentationConfig,
     {
-        let build = self.build.engine(provider)?;
+        let build = self.build.engine(repr_config)?;
         let num_threads = self.build.num_threads();
 
         Ok(Engine {
             build,
             num_threads,
             search: &self.search,
-            delete_method: self.delete_method,
-            delete_num_to_replace: self.delete_num_to_replace,
         })
     }
 
@@ -301,8 +293,6 @@ impl FromRawWith for Streaming {
             runbook,
             build,
             search,
-            delete_method,
-            delete_num_to_replace,
         } = raw;
 
         let runbook = RunBook::from_raw_with(runbook, checker)?;
@@ -313,8 +303,6 @@ impl FromRawWith for Streaming {
             runbook,
             build,
             search,
-            delete_method: (*delete_method).into(),
-            delete_num_to_replace: *delete_num_to_replace,
         })
     }
 }
@@ -325,8 +313,6 @@ impl std::fmt::Display for Streaming {
             build,
             search,
             runbook,
-            delete_method,
-            delete_num_to_replace,
         } = self;
 
         let mut kv = dbr::utils::fmt::KeyValue::new();
@@ -334,8 +320,6 @@ impl std::fmt::Display for Streaming {
         kv.push("runbook", runbook);
         kv.push("build", build);
         kv.push("search", search);
-        kv.push_debug("delete_method", delete_method);
-        kv.push("delete_num_to_replace", delete_num_to_replace);
         kv.fmt(f)
     }
 }
@@ -395,18 +379,77 @@ impl<T> Runner<T> {
 ///
 /// * A tokio runtime to use for all build operations.
 /// * Parameters for the search phases.
-/// * Deletion parameters.
 #[derive(Debug)]
-pub(in crate::index::inmem2) struct Engine<'a, R>
-where
-    R: di::repr::Representation,
-{
+pub(in crate::index::inmem2) struct Engine<'a, R> {
     build: inmem2::benchmark::build::Engine<R>,
     num_threads: NonZeroUsize,
     search: &'a inmem2::benchmark::knn::Plan,
-    delete_method: diskann::graph::InplaceDeleteMethod,
-    delete_num_to_replace: NonZeroUsize,
 }
+
+impl<R> Engine<'_, R> {
+    fn delete_inner(&mut self, ids: std::ops::Range<u32>) -> anyhow::Result<GenericStats>
+    where
+        R: di::repr::Insert,
+    {
+        let runner = Delete {
+            index: &self.build.index(),
+            ids: dbc::build::ids::Range::new(ids),
+        };
+
+        let r = self.build.runtime().install(|| dbc::build::sync::build(
+            &runner,
+            diskann_benchmark_core::build::Parallelism::fixed(
+                Some(diskann::utils::ONE),
+                self.num_threads,
+            ),
+        ))?;
+
+        Ok(GenericStats::new("delete".into(), r)?)
+    }
+
+    fn insert_inner<T>(
+        &mut self,
+        data: rowmajor::Ref<'_, T>,
+        ids: std::ops::Range<u32>,
+    ) -> anyhow::Result<inmem2::benchmark::build::Stats>
+    where
+        R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
+        T: Clone + Send + Sync + 'static,
+    {
+        self.build.build_for(Arc::new(data.to_rowmajor_owned()), ids, None)
+    }
+}
+
+//----------//
+// Builders //
+//----------//
+
+#[derive(Debug)]
+struct Delete<'a, R> {
+    index: &'a Index<R>,
+    ids: dbc::build::ids::Range<u32>,
+}
+
+impl<R> dbc::build::sync::Build for Delete<'_, R>
+where
+    R: di::repr::Insert,
+{
+    type Output = ();
+
+    fn num_data(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn build(&self, range: std::ops::Range<usize>) -> ANNResult<()> {
+        let write = self.index.write()?;
+        for position in range {
+            let id = self.ids.to_id(position)?;
+            write.delete(&id)?
+        }
+        Ok(())
+    }
+}
+
 
 impl<T> dbc::streaming::Stream<bigann::DataArgs<T, u32>> for Engine<'_, di::repr::Full<T>>
 where
@@ -420,7 +463,7 @@ where
     ) -> anyhow::Result<Self::Output> {
         let stats = self
             .search
-            .search(self.build.index().clone(), queries, groundtruth, None)?;
+            .search(&self.build.index(), queries.as_view(), groundtruth, None)?;
 
         Ok(Step::Search(stats))
     }
@@ -429,62 +472,24 @@ where
         &mut self,
         (data, ids): (rowmajor::Ref<'_, T>, std::ops::Range<usize>),
     ) -> anyhow::Result<Self::Output> {
-        let stats = self.build.build_for(
-            Arc::new(data.to_rowmajor_owned()),
-            (ids.start as u32)..(ids.end as u32),
-            None,
-        )?;
-
+        let ids = ids.start as u32..ids.end as u32;
+        let stats = self.insert_inner(data, ids)?;
         Ok(Step::Insert(stats))
     }
 
     fn delete(&mut self, ids: std::ops::Range<usize>) -> anyhow::Result<Self::Output> {
-        let runner = dbc::streaming::graph::InplaceDelete::new(
-            self.build.index().clone(),
-            di::Strategy,
-            self.delete_num_to_replace.get(),
-            self.delete_method,
-            dbc::build::ids::Range::new(ids.start as u32..ids.end as u32),
-        );
-
-        let r = dbc::build::build(
-            runner,
-            diskann_benchmark_core::build::Parallelism::fixed(
-                Some(diskann::utils::ONE),
-                self.num_threads,
-            ),
-            self.build.runtime(),
-        )?;
-
-        Ok(Step::Delete(GenericStats::new("delete".into(), r)?))
+        let stats = self.delete_inner(ids.start as u32..ids.end as u32)?;
+        Ok(Step::Delete(stats))
     }
 
     fn replace(
         &mut self,
         (data, ids): (rowmajor::Ref<'_, T>, std::ops::Range<usize>),
     ) -> anyhow::Result<Self::Output> {
-        use diskann::provider::Delete;
-
-        // TODO: This is kind of a hack. It would be ideal to parallelize this.
-        //
-        // Also, this is *way* more expensive than it needs to be because each delete creates
-        // and then destroys an EBR guard.
-        for id in ids.clone() {
-            self.build.runtime().block_on(
-                self.build
-                    .index()
-                    .provider()
-                    .delete(&di::Context, &(id as u32)),
-            )?;
-        }
-
-        let stats = self.build.build_for(
-            Arc::new(data.to_rowmajor_owned()),
-            (ids.start as u32)..(ids.end as u32),
-            None,
-        )?;
-
-        Ok(Step::Replace(stats))
+        let ids = ids.start as u32..ids.end as u32;
+        let delete = self.delete_inner(ids.clone())?;
+        let insert = self.insert_inner(data, ids)?;
+        Ok(Step::Replace { delete, insert })
     }
 
     fn maintain(&mut self, _: ()) -> anyhow::Result<Self::Output> {
@@ -506,7 +511,10 @@ where
 pub(in crate::index::inmem2) enum Step {
     Search(inmem2::benchmark::knn::Stats),
     Insert(inmem2::benchmark::build::Stats),
-    Replace(inmem2::benchmark::build::Stats),
+    Replace {
+        delete: GenericStats,
+        insert: inmem2::benchmark::build::Stats,
+    },
     Delete(GenericStats),
     Maintain,
 }
@@ -524,7 +532,7 @@ impl Step {
         match self {
             Self::Search(_) => "search",
             Self::Insert(_) => "insert",
-            Self::Replace(_) => "replace",
+            Self::Replace { .. } => "replace",
             Self::Delete(_) => "delete",
             Self::Maintain => "maintain",
         }
@@ -540,8 +548,11 @@ impl std::fmt::Display for Step {
             Self::Insert(stats) => {
                 write!(f, "{}", stats)
             }
-            Self::Replace(stats) => {
-                write!(f, "{}", stats)
+            Self::Replace { delete, insert } => {
+                let mut kv = KeyValue::new();
+                kv.push("delete", delete);
+                kv.push("insert", insert);
+                kv.fmt(f)
             }
             Self::Delete(stats) => {
                 write!(f, "{}", stats)
@@ -561,10 +572,14 @@ impl std::fmt::Display for Stats {
 
         let search_steps = steps.iter().filter(|step| step.is_search()).count();
 
-        let other_rows = steps
+        let other_rows: usize = steps
             .iter()
-            .filter(|s| !matches!(s, Step::Maintain | Step::Search(_)))
-            .count();
+            .map(|s| match s {
+                Step::Search(_) | Step::Maintain => 0,
+                Step::Insert(_) | Step::Delete(_) => 1,
+                Step::Replace { .. } => 2,
+            })
+            .sum();
 
         if other_rows != 0 {
             let header = [
@@ -608,14 +623,24 @@ impl std::fmt::Display for Stats {
                         row += 1;
                         stage += 1;
                     }
-                    Step::Replace(step) => {
+                    Step::Replace { delete, insert } => {
                         let mut r = table.row(row);
                         write_step(
                             &mut r,
                             stage,
-                            "replace",
-                            step.total_time(),
-                            step.latencies(),
+                            "replace-delete",
+                            delete.total_time(),
+                            delete.latencies(),
+                        );
+                        row += 1;
+
+                        let mut r = table.row(row);
+                        write_step(
+                            &mut r,
+                            stage,
+                            "replace-insert",
+                            insert.total_time(),
+                            insert.latencies(),
                         );
                         row += 1;
                         stage += 1;

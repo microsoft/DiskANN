@@ -185,12 +185,11 @@ where
             start,
         )?;
 
-        let provider = di::Provider::<_, u32>::new(config)?;
-        let engine = input.build.engine(provider)?;
+        let engine = input.build.engine(config)?;
         let build = engine.build(data, Some(output))?;
         let search = input
             .search
-            .search::<T, _>(engine.index().clone(), Some(output))?;
+            .search::<T, _>(&engine.index(), Some(output))?;
 
         Ok(Self::Output { build, search })
     }
@@ -313,8 +312,7 @@ where
             start,
         )?;
 
-        let provider = di::Provider::<_, u32>::new(config)?;
-        let engine = stream.engine(provider)?;
+        let engine = stream.engine(config)?;
         let runner = stream.runner(data)?;
         let stats = runner.run(engine, output)?;
 

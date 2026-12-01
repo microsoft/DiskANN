@@ -48,7 +48,7 @@ use std::{
 };
 use strum::VariantArray;
 use thiserror::Error;
-use tokio::{sync::watch};
+use tokio::sync::watch;
 
 use crate::{
     SearchResults, VectorQuantType,
@@ -309,7 +309,9 @@ pub(crate) enum Runtime {
 impl Runtime {
     /// Construct a new [`Runtime`] using [`tokio::runtime::Builder::new_current_thread`].
     pub(crate) fn new_current_thread() -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         Self::Owned(runtime)
     }
 
@@ -326,7 +328,7 @@ impl Runtime {
     /// See: [`tokio::runtime::Runtime::block_on`].
     fn block_on<F>(&self, fut: F) -> F::Output
     where
-        F: core::future::Future
+        F: core::future::Future,
     {
         match self {
             Self::Owned(runtime) => runtime.block_on(fut),
@@ -1979,7 +1981,11 @@ impl<T: VectorRepr> GarnetProvider<T> {
 }
 
 impl<T: VectorRepr> GarnetProvider<T> {
-    pub(crate) fn delete(&self, context: &Context, gid: &GarnetId) -> Result<(), GarnetProviderError> {
+    pub(crate) fn delete(
+        &self,
+        context: &Context,
+        gid: &GarnetId,
+    ) -> Result<(), GarnetProviderError> {
         let id = self.to_internal_id(context, gid)?;
 
         // Delete mappings, so vector will no longer be returned.
@@ -2935,7 +2941,11 @@ impl<'a, T: VectorRepr> diskann::graph::algorithms::inplace_delete::Access
         let mut result: ANNResult<()> = Ok(());
         ids.retain(|id| {
             if result.is_ok() {
-                match self.prune.provider.status_by_internal_id(self.prune.context, *id) {
+                match self
+                    .prune
+                    .provider
+                    .status_by_internal_id(self.prune.context, *id)
+                {
                     Ok(status) => status.is_valid(),
                     Err(err) => {
                         result = Err(err.into());
@@ -2973,12 +2983,10 @@ mod tests {
     };
 
     use dashmap::DashMap;
-    use diskann::{
-        graph::{
-            config::{self, defaults::GRAPH_SLACK_FACTOR},
-            search,
-            compat::ElementStatus,
-        },
+    use diskann::graph::{
+        compat::ElementStatus,
+        config::{self, defaults::GRAPH_SLACK_FACTOR},
+        search,
     };
     use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
     use diskann_vector::distance::Metric;
@@ -2994,7 +3002,7 @@ mod tests {
         },
         provider::{
             DEFAULT_START_POINT_ID, GarnetProvider, GarnetProviderError, QUANT_STATE_KEY,
-            RESERVATION_RETRY_LIMIT, Runtime
+            RESERVATION_RETRY_LIMIT, Runtime,
         },
         quantization::{GarnetQuantizer, Spherical1Bit},
         test_utils::{LOGS, Store, q8_state_with_identity_transform},
@@ -3167,7 +3175,9 @@ mod tests {
             let update_ctx = state.context();
             assert_waits_for_range(&provider, internal_id..internal_id + 1, should_wait, || {
                 let updated = [1.0f32, 0.0];
-                let guard = provider.set_element(&update_ctx, &id, (&updated, &[])).unwrap();
+                let guard = provider
+                    .set_element(&update_ctx, &id, (&updated, &[]))
+                    .unwrap();
                 guard.complete();
                 assert!(update_ctx.insert_is_update());
                 if let Some(quantizer) = &provider.quantizer
@@ -4175,7 +4185,14 @@ mod tests {
             let id = GarnetId::from(bytemuck::bytes_of(&42u32));
             let vector = [0.0f32, 1.0];
             provider.maybe_set_start_point(&ctx, &vector).unwrap();
-            DynIndex::insert(&provider, &ctx, &id, bytemuck::cast_slice(&vector), b"before").unwrap();
+            DynIndex::insert(
+                &provider,
+                &ctx,
+                &id,
+                bytemuck::cast_slice(&vector),
+                b"before",
+            )
+            .unwrap();
             let internal_id = provider.to_internal_id(&ctx, &id).unwrap();
 
             // Hold the ID reservation and verify the mutation waits until it is released.

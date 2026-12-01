@@ -13,7 +13,10 @@
 
 use std::{io::Write, num::NonZeroUsize, sync::Arc};
 
-use diskann_benchmark_core::{self as dbc};
+use diskann_benchmark_core::{
+    self as dbc,
+    build::ids::{ToId, ToIdSized},
+};
 use diskann_benchmark_runner::{
     self as dbr,
     report::{
@@ -25,10 +28,11 @@ use diskann_benchmark_runner::{
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::{self as dv};
+use diskann::ANNResult;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    index::inmem2::{Index, Provider},
+    index::inmem2::{Index},
     utils::{nz, progress::Progress},
 };
 
@@ -191,12 +195,12 @@ impl Config {
     ///
     /// The resulting [`diskann::graph::DiskANNIndex`] will use the parsed
     /// [`diskann::graph::Config`] contained within `self`.
-    pub(in crate::index::inmem2) fn engine<R>(
+    pub(in crate::index::inmem2) fn engine<C>(
         &self,
-        provider: Provider<R>,
-    ) -> anyhow::Result<Engine<R>>
+        repr_config: C,
+    ) -> anyhow::Result<Engine<C::Representation>>
     where
-        R: di::repr::Representation,
+        C: di::repr::RepresentationConfig,
     {
         let Self {
             config,
@@ -205,11 +209,7 @@ impl Config {
         } = self;
 
         Engine::new(
-            Arc::new(diskann::graph::DiskANNIndex::new(
-                config.clone(),
-                provider,
-                None,
-            )),
+            Arc::new(Index::new(repr_config, config.clone())?),
             insert.clone(),
             *num_threads,
         )
@@ -244,12 +244,9 @@ impl std::fmt::Display for Config {
 /// An execution engine for running index builds on the [`diskann::graph::DiskANNIndex`]
 /// constructed from the [`di::repr::Representation`] `R`.
 #[derive(Debug)]
-pub(in crate::index::inmem2) struct Engine<R>
-where
-    R: Send + Sync + 'static,
-{
+pub(in crate::index::inmem2) struct Engine<R> {
     index: Arc<Index<R>>,
-    runtime: tokio::runtime::Runtime,
+    runtime: rayon::ThreadPool,
     insert: Insert,
     num_threads: NonZeroUsize,
 }
@@ -263,7 +260,7 @@ where
         insert: Insert,
         num_threads: NonZeroUsize,
     ) -> anyhow::Result<Self> {
-        let runtime = dbc::tokio::runtime(num_threads.get())?;
+        let runtime = dbc::rayon::runtime(num_threads)?;
         Ok(Self {
             index,
             runtime,
@@ -278,7 +275,7 @@ where
     }
 
     /// Return the underlying [`tokio::runtime::Runtime`].
-    pub(in crate::index::inmem2) fn runtime(&self) -> &tokio::runtime::Runtime {
+    pub(in crate::index::inmem2) fn runtime(&self) -> &rayon::ThreadPool {
         &self.runtime
     }
 
@@ -293,7 +290,7 @@ where
         mut output: Option<&mut dyn dbr::Output>,
     ) -> anyhow::Result<Stats>
     where
-        R: for<'a> di::repr::Insert<Query<'a> = &'a [T]>,
+        R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
         T: Clone + Send + Sync + 'static,
     {
         if ids.is_empty() {
@@ -310,7 +307,6 @@ where
 
         let index = self.index.clone();
         let runtime = self.runtime();
-        let strategy = di::Strategy;
         let ids = dbc::build::ids::Range::<u32>::new(ids);
 
         let progress_binding = output.as_mut().map(|o| Progress::new(*o));
@@ -320,22 +316,29 @@ where
 
         let results = match self.insert {
             Insert::Single => {
-                let runner = dbc::build::graph::SingleInsert::new(index, data, strategy, ids);
-                dbc::build::build_tracked(
-                    runner,
-                    dbc::build::Parallelism::dynamic(diskann::utils::ONE, self.num_threads),
-                    runtime,
-                    progress,
-                )?
+                let runner = Build {
+                    write: self.index.write()?,
+                    data: data.as_view(),
+                    ids,
+                };
+
+                runtime.install(|| {
+                    dbc::build::sync::build_tracked(
+                        &runner,
+                        dbc::build::Parallelism::dynamic(diskann::utils::ONE, self.num_threads),
+                        progress,
+                    )
+                })?
             }
             Insert::Multi { batch_size } => {
-                let runner = dbc::build::graph::MultiInsert::new(index, data, strategy, ids);
-                dbc::build::build_tracked(
-                    runner,
-                    dbc::build::Parallelism::sequential(batch_size),
-                    runtime,
-                    progress,
-                )?
+                todo!();
+                // let runner = dbc::build::graph::MultiInsert::new(index, data, strategy, ids);
+                // dbc::build::build_tracked(
+                //     runner,
+                //     dbc::build::Parallelism::sequential(batch_size),
+                //     runtime,
+                //     progress,
+                // )?
             }
         };
 
@@ -355,7 +358,7 @@ where
         output: Option<&mut dyn dbr::Output>,
     ) -> anyhow::Result<Stats>
     where
-        R: for<'a> di::repr::Insert<Query<'a> = &'a [T]>,
+        R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
         T: Clone + Send + Sync + 'static,
     {
         let nrows = u32::try_from(data.nrows()).map_err(|_| {
@@ -366,6 +369,33 @@ where
         })?;
 
         self.build_for(data, 0..nrows, output)
+    }
+}
+
+#[derive(Debug)]
+struct Build<'a, R, T> {
+    write: di::index::Write<'a, R, u32>,
+    data: rowmajor::Ref<'a, T>,
+    ids: dbc::build::ids::Range<u32>,
+}
+
+impl<R, T> dbc::build::sync::Build for Build<'_, R, T>
+where
+    R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
+    T: Sync,
+{
+    type Output = ();
+
+    fn num_data(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn build(&self, range: std::ops::Range<usize>) -> ANNResult<()> {
+        for position in range {
+            let external = self.ids.to_id(position)?;
+            self.write.insert(self.data.row(position), external)?;
+        }
+        Ok(())
     }
 }
 
