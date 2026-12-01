@@ -8,12 +8,11 @@
 
 use std::num::NonZeroUsize;
 
-use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
-use diskann_vector::{
-    Norm,
-    norm::FastL2NormSquared,
-    topk::{Candidate, insert_sorted},
+use diskann_utils::{
+    slice::insert_sorted,
+    views::rowmajor::{self, Matrix, MatrixMut},
 };
+use diskann_vector::{Norm, norm::FastL2NormSquared};
 use diskann_wide::{Architecture, SIMDFloat, SIMDMask, arch::Scalar};
 
 diskann_wide::alias!(f32x4<A> = f32x4);
@@ -31,7 +30,7 @@ use crate::{
         maxsim::packed_f32_x_unpacked_f32::{ExtraWide, dot_tile},
         num::{Bytes, DimK},
     },
-    multi_vector::{BlockTransposed, BlockTransposedRef, Overflow},
+    multi_vector::{BlockTransposed, BlockTransposedRef, Candidate, Overflow},
 };
 
 /// Immutable matrix storage and squared row norms prepared from the same input.
@@ -192,7 +191,7 @@ impl<'a> SelectionRows<'a> {
     fn insert(&mut self, lane: usize, candidate: Candidate) {
         let width = self.width.get();
         let row = &mut self.candidates[lane * width..(lane + 1) * width];
-        self.cutoffs[lane] = insert_sorted(row, candidate);
+        self.cutoffs[lane] = insert_sorted(row, candidate, |a, b| a.distance < b.distance).distance;
     }
 }
 

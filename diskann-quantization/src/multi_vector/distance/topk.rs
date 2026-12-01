@@ -8,11 +8,13 @@
 //! Bind candidate rows once and search them with successive query batches.
 //! Each compute replaces the output. Rectangular self-search includes the diagonal.
 
-use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+use diskann_utils::{
+    slice::insert_sorted,
+    views::rowmajor::{self, Matrix, MatrixMut},
+};
 use diskann_vector::{
     PureDistanceFunction,
     distance::{InnerProduct, Metric},
-    topk::{Candidate, insert_sorted},
 };
 use thiserror::Error;
 
@@ -21,6 +23,36 @@ use crate::{
     matrix_kernels::topk::packed_f32_x_unpacked_f32::{self as f32_kernel, WithNorms},
     multi_vector::{BlockTransposed, Overflow},
 };
+
+/// One TopK result: a candidate-local row ID and its distance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Candidate {
+    pub local_idx: u32,
+    pub distance: f32,
+}
+
+impl Candidate {
+    /// An unfilled slot. NaN and positive infinity never replace it.
+    pub const EMPTY: Self = Self::new(u32::MAX, f32::INFINITY);
+
+    pub const fn new(local_idx: u32, distance: f32) -> Self {
+        Self {
+            local_idx,
+            distance,
+        }
+    }
+
+    /// Whether this result holds a candidate rather than an unfilled slot.
+    pub const fn is_assigned(self) -> bool {
+        self.local_idx != u32::MAX
+    }
+}
+
+impl Default for Candidate {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 
 #[derive(Debug)]
 enum Candidates<'a> {
@@ -80,9 +112,9 @@ impl<'a> TopKKernel<'a> {
     /// # Example
     ///
     /// ```
-    /// use diskann_quantization::multi_vector::{MaxSimIsa, TopKKernel};
+    /// use diskann_quantization::multi_vector::{Candidate, MaxSimIsa, TopKKernel};
     /// use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
-    /// use diskann_vector::{distance::Metric, topk::Candidate};
+    /// use diskann_vector::distance::Metric;
     ///
     /// let centroids = rowmajor::Ref::column_vector(&[10.0f32, 2.0, 3.0]);
     /// let query_batches = [
@@ -228,7 +260,10 @@ fn reference_with(
             let neg_dot: f32 = InnerProduct::evaluate(query, doc);
             let distance = distance(i, id, neg_dot);
             if distance < kth {
-                kth = insert_sorted(nearest, Candidate::new(id as u32, distance));
+                kth = insert_sorted(nearest, Candidate::new(id as u32, distance), |a, b| {
+                    a.distance < b.distance
+                })
+                .distance;
             }
         }
     }

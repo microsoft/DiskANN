@@ -25,18 +25,46 @@
 //! The SIMD loops run inside `run2` or `run3` of architecture `A`, which compiles
 //! them with the target features of `A`.
 
-use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
-pub(super) use diskann_vector::topk::Candidate;
-use diskann_vector::topk::insert_sorted;
+use diskann_utils::{
+    slice::insert_sorted,
+    views::rowmajor::{self, Matrix, MatrixMut},
+};
 use diskann_wide::BitMask;
 use diskann_wide::{Architecture, Const, SIMDMask, SIMDPartialOrd, SIMDVector};
 
 /// PiPNN's private SIMD group width. This is a tuning decision of these ranking
-/// kernels rather than part of the shared TopK representation.
+/// kernels rather than part of the result representation.
 const LANES: usize = 16;
 
 /// The ID of an output slot that holds no candidate.
-pub(super) const UNASSIGNED: u32 = diskann_vector::topk::UNASSIGNED;
+pub(super) const UNASSIGNED: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Candidate {
+    pub(super) local_idx: u32,
+    pub(super) distance: f32,
+}
+
+impl Candidate {
+    pub(super) const EMPTY: Self = Self::new(UNASSIGNED, f32::INFINITY);
+
+    pub(super) const fn new(local_idx: u32, distance: f32) -> Self {
+        Self {
+            local_idx,
+            distance,
+        }
+    }
+
+    pub(super) const fn is_assigned(self) -> bool {
+        self.local_idx != UNASSIGNED
+    }
+}
+
+impl Default for Candidate {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 
 /// Write the IDs of the k nearest columns of each distance row, nearest first.
 ///
@@ -226,7 +254,10 @@ fn offer_pairs<A, Nearest>(
                     let candidate = Candidate::new(source as u32, group_distances[lane]);
                     let target = first + lane;
                     kth_distances[target] =
-                        insert_sorted(neighborhoods[target].as_mut(), candidate);
+                        insert_sorted(neighborhoods[target].as_mut(), candidate, |a, b| {
+                            a.distance < b.distance
+                        })
+                        .distance;
                 }
             }
             // The tail has fewer than `LANES` pairs. Offer each pair to both points
@@ -236,12 +267,19 @@ fn offer_pairs<A, Nearest>(
                 let target = first + offset;
                 if distance < kth_distance {
                     let candidate = Candidate::new(target as u32, distance);
-                    kth_distance = insert_sorted(neighborhoods[source].as_mut(), candidate);
+                    kth_distance =
+                        insert_sorted(neighborhoods[source].as_mut(), candidate, |a, b| {
+                            a.distance < b.distance
+                        })
+                        .distance;
                 }
                 if distance < kth_distances[target] {
                     let candidate = Candidate::new(source as u32, distance);
                     kth_distances[target] =
-                        insert_sorted(neighborhoods[target].as_mut(), candidate);
+                        insert_sorted(neighborhoods[target].as_mut(), candidate, |a, b| {
+                            a.distance < b.distance
+                        })
+                        .distance;
                 }
             }
             kth_distances[source] = kth_distance;
@@ -283,7 +321,8 @@ where
         // An earlier insertion in this group can lower the k-th distance.
         if distances[lane] < kth_distance {
             let candidate = Candidate::new((first_candidate + lane) as u32, distances[lane]);
-            kth_distance = insert_sorted(nearest, candidate);
+            kth_distance =
+                insert_sorted(nearest, candidate, |a, b| a.distance < b.distance).distance;
         }
     }
     kth_distance
@@ -303,7 +342,8 @@ fn offer_each(
     for (offset, &distance) in distances.iter().enumerate() {
         if distance < kth_distance {
             let candidate = Candidate::new((first_candidate + offset) as u32, distance);
-            kth_distance = insert_sorted(nearest, candidate);
+            kth_distance =
+                insert_sorted(nearest, candidate, |a, b| a.distance < b.distance).distance;
         }
     }
     kth_distance

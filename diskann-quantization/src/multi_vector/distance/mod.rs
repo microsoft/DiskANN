@@ -58,4 +58,4 @@ pub use isa::{MaxSimIsa, NotSupported};
 pub use kernel::{BoxErase, Erase, MaxSimKernel};
 pub use max_sim::{Chamfer, MaxSim, MaxSimError};
 pub use projected_eigen::ProjectedEigen;
-pub use topk::{BuildTopKError, TopKError, TopKKernel};
+pub use topk::{BuildTopKError, Candidate, TopKError, TopKKernel};
