@@ -330,7 +330,7 @@ pub enum FailureReason {
     #[error("a value of infinity or NaN was observed")]
     SawInfinity,
     /// The padded dataset does not fit the allocation budget.
-    #[error("{0}")]
+    #[error("dataset packing overflowed")]
     PackingOverflow(#[source] Overflow),
 }
 
@@ -346,8 +346,12 @@ impl FailureReason {
     }
 }
 
+/// Initialization failure with selection counts and a chained [`FailureReason`].
+///
+/// The display message contains only the counts; inspect [`std::error::Error::source`]
+/// or [`Self::reason`] for the cause.
 #[derive(Debug, Clone, Copy, Error)]
-#[error("only populated {selected} of {expected} points because {reason}")]
+#[error("only populated {selected} of {expected} points")]
 pub struct KMeansPlusPlusError {
     /// The number of points that were selected.
     pub selected: usize,
@@ -538,6 +542,16 @@ mod tests {
         let error = kmeans_plusplus_into(centers.as_view_mut(), data, &mut rng).unwrap_err();
         assert!(matches!(error.reason, FailureReason::PackingOverflow(_)));
         assert!(!error.is_numerically_recoverable());
+
+        use std::error::Error;
+        let reason = error.source().unwrap();
+        let overflow = reason.source().unwrap();
+        assert!(overflow.downcast_ref::<Overflow>().is_some());
+        assert!(overflow.source().is_none());
+        let report = format!("{error}: {reason}: {overflow}");
+        assert_eq!(report.matches(&error.to_string()).count(), 1);
+        assert_eq!(report.matches(&reason.to_string()).count(), 1);
+        assert_eq!(report.matches(&overflow.to_string()).count(), 1);
     }
 
     fn check_post_conditions(
