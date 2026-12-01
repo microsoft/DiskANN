@@ -120,6 +120,10 @@ where
 //---------//
 
 /// The inner implementation for [`Parallelism::Dynamic`].
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is scoped behind a threadpool"
+)]
 fn build_inner_dynamic(
     build: &dyn BuildInner,
     batchsize: NonZeroUsize,
@@ -159,6 +163,10 @@ fn build_inner_dynamic(
 // Fixed //
 //-------//
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is scoped behind a threadpool"
+)]
 fn build_inner_fixed(
     build: &dyn BuildInner,
     batchsize: Option<NonZeroUsize>,
