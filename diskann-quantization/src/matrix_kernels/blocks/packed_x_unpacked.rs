@@ -15,7 +15,7 @@ use crate::matrix_kernels::{
 
 /// Blocking parameters for packed-by-unpacked kernels.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Params {
+pub(in crate::matrix_kernels) struct Params {
     /// The approximate number of A panels that fit in L2.
     pub(in crate::matrix_kernels) a_panels_in_l2: NonZeroUsize,
     /// The approximate number of B rows that fit in L1.
@@ -23,21 +23,6 @@ pub(crate) struct Params {
 }
 
 impl Params {
-    /// Select blocking based on cache size.
-    ///
-    /// # Panics
-    ///
-    /// Panics if panel sizes are zero, exceed `isize::MAX`, or blocking arithmetic overflows.
-    #[expect(clippy::expect_used)]
-    pub(in crate::matrix_kernels) fn new(
-        cache: Cache,
-        a_panel: Bytes,
-        b_col: Bytes,
-        nr: usize,
-    ) -> Self {
-        Self::try_new(cache, a_panel, b_col, nr).expect("invalid packed x unpacked working set")
-    }
-
     /// Return `None` for zero panel sizes, oversized extents, or blocking overflow.
     pub(in crate::matrix_kernels) fn try_new(
         cache: Cache,

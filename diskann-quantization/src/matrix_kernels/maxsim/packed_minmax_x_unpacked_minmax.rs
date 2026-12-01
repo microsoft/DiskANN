@@ -245,12 +245,13 @@ impl<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: u
             dim <= max,
             "contraction dimension {dim} exceeds the MinMax{a_bits} x MinMax{b_bits} limit of {max}",
         );
-        let b_rows_per_tile = Params::new(
+        let b_rows_per_tile = Params::try_new(
             cache,
             a_bytes,
             BScratch::<W::BElem>::row_bytes::<PACK>(a.k),
             NR,
         )
+        .expect("invalid packed x unpacked working set")
         .b_cols_in_l1;
         Self {
             arch,
@@ -1808,7 +1809,9 @@ mod tests {
 
         let previous_row_bytes = Bytes::new(4 * size_of::<i16>() + size_of::<MinMaxCompensation>());
         driver.b_rows_per_tile =
-            Params::new(cache, packed.panel_bytes(), previous_row_bytes, 2).b_cols_in_l1;
+            Params::try_new(cache, packed.panel_bytes(), previous_row_bytes, 2)
+                .unwrap()
+                .b_cols_in_l1;
         assert_eq!(driver.b_rows_per_tile.get(), 4);
         driver::Drive::drive(&mut driver);
         assert_scores_close(

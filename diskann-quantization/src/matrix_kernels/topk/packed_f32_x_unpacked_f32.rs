@@ -315,6 +315,18 @@ impl<A: Kernel<MR>, const MR: usize, const NR: usize> unpacked::PanelVisitor<f32
 }
 
 /// Inner-product scan; cache tiling is derived internally before touching output.
+///
+/// Both matrices must have positive row counts and a common positive column count.
+/// `output` must have one row per A row and positive width; B may have at most
+/// `u32::MAX` rows. `MR` and `NR` must be positive.
+///
+/// # Errors
+///
+/// Returns [`Overflow`] for unrepresentable working extents, leaving output unchanged.
+///
+/// # Panics
+///
+/// Panics if these shape requirements are not met.
 pub(crate) fn compute_ip<A: Kernel<MR>, const MR: usize, const NR: usize>(
     arch: A,
     a: BlockTransposedRef<'_, f32, MR>,
@@ -325,6 +337,9 @@ pub(crate) fn compute_ip<A: Kernel<MR>, const MR: usize, const NR: usize>(
 }
 
 /// Squared-L2 scan over matrices whose row norms and padding are bound at construction.
+///
+/// Has the same shape requirements, errors and panics as [`compute_ip`].
+/// Norm lengths and packed padding are guaranteed by [`WithNorms`], not the caller.
 pub(crate) fn compute_l2<A: Kernel<MR>, const MR: usize, const NR: usize>(
     arch: A,
     a: &WithNorms<BlockTransposed<f32, MR>>,

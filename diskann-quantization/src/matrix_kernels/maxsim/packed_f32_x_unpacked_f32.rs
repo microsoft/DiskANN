@@ -68,10 +68,18 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
     ///
     /// `c` does not any specific initial value.
     ///
+    /// # Panics
+    ///
+    /// Panics if cache-blocking extents cannot be represented.
+    ///
     /// # Safety
     ///
     /// 1. `a.k()` and `b.k()` must be equal to `k`.
     /// 2. `c.len().div_ceil(MR)` must be equal to `a.blocks()`.
+    #[expect(
+        clippy::expect_used,
+        reason = "this driver has an infallible interface"
+    )]
     pub(crate) unsafe fn new(
         arch: A,
         a: packed::View<'a, f32, MR>,
@@ -96,7 +104,8 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
                 b,
                 c,
                 k,
-                Params::new(cache, a.block_stride(k).bytes(), b.stride(k).bytes(), NR),
+                Params::try_new(cache, a.block_stride(k).bytes(), b.stride(k).bytes(), NR)
+                    .expect("invalid packed x unpacked working set"),
             )
         }
     }
