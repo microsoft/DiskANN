@@ -52,9 +52,11 @@ async fn split(
 ) -> ANNResult<Vec<(u32, u32)>> {
     stage(provider, filled, |region| {
         let mut children = Vec::new();
+
         policy.split(region, parents, parallelism, |parent, child| {
             children.push((parent, child))
         })?;
+
         Ok(children)
     })
     .await

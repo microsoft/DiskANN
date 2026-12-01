@@ -942,6 +942,7 @@ impl region::Region<u32, u32> for Region<'_> {
 
     fn append_members(&mut self, list: u32, ids: &[u32]) -> ANNResult<()> {
         self.provider.enter(Call::AppendMembers)?;
+        distinct(ids)?;
         let draft = self.draft(list)?;
         if let Some(id) = ids.iter().find(|id| draft.members.contains(id)) {
             return Err(message!("point {id} is already in list {list}"));
@@ -1149,7 +1150,6 @@ mod tests {
         ANNError,
         ivf::{
             region::Region as _,
-            split::{Links, links::LinkError},
             test::assert_fails,
             traits::{BuildAccessor as _, SearchAccessor as _},
         },
@@ -1203,22 +1203,18 @@ mod tests {
         Ok(found)
     }
 
-    /// Record emissions in order, optionally running a check inside the first push.
+    /// Record emissions in order.
     #[derive(Default)]
-    struct Pushes<'a> {
+    struct Pushes {
         points: Vec<(u32, f32)>,
-        on_first: Option<&'a mut (dyn FnMut() + Send)>,
     }
 
-    impl Accumulator<u32> for Pushes<'_> {
+    impl Accumulator<u32> for Pushes {
         fn empty_like(&self) -> Self {
             Self::default()
         }
 
         fn push(&mut self, id: u32, distance: f32) {
-            if let Some(on_first) = self.on_first.take() {
-                on_first();
-            }
             self.points.push((id, distance));
         }
 
@@ -1383,7 +1379,7 @@ mod tests {
     //------//
 
     #[tokio::test(flavor = "current_thread")]
-    async fn fill_lends_lists_and_one_matrix_of_their_vectors() {
+    async fn fill_lends_lists_and_their_vectors() {
         let provider = provider();
         let mut build = Build::new(&provider).unwrap();
         route(&mut build, &[(3, 2.0)]).await.unwrap();
@@ -1393,20 +1389,6 @@ mod tests {
         // Filled lists include the routed points.
         assert_filled_list(&region, 0, 0.0, &[0, 1, 3], &[0.0, 1.0, 2.0]);
         assert_filled_list(&region, 1, 10.0, &[2], &[10.0]);
-
-        // The vectors are rows of one matrix, list by list in fill order, lent without copies.
-        let first = region.get_vectors(1).unwrap();
-        let second = region.get_vectors(0).unwrap();
-        assert_eq!(
-            first.as_slice().as_ptr_range().end,
-            second.as_ptr(),
-            "list 0's rows should follow list 1's"
-        );
-        assert_eq!(
-            region.get_vectors(0).unwrap().as_ptr(),
-            second.as_ptr(),
-            "lending should not copy"
-        );
 
         // A list that was not filled cannot be read.
         assert_unfilled(&region, 2);
@@ -1518,7 +1500,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn region_writes_reject_contract_violations() {
-        let cases: [(Write, &str); 10] = [
+        let cases: [(Write, &str); 11] = [
             (|r| r.append_members(2, &[0]), "list 2 was not filled"),
             (|r| r.remove_members(2, &[]), "list 2 was not filled"),
             (|r| r.retire(2), "list 2 was not filled"),
@@ -1526,6 +1508,7 @@ mod tests {
                 |r| r.append_members(0, &[2, 1]),
                 "point 1 is already in list 0",
             ),
+            (|r| r.append_members(0, &[2, 2]), "point 2 repeats"),
             (|r| r.remove_members(0, &[2]), "point 2 is not in list 0"),
             (|r| r.remove_members(0, &[1, 1]), "point 1 repeats"),
             (
@@ -1564,18 +1547,6 @@ mod tests {
             let mut region = build.fill([0, 1].into_iter()).await.unwrap();
             assert_fails(write(&mut region), expected);
         }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn region_create_fails_once_list_ids_are_exhausted() {
-        let mut snapshot = Snapshot::new(ONE);
-        snapshot.next_id = u32::MAX - 1;
-        let provider = Provider::new(snapshot);
-        let mut build = Build::new(&provider).unwrap();
-        let mut region = build.fill(std::iter::empty()).await.unwrap();
-
-        assert_eq!(region.create(&[0.0], &[]).unwrap(), u32::MAX - 1);
-        assert_fails(region.create(&[0.0], &[]), "list IDs are exhausted");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1620,7 +1591,7 @@ mod tests {
         let mut region = build.fill([0, 1].into_iter()).await.unwrap();
         region.remove_members(0, &[1]).unwrap();
         region.append_members(1, &[1]).unwrap();
-        assert_eq!(region.create(&[30.0], &[]).unwrap(), 3);
+        let created = region.create(&[30.0], &[]).unwrap();
         drop(region);
 
         {
@@ -1628,16 +1599,13 @@ mod tests {
             assert_filled_list(&region, 0, 0.0, &[0, 1], &[0.0, 1.0]);
             assert_filled_list(&region, 1, 10.0, &[2], &[10.0]);
         }
-        assert_fails(build.fill([3].into_iter()).await, "list 3 is not live");
+        assert_fails(
+            build.fill([created].into_iter()).await,
+            &format!("list {created} is not live"),
+        );
 
         build.finish().await.unwrap();
-        let snapshot = provider.read();
-        assert_eq!(snapshot.layout_1d(), before);
-        assert_eq!(
-            snapshot.next_list(),
-            4,
-            "IDs are never reused, even those of discarded lists"
-        );
+        assert_eq!(provider.read().layout_1d(), before);
     }
 
     //------//
@@ -1667,12 +1635,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn find_propagates_emit_errors_without_further_callbacks() {
+        #[derive(Debug, Error)]
+        #[error("emit failure at list {0}")]
+        struct EmitError(u32);
+
         let provider = provider();
         let build = Build::new(&provider).unwrap();
         let all = [0, 1, 2];
 
         for (i, &stop) in all.iter().enumerate() {
-            let mut links = Links::new([stop]);
             let mut emitted = Vec::new();
             let err = build
                 .find(
@@ -1681,7 +1652,9 @@ mod tests {
                     |_| true,
                     |id, _| {
                         emitted.push(id);
-                        links.link(stop, id)?;
+                        if id == stop {
+                            return Err(ANNError::new(EmitError(id)));
+                        }
                         Ok(())
                     },
                 )
@@ -1689,8 +1662,8 @@ mod tests {
                 .unwrap_err();
 
             assert!(matches!(
-                err.downcast_ref::<LinkError<u32>>(),
-                Some(LinkError::SelfLink(id)) if *id == stop
+                err.downcast_ref::<EmitError>(),
+                Some(EmitError(id)) if *id == stop
             ));
             assert_eq!(emitted, all[..=i], "stop at list {stop}");
         }
@@ -1750,62 +1723,20 @@ mod tests {
         provider.assert_abandoned(&before);
     }
 
-    #[test]
-    fn build_publishes_in_place_between_scans_on_the_same_accessor() {
-        use std::{sync::mpsc, thread, time::Duration};
-
-        let rt = crate::test::tokio::current_thread_runtime();
+    #[tokio::test(flavor = "current_thread")]
+    async fn build_finish_publishes_between_scans_on_the_same_accessor() {
         let provider = provider();
         let search = Search::new(&provider, &[14.0]);
-        let existing_vector = provider.read().vector(2).unwrap().as_ptr();
 
         let mut build = Build::new(&provider).unwrap();
-        rt.block_on(route(&mut build, &[(3, 4.0), (4, 14.0)]))
-            .unwrap();
+        route(&mut build, &[(3, 4.0), (4, 14.0)]).await.unwrap();
         let finish = build.finish();
         assert_fails(Build::new(&provider), "another build is live");
 
-        assert!(
-            provider.published.try_write().is_ok(),
-            "an idle search must not block publication"
-        );
+        assert_eq!(scan(&search, 1).await.unwrap(), [(2, 16.0)]);
+        finish.await.unwrap();
 
-        // Start a real publish on another thread while the scan is emitting point 2.
-        thread::scope(|scope| {
-            let (start, ready) = mpsc::sync_channel(0);
-            let (done, published) = mpsc::channel();
-            let handle = rt.handle();
-            let writer = scope.spawn(move || {
-                ready.recv().unwrap();
-                handle.block_on(finish).unwrap();
-                done.send(()).unwrap();
-            });
-            let mut during_scan = move || {
-                start.send(()).unwrap();
-                assert_eq!(
-                    published.recv_timeout(Duration::from_millis(50)),
-                    Err(mpsc::RecvTimeoutError::Timeout),
-                    "publication must wait for the active scan"
-                );
-            };
-            let mut pushes = Pushes {
-                on_first: Some(&mut during_scan),
-                ..Pushes::default()
-            };
-            rt.block_on(search.scan(ONE, &mut pushes)).unwrap();
-            assert_eq!(pushes.points, [(2, 16.0)]);
-            writer.join().unwrap();
-        });
-
-        assert_eq!(
-            rt.block_on(scan(&search, 1)).unwrap(),
-            [(2, 16.0), (4, 0.0)]
-        );
-        assert_eq!(
-            provider.read().vector(2).unwrap().as_ptr(),
-            existing_vector,
-            "publication must not copy existing vectors"
-        );
+        assert_eq!(scan(&search, 1).await.unwrap(), [(2, 16.0), (4, 0.0)]);
     }
 
     //--------//

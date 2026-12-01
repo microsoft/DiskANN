@@ -4,12 +4,6 @@
  */
 
 //! Insertion scenarios with shared routing and consistency checks.
-//!
-//! Organized into:
-//! - **Routing and splitting**: threshold boundaries, multi-step splits, `split_k`, equal points.
-//! - **Reassignment**: neighbor exchange, non-sibling filtering, cross-parent moves.
-//! - **Error handling and fault injection**: invalid batches, rollback, and every-call retry.
-//! - **Randomized invariants**: multi-dimensional incremental builds checked across execution modes.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -55,6 +49,16 @@ impl InsertResults {
         assert_eq!(self.stats, other.stats);
         assert_eq!(self.snapshot, other.snapshot);
         assert_eq_verbose!(self.metrics, other.metrics);
+    }
+
+    /// Check the centroid and ordered member IDs of the named 1D lists.
+    #[track_caller]
+    fn assert_lists(&self, expected: &[(u32, f32, &[u32])]) {
+        for &(id, centroid, members) in expected {
+            let list = &self.snapshot.lists()[&id];
+            assert_eq!(list.centroid(), [centroid], "centroid of list {id}");
+            assert_eq!(list.members(), members, "members of list {id}");
+        }
     }
 }
 
@@ -197,9 +201,9 @@ fn assert_protocol(
     );
 }
 
-/////////////
-// Helpers //
-/////////////
+//////////////////
+// Case runners //
+//////////////////
 
 /// Return one-dimensional `points`, given as `(id, x)`, as a batch to route.
 fn batch(points: &[(u32, f32)]) -> Vec<(u32, &[f32])> {
@@ -218,6 +222,300 @@ async fn insert(
 ) -> ANNResult<InsertStats> {
     ivf::insert_batch(config, Build::new(provider)?, points, parallelism).await
 }
+
+/// Verify that the failed batch published nothing and released its build lease.
+async fn run_failed_insert(
+    config: &Config,
+    provider: &Provider,
+    points: &[(u32, &[f32])],
+    parallelism: Parallelism,
+    error: &str,
+) -> Metrics {
+    let before = provider.snapshot();
+    let metrics = provider.metrics();
+    assert_fails(insert(config, provider, points, parallelism).await, error);
+    provider.assert_abandoned(&before);
+    provider.metrics().since(metrics)
+}
+
+async fn insert_in_both_modes(
+    config: &Config,
+    sequential: &Provider,
+    rayon: &Provider,
+    points: &[(u32, &[f32])],
+) -> InsertResults {
+    let sequential = run_insert(config, sequential, points, Parallelism::Sequential).await;
+    let rayon = run_insert(config, rayon, points, Parallelism::Rayon).await;
+    sequential.assert_matches(&rayon);
+    sequential
+}
+
+/// A handwritten batch and its starting lists, reused across configurations.
+struct InsertCase<'a> {
+    lists: &'a [(f32, &'a [f32])],
+    points: &'a [(u32, f32)],
+}
+
+impl InsertCase<'_> {
+    async fn run(&self, config: Config) -> InsertResults {
+        insert_in_both_modes(
+            &config,
+            &Provider::line(self.lists),
+            &Provider::line(self.lists),
+            &batch(self.points),
+        )
+        .await
+    }
+
+    async fn assert_route_error(&self, config: Config, error: &str) {
+        let points = batch(self.points);
+        for parallelism in PARALLELISMS {
+            let provider = Provider::line(self.lists);
+            let metrics = run_failed_insert(&config, &provider, &points, parallelism, error).await;
+            assert_eq_verbose!(
+                metrics,
+                Metrics {
+                    route: 1,
+                    ..Metrics::default()
+                }
+            );
+        }
+    }
+}
+
+///////////////////////////
+// Routing and splitting //
+///////////////////////////
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_without_split_only_routes_and_publishes() {
+    // The point at 5 breaks a routing tie; list 0 reaches the threshold exactly.
+    let case = InsertCase {
+        lists: &[(0.0, &[]), (10.0, &[])],
+        points: &[(0, 1.0), (1, 9.0), (2, 5.0)],
+    };
+    for neighbors in [0, 2] {
+        let result = case.run(config(2, 2, neighbors)).await;
+        assert_eq!(result.stats.splits, 0);
+        result.assert_lists(&[(0, 0.0, &[0, 2]), (1, 10.0, &[1])]);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_builds_on_published_children() {
+    let [sequential, rayon] = PARALLELISMS.map(|_| Provider::line(&[(0.0, &[0.0, 1.0])]));
+    let config = config(2, 2, 0);
+    let steps = [((2, 2.0), [0.0, 1.5]), ((3, 3.0), [1.0, 2.5])];
+    for (point, expected_centroids) in steps {
+        let first_child = sequential.with_snapshot(Snapshot::next_list);
+        let result = insert_in_both_modes(&config, &sequential, &rayon, &batch(&[point])).await;
+        assert_eq!(result.stats.splits, 1);
+        let centroids: Vec<_> = result
+            .snapshot
+            .lists()
+            .range(first_child..)
+            .map(|(_, list)| list.centroid()[0])
+            .collect();
+        assert_eq!(centroids, expected_centroids);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_splits_into_the_configured_number_of_children() {
+    let case = InsertCase {
+        lists: &[(0.0, &[0.0, 2.0, 8.0, 10.0])],
+        points: &[(4, 12.0)],
+    };
+    for k in [2, 3, 4] {
+        let result = case.run(config(4, k, 0)).await;
+        let lists = result.snapshot.lists();
+        assert_eq!(lists.len(), k);
+        assert!(!lists.contains_key(&0));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_keeps_an_empty_child_for_equal_points() {
+    let case = InsertCase {
+        lists: &[(4.0, &[4.0, 4.0])],
+        points: &[(2, 4.0)],
+    };
+    for neighbors in [0, 2] {
+        let result = case.run(config(2, 2, neighbors)).await;
+        result.assert_lists(&[(1, 4.0, &[0, 1, 2]), (2, 0.0, &[])]);
+    }
+}
+
+//////////////////
+// Reassignment //
+//////////////////
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_reassigns_points_with_neighbors() {
+    let case = InsertCase {
+        lists: &[
+            (3.0, &[0.0, 10.0, 4.0, 6.0]),
+            (5.0, &[5.5, 9.0]),
+            (100.0, &[100.0]),
+        ],
+        points: &[(7, 2.0), (8, 5.2)],
+    };
+    for neighbors in [0, 1, 2] {
+        let result = case.run(config(3, 2, neighbors)).await;
+        result.assert_lists(&[(2, 100.0, &[6])]);
+        result.assert_lists(if neighbors == 0 {
+            &[
+                (1, 5.0, &[4, 5, 8]),
+                (3, 2.0, &[0, 2, 7]),
+                (4, 8.0, &[1, 3]),
+            ]
+        } else {
+            // Points 2 (x=4) and 3 (x=6) move into list 1; point 5 (x=9) leaves it.
+            &[
+                (1, 5.0, &[4, 8, 2, 3]),
+                (3, 2.0, &[0, 7]),
+                (4, 8.0, &[1, 5]),
+            ]
+        });
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_links_each_child_to_the_nearest_non_siblings() {
+    let case = InsertCase {
+        lists: &[
+            (1.0, &[0.0, 2.0]),
+            (11.0, &[10.0, 12.0]),
+            (100.0, &[100.0]),
+            (200.0, &[]),
+        ],
+        points: &[(5, 0.5), (6, 10.5)],
+    };
+    for (neighbors, linked) in [(0, 0), (1, 4), (2, 4), (3, 5), (4, 6), (usize::MAX, 6)] {
+        let result = case.run(config(2, 2, neighbors)).await;
+        assert_eq!(
+            result.metrics.remove_members, linked,
+            "{neighbors} neighbors"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_reassigns_across_split_parents() {
+    let case = InsertCase {
+        lists: &[(45.0, &[0.0, 40.0]), (81.0, &[62.0, 100.0])],
+        points: &[(4, 60.0), (5, 64.0)],
+    };
+    let result = case.run(config(2, 2, 1)).await;
+    result.assert_lists(&[(3, 50.0, &[1]), (4, 63.0, &[2, 5, 4])]);
+}
+
+////////////////////////////////////////
+// Error handling and fault injection //
+////////////////////////////////////////
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_rejects_bad_batches_without_publishing() {
+    let lists: &[(f32, &[f32])] = &[(0.0, &[0.0, 1.0]), (10.0, &[10.0])];
+    let cases: [(&[(u32, f32)], &str); 3] = [
+        (&[], "cannot insert an empty batch"),
+        (&[(3, 1.0), (3, 2.0)], "point 3 already exists"),
+        (&[(3, 1.0), (2, 2.0)], "point 2 already exists"),
+    ];
+    for (points, error) in cases {
+        InsertCase { lists, points }
+            .assert_route_error(config(2, 2, 2), error)
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_requires_a_live_list() {
+    let case = InsertCase {
+        lists: &[],
+        points: &[(0, 1.0)],
+    };
+    case.assert_route_error(config(2, 2, 0), "there is no list to route point 0 to")
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn insert_abandons_routed_points_when_fitting_fails() {
+    let points = batch(&[(2, 2.0)]);
+    let config = config(2, 2, 0);
+    let wrong_dim = Config::new(
+        NonZeroUsize::new(2).unwrap(),
+        config.split_threshold(),
+        config.split_k(),
+        config.reassign_count(),
+        config.split_iterations(),
+    )
+    .unwrap();
+    for parallelism in PARALLELISMS {
+        let provider = Provider::line(&[(0.0, &[0.0, 1.0])]);
+        let failed = run_failed_insert(
+            &wrong_dim,
+            &provider,
+            &points,
+            parallelism,
+            "Expected dimension 2, got 1",
+        )
+        .await;
+        assert_eq_verbose!(
+            failed,
+            Metrics {
+                route: 1,
+                fill: 1,
+                ..Metrics::default()
+            }
+        );
+
+        let retry = run_insert(&config, &provider, &points, parallelism).await;
+        retry.assert_lists(&[(1, 0.0, &[0]), (2, 1.5, &[1, 2])]);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_insert_at_every_provider_call_can_be_retried() {
+    let lists: &[(f32, &[f32])] = &[
+        (45.0, &[0.0, 40.0]),
+        (81.0, &[62.0, 100.0]),
+        (200.0, &[200.0]),
+    ];
+    let points = batch(&[(5, 60.0), (6, 64.0)]);
+    let config = config(2, 2, usize::MAX);
+    for parallelism in PARALLELISMS {
+        let golden = run_insert(&config, &Provider::line(lists), &points, parallelism).await;
+
+        // Inject one failure at each call reached by the successful run; insertion never scans.
+        for call in Call::ALL {
+            for nth in 0..golden.metrics.count(call) {
+                let provider = Provider::line(lists).with_fault(call, nth);
+                let failed = run_failed_insert(
+                    &config,
+                    &provider,
+                    &points,
+                    parallelism,
+                    &format!("injected {call:?} failure"),
+                )
+                .await;
+                assert_eq!(
+                    failed.count(call),
+                    nth + 1,
+                    "{call:?} {nth}, {parallelism:?}"
+                );
+                assert_eq!(failed.finish, usize::from(call == Call::Finish));
+
+                let retry = run_insert(&config, &provider, &points, parallelism).await;
+                golden.assert_matches(&retry);
+            }
+        }
+    }
+}
+
+///////////////////////////
+// Randomized invariants //
+///////////////////////////
 
 fn random_config(dim: usize, rng: &mut StdRng) -> Config {
     let threshold = rng.random_range(2..=8);
@@ -242,48 +540,6 @@ fn random_vector(dim: usize, rng: &mut StdRng) -> Vec<f32> {
         .collect()
 }
 
-async fn assert_full_probe_searches(provider: &Provider, queries: &[&[f32]], point_count: usize) {
-    for query in queries {
-        for k in [1, 5, point_count + 1] {
-            run_search(provider, query, k, usize::MAX).await;
-        }
-    }
-}
-
-////////////////
-// Test logic //
-////////////////
-
-/// Parameters for a single insertion scenario.
-#[derive(Debug)]
-struct TestParams<'a> {
-    lists: &'a [(f32, &'a [f32])],
-    points: &'a [(u32, f32)],
-    config: Config,
-}
-
-async fn run_case(params: TestParams<'_>) -> InsertResults {
-    insert_in_both_modes(
-        &params.config,
-        &Provider::line(params.lists),
-        &Provider::line(params.lists),
-        &batch(params.points),
-    )
-    .await
-}
-
-async fn insert_in_both_modes(
-    config: &Config,
-    sequential: &Provider,
-    rayon: &Provider,
-    points: &[(u32, &[f32])],
-) -> InsertResults {
-    let sequential = run_insert(config, sequential, points, Parallelism::Sequential).await;
-    let rayon = run_insert(config, rayon, points, Parallelism::Rayon).await;
-    sequential.assert_matches(&rayon);
-    sequential
-}
-
 /// Build from the same empty lists in both modes and compare after each batch.
 async fn run_random_insert_trial(dim: usize, rng: &mut StdRng) {
     let config = random_config(dim, rng);
@@ -304,289 +560,16 @@ async fn run_random_insert_trial(dim: usize, rng: &mut StdRng) {
         point_count += points.len();
 
         insert_in_both_modes(&config, &sequential, &rayon, &points).await;
-
-        let queries = [origin.as_slice(), vectors[0].as_slice()];
         for provider in [&sequential, &rayon] {
-            assert_full_probe_searches(provider, &queries, point_count).await;
+            for query in [origin.as_slice(), vectors[0].as_slice()] {
+                for k in [1, 5, point_count + 1] {
+                    run_search(provider, query, k, usize::MAX).await;
+                }
+            }
         }
         assert_eq_verbose!(sequential.metrics(), rayon.metrics());
     }
 }
-
-///////////////////////////
-// Routing and splitting //
-///////////////////////////
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_without_split_only_routes_and_publishes() {
-    for neighbors in [0, 2] {
-        // The point at 5 breaks a routing tie; list 0 reaches the threshold exactly.
-        let result = run_case(TestParams {
-            lists: &[(0.0, &[]), (10.0, &[])],
-            points: &[(0, 1.0), (1, 9.0), (2, 5.0)],
-            config: config(2, 2, neighbors),
-        })
-        .await;
-        assert_eq!(result.stats.splits, 0);
-        assert_eq!(result.snapshot.lists()[&0].members(), [0, 2]);
-        assert_eq!(result.snapshot.lists()[&1].members(), [1]);
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_builds_on_published_children() {
-    for parallelism in PARALLELISMS {
-        let provider = Provider::line(&[(0.0, &[0.0, 1.0])]);
-        let config = config(2, 2, 0);
-        let steps = [(2, 2.0, [0.0, 1.5]), (3, 3.0, [1.0, 2.5])];
-        for (id, x, expected_centroids) in steps {
-            let first_child = provider.with_snapshot(Snapshot::next_list);
-            let result = run_insert(&config, &provider, &batch(&[(id, x)]), parallelism).await;
-            assert_eq!(result.stats.splits, 1);
-            let centroids: Vec<_> = result
-                .snapshot
-                .lists()
-                .range(first_child..)
-                .map(|(_, list)| list.centroid()[0])
-                .collect();
-            assert_eq!(centroids, expected_centroids);
-        }
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_splits_into_the_configured_number_of_children() {
-    for k in [2, 3, 4] {
-        let result = run_case(TestParams {
-            lists: &[(0.0, &[0.0, 2.0, 8.0, 10.0])],
-            points: &[(4, 12.0)],
-            config: config(4, k, 0),
-        })
-        .await;
-        assert_eq!(result.snapshot.lists().len(), k);
-        assert!(!result.snapshot.lists().contains_key(&0));
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_keeps_an_empty_child_for_equal_points() {
-    for neighbors in [0, 2] {
-        let result = run_case(TestParams {
-            lists: &[(4.0, &[4.0, 4.0])],
-            points: &[(2, 4.0)],
-            config: config(2, 2, neighbors),
-        })
-        .await;
-        let lists = result.snapshot.lists();
-        assert_eq!(lists[&1].centroid(), [4.0]);
-        assert_eq!(lists[&1].members(), [0, 1, 2]);
-        assert_eq!(lists[&2].centroid(), [0.0]);
-        assert!(lists[&2].members().is_empty());
-    }
-}
-
-//////////////////
-// Reassignment //
-//////////////////
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_reassigns_points_with_neighbors() {
-    for neighbors in [0, 1, 2] {
-        let result = run_case(TestParams {
-            lists: &[
-                (3.0, &[0.0, 10.0, 4.0, 6.0]),
-                (5.0, &[5.5, 9.0]),
-                (100.0, &[100.0]),
-            ],
-            points: &[(7, 2.0), (8, 5.2)],
-            config: config(3, 2, neighbors),
-        })
-        .await;
-        let lists = result.snapshot.lists();
-        assert_eq!(lists[&2].members(), [6]);
-        assert_eq!(lists[&3].centroid(), [2.0]);
-        assert_eq!(lists[&4].centroid(), [8.0]);
-        if neighbors == 0 {
-            assert_eq!(lists[&1].members(), [4, 5, 8]);
-            assert_eq!(lists[&3].members(), [0, 2, 7]);
-            assert_eq!(lists[&4].members(), [1, 3]);
-        } else {
-            // Points 2 (x=4) and 3 (x=6) move into list 1; point 5 (x=9) leaves it.
-            assert_eq!(lists[&1].members(), [4, 8, 2, 3]);
-            assert_eq!(lists[&3].members(), [0, 7]);
-            assert_eq!(lists[&4].members(), [1, 5]);
-        }
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_links_each_child_to_the_nearest_non_siblings() {
-    for neighbors in [0, 1, 2, 3, 4, usize::MAX] {
-        let result = run_case(TestParams {
-            lists: &[
-                (1.0, &[0.0, 2.0]),
-                (11.0, &[10.0, 12.0]),
-                (100.0, &[100.0]),
-                (200.0, &[]),
-            ],
-            points: &[(5, 0.5), (6, 10.5)],
-            config: config(2, 2, neighbors),
-        })
-        .await;
-        let linked = match neighbors {
-            0 => 0,
-            1 | 2 => 4,
-            3 => 5,
-            _ => 6,
-        };
-        assert_eq!(result.metrics.remove_members, linked);
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_reassigns_across_split_parents() {
-    let result = run_case(TestParams {
-        lists: &[(45.0, &[0.0, 40.0]), (81.0, &[62.0, 100.0])],
-        points: &[(4, 60.0), (5, 64.0)],
-        config: config(2, 2, 1),
-    })
-    .await;
-    let lists = result.snapshot.lists();
-    assert_eq!(lists[&3].members(), [1]);
-    assert_eq!(lists[&4].members(), [2, 5, 4]);
-    assert_eq!(lists[&3].centroid(), [50.0]);
-    assert_eq!(lists[&4].centroid(), [63.0]);
-}
-
-////////////////////////////////////////
-// Error handling and fault injection //
-////////////////////////////////////////
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_rejects_bad_batches_without_publishing() {
-    let cases: [(&[(u32, f32)], &str); 3] = [
-        (&[], "cannot insert an empty batch"),
-        (&[(3, 1.0), (3, 2.0)], "point 3 already exists"),
-        (&[(3, 1.0), (2, 2.0)], "point 2 already exists"),
-    ];
-    for (points, expected) in cases {
-        for parallelism in PARALLELISMS {
-            let provider = Provider::line(&[(0.0, &[0.0, 1.0]), (10.0, &[10.0])]);
-            let before = provider.snapshot();
-            let config = config(2, 2, 2);
-            assert_fails(
-                insert(&config, &provider, &batch(points), parallelism).await,
-                expected,
-            );
-            provider.assert_abandoned(&before);
-            assert_eq_verbose!(
-                provider.metrics(),
-                Metrics {
-                    route: 1,
-                    ..Metrics::default()
-                }
-            );
-        }
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_requires_a_live_list() {
-    for parallelism in PARALLELISMS {
-        let provider = Provider::line(&[]);
-        let before = provider.snapshot();
-        let config = config(2, 2, 0);
-        assert_fails(
-            insert(&config, &provider, &batch(&[(0, 1.0)]), parallelism).await,
-            "there is no list to route point 0 to",
-        );
-        provider.assert_abandoned(&before);
-        assert_eq_verbose!(
-            provider.metrics(),
-            Metrics {
-                route: 1,
-                ..Metrics::default()
-            }
-        );
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn insert_abandons_routed_points_when_fitting_fails() {
-    for parallelism in PARALLELISMS {
-        let provider = Provider::line(&[(0.0, &[0.0, 1.0])]);
-        let before = provider.snapshot();
-        let config = config(2, 2, 0);
-        let wrong_dim = Config::new(
-            NonZeroUsize::new(2).unwrap(),
-            config.split_threshold(),
-            config.split_k(),
-            config.reassign_count(),
-            config.split_iterations(),
-        )
-        .unwrap();
-        assert_fails(
-            insert(&wrong_dim, &provider, &batch(&[(2, 2.0)]), parallelism).await,
-            "Expected dimension 2, got 1",
-        );
-        provider.assert_abandoned(&before);
-        assert_eq_verbose!(
-            provider.metrics(),
-            Metrics {
-                route: 1,
-                fill: 1,
-                ..Metrics::default()
-            }
-        );
-
-        let result = run_insert(&config, &provider, &batch(&[(2, 2.0)]), parallelism).await;
-        assert_eq!(result.snapshot.lists()[&1].members(), [0]);
-        assert_eq!(result.snapshot.lists()[&2].members(), [1, 2]);
-        assert_eq!(result.snapshot.lists()[&2].centroid(), [1.5]);
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn failed_insert_at_every_provider_call_can_be_retried() {
-    let lists: &[(f32, &[f32])] = &[
-        (45.0, &[0.0, 40.0]),
-        (81.0, &[62.0, 100.0]),
-        (200.0, &[200.0]),
-    ];
-    let coordinates = [(5, 60.0), (6, 64.0)];
-    let points = batch(&coordinates);
-    let config = config(2, 2, usize::MAX);
-    for parallelism in PARALLELISMS {
-        let golden = run_insert(&config, &Provider::line(lists), &points, parallelism).await;
-
-        // Inject one failure at each call reached by the successful run; insertion never scans.
-        for call in Call::ALL {
-            for nth in 0..golden.metrics.count(call) {
-                let provider = Provider::line(lists).with_fault(call, nth);
-                let before = provider.snapshot();
-                assert_fails(
-                    insert(&config, &provider, &points, parallelism).await,
-                    &format!("injected {call:?} failure"),
-                );
-                provider.assert_abandoned(&before);
-                let failed = provider.metrics();
-                assert_eq!(
-                    failed.count(call),
-                    nth + 1,
-                    "{call:?} {nth}, {parallelism:?}"
-                );
-                assert_eq!(failed.finish, usize::from(call == Call::Finish));
-
-                let retry = run_insert(&config, &provider, &points, parallelism).await;
-                golden.assert_matches(&retry);
-            }
-        }
-    }
-}
-
-///////////////////////////
-// Randomized invariants //
-///////////////////////////
 
 #[tokio::test(flavor = "current_thread")]
 async fn insert_fuzz_preserves_invariants_and_matches_parallel_modes() {
