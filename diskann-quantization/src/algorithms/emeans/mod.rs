@@ -14,7 +14,7 @@
 //!
 //! ```rust
 //! use diskann_quantization::{
-//!     algorithms::emeans::{emeans, EmeansConfig},
+//!     algorithms::emeans::{AssignmentBackend, EmeansConfig, emeans},
 //!     cancel::DontCancel,
 //!     random::{RngBuilder, StdRngBuilder},
 //! };
@@ -23,8 +23,14 @@
 //! let data = rowmajor::Owned::from_fn(100, 4, |rc| (rc.row % 2 + rc.col) as f32);
 //! let mut centers = rowmajor::Owned::from_element(2, 4, 0.0);
 //! let mut rng = StdRngBuilder::new(1234).build_rng(0_u64);
-//! let result = emeans(data.as_view(), centers.as_view_mut(),
-//!     &EmeansConfig::default(), &mut rng, &DontCancel)?;
+//! let result = emeans(
+//!     data.as_view(),
+//!     centers.as_view_mut(),
+//!     &EmeansConfig::default(),
+//!     AssignmentBackend::SIMD,
+//!     &mut rng,
+//!     &DontCancel,
+//! )?;
 //! assert_eq!(result.assignments.len(), 100);
 //! # Ok(())
 //! # }
@@ -39,10 +45,7 @@ mod train;
 #[cfg(test)]
 mod tests;
 
-pub use assignment::Assignment;
+pub use assignment::{Assignment, AssignmentBackend};
 pub use config::{BatchSizePolicy, EmeansConfig};
 pub use error::EmeansError;
-pub use train::{
-    EmeansResult, emeans, emeans_from_centers, emeans_from_centers_with_assignment,
-    emeans_with_assignment,
-};
+pub use train::{EmeansResult, emeans, emeans_from_centers};

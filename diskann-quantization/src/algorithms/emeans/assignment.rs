@@ -3,6 +3,8 @@
  * Licensed under the MIT license.
  */
 
+use std::convert::Infallible;
+
 use super::EmeansError;
 use crate::{algorithms::kmeans::lloyds::distances_in_place, multi_vector::BlockTransposed};
 use diskann_utils::{strided::Strided, views::rowmajor};
@@ -26,6 +28,25 @@ pub trait Assignment {
         centers: rowmajor::Ref<'_, f32>,
         labels: &mut [u32],
     ) -> Result<(), Self::Error>;
+}
+
+/// Selects how each mini-batch is assigned to its current centers.
+pub struct AssignmentBackend<'a, A: Assignment + ?Sized = dyn Assignment<Error = Infallible>> {
+    pub(super) custom: Option<&'a mut A>,
+}
+
+impl AssignmentBackend<'_, dyn Assignment<Error = Infallible>> {
+    /// Use the built-in exact squared-L2 SIMD kernel.
+    pub const SIMD: Self = Self { custom: None };
+}
+
+impl<'a, A: Assignment + ?Sized> AssignmentBackend<'a, A> {
+    /// Use a caller-supplied assignment backend.
+    pub fn custom(assignment: &'a mut A) -> Self {
+        Self {
+            custom: Some(assignment),
+        }
+    }
 }
 
 pub(super) struct AssignmentBatch {
