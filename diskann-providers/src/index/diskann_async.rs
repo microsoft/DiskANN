@@ -106,7 +106,7 @@ where
 {
     let fp_precursor = CreateFullPrecision::new(params.dim, params.prefetch_cache_line_level);
     let data_provider = DefaultProvider::new_empty(params, fp_precursor, NoStore, deleter)?;
-    Ok(Arc::new(DiskANNIndex::new(data_provider, config)))
+    Ok(Arc::new(DiskANNIndex::new(config, data_provider)))
 }
 
 pub fn new_quant_index<T, Q, D>(
@@ -124,7 +124,7 @@ where
 {
     let fp_precursor = CreateFullPrecision::new(params.dim, params.prefetch_cache_line_level);
     let data_provider = DefaultProvider::new_empty(params, fp_precursor, quant, deleter)?;
-    Ok(Arc::new(DiskANNIndex::new(data_provider, config)))
+    Ok(Arc::new(DiskANNIndex::new(config, data_provider)))
 }
 
 ///////////
@@ -2628,7 +2628,7 @@ pub(crate) mod tests {
                 self.attributes.insert(id, attribute);
             }
         }
-        impl diskann::provider::HasId for TestAttributeProvider {
+        impl diskann::HasId for TestAttributeProvider {
             type Id = u32;
         }
 

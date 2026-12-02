@@ -5,7 +5,7 @@
 
 use std::{io::Write, sync::Arc};
 
-use diskann::graph::DiskANNIndex;
+use diskann::graph::compat::DiskANNIndex;
 use diskann_benchmark_runner::{
     benchmark::{MatchContext, Score},
     output::Output,
@@ -151,7 +151,7 @@ impl Benchmark for BfTreeSpherical {
             .start_point_strategy()
             .compute(data.as_view())?;
         let provider = BfTreeProvider::new(params, start_points.as_view(), quantizer_poly)?;
-        let index = Arc::new(DiskANNIndex::new(config, provider, None));
+        let index = Arc::new(DiskANNIndex::new(config, provider));
 
         // 4. Insert all vectors using Quantized strategy.
         let build_stats =

@@ -76,7 +76,7 @@ pub(crate) fn register_benchmarks(registry: &mut Registry) -> anyhow::Result<()>
 
 #[cfg(feature = "spherical-quantization")]
 mod imp {
-    use diskann::graph::{DiskANNIndex, StartPointStrategy};
+    use diskann::graph::{compat::DiskANNIndex, StartPointStrategy};
     use diskann_benchmark_core as benchmark_core;
     use diskann_benchmark_core::recall::GroundTruthMode;
     use diskann_benchmark_runner::{
@@ -115,7 +115,7 @@ mod imp {
         inmem::FullPrecisionStore<f32>,
         inmem::spherical::SphericalStore,
         common::NoDeletes,
-        diskann::provider::DefaultContext,
+        diskann::graph::compat::DefaultContext,
     >;
 
     impl QueryType for SQProvider {

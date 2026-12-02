@@ -10,9 +10,8 @@ use std::marker::PhantomData;
 use bf_tree::{BfTree, Config};
 use bytemuck::{cast_slice, cast_slice_mut};
 use diskann::{
-    graph::{adjacencylist, AdjacencyList},
-    provider::{self, HasId},
-    ANNError, ANNResult,
+    graph::{adjacencylist, glue, AdjacencyList},
+    ANNError, ANNResult, HasId,
 };
 
 use super::ConfigError;
@@ -317,7 +316,7 @@ where
     type Id = I;
 }
 
-impl<'a, I> provider::NeighborAccessor for NeighborAccessor<'a, I>
+impl<'a, I> glue::NeighborAccessor for NeighborAccessor<'a, I>
 where
     I: BfTreeId,
 {
@@ -330,7 +329,7 @@ where
     }
 }
 
-impl<'a, I> provider::NeighborAccessorMut for NeighborAccessor<'a, I>
+impl<'a, I> glue::NeighborAccessorMut for NeighborAccessor<'a, I>
 where
     I: BfTreeId,
 {

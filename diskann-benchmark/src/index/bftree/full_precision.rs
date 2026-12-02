@@ -5,7 +5,7 @@
 use std::{io::Write, sync::Arc};
 
 use diskann::{
-    graph::{DiskANNIndex, SampleableForStart},
+    graph::{compat::DiskANNIndex, SampleableForStart},
     utils::VectorRepr,
 };
 use diskann_benchmark_runner::{
@@ -114,7 +114,7 @@ where
                 let params = input.bftree_parameters(data.nrows(), data.ncols())?;
                 let start_points = input.build().start_point_strategy().compute(data)?;
                 let provider = BfTreeProvider::new(params, start_points.as_view(), NoStore)?;
-                Ok(Arc::new(DiskANNIndex::new(config, provider, None)))
+                Ok(Arc::new(DiskANNIndex::new(config, provider)))
             },
             single_or_multi_insert,
         )?;

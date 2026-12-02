@@ -73,7 +73,7 @@ where
         let pq_context = create_load_context(path, index_config)?;
 
         let data_provider = DP::load_with(provider, &pq_context).await?;
-        Ok(Self::new(data_provider, index_config.config.clone()))
+        Ok(Self::new(index_config.config.clone(), data_provider))
     }
 }
 

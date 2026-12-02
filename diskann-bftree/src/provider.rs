@@ -33,9 +33,8 @@ use diskann::{
         AdjacencyList, SearchOutputBuffer,
     },
     neighbor::{self, Neighbor},
-    provider::HasId,
     utils::VectorRepr,
-    ANNError, ANNResult,
+    ANNError, ANNResult, HasId,
 };
 use diskann_utils::{
     future::{AsyncFriendly, SendFuture},
@@ -864,7 +863,7 @@ where
     Q: AsyncFriendly,
     I: BfTreeId,
 {
-    fn starting_points(&self) -> impl Future<Output = ANNResult<Vec<I>>> {
+    fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<I>>> {
         std::future::ready(self.provider.starting_points())
     }
 
@@ -978,7 +977,7 @@ where
     T: VectorRepr,
     I: BfTreeId,
 {
-    fn starting_points(&self) -> impl Future<Output = ANNResult<Vec<I>>> {
+    fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<I>>> {
         std::future::ready(self.provider.starting_points())
     }
 
@@ -2172,7 +2171,7 @@ mod tests {
         .build()
         .unwrap();
 
-        Arc::new(DiskANNIndex::new(provider, index_config))
+        Arc::new(DiskANNIndex::new(index_config, provider))
     }
 
     #[tokio::test]
@@ -2252,7 +2251,7 @@ mod tests {
         .build()
         .unwrap();
 
-        let index = Arc::new(DiskANNIndex::new(provider, index_config));
+        let index = Arc::new(DiskANNIndex::new(index_config, provider));
         let ctx = &DefaultContext;
 
         for i in 0u64..15 {
@@ -2349,7 +2348,7 @@ mod tests {
         .build()
         .unwrap();
 
-        let index = Arc::new(DiskANNIndex::new(provider, index_config));
+        let index = Arc::new(DiskANNIndex::new(index_config, provider));
         let ctx = &DefaultContext;
 
         // Insert point k (vector `[k; 5]`) at id `base + k`, so the id carries
@@ -2514,7 +2513,7 @@ mod tests {
         .build()
         .unwrap();
 
-        Arc::new(DiskANNIndex::new(provider, index_config))
+        Arc::new(DiskANNIndex::new(index_config, provider))
     }
 
     #[tokio::test]
@@ -2668,7 +2667,7 @@ mod tests {
             .build()
             .unwrap();
 
-            let index = Arc::new(DiskANNIndex::new(provider, index_config));
+            let index = Arc::new(DiskANNIndex::new(index_config, provider));
             let ctx = &DefaultContext;
 
             for (row, vector) in data.iter().enumerate() {

@@ -45,7 +45,7 @@ pub struct DiskANNIndex<DP> {
 }
 
 impl<DP> DiskANNIndex<DP> {
-    pub fn new(provider: DP, config: graph::Config) -> Self {
+    pub fn new(config: graph::Config, provider: DP) -> Self {
         Self { provider, config }
     }
 
@@ -732,7 +732,7 @@ impl<DP> DiskANNIndex<DP> {
             // Run multi-insert.
             algorithms::batch::insert::standard(
                 &ScopedSpawn(context),
-                internal_ids.into_iter().collect(),
+                internal_ids.into_iter(),
                 &self.config,
                 || batch.clone(),
             )

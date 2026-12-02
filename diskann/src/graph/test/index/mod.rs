@@ -725,7 +725,7 @@ impl Index {
         let counter = Counter::new();
         let spawner = CountSpawns::new(&counter, handle);
         let overlay = workingset::map::Overlay::from_batch(data.clone(), ids.iter().cloned());
-        graph::algorithms::batch::insert::standard(&spawner, ids, &self.config.graph, || {
+        graph::algorithms::batch::insert::standard(&spawner, ids.iter().copied(), &self.config.graph, || {
             alg::BatchInsert::new(self.clone(), overlay.clone(), options.clone())
         })
         .await?;

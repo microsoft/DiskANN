@@ -88,20 +88,6 @@ pub trait RepresentationConfig {
 #[expect(private_bounds)]
 pub trait Representation: private::Representation {}
 
-/// An insert guard for [`Set`] providing deferred commitment of pending writes.
-///
-/// Guards provide several services:
-///
-/// * [`Guard::id`] returns the associated internal ID.
-/// * [`Guard::publish`] commits the change, making the data at the slot publicly visible.
-///
-/// Dropping a guard without calling [`Guard::publish`] indicates a failed insert and
-/// implementations should abort the write and leave the data unpublished.
-pub(crate) trait Guard {
-    fn id(&self) -> u32;
-    fn publish(self);
-}
-
 /// Enable search over vectors defined by a [`Representation`].
 #[expect(private_bounds)]
 pub trait Search: Representation + for<'a> private::Search<'a, Self::Query<'a>> {
@@ -123,6 +109,20 @@ pub trait Insert: Search + for<'a> private::Insert<'a, Self::Vector<'a>> {
 //----------------//
 // Private Traits //
 //----------------//
+
+/// An insert guard for [`Set`] providing deferred commitment of pending writes.
+///
+/// Guards provide several services:
+///
+/// * [`Guard::id`] returns the associated internal ID.
+/// * [`Guard::publish`] commits the change, making the data at the slot publicly visible.
+///
+/// Dropping a guard without calling [`Guard::publish`] indicates a failed insert and
+/// implementations should abort the write and leave the data unpublished.
+pub(crate) trait Guard {
+    fn id(&self) -> u32;
+    fn publish(self);
+}
 
 pub(crate) mod private {
     use super::*;
@@ -165,7 +165,6 @@ pub(crate) mod private {
         /// # Panics
         ///
         /// Panics if `ReadGuard` did not come from `self`.
-        #[doc(hidden)]
         fn search_accessor(
             &'a self,
             query: T,

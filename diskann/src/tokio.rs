@@ -39,6 +39,39 @@ impl Spawn for tokio::runtime::Runtime {
 // Errors //
 //--------//
 
+/// Aggregate of multiple errors.
+///
+/// Useful for reporting all errors from a collection of spawned tasks.
+#[derive(Debug)]
+pub(crate) struct AggregateError(Vec<ANNError>);
+
+impl AggregateError {
+    /// Check if `errors` is empty. If so, return `errors`.
+    ///
+    /// Otherwise, construct an [`AggregateError`] around all errors.
+    pub(crate) fn check(errors: Vec<ANNError>) -> Result<Vec<ANNError>, Self> {
+        if errors.is_empty() {
+            Ok(errors)
+        } else {
+            Err(Self(errors))
+        }
+    }
+}
+
+impl std::fmt::Display for AggregateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} tasks failed", self.0.len())?;
+        for error in self.0.iter() {
+            write!(f, "\n* {}", error)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for AggregateError {}
+
+crate::convert_error!(AggregateError);
+
 /// Aggregate error for errors when joining all tasks used for a batch operation.
 #[derive(Debug)]
 pub(crate) struct BatchError(BatchErrorInner);
@@ -133,6 +166,34 @@ mod tests {
     use std::assert_matches;
 
     use diskann_utils::assert_contains;
+
+    #[test]
+    fn test_aggregate_error_empty() {
+        assert!(AggregateError::check(Vec::new()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_aggregate_error_single() {
+        let error = ANNError::message("worker failed");
+        let expected = format!("1 tasks failed\n* {error}");
+
+        let aggregate = AggregateError::check(vec![error]).unwrap_err();
+        assert_eq!(aggregate.to_string(), expected);
+    }
+
+    #[test]
+    fn test_aggregate_error_multiple() {
+        let first = ANNError::message("first worker failed");
+        let second = ANNError::message("second worker failed");
+        let third = ANNError::message("third worker failed");
+        let expected = format!("3 tasks failed\n* {first}\n* {second}\n* {third}");
+
+        let aggregate = AggregateError::check(vec![first, second, third]).unwrap_err();
+        assert_eq!(aggregate.to_string(), expected);
+
+        let error: ANNError = aggregate.into();
+        assert_contains!(error.to_string(), expected);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_join_all_success() {
