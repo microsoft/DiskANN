@@ -437,6 +437,61 @@ fn rejects_invalid_shapes_and_configs() {
 }
 
 #[test]
+fn revival_keeps_centers_in_range_at_batch_boundary() -> TestResult {
+    let config = EmeansConfig {
+        epochs: 1,
+        batch_size: Some(1),
+        step_size: Some(1.0),
+        ..Default::default()
+    };
+    let row = [MAX_SQUARED_NORM.sqrt(), 0.0, 0.0];
+    for n in [5, 20] {
+        let data = rowmajor::Owned::from_fn(n, row.len(), |rc| row[rc.col]);
+        let mut centers = rowmajor::Owned::from_element(2, row.len(), 0.0);
+        let result = emeans(
+            data.as_view(),
+            centers.as_view_mut(),
+            &config,
+            &mut StdRng::seed_from_u64(101),
+            &DontCancel,
+        )?;
+        assert_eq!(result.updates, n);
+        assert!(result.revived_clusters > 0);
+        assert!(centers.rows().all(|row| checked_squared_norm(row).is_ok()));
+        if n == 5 {
+            assert_ne!(centers.row(0), centers.row(1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn revival_reseeds_zero_donor_and_changes_assignments() -> TestResult {
+    let samples = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let data = rowmajor::Owned::from_fn(20, 3, |rc| samples[rc.row % samples.len()][rc.col]);
+    let mut centers = rowmajor::Owned::from_element(2, 3, 0.0);
+    let config = EmeansConfig {
+        epochs: 6,
+        batch_size: Some(data.nrows()),
+        step_size: Some(1.0),
+        ..Default::default()
+    };
+    let result = emeans_from_centers(
+        data.as_view(),
+        centers.as_view_mut(),
+        &config,
+        &mut StdRng::seed_from_u64(101),
+        &DontCancel,
+    )?;
+    assert_eq!(result.revived_clusters, 1);
+    assert_eq!(result.updates, 6);
+    for (row, label) in data.rows().zip(result.assignments) {
+        assert_eq!(centers.row(label as usize), row);
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_nonfinite_and_overflowing_norms_before_training() {
     for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
         let data = rowmajor::Owned::from_element(5, 3, value);

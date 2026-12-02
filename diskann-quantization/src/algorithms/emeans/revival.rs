@@ -4,7 +4,10 @@
  */
 
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+use diskann_vector::{PureDistanceFunction, distance::SquaredL2};
 use rand::{Rng, distr::Open01};
+
+use super::{INITIAL_CLUSTER_MASS, MAX_SQUARED_NORM, checked_squared_norm};
 
 // Measured in mini-batch updates.
 pub(super) const REVIVAL_CHECK_INTERVAL: usize = 5;
@@ -12,9 +15,10 @@ pub(super) const REVIVAL_DISABLED_MAX_DIMENSION: usize = 2;
 const REVIVAL_MASS_FRACTION: f64 = 0.1;
 const SPLIT_PERTURBATION: f32 = 1e-4;
 
-pub(super) fn revive_underused_clusters(
+pub(super) fn revive_underused_clusters<'a>(
     mut centers: rowmajor::Mut<'_, f32>,
     masses: &mut [f64],
+    batch: impl Iterator<Item = (&'a [f32], f32)> + Clone,
     rng: &mut (impl Rng + ?Sized),
 ) -> usize {
     let threshold = REVIVAL_MASS_FRACTION * masses.iter().sum::<f64>() / masses.len() as f64;
@@ -37,32 +41,75 @@ pub(super) fn revive_underused_clusters(
         })
         .collect();
     donors.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let splits = underused.len().min(donors.len());
+    let mut candidates = vec![0.0; centers.ncols() * 2];
+    let (source_candidate, target_candidate) = candidates.split_at_mut(centers.ncols());
+    let mut revived = 0;
     for (target, (_, source)) in underused.into_iter().zip(donors) {
-        let half_mass = masses[source] * 0.5;
-        masses[source] = half_mass;
-        masses[target] = half_mass;
-        for coordinate in 0..centers.ncols() {
-            let value = centers.row(source)[coordinate];
+        for (coordinate, &value) in centers.row(source).iter().enumerate() {
             let delta = if coordinate.is_multiple_of(2) {
                 SPLIT_PERTURBATION
             } else {
                 -SPLIT_PERTURBATION
             };
-            centers.row_mut(source)[coordinate] = value * (1.0 - delta);
-            centers.row_mut(target)[coordinate] = value * (1.0 + delta);
+            source_candidate[coordinate] = value * (1.0 - delta);
+            target_candidate[coordinate] = value * (1.0 + delta);
         }
-        if centers.row(source) == centers.row(target) {
-            let value = centers.row(target)[0];
-            let next = value.next_up();
-            centers.row_mut(target)[0] = if next.is_finite() {
-                next
-            } else {
-                value.next_down()
-            };
+        if bound_split(source_candidate, target_candidate) {
+            centers.row_mut(source).copy_from_slice(source_candidate);
+            centers.row_mut(target).copy_from_slice(target_candidate);
+            let half_mass = masses[source] * 0.5;
+            masses[source] = half_mass;
+            masses[target] = half_mass;
+        } else if let Some(row) = select_reseed(centers.as_view(), batch.clone()) {
+            centers.row_mut(target).copy_from_slice(row);
+            masses[target] = INITIAL_CLUSTER_MASS;
+        } else {
+            continue;
+        }
+        revived += 1;
+    }
+    revived
+}
+
+fn bound_split(first: &mut [f32], second: &mut [f32]) -> bool {
+    let fits = |center: &[f32]| checked_squared_norm(center).is_ok();
+    if !fits(first) || !fits(second) {
+        // Move both sides inward together to preserve the direction of the split.
+        let squared_norm =
+            |center: &[f32]| center.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+        let max_norm = squared_norm(first).max(squared_norm(second));
+        let scale = (f64::from(MAX_SQUARED_NORM) / max_norm).sqrt().min(1.0)
+            * f64::from(1.0_f32.next_down());
+        for value in first.iter_mut().chain(second.iter_mut()) {
+            *value = (f64::from(*value) * scale) as f32;
+        }
+        if !fits(first) || !fits(second) {
+            return false;
         }
     }
-    splits
+    let separation: f32 = SquaredL2::evaluate(&*first, &*second);
+    separation > 0.0
+}
+
+fn select_reseed<'a>(
+    centers: rowmajor::Ref<'_, f32>,
+    batch: impl Iterator<Item = (&'a [f32], f32)>,
+) -> Option<&'a [f32]> {
+    let mut best_row = None;
+    let mut best_residual = 0.0_f32;
+    for (row, norm) in batch {
+        // The assignment kernel can round away residuals at the scale of the row norm.
+        let threshold = best_residual.max(f32::EPSILON * norm);
+        let residual = centers.rows().try_fold(f32::INFINITY, |nearest, center| {
+            let distance: f32 = SquaredL2::evaluate(row, center);
+            (distance > threshold).then_some(nearest.min(distance))
+        });
+        if let Some(residual) = residual {
+            best_row = Some(row);
+            best_residual = residual;
+        }
+    }
+    best_row
 }
 
 #[cfg(test)]
@@ -86,6 +133,7 @@ mod tests {
             revive_underused_clusters(
                 centers.as_view_mut(),
                 &mut masses,
+                std::iter::empty(),
                 &mut StdRng::seed_from_u64(11)
             ),
             2
@@ -108,29 +156,20 @@ mod tests {
         }
     }
     #[test]
-    fn revival_separates_zero_centers_and_skips_active_clusters() {
+    fn revival_skips_zero_centers_when_all_samples_are_represented() {
         let mut centers = rowmajor::Owned::from_element(2, 3, 0.0);
         let mut masses = vec![2.0, 0.0];
+        let row = [0.0; 3];
         assert_eq!(
             revive_underused_clusters(
                 centers.as_view_mut(),
                 &mut masses,
-                &mut StdRng::seed_from_u64(1)
-            ),
-            1
-        );
-        assert_eq!(masses, [1.0, 1.0]);
-        assert_eq!(centers.row(0), &[0.0, 0.0, 0.0]);
-        assert_eq!(centers.row(1), &[0.0_f32.next_up(), 0.0, 0.0]);
-        let previous = centers.clone();
-        assert_eq!(
-            revive_underused_clusters(
-                centers.as_view_mut(),
-                &mut masses,
+                std::iter::once((row.as_slice(), 0.0)),
                 &mut StdRng::seed_from_u64(1)
             ),
             0
         );
-        assert_eq!(centers.as_slice(), previous.as_slice());
+        assert_eq!(masses, [2.0, 0.0]);
+        assert_eq!(centers.as_slice(), &[0.0; 6]);
     }
 }

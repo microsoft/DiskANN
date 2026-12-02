@@ -4,13 +4,12 @@
  */
 
 use super::{
-    EmeansConfig,
+    EmeansConfig, INITIAL_CLUSTER_MASS, checked_squared_norm,
     config::{ResolvedParameters, scheduled_step_size},
     revival::{REVIVAL_CHECK_INTERVAL, REVIVAL_DISABLED_MAX_DIMENSION, revive_underused_clusters},
 };
 use crate::{
-    algorithms::kmeans::{lloyds::distances_in_place, square_norm},
-    cancel::Cancelation,
+    algorithms::kmeans::lloyds::distances_in_place, cancel::Cancelation,
     multi_vector::BlockTransposed,
 };
 use diskann_utils::{
@@ -20,12 +19,6 @@ use diskann_utils::{
 use rand::{Rng, seq::SliceRandom};
 use thiserror::Error;
 
-// Give each seed a small weight before its first assignment.
-const INITIAL_CLUSTER_MASS: f64 = 1.0 / 65_536.0;
-
-// If both squared norms are at most L, the squared distance is at most 4L.
-// Leave headroom for rounding and cluster splits.
-const MAX_SQUARED_NORM: f32 = f32::MAX / 8.0;
 const CANCELLATION_POLL_ROWS: usize = 4096;
 
 /// Failures specific to e-means training.
@@ -57,7 +50,7 @@ pub struct EmeansResult {
     pub initial_step_size: f64,
     /// Number of completed mini-batch updates.
     pub updates: usize,
-    /// Total number of cluster splits.
+    /// Total number of low-mass clusters revived during training.
     pub revived_clusters: usize,
 }
 
@@ -66,15 +59,6 @@ fn check_canceled(cancel: &(impl Cancelation + ?Sized)) -> Result<(), EmeansErro
         Err(EmeansError::Canceled)
     } else {
         Ok(())
-    }
-}
-
-fn checked_squared_norm(row: &[f32]) -> Result<f32, EmeansError> {
-    let norm = square_norm(row);
-    if !norm.is_finite() || norm > MAX_SQUARED_NORM {
-        Err(EmeansError::NumericalRange)
-    } else {
-        Ok(norm)
     }
 }
 
@@ -270,8 +254,14 @@ fn train(
                 && d > REVIVAL_DISABLED_MAX_DIMENSION
                 && step.is_multiple_of(REVIVAL_CHECK_INTERVAL)
             {
-                revived_clusters +=
-                    revive_underused_clusters(centers.as_view_mut(), &mut masses, rng);
+                revived_clusters += revive_underused_clusters(
+                    centers.as_view_mut(),
+                    &mut masses,
+                    indices
+                        .iter()
+                        .map(|&index| (data.row(index), data_norms[index])),
+                    rng,
+                );
             }
         }
     }

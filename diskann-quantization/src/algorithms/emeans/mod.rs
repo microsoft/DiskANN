@@ -43,3 +43,18 @@ mod tests;
 
 pub use config::{BatchSizePolicy, EmeansConfig};
 pub use train::{EmeansError, EmeansResult, emeans, emeans_from_centers};
+
+const INITIAL_CLUSTER_MASS: f64 = 1.0 / 65_536.0;
+
+// Two rows with squared norms at most L have squared distance at most 4L.
+// Use half the distance range to leave room for rounding.
+const MAX_SQUARED_NORM: f32 = f32::MAX / 8.0;
+
+fn checked_squared_norm(row: &[f32]) -> Result<f32, EmeansError> {
+    let norm = super::kmeans::square_norm(row);
+    if !norm.is_finite() || norm > MAX_SQUARED_NORM {
+        Err(EmeansError::NumericalRange)
+    } else {
+        Ok(norm)
+    }
+}
