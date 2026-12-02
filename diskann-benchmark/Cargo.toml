@@ -71,7 +71,7 @@ minmax-quantization = []
 multi-vector = []
 
 # Enable inmem 2.0
-inmem2 = ["dep:diskann-inmem", "dep:diskann-record"]
+inmem2 = ["dep:diskann-inmem", "dep:diskann-record", "diskann/persistence"]
 
 # Enable bftree backend
 bftree = ["dep:diskann-bftree"]

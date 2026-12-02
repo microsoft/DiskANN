@@ -14,7 +14,8 @@ use diskann_benchmark_runner::{
     report::Finished,
     utils::{datatype::AsDataType, fmt::Quote},
 };
-use diskann_inmem::{self as di, provider::FullProviderLoader};
+use diskann_inmem as di;
+use diskann_record::{load, save, Version};
 use diskann_utils::views::rowmajor::Matrix;
 
 use crate::{
@@ -25,7 +26,7 @@ use crate::{
 pub(super) fn register_benchmarks(registry: &mut dbr::Registry) -> anyhow::Result<()> {
     registry.register_regression(
         "inmem2-f32",
-        RunBuildSearchAndSave::<f32>::new(Some(save_provider)),
+        RunBuildSearchAndSave::<f32>::new(Some(save_index)),
     )?;
     // Persistence only for f32; f16 and u8 can come in a future PR with other save impls
     registry.register_regression("inmem2-f16", RunBuildSearchAndSave::<half::f16>::new(None))?;
@@ -182,7 +183,19 @@ impl dbr::Input for BuildSearchAndSave {
     }
 }
 
-type SaveProvider<T> = fn(&inmem2::Provider<di::repr::Full<T>>, &Path) -> anyhow::Result<()>;
+type SaveIndex<T> = fn(&inmem2::Index<di::repr::Full<T>>, &Path) -> anyhow::Result<()>;
+
+struct IndexCheckpoint<'a>(&'a inmem2::Index<di::repr::Full<f32>>);
+
+impl save::Save for IndexCheckpoint<'_> {
+    const VERSION: Version = Version::new(0, 1);
+
+    fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
+        let config = &self.0.config;
+        let provider = self.0.provider();
+        Ok(diskann_record::save_fields!(context, [config, provider]))
+    }
+}
 
 fn manifest_dir(path: &Path) -> &Path {
     path.parent()
@@ -190,21 +203,18 @@ fn manifest_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn save_provider(
-    provider: &inmem2::Provider<di::repr::Full<f32>>,
-    path: &Path,
-) -> anyhow::Result<()> {
-    diskann_record::save::save_to_disk(provider, manifest_dir(path), path)?;
+fn save_index(index: &inmem2::Index<di::repr::Full<f32>>, path: &Path) -> anyhow::Result<()> {
+    save::save_to_disk(&IndexCheckpoint(index), manifest_dir(path), path)?;
     Ok(())
 }
 
 #[derive(Debug)]
-struct RunBuildSearchAndSave<T: 'static> {
-    save: Option<SaveProvider<T>>,
+struct RunBuildSearchAndSave<T: di::repr::FullPrecision> {
+    save: Option<SaveIndex<T>>,
 }
 
-impl<T: 'static> RunBuildSearchAndSave<T> {
-    fn new(save: Option<SaveProvider<T>>) -> Self {
+impl<T: di::repr::FullPrecision> RunBuildSearchAndSave<T> {
+    fn new(save: Option<SaveIndex<T>>) -> Self {
         Self { save }
     }
 }
@@ -263,8 +273,8 @@ where
             let save = self
                 .save
                 .ok_or_else(|| anyhow::anyhow!("saving this data type is not supported"))?;
-            save(engine.index().provider(), &input.save_path)?;
-            writeln!(output, "Saved provider to {}", input.save_path.display())?;
+            save(engine.index(), &input.save_path)?;
+            writeln!(output, "Saved index to {}", input.save_path.display())?;
         }
         let search = input
             .search
@@ -362,49 +372,26 @@ struct LoadIndex {
     capacity: Option<usize>,
 }
 
-impl<'a> diskann_record::load::Loader<'a> for LoadIndex {
+impl<'a> load::Loader<'a> for LoadIndex {
     type Value = inmem2::Index<di::repr::Full<f32>>;
 
-    fn load(
-        self,
-        context: diskann_record::load::Context<'a>,
-    ) -> diskann_record::load::Result<Self::Value> {
-        use diskann_record::load::{error::Kind, Error};
-
-        let start = std::time::Instant::now();
-        let mut loader = FullProviderLoader::new();
+    fn load(self, context: load::Context<'a>) -> load::Result<Self::Value> {
+        let object = context.as_object().ok_or(load::error::Kind::TypeMismatch)?;
+        if object.version() != <IndexCheckpoint<'_> as save::Save>::VERSION {
+            return Err(load::error::Kind::UnknownVersion.into());
+        }
+        let config: diskann::graph::Config = object.field("config")?;
+        let mut loader = di::repr::full::Loader::new();
         if let Some(capacity) = self.capacity {
             loader = loader.capacity(di::num::Capacity::new(capacity));
         }
-        let provider = context.load_with(loader)?;
-        eprintln!(
-            "t={:.3} Finished loading provider.",
-            start.elapsed().as_secs_f64()
-        );
-        let object = context.as_object().ok_or(Kind::TypeMismatch)?;
-        let metric: diskann_vector::distance::Metric = object
-            .field::<&str>("metric")?
-            .parse()
-            .map_err(Error::new)?;
-        let max_degree = provider.max_degree().value().max(1);
-        let config = diskann::graph::config::Builder::new(
-            max_degree,
-            diskann::graph::config::MaxDegree::same(),
-            1,
-            metric.into(),
-        )
-        .build()
-        .map_err(Error::new)?;
-        eprintln!(
-            "t={:.3} Finished loading graph.",
-            start.elapsed().as_secs_f64()
-        );
-        let index = diskann::graph::DiskANNIndex::new(config, provider, None);
-        eprintln!(
-            "t={:.3} Finished creating index.",
-            start.elapsed().as_secs_f64()
-        );
-        Ok(index)
+        let provider = object.field_with("provider", di::provider::Loader::new(loader))?;
+        if config.max_degree().get() > provider.max_degree().value() {
+            return Err(load::Error::message(
+                "graph max_degree exceeds provider capacity for neighbors",
+            ));
+        }
+        Ok(diskann::graph::DiskANNIndex::new(config, provider, None))
     }
 }
 
@@ -424,7 +411,7 @@ impl dbr::Benchmark for RunLoadAndSearch {
     }
 
     fn description(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "load and search a saved full-precision float32 provider")
+        writeln!(f, "load and search a saved full-precision float32 index")
     }
 
     fn run(
@@ -566,6 +553,47 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_restores_graph_config() {
+        use diskann::graph::config::{Builder, MaxDegree, PruneKind};
+        use diskann_utils::views::rowmajor::Owned;
+        use diskann_vector::distance::Metric;
+
+        let provider = di::Provider::new(
+            di::repr::Full::config(
+                di::num::Capacity::new(0),
+                di::num::MaxDegree::new(24),
+                Metric::L2,
+                Owned::row_vector(Box::new([0.0f32])),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut builder = Builder::new(16, MaxDegree::new(24), 50, PruneKind::TriangleInequality);
+        builder
+            .alpha(1.75)
+            .max_backedges(8)
+            .saturate_after_prune(true);
+        let mut index = inmem2::Index::new(builder.build().unwrap(), provider, None);
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("metadata.json");
+        save_index(&index, &manifest).unwrap();
+        let loader = || LoadIndex { capacity: Some(4) };
+        let restored = load::load_from_disk_with(&manifest, dir.path(), loader()).unwrap();
+        assert_eq!(restored.config, index.config);
+        assert_eq!(restored.provider().capacity(), di::num::Capacity::new(4));
+
+        index.config = Builder::new(16, MaxDegree::new(25), 50, PruneKind::TriangleInequality)
+            .build()
+            .unwrap();
+        let memory = save::save_to_memory(&IndexCheckpoint(&index)).unwrap();
+        let err = load::load_from_memory_with(&memory, loader())
+            .err()
+            .unwrap();
+        assert!(!err.is_recoverable());
+        assert!(err.to_string().contains("max_degree"));
+    }
 
     #[test]
     fn test_example_parses() {

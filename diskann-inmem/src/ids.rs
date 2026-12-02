@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-use std::hash::Hash;
+use std::{hash::Hash, marker::PhantomData};
 
 use crossbeam_utils::CachePadded;
 use dashmap::{
@@ -11,14 +11,20 @@ use dashmap::{
     mapref::entry::{self, OccupiedEntry},
 };
 use diskann::utils::IntoUsize;
+use diskann_record::{Version, load, save};
 use parking_lot::{RwLock, RwLockWriteGuard};
 use thiserror::Error;
 
-use crate::num::IdLimit;
+use crate::{
+    num::IdLimit,
+    provider::persist::{Compaction, PointLayout, versioned_object},
+};
 
 const SHARD_SIZE: u32 = 1024;
 
 type BackShard<I> = CachePadded<RwLock<Box<[Option<I>]>>>;
+
+const VERSION: Version = Version::new(0, 1);
 
 /// Bidirectional mapping between an external id `I` and a dense internal `u32` id.
 #[derive(Debug)]
@@ -103,6 +109,7 @@ where
         self.forward.contains_key(external)
     }
 
+    /// Number of mapped external IDs, excluding frozen and unused slots.
     pub(crate) fn len(&self) -> usize {
         self.forward.len()
     }
@@ -170,6 +177,96 @@ where
     #[cfg(test)]
     fn id_limit(&self) -> IdLimit {
         self.id_limit
+    }
+}
+
+pub(crate) struct Compacted<'a, I: Hash + Eq> {
+    mapping: &'a IdMap<I>,
+    compaction: &'a Compaction,
+}
+
+impl<I: Hash + Eq> IdMap<I> {
+    /// The map must remain unchanged until serialization finishes.
+    pub(crate) fn compacted<'a>(&'a self, compaction: &'a Compaction) -> Compacted<'a, I> {
+        Compacted {
+            mapping: self,
+            compaction,
+        }
+    }
+}
+
+impl<I: Hash + Eq + Clone + save::Saveable> save::Save for Compacted<'_, I> {
+    const VERSION: Version = VERSION;
+
+    fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
+        let layout = self.compaction.layout();
+        if self.mapping.id_limit != self.compaction.original_id_limit()
+            || self.mapping.len() != layout.live_count.into_usize()
+        {
+            return Err(save::Error::message(
+                "ID-map and representation layouts disagree",
+            ));
+        }
+        let mut external_ids = Vec::new();
+        external_ids
+            .try_reserve_exact(layout.live_count.into_usize())
+            .map_err(save::Error::new)?;
+        for (old, saved) in self.compaction.retained_ids() {
+            if !layout.frozen_ids.iter().contains(&saved) {
+                let external = self
+                    .mapping
+                    .to_external(old)
+                    .ok_or_else(|| save::Error::message("live node has no external ID"))?;
+                external_ids.push(external.save(context.clone())?.into_owned());
+            }
+        }
+        let mut record = save::Record::empty();
+        record.insert("external_ids", save::Value::Array(external_ids))?;
+        Ok(record)
+    }
+}
+
+pub(crate) struct Loader<'p, I> {
+    id_limit: IdLimit,
+    layout: &'p PointLayout,
+    _id: PhantomData<fn() -> I>,
+}
+
+impl<'p, I> Loader<'p, I> {
+    pub(crate) fn new(id_limit: IdLimit, layout: &'p PointLayout) -> Self {
+        Self {
+            id_limit,
+            layout,
+            _id: PhantomData,
+        }
+    }
+}
+
+impl<'a, I: Hash + Eq + Clone + load::Loadable<'a>> load::Loader<'a> for Loader<'_, I> {
+    type Value = IdMap<I>;
+
+    fn load(self, context: load::Context<'a>) -> load::Result<Self::Value> {
+        let object = versioned_object(context, VERSION)?;
+        let external_ids = object.child("external_ids")?;
+        let external_ids = external_ids
+            .as_array()
+            .ok_or(load::error::Kind::TypeMismatch)?;
+        if external_ids.len() != self.layout.live_count.into_usize()
+            || self.layout.saved_count > self.id_limit.value()
+        {
+            return Err(load::Error::message(
+                "ID-map and representation layouts disagree",
+            ));
+        }
+        let mapping = IdMap::new(self.id_limit);
+        let frozen = self.layout.frozen_ids;
+        let live_ids = (0..frozen.start()).chain(frozen.end()..self.layout.saved_count);
+        for (internal, external) in live_ids.zip(external_ids.iter()) {
+            mapping
+                .insert(external.load()?, internal)
+                .map_err(load::Error::new)?;
+        }
+        Ok(mapping)
     }
 }
 

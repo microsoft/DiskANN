@@ -18,7 +18,7 @@
 //! [`Reader`] implements [`std::io::Read`] and [`std::io::Seek`] over a side-car
 //! artifact, regardless of the provider's backing store.
 
-use std::io::BufReader;
+use std::io::{BufReader, Seek, SeekFrom};
 
 use crate::{
     Number, Version,
@@ -284,6 +284,13 @@ impl<'a> Object<'a> {
         Ok(first)
     }
 
+    /// Read the tag and payload of a single-key enum record. Returns the same
+    /// shape errors as [`Self::single_key`].
+    pub fn variant(&self) -> Result<(&str, Context<'a>)> {
+        let tag = self.single_key()?;
+        Ok((tag, self.child(tag)?))
+    }
+
     /// Descend into the raw [`Context`] for `key`, without imposing a type.
     /// Useful for enum variants whose payload is itself an [`Object`], an array,
     /// or any other [`save::Value`]. Returns [`error::Kind::MissingField`] when
@@ -332,6 +339,36 @@ impl<'a> Object<'a> {
     /// manifest or if the handle attempts to escape the manifest directory.
     pub fn read(&self, handle: &save::Handle) -> Result<Reader<'_>> {
         self.inner.read(handle.as_str())
+    }
+
+    /// Open the artifact referenced by the handle stored under `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::Kind::MissingField`] for an absent field and [`error::Kind::TypeMismatch`]
+    /// for a non-handle value. Errors from [`Self::read`] are propagated unchanged.
+    pub fn read_field(&self, key: &str) -> Result<Reader<'_>> {
+        let field = self.child(key)?;
+        self.read(field.as_handle().ok_or(error::Kind::TypeMismatch)?)
+    }
+
+    /// Open a field's artifact only if its total length is `expected_bytes`.
+    /// On success, the reader is positioned at byte zero; no payload is read.
+    ///
+    /// # Errors
+    ///
+    /// In addition to [`Self::read_field`] errors, a length mismatch or a failed seek
+    /// (including rewind) is a critical error.
+    pub fn read_field_exact(&self, key: &str, expected_bytes: u64) -> Result<Reader<'_>> {
+        let mut reader = self.read_field(key)?;
+        let actual = reader.seek(SeekFrom::End(0))?;
+        if actual != expected_bytes {
+            return Err(error::Error::message(format!(
+                "{key} artifact has {actual} bytes, expected {expected_bytes}"
+            )));
+        }
+        reader.rewind()?;
+        Ok(reader)
     }
 
     fn context(&self) -> &'a dyn LoadContext {
@@ -407,9 +444,50 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn tuple_round_trips_and_rejects_wrong_lengths() {
+        let value = (u64::MAX, "external-id".to_owned());
+        let memory = save::save_to_memory(&value).unwrap();
+        let restored: (u64, String) = crate::load::load_from_memory(&memory).unwrap();
+        assert_eq!(restored, value);
+
+        for values in [vec![], vec![1u32], vec![1, 2, 3]] {
+            let memory = save::save_to_memory(&values).unwrap();
+            let error = crate::load::load_from_memory::<(u32, u32)>(&memory).unwrap_err();
+            assert!(error.is_recoverable());
+            assert!(
+                error
+                    .to_string()
+                    .contains(error::Kind::TypeMismatch.as_str())
+            );
+        }
+    }
+
     /// Minimal [`LoadContext`] used to anchor a [`Context`] in tests; the `Object`
     /// methods under test never touch the context's `value` / `read` operations.
     struct TestContext;
+
+    #[test]
+    fn variant_requires_one_tag_and_a_typed_payload() {
+        assert!(save::Record::variant("$reserved", ()).is_err());
+        let version = Version::new(0, 1);
+        let mut multiple = save::Record::variant("All", ()).unwrap();
+        multiple.insert("None", ()).unwrap();
+        for record in [save::Record::empty(), multiple] {
+            let value = record.into_value(version);
+            let object = Context::new(&TestContext, &value).as_object().unwrap();
+            assert!(object.variant().err().unwrap().is_recoverable());
+        }
+
+        let value = save::Record::variant("Max", 3u32)
+            .unwrap()
+            .into_value(version);
+        let object = Context::new(&TestContext, &value).as_object().unwrap();
+        let (tag, payload) = object.variant().unwrap();
+        assert_eq!(tag, "Max");
+        assert_eq!(payload.load::<u32>().unwrap(), 3);
+        assert!(payload.load::<()>().unwrap_err().is_recoverable());
+    }
 
     impl LoadContext for TestContext {
         fn value(&self) -> Result<&save::Value<'_>> {

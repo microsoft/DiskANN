@@ -183,7 +183,7 @@ mod tests {
         const VERSION: Version = Version::new(1, 0);
         fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
             let mut io = context.write(Some("blob.bin"))?;
-            io.write_all(&self.blob).map_err(save::Error::new)?;
+            io.write_all(&self.blob)?;
             let mut record = crate::save_fields!(self, context, [name]);
             record.insert("blob", io.finish()?)?;
             Ok(record)
@@ -193,10 +193,9 @@ mod tests {
     impl load::Load<'_> for Doc {
         const VERSION: Version = Version::new(1, 0);
         fn load(object: load::Object<'_>) -> load::Result<Self> {
-            crate::load_fields!(object, [name: String, blob: save::Handle]);
-            let mut io = object.read(&blob)?;
+            let name = object.field("name")?;
             let mut blob = Vec::new();
-            io.read_to_end(&mut blob).map_err(load::Error::new)?;
+            object.read_field("blob")?.read_to_end(&mut blob)?;
             Ok(Self { name, blob })
         }
         fn load_legacy(_: load::Object<'_>) -> load::Result<Self> {
@@ -247,9 +246,9 @@ mod tests {
             blob: vec![1, 2, 3, 4, 5],
         };
 
-        let context = save::save(&doc, MemorySaveContext::new()).unwrap();
-        let restored: Doc = load::load(&context).unwrap();
-        let with_loader = load::load_with(&context, PhantomData::<Doc>).unwrap();
+        let context = save::save_to_memory(&doc).unwrap();
+        let restored: Doc = load::load_from_memory(&context).unwrap();
+        let with_loader = load::load_from_memory_with(&context, PhantomData::<Doc>).unwrap();
 
         assert_eq!(doc, restored);
         assert_eq!(restored, with_loader);
@@ -261,12 +260,13 @@ mod tests {
             name: "example".to_owned(),
             blob: vec![1, 2, 3, 4, 5],
         };
-        let context = save::save(&doc, MemorySaveContext::new()).unwrap();
-        let dto = load::load_with(&context, PhantomData::<DocDto<'_>>).unwrap();
+        let context = save::save_to_memory(&doc).unwrap();
+        let dto = load::load_from_memory_with(&context, PhantomData::<DocDto<'_>>).unwrap();
         assert_eq!(dto.name, doc.name);
 
         let mut blob = vec![0];
-        let (name, loaded) = load::load_with(&context, DocLoader { blob: &mut blob }).unwrap();
+        let (name, loaded) =
+            load::load_from_memory_with(&context, DocLoader { blob: &mut blob }).unwrap();
         assert_eq!(name, doc.name);
         assert_eq!(*loaded, [0, 1, 2, 3, 4, 5]);
         loaded.push(6);
@@ -297,6 +297,53 @@ mod tests {
         loaded.push(6);
         assert_eq!(blob, [0, 1, 2, 3, 4, 5, 6]);
         Ok(())
+    }
+
+    #[test]
+    fn read_field_exact_checks_artifact_length_and_rewinds() {
+        for blob in [vec![], vec![31, 47]] {
+            let doc = Doc {
+                name: "example".into(),
+                blob,
+            };
+            let mut context = save::save(&doc, MemorySaveContext::new()).unwrap();
+            let dto: DocDto<'_> = load::load(&context).unwrap();
+            let length = doc.blob.len() as u64;
+            let mut bytes = Vec::new();
+            dto.object
+                .read_field_exact("blob", length)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, doc.blob);
+            for expected in [length.checked_sub(1), Some(length + 1)]
+                .into_iter()
+                .flatten()
+            {
+                let err = dto.object.read_field_exact("blob", expected).err().unwrap();
+                assert!(!err.is_recoverable());
+                assert!(err.to_string().contains(&format!(
+                    "blob artifact has {length} bytes, expected {expected}"
+                )));
+            }
+
+            for (key, kind) in [
+                ("absent", load::error::Kind::MissingField),
+                ("name", load::error::Kind::TypeMismatch),
+            ] {
+                let err = dto.object.read_field_exact(key, length).err().unwrap();
+                assert_eq!(err.is_recoverable(), kind.is_recoverable());
+                assert!(err.to_string().contains(kind.as_str()));
+            }
+            context.files.clear();
+            let dto: DocDto<'_> = load::load(&context).unwrap();
+            let err = dto.object.read_field_exact("blob", length).err().unwrap();
+            assert!(!err.is_recoverable());
+            assert!(
+                err.to_string()
+                    .contains(load::error::Kind::MissingFile.as_str())
+            );
+        }
     }
 
     #[test]

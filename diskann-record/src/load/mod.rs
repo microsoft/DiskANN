@@ -178,8 +178,8 @@ where
 ///
 /// # Enums
 ///
-/// Enum types dispatch on the single non-reserved key of the object (see
-/// [`Object::single_key`]) and recurse via [`Object::child`] into the payload.
+/// Use [`Object::variant`] to dispatch on the tag and load its payload. Loading a
+/// payload as `()` checks that it is null.
 pub trait Load<'a>: Sized {
     /// The schema version this impl was written against.
     ///
@@ -285,6 +285,15 @@ impl Loadable<'_> for save::Handle {
     }
 }
 
+impl Loadable<'_> for () {
+    fn load(context: Context<'_>) -> Result<Self> {
+        context
+            .is_null()
+            .then_some(())
+            .ok_or_else(|| error::Kind::TypeMismatch.into())
+    }
+}
+
 impl Loadable<'_> for bool {
     fn load(context: Context<'_>) -> Result<Self> {
         context
@@ -315,6 +324,20 @@ where
             Some(array) => array.iter().map(T::load).collect(),
             None => Err((error::Kind::TypeMismatch).into()),
         }
+    }
+}
+
+impl<'a, T: Loadable<'a>, U: Loadable<'a>> Loadable<'a> for (T, U) {
+    fn load(context: Context<'a>) -> Result<Self> {
+        let array = context.as_array().ok_or(error::Kind::TypeMismatch)?;
+        if array.len() != 2 {
+            return Err(error::Kind::TypeMismatch.into());
+        }
+        let mut values = array.iter();
+        Ok((
+            values.next().ok_or(error::Kind::TypeMismatch)?.load()?,
+            values.next().ok_or(error::Kind::TypeMismatch)?.load()?,
+        ))
     }
 }
 
@@ -349,6 +372,7 @@ macro_rules! load_nonzero {
     };
 }
 
+load_nonzero!(std::num::NonZeroU16, u16);
 load_nonzero!(std::num::NonZeroU32, u32);
 load_nonzero!(std::num::NonZeroU64, u64);
 load_nonzero!(std::num::NonZeroUsize, usize);

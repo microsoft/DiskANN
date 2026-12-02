@@ -78,48 +78,28 @@ Use the existing load error types and categories. Invalid settings, corrupt data
 
 ## Sketch for In-Mem 2.0
 
-Let's start with `Provider<Full<f32>, u32>` whose saved vectors are in `f32` and external IDs in `u32`. The provider holds the ID map, `Full` holds vectors, nbr lists (graph), and start points. Let's separate the saved data from runtime settings and state:
+For `Provider<Full<T>, I>`, where `T: FullPrecision`, vectors use raw little-endian bytes and external IDs use `diskann-record`'s existing `Saveable` and `Loadable` implementations. The external ID type defaults to `u32`; internal graph IDs remain `u32`. The provider composes independently versioned representation and ID-map records rather than flattening their fields. Instrumentation counters are runtime-only: they are omitted from the record and initialized afresh on load.
 
 | Saved data | Supplied or rebuilt when loading |
 |---|---|
 | Live and frozen counts, vector dimension | Capacity for writable slots |
 | Distance metric and max nbrs per node | Store concurrency, prefetch settings |
 | Live and frozen vectors, nbr lists | Slot state, free-slot lists, reader tracking, and locks |
-| External IDs in the same row order as the saved live vectors | Two-way ID map and counters |
+| External IDs in compacted live-slot order | Two-way ID map and fresh counters |
 
 ### Loading
 
-A defaultable loader holds the runtime inputs and owns the shared load path:
+The provider record has three children: `layout`, `representation`, and `mapping`. `provider::Loader<L, I = u32>` loads `layout` once and passes it to the representation loader via `field_with`. That loader applies the requested capacity, validates its own payload, and returns the restored representation. The provider then loads `mapping` via `field_with`, using the same saved layout and the representation's actual ID limit. It does not inspect either child's fields or supply their schema versions.
 
 ```rust
-use diskann_record::load;
-use crate::{Provider, num::Capacity, repr::Full, store};
+use diskann_inmem::{num::Capacity, provider, repr::full};
 
-type FullProvider = Provider<Full<f32>, u32>;
-
-#[derive(Default)]
-struct FullProviderLoader {
-    capacity: Option<Capacity>,
-    store: store::Config,
-}
-
-impl<'a> load::Loader<'a> for FullProviderLoader {
-    type Value = FullProvider;
-
-    fn load(self, context: load::Context<'a>) -> load::Result<FullProvider> {
-        let object = context.as_object().ok_or(load::error::Kind::TypeMismatch)?;
-        self.load_object(object)
-    }
-}
-
-impl<'a> load::Loadable<'a> for FullProvider {
-    fn load(context: load::Context<'a>) -> load::Result<Self> {
-        load::Loader::load(FullProviderLoader::default(), context)
-    }
-}
+let loader = provider::Loader::<_, u64>::new(
+    full::Loader::<f32>::new().capacity(Capacity::new(1_000)),
+);
 ```
 
-In this sketch, `load_object` is an internal loader method that dispatches on the saved version, reads and checks metadata and artifact handles, allocates the provider, and streams external IDs, vectors, and graph rows into their final storage. It validates file lengths, row and neighbor counts, edge targets, and external-ID uniqueness before returning a complete provider. It does not rebuild the graph or give frozen points external IDs. This code lives in `diskann-inmem`; no new saved-data trait or type is required in `diskann-record`.
+Standalone `Full` records contain `layout` and `representation`, using the same child serializers as a provider but without a mapping. Only the compacted ID map is persisted. Its `external_ids` array has one entry for each saved slot outside the frozen range, in increasing slot order. Loading rejects duplicate external IDs and a count that disagrees with the layout. Each child checks its own version; older experimental checkpoints must be regenerated.
 
 `capacity: None` is a policy, not a capacity chosen before loading. After reading the saved live-node count `N` and frozen-point count `F`, resolve writable capacity `C` to the supplied value or `N`. Check `C >= N`, that `F + C` fits `IdLimit`, and allocation sizes before allocating the provider. Other defaults use `store::Config::default()` and `Full`'s default prefetch settings. Ordinary `Loadable` delegates to this same loader with defaults.
 
@@ -127,7 +107,7 @@ In this sketch, `load_object` is an internal loader method that dispatches on th
 
 Let `F` be the frozen-point range length, `N` the live-node count, and `C` the requested writable capacity, with `C >= N`. The in-memory frozen range may be relocated with `locate_start_point_ids_at`. Saving scans retained representation slots in physical ID order and compacts deleted holes without forcing frozen points to the prefix.
 
-Let `S` be the number of retained live nodes before the original frozen range. The saved frozen range is `[S, S + F)`, and the representation persists `S` as `frozen_start`:
+Let `S` be the number of retained live nodes before the original frozen range. The saved frozen range is `[S, S + F)`, and the shared `layout` record persists `S` as `frozen_start`:
 
 | Kind | Saved IDs | Restored IDs |
 |---|---|---|
@@ -135,7 +115,9 @@ Let `S` be the number of retained live nodes before the original frozen range. T
 | Live nodes | `[0, S)` and `[S + F, F + N)` | `[0, S)` and `[S + F, F + N)` |
 | Spare writable slots | Not saved | `[F + N, F + C)` |
 
-Records without `frozen_start` use `S = 0`, matching the original prefix layout. Increasing capacity only adds empty slots after the dense saved prefix, so saved graph IDs do not need another remap on load.
+`frozen_start` is required. Increasing capacity only adds empty slots after the dense saved prefix, so saved graph IDs do not need another remap on load.
+
+Compaction and graph-row encoding/validation remain independent of vector layout and are tested against full-precision and quantized stores, including reranking. The ID map owns serialization of a borrowed compacted view; this view reuses the representation's remapping without copying the whole map. There is no separate per-ID codec trait. Quantizer state and vector payload encoding remain representation-specific; this does not define a complete quantized persistence format.
     
 ### Taking care of 'holes'
 
@@ -144,7 +126,7 @@ The save path for in-mem 2.0 is a little more involved because the live ID space
 After deletions, run `DiskANNIndex::consolidate_vector` on live nodes and frozen start points before saving. Saving rejects any edge from a retained row to an omitted slot instead of silently dropping it: deleted rows can contain the replacement neighbors needed to preserve paths to live nodes, and cannot be recovered after loading.
 
 1. The `Representation` scans readable slots in physical ID order, verifies that all frozen slots are retained, and assigns each retained slot its dense saved ID. This produces the compacted frozen range and the temporary `old ID -> new ID` map; the provider does not decide where frozen points are placed.
-2. The `Representation` writes vectors and graph rows in saved-ID order, includes frozen neighbor lists, processes each neighbor list in a streaming manner, and updates all edge targets using that map. It returns the record, frozen range, live count, and renaming to the `Provider`.
-3. The `Provider` uses the renaming to validate its external-ID map and writes external IDs in saved-live-ID order, skipping the frozen range.
+2. The representation's snapshot owns writer exclusion and implements `Save`, writing vectors and graph rows in saved-ID order with remapped edges.
+3. `IdMap` validates and serializes its compacted view using the same remapping. The provider uses `save_fields!` to compose layout, representation, and mapping while the snapshot keeps writer exclusion alive.
 
-`Save` will not persist capacity. Retained live nodes and frozen start points must still form a valid graph; saving rejects an edge that targets an omitted slot rather than silently dropping it.
+Writable capacity is not persisted. The ID-map loader sizes the map from the restored representation's runtime limit; the record does not store a second ID limit or per-entry internal IDs.

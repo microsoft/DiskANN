@@ -1056,9 +1056,9 @@ mod test {
 mod tests {
     use super::*;
 
-    use std::assert_matches;
+    use std::{assert_matches, io::Cursor};
 
-    use diskann::graph::test::synthetic::Grid;
+    use diskann::graph::{AdjacencyList, test::synthetic::Grid};
     use diskann_utils::{assert_contains, views::rowmajor::MatrixMut};
     use diskann_vector::distance::{Distance as VDistance, Metric as VMetric};
     use hashbrown::HashMap;
@@ -1241,6 +1241,140 @@ mod tests {
                 round.quantize(&mut expected, point).unwrap();
                 assert_eq!(reader.read(id.into_usize()).unwrap(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn shared_persistence_compacts_quantized_slots() {
+        use crate::{
+            ids,
+            provider::{
+                Provider,
+                persist::{GraphReader, Snapshot},
+            },
+            repr::{Guard as _, Representation as _},
+        };
+
+        let frozen_ids = Range::new(2, 4).unwrap();
+        for rerank in [
+            Rerank::None,
+            Rerank::F16 {
+                metric: Metric::SquaredL2,
+            },
+        ] {
+            let config = Quantized::config(
+                Round::new(2, Metric::SquaredL2),
+                Capacity::new(6),
+                MaxDegree::new(2),
+                rowmajor::Owned::from_element(2, 2, -1.0f32),
+                rerank,
+            )
+            .unwrap()
+            .locate_start_point_ids_at(frozen_ids)
+            .unwrap();
+            let provider: Provider<Quantized> = Provider::new(config).unwrap();
+            let representation = &provider.representation;
+            for old in [0u32, 1, 4, 5, 6, 7] {
+                let vector = [old as f32, 1.0];
+                let guard = repr::Set::set(representation, &vector[..]).unwrap();
+                assert_eq!(guard.id(), old);
+                provider.mapping.insert(old + 10, old).unwrap();
+                guard.publish();
+            }
+            for old in [0, 6] {
+                representation.retire(old).unwrap();
+                provider.mapping.occupied_entry(old + 10).unwrap().delete();
+            }
+
+            let retained = [1u32, 2, 3, 4, 5, 7];
+            for (index, &old) in retained.iter().enumerate() {
+                let target = retained[(index + 1) % retained.len()];
+                representation
+                    .store
+                    .neighbors()
+                    .set(old, &[target])
+                    .unwrap();
+            }
+
+            let snapshot = Snapshot::new(
+                representation,
+                frozen_ids,
+                representation.store.try_exclude_writers(),
+            )
+            .unwrap();
+            let compaction = &snapshot.compaction;
+            let layout = snapshot.layout();
+            assert_eq!(layout.live_count, 4);
+            assert_eq!((layout.frozen_ids.start(), layout.frozen_ids.end()), (1, 3));
+            assert_eq!(
+                (0..compaction.original_id_limit().value())
+                    .map(|old| compaction.saved_id(old))
+                    .collect::<Vec<_>>(),
+                [
+                    None,
+                    Some(0),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    None,
+                    Some(5)
+                ]
+            );
+
+            let mut graph = Vec::new();
+            let mut neighbors = AdjacencyList::new();
+            for &old in &retained {
+                representation
+                    .store
+                    .neighbors()
+                    .get(old, &mut neighbors)
+                    .unwrap();
+                compaction
+                    .write_graph_row(old, &neighbors, &mut graph)
+                    .unwrap();
+            }
+            let mut reader =
+                GraphReader::new(Cursor::new(graph), retained.len() as u32, 2).unwrap();
+            for index in 0..retained.len() {
+                assert_eq!(
+                    reader.read_row().unwrap(),
+                    &[(index as u32 + 1) % retained.len() as u32]
+                );
+            }
+            reader.finish().unwrap();
+
+            let memory =
+                diskann_record::save::save_to_memory(&provider.mapping.compacted(compaction))
+                    .unwrap();
+            let restored = diskann_record::load::load_from_memory_with(
+                &memory,
+                ids::Loader::<u32>::new(representation.id_limit(), layout),
+            )
+            .unwrap();
+            assert_eq!(restored.len(), 4);
+            for (new, &old) in retained.iter().enumerate() {
+                let expected = (!frozen_ids.iter().contains(&old)).then_some(old + 10);
+                assert_eq!(restored.to_external(new as u32), expected);
+                if let Some(external) = expected {
+                    assert_eq!(restored.to_internal(&external), Some(new as u32));
+                    assert_eq!(provider.mapping.to_internal(&external), Some(old));
+                }
+            }
+            assert_eq!(restored.to_internal(&10), None);
+            assert_eq!(restored.to_internal(&16), None);
+            assert_eq!(
+                (
+                    representation.start_point_ids.start(),
+                    representation.start_point_ids.end()
+                ),
+                (frozen_ids.start(), frozen_ids.end()),
+            );
+
+            let error = compaction
+                .write_graph_row(1, &[0], &mut Vec::new())
+                .unwrap_err();
+            assert_contains!(error.to_string(), "consolidate");
         }
     }
 

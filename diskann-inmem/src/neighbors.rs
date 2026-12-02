@@ -72,6 +72,16 @@ impl Neighbors {
     /// (unreachable on 64-bit targets) or the resulting allocation would exceed
     /// `isize::MAX` bytes.
     pub(crate) fn new(id_limit: IdLimit, max_degree: u32) -> Result<Self, NeighborsError> {
+        let (stride, align) = Self::row_layout(max_degree)?;
+        let neighbors = Buffer::new(id_limit.as_usize(), stride, align)?;
+        let locks = std::iter::repeat_with(|| RwLock::new(()))
+            .take(id_limit.as_usize().div_ceil(LOCK_GRANULARITY))
+            .collect();
+
+        Ok(Self { neighbors, locks })
+    }
+
+    pub(crate) fn row_layout(max_degree: u32) -> Result<(Bytes, Align), NeighborsError> {
         let bytes = max_degree
             .into_usize()
             .checked_add(1)
@@ -91,13 +101,7 @@ impl Neighbors {
             );
         }
 
-        let neighbors = Buffer::new(id_limit.as_usize(), bytes, ALIGN)?;
-
-        let locks = std::iter::repeat_with(|| RwLock::new(()))
-            .take(id_limit.as_usize().div_ceil(LOCK_GRANULARITY))
-            .collect();
-
-        Ok(Self { neighbors, locks })
+        Ok((bytes, ALIGN))
     }
 
     /// Return the maximum length for any adjacency list.

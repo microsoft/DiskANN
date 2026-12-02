@@ -104,9 +104,8 @@ where
 ///
 /// # Enums
 ///
-/// Enum types are encoded by returning a [`Record`] with a single user key whose name
-/// is the variant tag and whose value is the variant's payload (frequently
-/// [`Value::Null`] for unit variants). See the crate-level docs for a worked example.
+/// Use [`Record::variant`] to return a record with the variant tag as its sole key
+/// and the variant payload as its value. Pass `()` for a unit variant.
 pub trait Save {
     /// The schema version attached to records produced by this impl.
     ///
@@ -173,27 +172,30 @@ where
     }
 }
 
+impl<T: Saveable, U: Saveable> Saveable for (T, U) {
+    fn save(&self, context: Context<'_>) -> Result<Value<'_>> {
+        Ok(Value::Array(vec![
+            self.0.save(context.clone())?,
+            self.1.save(context)?,
+        ]))
+    }
+}
+
 impl Saveable for str {
     fn save(&self, _: Context<'_>) -> Result<Value<'_>> {
-        Ok(Value::String(self.into()))
+        Ok(self.into())
     }
 }
 
 impl Saveable for String {
     fn save(&self, _: Context<'_>) -> Result<Value<'_>> {
-        Ok(Value::String(self.as_str().into()))
+        Ok(self.as_str().into())
     }
 }
 
 impl Saveable for Handle {
     fn save(&self, _: Context<'_>) -> Result<Value<'_>> {
         Ok(Value::Handle(self.clone()))
-    }
-}
-
-impl Saveable for bool {
-    fn save(&self, _: Context<'_>) -> Result<Value<'_>> {
-        Ok(Value::Bool(*self))
     }
 }
 
@@ -209,40 +211,28 @@ where
     }
 }
 
-macro_rules! save_number {
-    ($T:ty) => {
-        impl Saveable for $T {
-            fn save(&self, _: Context<'_>) -> Result<Value<'_>> {
-                Ok(Value::Number((*self).into()))
+macro_rules! save_scalar {
+    ($($T:ty),+ => |$value:ident| $encode:expr) => { $(
+        impl From<$T> for Value<'_> {
+            fn from($value: $T) -> Self {
+                $encode
             }
         }
-    };
-    ($($Ts:ty),+ $(,)?) => {
-        $(save_number!($Ts);)+
-    }
+
+        impl Saveable for $T {
+            fn save(&self, _: Context<'_>) -> Result<Value<'_>> {
+                Ok((*self).into())
+            }
+        }
+    )+ };
 }
 
-save_number!(usize, u64, u32, u16, u8, i64, i32, i16, i8, f32, f64);
+save_scalar!(() => |_unit| Value::Null);
+save_scalar!(bool => |value| Value::Bool(value));
+save_scalar!(usize, u64, u32, u16, u8, i64, i32, i16, i8, f32, f64 => |value| Value::Number(value.into()));
 
 // NonZero* primitives serialize as their inner numeric type. Loaders reject zero.
-macro_rules! save_nonzero {
-    ($T:ty) => {
-        impl Saveable for $T {
-            fn save(&self, _: Context<'_>) -> Result<Value<'_>> {
-                Ok(Value::Number(self.get().into()))
-            }
-        }
-    };
-    ($($Ts:ty),+ $(,)?) => {
-        $(save_nonzero!($Ts);)+
-    }
-}
-
-save_nonzero!(
-    std::num::NonZeroU32,
-    std::num::NonZeroU64,
-    std::num::NonZeroUsize
-);
+save_scalar!(std::num::NonZeroU16, std::num::NonZeroU32, std::num::NonZeroU64, std::num::NonZeroUsize => |value| value.get().into());
 
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]

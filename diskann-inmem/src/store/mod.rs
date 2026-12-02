@@ -70,11 +70,11 @@ use diskann::{ANNError, utils::IntoUsize};
 use thiserror::Error;
 
 use crate::{
-    buffer::BufferError,
+    buffer::{Buffer, BufferError},
     epoch::{self, Registry},
     freelist::{self, Freelist},
     neighbors::{Neighbors, NeighborsError},
-    num::{IdLimit, MaxDegree},
+    num::{Bytes, IdLimit, MaxDegree},
     tag::{self, AtomicTag, Tag},
 };
 
@@ -248,6 +248,28 @@ const SCAN_ADVANCE_RETRY_LIMIT: usize = 20;
 // thread looks back again at the freelist with the hope another thread may have found a
 // free ID in another bucket.
 const CHECK_FREELIST_EVERY: usize = 4;
+
+impl Store<packed::Packed> {
+    /// Validate both data and graph layouts before allocating any part of the store.
+    pub(crate) fn new_for_restore(
+        id_limit: IdLimit,
+        max_degree: u32,
+        config: Config,
+        bytes: Bytes,
+    ) -> Result<Self, StoreError> {
+        for (stride, align) in [
+            packed::Packed::row_layout(bytes).map_err(StoreError::slots)?,
+            Neighbors::row_layout(max_degree)?,
+        ] {
+            Buffer::checked_layout(id_limit.as_usize(), stride, align)?;
+        }
+        Self::new(
+            Layout::new(id_limit, MaxDegree::new(max_degree.into_usize())),
+            config,
+            packed::Packed::config(bytes),
+        )
+    }
+}
 
 impl<T> Store<T>
 where
