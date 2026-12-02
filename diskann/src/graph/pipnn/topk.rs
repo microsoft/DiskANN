@@ -39,6 +39,10 @@ const LANES: usize = 16;
 /// The ID of an output slot that holds no candidate.
 pub(super) const UNASSIGNED: u32 = u32::MAX;
 
+/// One slot of a nearest set: a candidate ID and its distance.
+///
+/// The ID is a position in the kernel input. Partition assignment uses leader
+/// columns. Leaf construction uses point positions in the leaf.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Candidate {
     pub(super) local_idx: u32,
@@ -46,6 +50,7 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    /// An unfilled slot. Every distance that can enter a nearest set is nearer.
     pub(super) const EMPTY: Self = Self::new(UNASSIGNED, f32::INFINITY);
 
     pub(super) const fn new(local_idx: u32, distance: f32) -> Self {
@@ -55,6 +60,7 @@ impl Candidate {
         }
     }
 
+    /// Return `true` if this slot holds a candidate.
     pub(super) const fn is_assigned(self) -> bool {
         self.local_idx != UNASSIGNED
     }
@@ -356,8 +362,11 @@ fn offer_each(
 /// cost 11% of leaf ranking time.
 #[inline(always)]
 fn load_group<A: Architecture>(arch: A, group: &[f32; LANES]) -> A::f32x16 {
+    // A vector with more lanes than `LANES` would read past `group`. Both sides
+    // are constants, so a mismatch fails to compile.
     const { assert!(A::f32x16::LANES == LANES) };
-    // SAFETY: the assertion proves that the load reads exactly `group.len()` values.
+    // SAFETY: the assertion above proves that the load reads exactly the
+    // `group.len()` readable values of `group`.
     unsafe { A::f32x16::load_simd(arch, group.as_ptr()) }
 }
 
