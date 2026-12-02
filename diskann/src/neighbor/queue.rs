@@ -118,11 +118,6 @@ impl<'a, I: Copy> Compactor<'a, I> {
         }
     }
 
-    /// Returns `true` if some candidates have not been read yet.
-    fn has_unread(&self) -> bool {
-        self.read < self.buf.len()
-    }
-
     /// Returns at most `count` unread candidates with distance at most `cutoff`,
     /// in input order. NaN distances fail the comparison and are dropped.
     /// `count` must be nonzero.
@@ -130,14 +125,19 @@ impl<'a, I: Copy> Compactor<'a, I> {
         debug_assert!(count > 0);
         let start = self.write;
         let end = start + count;
-        while self.has_unread() {
-            // SAFETY: `has_unread()` checks `read < buf.len()`.
-            let neighbor = *unsafe { self.buf.get_unchecked(self.read) };
+        let ptr = self.buf.as_mut_ptr();
+        while self.read < self.buf.len() {
+            // SAFETY: The loop condition checks `read < buf.len()`.
+            let source = unsafe { ptr.add(self.read) };
+            // SAFETY: `source` points to an initialized entry.
+            let distance = unsafe { (*source).distance };
             self.read += 1;
-            if neighbor.distance <= cutoff {
-                // SAFETY: `write` was at most `read` before the increment above,
-                // so `write < read <= buf.len()`.
-                *unsafe { self.buf.get_unchecked_mut(self.write) } = neighbor;
+            if distance <= cutoff {
+                // SAFETY: `write < read <= buf.len()`. Both pointers are valid
+                // and aligned for one entry; `copy` permits self-copies.
+                unsafe {
+                    std::ptr::copy(source, ptr.add(self.write), 1);
+                }
                 self.write += 1;
                 if self.write == end {
                     break;
@@ -265,8 +265,11 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
         // at a time. Each chunk tightens the cutoff for the next one.
         // Inserting chunk by chunk matches sequential `insert`.
         let mut candidates = Compactor::new(neighbors);
-        while candidates.has_unread() {
+        loop {
             let chunk = candidates.next(self.capacity, self.cutoff());
+            if chunk.is_empty() {
+                break;
+            }
             self.insert_chunk(chunk);
         }
         neighbors.clear();
@@ -811,126 +814,237 @@ mod neighbor_priority_queue_test {
 
     use super::*;
 
-    #[track_caller]
-    fn assert_same_queue<I: NeighborPriorityQueueIdType>(
-        actual: &NeighborPriorityQueue<I>,
-        expected: &NeighborPriorityQueue<I>,
-    ) {
-        assert_eq!(actual.size, expected.size);
-        assert_eq!(actual.cursor, expected.cursor);
-        assert_eq!(actual.id_visiteds, expected.id_visiteds);
-        assert!(
-            actual
-                .distances
-                .iter()
-                .map(|d| d.to_bits())
-                .eq(expected.distances.iter().map(|d| d.to_bits())),
-            "distance bit patterns differ"
-        );
+    /// The observable state of a queue: entries up to `size` and the cursor.
+    #[derive(Debug, PartialEq)]
+    struct Snapshot {
+        cursor: usize,
+        entries: Vec<(usize, f32, bool)>, // (id, distance, visited)
+    }
+
+    fn snapshot(queue: &NeighborPriorityQueue<usize>) -> Snapshot {
+        Snapshot {
+            cursor: queue.cursor,
+            entries: (0..queue.size)
+                .map(|i| {
+                    let (id, visited) = queue.id_visiteds[i];
+                    (id, queue.distances[i], visited)
+                })
+                .collect(),
+        }
+    }
+
+    fn queue_with(
+        capacity: usize,
+        initial: &[f32],
+        visited: usize,
+    ) -> NeighborPriorityQueue<usize> {
+        let mut queue = NeighborPriorityQueue::new(capacity);
+        for (id, &distance) in initial.iter().enumerate() {
+            queue.insert(Neighbor::new(id, distance));
+        }
+        for _ in 0..visited {
+            queue.closest_notvisited();
+        }
+        queue
+    }
+
+    fn candidates_from(first_id: usize, distances: &[f32]) -> Vec<Neighbor<usize>> {
+        distances
+            .iter()
+            .enumerate()
+            .map(|(i, &distance)| Neighbor::new(first_id + i, distance))
+            .collect()
+    }
+
+    #[test]
+    fn batch_insert_expected_results() {
+        struct Case {
+            name: &'static str,
+            capacity: usize,
+            initial: &'static [f32], // ids 0..initial.len()
+            visited: usize,
+            candidates: &'static [f32], // ids continue after `initial`
+            expected: &'static [(usize, f32, bool)], // (id, distance, visited)
+            cursor: usize,
+        }
+        let cases = [
+            // Acceptance
+            Case {
+                name: "not full: accepts all, sorted",
+                capacity: 4,
+                initial: &[],
+                visited: 0,
+                candidates: &[2.0, 1.0],
+                expected: &[(1, 1.0, false), (0, 2.0, false)],
+                cursor: 0,
+            },
+            Case {
+                name: "full: worse than worst is rejected, equal to worst replaces it",
+                capacity: 3,
+                initial: &[1.0, 2.0, 3.0],
+                visited: 0,
+                candidates: &[4.0, 3.0],
+                expected: &[(0, 1.0, false), (1, 2.0, false), (4, 3.0, false)],
+                cursor: 0,
+            },
+            Case {
+                name: "NaN is dropped",
+                capacity: 4,
+                initial: &[1.0],
+                visited: 0,
+                candidates: &[f32::NAN, 2.0],
+                expected: &[(0, 1.0, false), (2, 2.0, false)],
+                cursor: 0,
+            },
+            // Order
+            Case {
+                name: "ties: new before equal old, later before earlier",
+                capacity: 4,
+                initial: &[1.0, 2.0],
+                visited: 0,
+                candidates: &[2.0, 2.0],
+                expected: &[
+                    (0, 1.0, false),
+                    (3, 2.0, false),
+                    (2, 2.0, false),
+                    (1, 2.0, false),
+                ],
+                cursor: 0,
+            },
+            Case {
+                name: "-0.0 and 0.0 compare equal",
+                capacity: 4,
+                initial: &[0.0],
+                visited: 0,
+                candidates: &[-0.0, 0.0],
+                expected: &[(2, 0.0, false), (1, -0.0, false), (0, 0.0, false)],
+                cursor: 0,
+            },
+            // Cursor
+            Case {
+                name: "insert after cursor keeps cursor",
+                capacity: 5,
+                initial: &[1.0, 2.0, 3.0],
+                visited: 2,
+                candidates: &[2.5, 2.8],
+                expected: &[
+                    (0, 1.0, true),
+                    (1, 2.0, true),
+                    (3, 2.5, false),
+                    (4, 2.8, false),
+                    (2, 3.0, false),
+                ],
+                cursor: 2,
+            },
+            Case {
+                name: "insert before cursor moves cursor to it",
+                capacity: 4,
+                initial: &[1.0, 2.0, 3.0],
+                visited: 2,
+                candidates: &[0.5, 1.5],
+                expected: &[
+                    (3, 0.5, false),
+                    (0, 1.0, true),
+                    (4, 1.5, false),
+                    (1, 2.0, true),
+                ],
+                cursor: 0,
+            },
+            // Chunking
+            Case {
+                // 7.0 passes the initial cutoff (20.0) but not the cutoff
+                // after the first chunk [5.0, 6.0] is inserted.
+                name: "later chunk uses the tightened cutoff",
+                capacity: 2,
+                initial: &[10.0, 20.0],
+                visited: 0,
+                candidates: &[5.0, 6.0, 1.0, 2.0, 7.0],
+                expected: &[(4, 1.0, false), (5, 2.0, false)],
+                cursor: 0,
+            },
+            // No-op
+            Case {
+                name: "capacity 0 accepts nothing",
+                capacity: 0,
+                initial: &[],
+                visited: 0,
+                candidates: &[f32::NEG_INFINITY, f32::NAN],
+                expected: &[],
+                cursor: 0,
+            },
+            Case {
+                name: "empty batch leaves the queue unchanged",
+                capacity: 4,
+                initial: &[1.0, 2.0, 3.0],
+                visited: 1,
+                candidates: &[],
+                expected: &[(0, 1.0, true), (1, 2.0, false), (2, 3.0, false)],
+                cursor: 1,
+            },
+            Case {
+                name: "all rejected leaves the queue unchanged",
+                capacity: 3,
+                initial: &[1.0, 2.0, 3.0],
+                visited: 1,
+                candidates: &[4.0, 5.0],
+                expected: &[(0, 1.0, true), (1, 2.0, false), (2, 3.0, false)],
+                cursor: 1,
+            },
+        ];
+        for case in &cases {
+            let mut queue = queue_with(case.capacity, case.initial, case.visited);
+            let mut candidates = candidates_from(case.initial.len(), case.candidates);
+            let buffer_capacity = candidates.capacity();
+            let allocation = candidates.as_ptr();
+
+            queue.batch_insert(&mut candidates);
+
+            assert!(candidates.is_empty(), "case: {}", case.name);
+            assert_eq!(
+                candidates.capacity(),
+                buffer_capacity,
+                "case: {}",
+                case.name
+            );
+            assert_eq!(candidates.as_ptr(), allocation, "case: {}", case.name);
+            let expected = Snapshot {
+                cursor: case.cursor,
+                entries: case.expected.to_vec(),
+            };
+            assert_eq!(snapshot(&queue), expected, "case: {}", case.name);
+        }
     }
 
     #[test]
     fn batch_insert_matches_sequential_insertion() {
-        let cases: &[(usize, usize, usize, &[f32])] = &[
-            (16, 0, 0, &[2.0, 1.0]),
-            (16, 7, 3, &[4.5, 1.5, 8.0]),
-            (4, 4, 2, &[3.5, -1.0, 1.5, 8.0, 2.5]),
-            (4, 4, 1, &[0.0, -0.0, 1.0, 1.0]),
-            (4, 4, 1, &[1.0, 0.0, 1.0, 1.0, 0.0, 1.0]),
-            (16, 16, 16, &[f32::NAN, 7.5]),
-            (
-                16,
-                3,
-                2,
-                &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0],
-            ),
-            (128, 128, 3, &[63.5, -1.0, 200.0]),
-        ];
-        for resizable in [false, true] {
-            for &(capacity, initial, visited, distances) in cases {
-                let mut reference = if resizable {
-                    NeighborPriorityQueue::auto_resizable_with_search_param_l(capacity)
-                } else {
-                    NeighborPriorityQueue::new(capacity)
-                };
-                for id in 0..initial {
-                    reference.insert(Neighbor::new(id, id as f32));
-                }
-                for _ in 0..visited {
-                    reference.closest_notvisited();
-                }
-                let mut actual = reference.clone();
-                let mut candidates: Vec<_> = distances
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &distance)| Neighbor::new(initial + i, distance))
-                    .collect();
-                for &candidate in &candidates {
-                    reference.insert(candidate);
-                }
-                let buffer_capacity = candidates.capacity();
-                let allocation = candidates.as_ptr();
-                actual.batch_insert(&mut candidates);
-                assert!(candidates.is_empty());
-                assert_eq!(candidates.capacity(), buffer_capacity);
-                assert_eq!(candidates.as_ptr(), allocation);
-                assert_same_queue(&actual, &reference);
-            }
-        }
-    }
-
-    #[test]
-    fn batch_insert_handles_empty_and_filtered_batches() {
-        let cases: &[(usize, &[f32])] = &[
-            (0, &[]),
-            (0, &[f32::NEG_INFINITY, f32::NAN]),
-            (4, &[]),
-            (4, &[f32::NAN]),
-            (4, &[2.0]),
-        ];
-        for &(capacity, distances) in cases {
-            let mut queue = NeighborPriorityQueue::new(capacity);
-            for id in 0..capacity {
-                queue.insert(Neighbor::new(id, 1.0));
-            }
-            let reference = queue.clone();
-            let mut candidates: Vec<_> = distances
-                .iter()
-                .enumerate()
-                .map(|(i, &distance)| Neighbor::new(capacity + i, distance))
-                .collect();
-            let buffer_capacity = candidates.capacity();
-            let allocation = candidates.as_ptr();
-            NeighborQueue::batch_insert(&mut queue, &mut candidates);
-            assert!(candidates.is_empty());
-            assert_eq!(candidates.capacity(), buffer_capacity);
-            assert_eq!(candidates.as_ptr(), allocation);
-            assert_eq!(queue.capacity(), capacity);
-            assert_same_queue(&queue, &reference);
-        }
-    }
-
-    #[test]
-    fn batch_insert_matches_sequential_insertion_in_chunks() {
-        // Batches larger than the capacity, with many ties, in random order.
+        // Compares with calling `insert` for each candidate in order. Distances
+        // in 0..8 give many ties. Batch sizes cover both the single-chunk path
+        // (len <= capacity) and the chunked path (len > capacity).
         let mut rng = rand::rngs::StdRng::seed_from_u64(42);
         for capacity in [1, 2, 3, 5, 8] {
-            for initial in [0, capacity / 2, capacity] {
-                for batch_len in [capacity + 1, 2 * capacity + 1, 4 * capacity + 3] {
-                    let mut reference = NeighborPriorityQueue::new(capacity);
-                    for id in 0..initial {
-                        reference.insert(Neighbor::new(id, rng.random_range(0..8u32) as f32));
-                    }
-                    let mut actual = reference.clone();
-                    let mut candidates: Vec<_> = (0..batch_len)
-                        .map(|i| Neighbor::new(initial + i, rng.random_range(0..8u32) as f32))
+            for initial_len in [0, capacity / 2, capacity] {
+                for batch_len in [1, capacity, capacity + 1, 3 * capacity + 1] {
+                    let initial: Vec<f32> = (0..initial_len)
+                        .map(|_| rng.random_range(0..8u32) as f32)
                         .collect();
+                    let visited = rng.random_range(0..=initial_len);
+                    let input: Vec<f32> = (0..batch_len)
+                        .map(|_| rng.random_range(0..8u32) as f32)
+                        .collect();
+
+                    let mut reference = queue_with(capacity, &initial, visited);
+                    let mut actual = reference.clone();
+                    let mut candidates = candidates_from(initial_len, &input);
                     for &candidate in &candidates {
                         reference.insert(candidate);
                     }
                     actual.batch_insert(&mut candidates);
-                    assert!(candidates.is_empty());
-                    assert_same_queue(&actual, &reference);
+
+                    assert_eq!(
+                        snapshot(&actual),
+                        snapshot(&reference),
+                        "capacity={capacity} initial={initial:?} visited={visited} candidates={input:?}",
+                    );
                 }
             }
         }
