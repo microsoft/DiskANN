@@ -425,6 +425,11 @@ pub(crate) fn lloyds_inner(
     (assignments, residual)
 }
 
+/// Failure to prepare the dataset for Lloyd's algorithm.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error(transparent)]
+pub struct LloydsError(#[from] Overflow);
+
 /// Run `max_reps` of Lloyd's algorithm over `data` and `centers`, updating the `centers`
 /// argument with the result.
 ///
@@ -436,7 +441,11 @@ pub(crate) fn lloyds_inner(
 ///
 /// # Errors
 ///
-/// Returns [`Overflow`] if the packed dataset exceeds the allocation budget.
+/// Returns [`LloydsError`] if packing the dataset overflows. The internal layout
+/// transposes groups of 16 rows and pads the final group to 16 rows. Computing
+/// that padded extent or its storage size can overflow even for a valid row-major
+/// view; the padded allocation must also fit within `isize::MAX` bytes.
+/// Allocation exhaustion follows the allocator's normal behavior.
 ///
 /// # Panics
 ///
@@ -446,7 +455,7 @@ pub fn lloyds(
     data: rowmajor::Ref<'_, f32>,
     centers: rowmajor::Mut<'_, f32>,
     max_reps: usize,
-) -> Result<(Vec<u32>, f32), Overflow> {
+) -> Result<(Vec<u32>, f32), LloydsError> {
     assert_eq!(
         data.ncols(),
         centers.ncols(),

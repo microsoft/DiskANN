@@ -196,10 +196,12 @@ mod tests {
             return;
         }
 
-        assert!(
-            baseline_file.exists(),
-            "missing baseline {baseline_file:?}; regenerate it with {DISKANN_TEST_ENV}=overwrite"
-        );
+        if !baseline_file.exists() {
+            panic!(
+                "missing baseline {baseline_file:?}; \
+                 this can likely be regenerated with {DISKANN_TEST_ENV}=overwrite"
+            );
+        }
 
         // Run the regression check. A negative result (or any error) propagates here and
         // fails the test.
@@ -254,6 +256,16 @@ mod tests {
             "graph/full/integration-f32.json",
             "graph/full/checks.json",
             "graph/full/integration-f32-baseline.json",
+        );
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn graph_index_static_f32() {
+        run_regression_example(
+            "graph/static/f32.json",
+            "graph/static/checks.json",
+            "graph/static/f32-baseline.json",
         );
     }
 
