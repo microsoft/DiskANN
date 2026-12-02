@@ -197,7 +197,7 @@ fn run_searches(
         let params = Knn::new(10, None).unwrap();
 
         let (neighbors, stats) = runtime
-            .block_on(index.search(params, &*query, NonZeroUsize::new(k_value)))
+            .block_on(index.search(params, &query, NonZeroUsize::new(k_value)))
             .unwrap();
 
         let graph::algorithms::SearchStats {

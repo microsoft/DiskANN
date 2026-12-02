@@ -31,10 +31,6 @@ impl<I> Edges<I> {
             edges: HashMap::new(),
         }
     }
-
-    pub fn into_iter(self) -> EdgeIter<I> {
-        EdgeIter::new(self.edges.into_iter())
-    }
 }
 
 impl<I> Edges<I>
@@ -67,12 +63,27 @@ where
             self.edges
                 .entry(src)
                 .and_modify(|b| {
-                    for d in dst.into_iter() {
+                    for d in dst.iter() {
                         b.push(*d);
                     }
                 })
                 .or_insert_with(|| dst);
         }
+    }
+}
+
+impl<I> IntoIterator for Edges<I> {
+    type IntoIter = EdgeIter<I>;
+    type Item = Edge<I>;
+
+    fn into_iter(self) -> EdgeIter<I> {
+        EdgeIter::new(self.edges.into_iter())
+    }
+}
+
+impl<I> Default for Edges<I> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -214,7 +225,7 @@ where
 
         algorithms::insert::add_edge_and_prune(
             accessor,
-            &destinations,
+            destinations,
             *source,
             self.scratch.prune(),
             Some(&algorithms::insert::Exclude::new(deleted)),
@@ -223,6 +234,15 @@ where
         .await?;
 
         Ok(())
+    }
+}
+
+impl<I> Default for Workspace<I>
+where
+    I: VectorId,
+{
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -355,14 +375,17 @@ where
     Ok(())
 }
 
+type ArcBalancer<I> = Balancer<I, Arc<[I]>>;
+type VecBalancer<I> = Balancer<I, Vec<I>>;
+
 #[derive(Debug)]
 enum Command<I> {
     ApplyEdge {
-        balancer: Arc<Balancer<Edge<I>, Vec<Edge<I>>>>,
+        balancer: Arc<VecBalancer<Edge<I>>>,
         response: oneshot::Sender<ANNResult<()>>,
     },
     Clear {
-        balancer: Arc<Balancer<I, Arc<[I]>>>,
+        balancer: Arc<ArcBalancer<I>>,
         response: oneshot::Sender<ANNResult<()>>,
     },
 }
@@ -373,7 +396,7 @@ where
 {
     async fn apply_edge(
         command: &mpsc::Sender<Self>,
-        balancer: &Arc<Balancer<Edge<I>, Vec<Edge<I>>>>,
+        balancer: &Arc<VecBalancer<Edge<I>>>,
     ) -> ANNResult<()> {
         let (response, receiver) = oneshot::channel();
         let balancer = balancer.clone();
@@ -384,10 +407,7 @@ where
         receiver.await.map_err(ANNError::new)?
     }
 
-    async fn clear(
-        command: &mpsc::Sender<Self>,
-        balancer: &Arc<Balancer<I, Arc<[I]>>>,
-    ) -> ANNResult<()> {
+    async fn clear(command: &mpsc::Sender<Self>, balancer: &Arc<ArcBalancer<I>>) -> ANNResult<()> {
         let (response, receiver) = oneshot::channel();
         let balancer = balancer.clone();
         command
@@ -403,7 +423,7 @@ async fn worker<S>(
     deleted: Arc<HashSet<S::Id>>,
     config: Config,
     mut command: mpsc::Receiver<Command<S::Id>>,
-    discover_balancer: Arc<Balancer<S::Id, Arc<[S::Id]>>>,
+    discover_balancer: Arc<ArcBalancer<S::Id>>,
     discover_response: oneshot::Sender<ANNResult<Edges<S::Id>>>,
 ) where
     S: Standard,
@@ -444,7 +464,7 @@ async fn worker<S>(
 async fn discover_edges<S>(
     standard: &mut S,
     workspace: &mut Workspace<S::Id>,
-    balancer: &Balancer<S::Id, Arc<[S::Id]>>,
+    balancer: &ArcBalancer<S::Id>,
     config: &Config,
 ) -> ANNResult<Edges<S::Id>>
 where
@@ -453,7 +473,7 @@ where
     let mut edges = Edges::new();
     while let Some(batch) = balancer.next() {
         standard
-            .discover(*batch.current(), workspace, &mut edges, &config)
+            .discover(*batch.current(), workspace, &mut edges, config)
             .await?;
     }
     Ok(edges)
@@ -462,7 +482,7 @@ where
 async fn apply_edges<S>(
     standard: &mut S,
     workspace: &mut Workspace<S::Id>,
-    balancer: &Balancer<Edge<S::Id>, Vec<Edge<S::Id>>>,
+    balancer: &VecBalancer<Edge<S::Id>>,
     deleted: &HashSet<S::Id>,
     config: &Config,
 ) -> ANNResult<()>
@@ -478,7 +498,7 @@ where
     Ok(())
 }
 
-async fn clear_edges<S>(standard: &mut S, balancer: &Balancer<S::Id, Arc<[S::Id]>>) -> ANNResult<()>
+async fn clear_edges<S>(standard: &mut S, balancer: &ArcBalancer<S::Id>) -> ANNResult<()>
 where
     S: Standard,
 {

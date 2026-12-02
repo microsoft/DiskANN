@@ -429,6 +429,15 @@ where
     }
 }
 
+impl<I> Default for Workspace<I>
+where
+    I: VectorId,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Retain only valid candidates in `list`.
 pub(crate) trait RetainCandidates<I>: Send + Sync {
     /// Retain only valid candidates in `list`. Return `true` if any item was removed.
@@ -756,7 +765,7 @@ where
             )
             .await?;
 
-        if extras.len() != 0 {
+        {
             let this_vector = view
                 .get(id)
                 .ok_or_else(|| prune::ListError::failed_retrieval(id))?;

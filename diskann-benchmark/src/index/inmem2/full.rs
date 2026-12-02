@@ -187,9 +187,7 @@ where
 
         let engine = input.build.engine(config)?;
         let build = engine.build(data, Some(output))?;
-        let search = input
-            .search
-            .search::<T, _>(&engine.index(), Some(output))?;
+        let search = input.search.search::<T, _>(&engine.index(), Some(output))?;
 
         Ok(Self::Output { build, search })
     }

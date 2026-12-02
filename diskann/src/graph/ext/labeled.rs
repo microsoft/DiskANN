@@ -7,15 +7,12 @@
 //! [`SearchAccessor`](glue::SearchAccessor) where the acceptance/rejection criteria comes
 //! from an externally provided [`QueryLabelProvider`].
 //!
-//! To use, embed a [`SearchStrategy`](glue::SearchStrategy) `S` in a [`Filtered`] strategy
-//! with an associated [`QueryLabelProvider`]. This implements `SearchStrategy` under the
-//! same conditions as `S` with the resulting [`FilteredAccessor`] implementing
-//! [`glue::FilteredAccessor`].
+//! To use, simply construct a [`FilteredAccessor`] with an associated [`QueryLabelProvider`].
 //!
-//! [`glue::DefaultPostProcessor`] defaults to the `<S as DefaultPostProcessor<_, _, _>>`.
-//! To use a general post-processor for `S`, the [`Unfiltered`] [`glue::SearchPostProcessStep`]
+//! [`glue::DefaultPostProcessor`] defaults to the inner accessor's default post processor.
+//! To use a general post-processor, the [`Unfiltered`] [`glue::SearchPostProcessStep`]
 //! can be used to strip off the wrapping [`FilteredAccessor`] and retrieve the inner
-//! `SearchAccessor`.
+//! [`SearchAccessor`](glue::SearchAccessor).
 //!
 //! ## Limitations
 //!
@@ -44,9 +41,6 @@ where
     I: VectorId,
 {
     /// Return `true` if `i` should be accepted. Otherwise, return `false`.
-    ///
-    /// When used with [`Filtered`], callers may assume that `i` was yielded from a
-    /// callback from [`glue::SearchAccessor::expand_beam`].
     fn is_match(&self, i: I) -> bool;
 }
 
@@ -64,23 +58,11 @@ where
     }
 }
 
-impl<O, A> glue::DefaultPostProcessor<O> for FilteredAccessor<'_, A>
-where
-    A: HasId + glue::DefaultPostProcessor<O>,
-    O: Send,
-{
-    type Processor = glue::Pipeline<Unfiltered, A::Processor>;
-
-    fn default_post_processor(&self) -> Self::Processor {
-        glue::Pipeline::new(Unfiltered, self.inner.default_post_processor())
-    }
-}
-
 /// A [`FilteredAccessor`](glue::FilteredAccessor) adaptor for the [`glue::SearchAccessor`]
 /// `A` where filter accept/reject decisions come from an externally supplied
 /// [`QueryLabelProvider`].
 ///
-/// See: [`Filtered`], [`QueryLabelProvider`].
+/// See: [`QueryLabelProvider`].
 #[derive(Debug)]
 pub struct FilteredAccessor<'a, A>
 where
@@ -94,6 +76,8 @@ impl<'a, A> FilteredAccessor<'a, A>
 where
     A: HasId,
 {
+    /// Construct a new [`FilteredAccessor`] around `inner` with `labels` providing match
+    /// information.
     pub fn new(inner: A, labels: &'a dyn QueryLabelProvider<A::Id>) -> Self {
         Self { inner, labels }
     }
@@ -155,6 +139,10 @@ where
             .await
     }
 
+    fn max_degree_hint(&self) -> Option<std::num::NonZeroUsize> {
+        self.inner.max_degree_hint()
+    }
+
     fn terminate_early(&mut self) -> bool {
         self.inner.terminate_early()
     }
@@ -163,6 +151,18 @@ where
         &mut self,
     ) -> impl std::future::Future<Output = ANNResult<usize>> + Send {
         self.inner.num_starting_points()
+    }
+}
+
+impl<O, A> glue::DefaultPostProcessor<O> for FilteredAccessor<'_, A>
+where
+    A: HasId + glue::DefaultPostProcessor<O>,
+    O: Send,
+{
+    type Processor = glue::Pipeline<Unfiltered, A::Processor>;
+
+    fn default_post_processor(&self) -> Self::Processor {
+        glue::Pipeline::new(Unfiltered, self.inner.default_post_processor())
     }
 }
 

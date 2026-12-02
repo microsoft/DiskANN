@@ -24,31 +24,31 @@ use std::{
     sync::Arc,
 };
 
+use diskann::ANNResult;
 use diskann_benchmark_core::{
     self as dbc,
-    streaming::{executors::bigann, Executor},
     build::ids::{ToId, ToIdSized},
+    streaming::{executors::bigann, Executor},
 };
 use diskann_benchmark_runner::{
     self as dbr,
     files::InputFile,
     utils::{
         datatype::{AsDataType, DataType},
-        percentiles, MicroSeconds,
         fmt::KeyValue,
+        percentiles, MicroSeconds,
     },
 };
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::{self as dv};
-use diskann::ANNResult;
 
 use crate::{
     index::{
         inmem2::{self, common::FromRawWith, Index},
         streaming::stats::GenericStats,
     },
-    utils::{nz, SimilarityMeasure},
+    utils::SimilarityMeasure,
 };
 
 pub(in crate::index::inmem2) mod dto {
@@ -396,13 +396,15 @@ impl<R> Engine<'_, R> {
             ids: dbc::build::ids::Range::new(ids),
         };
 
-        let r = self.build.runtime().install(|| dbc::build::sync::build(
-            &runner,
-            diskann_benchmark_core::build::Parallelism::fixed(
-                Some(diskann::utils::ONE),
-                self.num_threads,
-            ),
-        ))?;
+        let r = self.build.runtime().install(|| {
+            dbc::build::sync::build(
+                &runner,
+                diskann_benchmark_core::build::Parallelism::fixed(
+                    Some(diskann::utils::ONE),
+                    self.num_threads,
+                ),
+            )
+        })?;
 
         Ok(GenericStats::new("delete".into(), r)?)
     }
@@ -414,9 +416,10 @@ impl<R> Engine<'_, R> {
     ) -> anyhow::Result<inmem2::benchmark::build::Stats>
     where
         R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
-        T: Clone + Send + Sync + 'static,
+        T: Clone + std::fmt::Debug + Send + Sync + 'static,
     {
-        self.build.build_for(Arc::new(data.to_rowmajor_owned()), ids, None)
+        self.build
+            .build_for(Arc::new(data.to_rowmajor_owned()), ids, None)
     }
 }
 
@@ -450,7 +453,6 @@ where
     }
 }
 
-
 impl<T> dbc::streaming::Stream<bigann::DataArgs<T, u32>> for Engine<'_, di::repr::Full<T>>
 where
     T: di::repr::FullPrecision,
@@ -461,9 +463,9 @@ where
         &mut self,
         (queries, groundtruth): (Arc<rowmajor::Owned<T>>, &dyn dbc::recall::Rows<u32>),
     ) -> anyhow::Result<Self::Output> {
-        let stats = self
-            .search
-            .search(&self.build.index(), queries.as_view(), groundtruth, None)?;
+        let stats =
+            self.search
+                .search(&self.build.index(), queries.as_view(), groundtruth, None)?;
 
         Ok(Step::Search(stats))
     }

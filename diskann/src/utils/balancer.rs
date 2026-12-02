@@ -146,6 +146,11 @@ impl<'a, T> BatchItem<'a, T> {
         self.batch.len()
     }
 
+    /// Return `true` only if `self.len() == 0`.
+    pub fn is_empty(&self) -> bool {
+        self.batch.is_empty()
+    }
+
     /// Return an [`async_tools::Around`] iterator around the current position.
     pub(crate) fn around(&self, count: usize) -> async_tools::Around<'_, T> {
         async_tools::around(self.batch, self.position, count)

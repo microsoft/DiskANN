@@ -60,22 +60,22 @@ Graph capabilities and infrastructure
 src/graph/mod.rs *
 src/graph/adjacencylist.rs *
 src/graph/glue.rs
-src/graph/compat.rs
+src/graph/compat.rs *
 src/graph/stats.rs
-src/graph/internal/backedge.rs
-src/graph/internal/prune.rs
-src/graph/ext/mod.rs
-src/graph/ext/labeled.rs
-src/graph/pipnn/mod.rs
+src/graph/internal/backedge.rs *
+src/graph/internal/prune.rs *
+src/graph/ext/mod.rs *
+src/graph/ext/labeled.rs *
+src/graph/pipnn/mod.rs *
 
 Algorithms
 
 src/graph/algorithms/mod.rs
-src/graph/algorithms/insert.rs
-src/graph/algorithms/inplace_delete.rs
-src/graph/algorithms/consolidate.rs
-src/graph/algorithms/measure.rs
-src/graph/algorithms/batch/mod.rs
+src/graph/algorithms/insert.rs *
+src/graph/algorithms/inplace_delete.rs *
+src/graph/algorithms/consolidate.rs *
+src/graph/algorithms/measure.rs *
+src/graph/algorithms/batch/mod.rs *
 src/graph/algorithms/batch/insert.rs
 src/graph/algorithms/batch/inplace_delete.rs
 

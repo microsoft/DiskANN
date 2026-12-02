@@ -1010,10 +1010,8 @@ impl MaybeCapped {
 
 impl SearchOutputBuffer<u32> for MaybeCapped {
     fn size_hint(&self) -> Option<usize> {
-        match self.max {
-            Some(max) => Some(max.get().saturating_sub(self.data.len())),
-            None => None,
-        }
+        self.max
+            .map(|max| max.get().saturating_sub(self.data.len()))
     }
 
     fn push(&mut self, neighbor: Neighbor<u32>) -> graph::BufferState {
@@ -1172,8 +1170,8 @@ impl Vector {
     /// Return the contained data if possible.
     fn get(&self) -> Option<&[f32]> {
         match self {
-            Self::Valid(data) => Some(&data),
-            Self::Protected(data) => Some(&data),
+            Self::Valid(data) => Some(data),
+            Self::Protected(data) => Some(data),
             Self::Deleted => None,
         }
     }

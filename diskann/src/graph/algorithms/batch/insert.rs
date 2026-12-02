@@ -38,7 +38,7 @@ impl<I> ForwardEdges<I> {
     }
 
     pub fn merge(&mut self, other: ForwardEdges<I>) {
-        self.edges.extend(other.edges.into_iter());
+        self.edges.extend(other.edges);
     }
 
     fn push(&mut self, edge: ForwardEdge<I>) {
@@ -51,6 +51,12 @@ impl<I> ForwardEdges<I> {
 
     fn into_inner(self) -> Vec<ForwardEdge<I>> {
         self.edges
+    }
+}
+
+impl<I> Default for ForwardEdges<I> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -166,9 +172,7 @@ where
 
 impl<I> Default for BackEdges<I> {
     fn default() -> Self {
-        Self {
-            edges: Default::default(),
-        }
+        Self::new()
     }
 }
 
@@ -291,7 +295,7 @@ where
             accessor,
             id,
             &self.buf,
-            &mut self.find.prune(),
+            self.find.prune(),
             options,
             config,
         )
@@ -306,7 +310,7 @@ where
         let current = batch.current();
         self.buf
             .replace_from_iter_untrusted(current.destinations.iter().copied().chain(
-                batch.all().into_iter().filter_map(|i| {
+                batch.all().iter().filter_map(|i| {
                     // Avoid self loops.
                     if i.source == current.source {
                         None
@@ -346,6 +350,15 @@ where
         )
         .await?;
         Ok(())
+    }
+}
+
+impl<I> Default for Workspace<I>
+where
+    I: VectorId,
+{
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -542,18 +555,21 @@ where
     Ok(())
 }
 
+type ArcBalancer<I> = Balancer<I, Arc<[I]>>;
+type VecBalancer<I> = Balancer<I, Vec<I>>;
+
 #[derive(Debug)]
 enum Command<I> {
     Bootstrap {
-        balancer: Arc<Balancer<ForwardEdge<I>, Vec<ForwardEdge<I>>>>,
+        balancer: Arc<VecBalancer<ForwardEdge<I>>>,
         response: oneshot::Sender<ANNResult<ForwardEdges<I>>>,
     },
     ApplyForward {
-        balancer: Arc<Balancer<ForwardEdge<I>, Vec<ForwardEdge<I>>>>,
+        balancer: Arc<VecBalancer<ForwardEdge<I>>>,
         response: oneshot::Sender<ANNResult<()>>,
     },
     ApplyBackward {
-        balancer: Arc<Balancer<BackEdge<I>, Vec<BackEdge<I>>>>,
+        balancer: Arc<VecBalancer<BackEdge<I>>>,
         response: oneshot::Sender<ANNResult<()>>,
     },
 }
@@ -564,7 +580,7 @@ where
 {
     async fn bootstrap(
         command: &mpsc::Sender<Self>,
-        balancer: &Arc<Balancer<ForwardEdge<I>, Vec<ForwardEdge<I>>>>,
+        balancer: &Arc<VecBalancer<ForwardEdge<I>>>,
     ) -> ANNResult<ForwardEdges<I>> {
         let (response, receiver) = oneshot::channel();
         let balancer = balancer.clone();
@@ -577,7 +593,7 @@ where
 
     async fn apply_forward(
         command: &mpsc::Sender<Self>,
-        balancer: &Arc<Balancer<ForwardEdge<I>, Vec<ForwardEdge<I>>>>,
+        balancer: &Arc<VecBalancer<ForwardEdge<I>>>,
     ) -> ANNResult<()> {
         let (response, receiver) = oneshot::channel();
         let balancer = balancer.clone();
@@ -590,7 +606,7 @@ where
 
     async fn apply_backward(
         command: &mpsc::Sender<Self>,
-        balancer: &Arc<Balancer<BackEdge<I>, Vec<BackEdge<I>>>>,
+        balancer: &Arc<VecBalancer<BackEdge<I>>>,
     ) -> ANNResult<()> {
         let (response, receiver) = oneshot::channel();
         let balancer = balancer.clone();
@@ -606,7 +622,7 @@ async fn worker<S>(
     mut worker: S,
     config: Config,
     mut command: mpsc::Receiver<Command<S::Id>>,
-    forward_balancer: Arc<Balancer<S::Id, Arc<[S::Id]>>>,
+    forward_balancer: Arc<ArcBalancer<S::Id>>,
     forward_response: oneshot::Sender<ANNResult<ForwardEdges<S::Id>>>,
 ) where
     S: Standard,
@@ -654,7 +670,7 @@ async fn worker<S>(
 async fn compute_forward<S>(
     standard: &mut S,
     workspace: &mut Workspace<S::Id>,
-    balancer: &Balancer<S::Id, Arc<[S::Id]>>,
+    balancer: &ArcBalancer<S::Id>,
     config: &Config,
 ) -> ANNResult<ForwardEdges<S::Id>>
 where
@@ -673,7 +689,7 @@ where
 async fn bootstrap<S>(
     standard: &mut S,
     workspace: &mut Workspace<S::Id>,
-    balancer: &Balancer<ForwardEdge<S::Id>, Vec<ForwardEdge<S::Id>>>,
+    balancer: &VecBalancer<ForwardEdge<S::Id>>,
     config: &Config,
 ) -> ANNResult<ForwardEdges<S::Id>>
 where
@@ -691,7 +707,7 @@ where
 
 async fn apply_forward<S>(
     standard: &mut S,
-    balancer: &Balancer<ForwardEdge<S::Id>, Vec<ForwardEdge<S::Id>>>,
+    balancer: &VecBalancer<ForwardEdge<S::Id>>,
 ) -> ANNResult<()>
 where
     S: Standard,
@@ -714,7 +730,7 @@ where
 async fn apply_backward<S>(
     standard: &mut S,
     workspace: &mut Workspace<S::Id>,
-    balancer: &Balancer<BackEdge<S::Id>, Vec<BackEdge<S::Id>>>,
+    balancer: &VecBalancer<BackEdge<S::Id>>,
     config: &Config,
 ) -> ANNResult<()>
 where

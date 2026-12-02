@@ -64,7 +64,14 @@ async fn basic_single() {
     }
 
     let succeeded = index
-        .delete(3, OneHop::new(THREE).into(), &options)
+        .delete(
+            3,
+            OneHop {
+                replacements: THREE,
+            }
+            .into(),
+            &options,
+        )
         .await
         .unwrap();
 
@@ -92,7 +99,10 @@ async fn basic_multi() {
     index
         .batch_delete(
             Arc::new([3, 4]),
-            OneHop::new(THREE).into(),
+            OneHop {
+                replacements: THREE,
+            }
+            .into(),
             &options,
             &tokio::runtime::Handle::current(),
         )

@@ -19,7 +19,7 @@
 //! parameters at a finer level of granularity than [`diskann_benchmark_core`] allows at
 //! the time of writing.
 
-use std::{future::Future, io::Write, num::NonZeroUsize, sync::Arc};
+use std::{io::Write, num::NonZeroUsize, sync::Arc};
 
 use diskann::{utils::IntoUsize, ANNResult};
 use diskann_benchmark_core::{self as dbc};
@@ -35,7 +35,10 @@ use diskann_benchmark_runner::{
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::{self, Matrix};
 
-use crate::{index::inmem2::{Index, common::FromRawWith}, utils::nz};
+use crate::{
+    index::inmem2::{common::FromRawWith, Index},
+    utils::nz,
+};
 
 pub(in crate::index::inmem2) mod dto {
     use super::*;
@@ -364,7 +367,8 @@ impl Knn {
     {
         let queries = self.queries_arc::<T>()?;
         let groundtruth = self.groundtruth()?;
-        self.plan.search(index, queries.as_view(), &groundtruth, output)
+        self.plan
+            .search(index, queries.as_view(), &groundtruth, output)
     }
 }
 
@@ -465,7 +469,9 @@ where
     where
         B: diskann::graph::SearchOutputBuffer<u32> + Send,
     {
-        let stats = self.index.search(self.queries.row(index), parameters.knn, buffer)?;
+        let stats = self
+            .index
+            .search(self.queries.row(index), parameters.knn, buffer)?;
         Ok(Counters::new(&stats))
     }
 }

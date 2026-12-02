@@ -294,3 +294,9 @@ impl<I> Workspace<I> {
         Ok(ConsolidateKind::Complete)
     }
 }
+
+impl<I> Default for Workspace<I> {
+    fn default() -> Self {
+        Self::new()
+    }
+}

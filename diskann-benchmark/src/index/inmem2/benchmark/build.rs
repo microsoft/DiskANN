@@ -13,6 +13,7 @@
 
 use std::{io::Write, num::NonZeroUsize, sync::Arc};
 
+use diskann::{ANNError, ANNResult};
 use diskann_benchmark_core::{
     self as dbc,
     build::ids::{ToId, ToIdSized},
@@ -28,11 +29,10 @@ use diskann_benchmark_runner::{
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::{self as dv};
-use diskann::ANNResult;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    index::inmem2::{Index},
+    index::inmem2::Index,
     utils::{nz, progress::Progress},
 };
 
@@ -291,7 +291,7 @@ where
     ) -> anyhow::Result<Stats>
     where
         R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
-        T: Clone + Send + Sync + 'static,
+        T: Clone + std::fmt::Debug + Send + Sync + 'static,
     {
         if ids.is_empty() {
             anyhow::bail!("empty builds are not supported");
@@ -305,7 +305,6 @@ where
             );
         }
 
-        let index = self.index.clone();
         let runtime = self.runtime();
         let ids = dbc::build::ids::Range::<u32>::new(ids);
 
@@ -331,14 +330,20 @@ where
                 })?
             }
             Insert::Multi { batch_size } => {
-                todo!();
-                // let runner = dbc::build::graph::MultiInsert::new(index, data, strategy, ids);
-                // dbc::build::build_tracked(
-                //     runner,
-                //     dbc::build::Parallelism::sequential(batch_size),
-                //     runtime,
-                //     progress,
-                // )?
+                let runner = Arc::new(BatchBuild {
+                    index: self.index.clone(),
+                    data,
+                    ids,
+                });
+
+                let rt = dbc::tokio::runtime(self.num_threads.get())?;
+
+                dbc::build::build_tracked(
+                    runner,
+                    dbc::build::Parallelism::sequential(batch_size),
+                    &rt,
+                    progress,
+                )?
             }
         };
 
@@ -359,7 +364,7 @@ where
     ) -> anyhow::Result<Stats>
     where
         R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
-        T: Clone + Send + Sync + 'static,
+        T: Clone + std::fmt::Debug + Send + Sync + 'static,
     {
         let nrows = u32::try_from(data.nrows()).map_err(|_| {
             anyhow::anyhow!(
@@ -371,6 +376,10 @@ where
         self.build_for(data, 0..nrows, output)
     }
 }
+
+//----------//
+// Builders //
+//----------//
 
 #[derive(Debug)]
 struct Build<'a, R, T> {
@@ -395,6 +404,41 @@ where
             let external = self.ids.to_id(position)?;
             self.write.insert(self.data.row(position), external)?;
         }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct BatchBuild<R, T> {
+    index: Arc<Index<R>>,
+    data: Arc<rowmajor::Owned<T>>,
+    ids: dbc::build::ids::Range<u32>,
+}
+
+impl<R, T> dbc::build::Build for BatchBuild<R, T>
+where
+    R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
+    T: Clone + std::fmt::Debug + Send + Sync + 'static,
+{
+    type Output = ();
+
+    fn num_data(&self) -> usize {
+        self.ids.len()
+    }
+
+    async fn build(&self, range: std::ops::Range<usize>) -> ANNResult<()> {
+        let handle = tokio::runtime::Handle::current();
+        let data = self
+            .data
+            .subview(range.clone())
+            .ok_or_else(|| ANNError::message("invalid range"))?
+            .to_rowmajor_owned();
+
+        let ids = range
+            .map(|i| self.ids.to_id(i))
+            .collect::<ANNResult<Vec<_>>>()?;
+
+        self.index.batch_insert_builtin(data, &ids, &handle).await?;
         Ok(())
     }
 }

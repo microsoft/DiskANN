@@ -166,7 +166,7 @@ where
         data: rowmajor::Owned<T>,
         ids: &'a [M],
         handle: &'a tokio::runtime::Handle,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ANNResult<()>> + 'a>>
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ANNResult<()>> + Send + 'a>>
     where
         R: for<'q> repr::Insert<Vector<'q> = &'q [T]>,
         T: std::fmt::Debug + Send + Sync + 'static,

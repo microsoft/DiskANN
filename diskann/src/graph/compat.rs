@@ -383,7 +383,7 @@ impl<DP> DiskANNIndex<DP> {
                         .escalate("`inplace_delete` requires a successful delete")?;
                     workspace
                         .one_hop(
-                            &OneHop::new(replacements),
+                            &OneHop { replacements },
                             &mut accessor,
                             internal_id,
                             &self.config,
@@ -397,7 +397,7 @@ impl<DP> DiskANNIndex<DP> {
                         .escalate("`inplace_delete` requires a successful delete")?;
                     workspace
                         .two_hop_and_one_hop(
-                            &TwoHopAndOneHop::new(replacements),
+                            &TwoHopAndOneHop { replacements },
                             &mut accessor,
                             internal_id,
                             &self.config,
@@ -458,8 +458,8 @@ impl<DP> DiskANNIndex<DP> {
                 ANNError::message("multi inplace delete requires non-zero replacements")
             })?;
             let kind = match inplace_delete_method {
-                InplaceDeleteMethod::OneHop => OneHop::new(replacements).into(),
-                InplaceDeleteMethod::TwoHopAndOneHop => TwoHopAndOneHop::new(replacements).into(),
+                InplaceDeleteMethod::OneHop => OneHop { replacements }.into(),
+                InplaceDeleteMethod::TwoHopAndOneHop => TwoHopAndOneHop { replacements }.into(),
                 InplaceDeleteMethod::VisitedAndTopK { k_value, l_value } => {
                     let k_value = NonZeroUsize::new(k_value).ok_or_else(|| {
                         ANNError::message("multi inplace delete requires a non-zero k_value")
