@@ -3,11 +3,12 @@
  * Licensed under the MIT license.
  */
 
-//! Shared test helpers for IVF index test cases.
+//! Shared fixtures and checks for IVF algorithm cases.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
+    sync::Arc,
 };
 
 use diskann_quantization::Parallelism;
@@ -18,10 +19,14 @@ use crate::{
     ivf::{
         self, Config, ReassignCount, SearchStats,
         region::Region as _,
-        test::provider::{Build, Metrics, Provider, Region, Search, Snapshot},
+        test::{
+            assert_fails,
+            provider::{Build, Metrics, Provider, Region, Search, Snapshot},
+        },
         traits::BuildAccessor as _,
     },
     neighbor::{Neighbor, ord::fast_distance_total},
+    test::cmp::assert_eq_verbose,
     utils::ONE,
 };
 
@@ -39,18 +44,71 @@ pub(super) fn config(split_threshold: usize, split_k: usize, neighbors: usize) -
     .unwrap()
 }
 
-/// Commit a region operation as one build; any error abandons it.
-pub(super) async fn stage<T>(
-    provider: &Provider,
-    lists: &[u32],
-    operation: impl FnOnce(&mut Region<'_>) -> ANNResult<T>,
-) -> ANNResult<T> {
-    let mut build = Build::new(provider)?;
-    let mut region = build.fill(lists.iter().copied()).await?;
-    let result = operation(&mut region)?;
-    region.finish().await?;
-    build.finish().await?;
-    Ok(result)
+/// A split or reassignment sees only `filled`, not every list in `initial`.
+pub(super) struct RegionCase<'a> {
+    pub(super) initial: Snapshot,
+    pub(super) filled: &'a [u32],
+}
+
+impl RegionCase<'_> {
+    async fn stage(
+        &self,
+        provider: &Provider,
+        mode: Parallelism,
+        operation: impl FnOnce(&mut Region<'_>, Parallelism) -> ANNResult<()>,
+    ) -> ANNResult<()> {
+        let mut build = Build::new(provider)?;
+        let mut region = build.fill(self.filled.iter().copied()).await?;
+        operation(&mut region, mode)?;
+        region.finish().await?;
+        build.finish().await
+    }
+
+    /// Check the policy's writes in each mode and return their common published state.
+    pub(super) async fn run(
+        &self,
+        writes: Metrics,
+        operation: impl Fn(&mut Region<'_>, Parallelism) -> ANNResult<()>,
+    ) -> Arc<Snapshot> {
+        let expected = Metrics {
+            fill: 1,
+            region_finish: 1,
+            finish: 1,
+            ..writes
+        };
+        let run = async |mode| {
+            let provider = Provider::new(self.initial.clone());
+            self.stage(&provider, mode, &operation).await.unwrap();
+            assert_eq_verbose!(provider.metrics(), expected, "{mode:?}");
+            provider.snapshot()
+        };
+        let sequential = run(Parallelism::Sequential).await;
+        let rayon = run(Parallelism::Rayon).await;
+        assert_eq!(sequential, rayon, "published state");
+        sequential
+    }
+
+    /// Validation must fail before any write, without publishing or retaining the lease.
+    pub(super) async fn assert_rejected(
+        &self,
+        error: &str,
+        operation: impl Fn(&mut Region<'_>, Parallelism) -> ANNResult<()>,
+    ) {
+        for mode in PARALLELISMS {
+            let provider = Provider::new(self.initial.clone());
+            assert_fails(self.stage(&provider, mode, &operation).await, error);
+            provider.assert_abandoned(&self.initial);
+
+            assert_eq_verbose!(
+                provider.metrics(),
+                Metrics {
+                    fill: 1,
+                    ..Metrics::default()
+                },
+                "{mode:?}"
+            );
+        }
+    }
 }
 
 /// Verify one search against brute force and the work observed by the provider.

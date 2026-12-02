@@ -27,7 +27,6 @@ use crate::{
 // Errors //
 ////////////
 
-/// A parent's points cannot be fitted to its children.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FitError {
     #[error("Expected at least {expected} points to seed, got {got}")]
@@ -47,9 +46,7 @@ impl From<FitError> for ANNError {
 // Seed //
 //////////
 
-/// Chooses initial centroids for one parent's points.
-///
-/// Parents may be seeded in parallel, so seeding must depend only on its arguments.
+/// Choose initial centroids for a group of points.
 pub(crate) trait Seed: Sync {
     /// The error returned by a failed seeding.
     type Error: Debug + Send + Sync + Into<ANNError>;

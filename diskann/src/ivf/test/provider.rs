@@ -139,13 +139,7 @@ impl traits::HasIds for Provider {
 impl Provider {
     /// Seed a 1D fixture: list IDs follow slice order, point IDs follow flattened member order.
     pub(super) fn line(lists: &[(f32, &[f32])]) -> Self {
-        Self::from_lists(
-            crate::utils::ONE,
-            lists
-                .iter()
-                .map(|&(centroid, xs)| (vec![centroid], xs.iter().map(|&x| vec![x]))),
-        )
-        .unwrap()
+        Self::new(Snapshot::line(lists))
     }
 
     #[track_caller]
@@ -419,11 +413,13 @@ impl Snapshot {
         let mut snapshot = Self::new(dim);
         for (centroid, points) in lists {
             let list_id = snapshot.next_id;
+
             snapshot.next_id = list_id
                 .checked_add(1)
                 .ok_or_else(|| message!("list IDs are exhausted"))?;
 
             let mut members = Vec::new();
+
             for vector in points {
                 let point_id = u32::try_from(snapshot.vectors.len())
                     .map_err(|_| message!("point IDs are exhausted"))?;
@@ -517,6 +513,17 @@ impl Snapshot {
 
 #[cfg(test)]
 impl Snapshot {
+    /// Seed a 1D snapshot with the same list and point ordering as [`Self::from_lists`].
+    pub(super) fn line(lists: &[(f32, &[f32])]) -> Self {
+        Self::from_lists(
+            crate::utils::ONE,
+            lists
+                .iter()
+                .map(|&(centroid, xs)| (vec![centroid], xs.iter().map(|&x| vec![x]))),
+        )
+        .unwrap()
+    }
+
     pub(super) fn vectors(&self) -> &BTreeMap<u32, Vec<f32>> {
         &self.vectors
     }
