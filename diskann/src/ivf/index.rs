@@ -33,7 +33,7 @@ use super::{
 // Config //
 ////////////
 
-/// Number of nearby lists each child of a split considers doing re-assignment.
+/// Number of nearby lists each child of a split considers during re-assignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReassignCount {
     /// Skip reassignment
@@ -141,8 +141,10 @@ pub struct InsertStats {
 /// Work performed and results appended by one search.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SearchStats {
-    /// Distance evaluations from scanning lists.
+    /// Total distance evaluations for list selection and scanning.
     pub cmps: usize,
+    /// Query-to-centroid distance evaluations.
+    pub centroid_cmps: usize,
     /// Lists scanned.
     pub lists_scanned: usize,
     /// Results appended to the output buffer.
@@ -287,6 +289,7 @@ where
 
         Ok(SearchStats {
             cmps: stats.cmps,
+            centroid_cmps: stats.centroid_cmps,
             lists_scanned: stats.lists_scanned,
             result_count: output.extend(queue.iter()),
         })

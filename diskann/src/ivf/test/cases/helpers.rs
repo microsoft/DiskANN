@@ -140,6 +140,7 @@ pub(super) async fn run_search(
         stats,
         SearchStats {
             cmps: lists + metrics.distances,
+            centroid_cmps: lists,
             lists_scanned: metrics.scan,
             result_count: found.len(),
         },

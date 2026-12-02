@@ -1071,8 +1071,10 @@ impl traits::SearchAccessor for Search<'_> {
         async move {
             let published = self.provider.read();
             let Snapshot { lists, vectors, .. } = &*published;
+            let centroid_cmps = lists.len();
             let mut stats = ScanStats {
-                cmps: lists.len(),
+                cmps: centroid_cmps,
+                centroid_cmps,
                 lists_scanned: 0,
             };
             let mut distances = self.provider.counters.distances.local();
@@ -1766,7 +1768,10 @@ mod tests {
 
         let provider = Provider::line(&[]);
         let search = Search::new(&provider, &[5.0]);
-        assert!(scan(&search, 1).await.unwrap().is_empty());
+        let mut pushes = Pushes::default();
+        let stats = search.scan(ONE, &mut pushes).await.unwrap();
+        assert!(pushes.points.is_empty());
+        assert_eq!(stats, ScanStats::default());
     }
 
     //--------------------//

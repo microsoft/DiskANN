@@ -133,6 +133,8 @@ pub trait Accumulator<I>: Send + Sized {
 pub struct ScanStats {
     /// Distance evaluations from scanning lists.
     pub cmps: usize,
+    /// Query-to-centroid distance evaluations.
+    pub centroid_cmps: usize,
     /// Lists scanned.
     pub lists_scanned: usize,
 }
