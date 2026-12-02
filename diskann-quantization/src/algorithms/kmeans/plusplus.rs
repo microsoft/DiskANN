@@ -522,12 +522,12 @@ pub fn kmeans_plusplus_into(
 
 #[cfg(test)]
 mod tests {
-    use diskann_utils::lazy_format;
+    use diskann_utils::{assert_contains, lazy_format};
     use diskann_vector::{PureDistanceFunction, distance::SquaredL2};
     use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 
     use super::*;
-    use crate::utils;
+    use crate::{error::format, utils};
 
     fn is_in(needle: &[f32], haystack: rowmajor::Ref<'_, f32>) -> bool {
         assert_eq!(needle.len(), haystack.ncols());
@@ -543,15 +543,10 @@ mod tests {
         assert!(matches!(error.reason, FailureReason::PackingOverflow(_)));
         assert!(!error.is_numerically_recoverable());
 
-        use std::error::Error;
-        let reason = error.source().unwrap();
-        let overflow = reason.source().unwrap();
-        assert!(overflow.downcast_ref::<Overflow>().is_some());
-        assert!(overflow.source().is_none());
-        let report = format!("{error}: {reason}: {overflow}");
-        assert_eq!(report.matches(&error.to_string()).count(), 1);
-        assert_eq!(report.matches(&reason.to_string()).count(), 1);
-        assert_eq!(report.matches(&overflow.to_string()).count(), 1);
+        let report = format(&error);
+        assert_contains!(report, "only populated 0 of 1 points");
+        assert_contains!(report, "caused by: dataset packing overflowed");
+        assert_contains!(report, Overflow::for_type::<f32>(usize::MAX, 0).to_string());
     }
 
     fn check_post_conditions(
