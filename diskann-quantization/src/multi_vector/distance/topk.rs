@@ -5,7 +5,6 @@
 
 //! Exhaustive f32 TopK without materializing the query-by-document score matrix.
 //!
-//! Bind candidate rows once and search them with successive query batches.
 //! Each compute replaces the output. Rectangular self-search includes the diagonal.
 
 use diskann_utils::{
@@ -42,7 +41,6 @@ impl Candidate {
         }
     }
 
-    /// Whether this result holds a candidate rather than an unfilled slot.
     pub const fn is_assigned(self) -> bool {
         self.local_idx != u32::MAX
     }
@@ -81,7 +79,7 @@ pub enum BuildTopKError {
     CandidateCount(usize),
 }
 
-/// Failure to compute TopK. Detectable input and extent errors leave output unchanged.
+/// Failure to compute TopK.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TopKError {
@@ -122,12 +120,10 @@ impl<'a> TopKKernel<'a> {
     ///     rowmajor::Ref::row_vector(&[10.0f32]),
     /// ];
     ///
-    /// // Prepare the centroids and their L2 norms once for all batches.
     /// let kernel = TopKKernel::new(MaxSimIsa::Auto, Metric::L2, centroids)?;
     /// let mut output = rowmajor::Owned::from_element(1, 2, Candidate::EMPTY);
     /// for queries in query_batches {
     ///     kernel.compute_top_k(queries, output.as_view_mut())?;
-    ///     // Use this batch's results before reusing the output buffer.
     ///     # let nearest = output.row(0)[0];
     ///     # assert_eq!(nearest.distance, 0.0);
     ///     # assert_eq!(centroids.row(nearest.local_idx as usize), queries.row(0));

@@ -13,7 +13,6 @@ use crate::matrix_kernels::{
     num::{Bytes, DimK, value_or_one},
 };
 
-/// Blocking parameters for packed-by-unpacked kernels.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::matrix_kernels) struct Params {
     /// The approximate number of A panels that fit in L2.
@@ -69,16 +68,21 @@ impl RowIndex {
     }
 }
 
-/// Visit cache subviews and A panels without binding a reduction output.
+/// Visit packed A panels with unpacked B subviews.
+///
+/// Traverses A subviews, then B subviews, then A panels.
+/// Subview sizes are upper bounds; trailing subviews may be smaller.
+/// Callback indices are global: an A panel index and a B band offset.
 ///
 /// # Safety
 ///
 /// Both views must have contraction dimension `k`.
 #[inline(always)]
-pub(in crate::matrix_kernels) unsafe fn visit_tiles<const MR: usize>(
+pub(in crate::matrix_kernels) unsafe fn visit_a_panels_with_b_subviews<const MR: usize>(
     a: packed::View<'_, f32, MR>,
     b: unpacked::View<'_, f32>,
-    params: Params,
+    a_panels_per_subview: NonZeroUsize,
+    b_bands_per_subview: NonZeroUsize,
     k: DimK,
     mut visit: impl FnMut(packed::Panel<'_, f32, MR>, unpacked::View<'_, f32>, PanelIndex, RowIndex),
 ) {
@@ -88,12 +92,12 @@ pub(in crate::matrix_kernels) unsafe fn visit_tiles<const MR: usize>(
     // SAFETY: Subviews and panels retain the validated contraction dimension.
     unsafe {
         a.visit_sub_views(
-            params.a_panels_in_l2,
+            a_panels_per_subview,
             k,
             #[inline(always)]
             |a_view, a_base| {
                 b.visit_sub_views(
-                    params.b_cols_in_l1,
+                    b_bands_per_subview,
                     k,
                     #[inline(always)]
                     |b_view, b_base| {
@@ -157,13 +161,11 @@ mod tests {
         let mut visited = Vec::new();
         // SAFETY: Both views have contraction dimension 3.
         unsafe {
-            visit_tiles(
+            visit_a_panels_with_b_subviews(
                 a_view,
                 b_view,
-                Params {
-                    a_panels_in_l2: NonZeroUsize::new(2).unwrap(),
-                    b_cols_in_l1: NonZeroUsize::new(3).unwrap(),
-                },
+                NonZeroUsize::new(2).unwrap(),
+                NonZeroUsize::new(3).unwrap(),
                 k,
                 |panel, rows, panel_index, row_index| {
                     bounds::check_eq!(panel.k(), k);

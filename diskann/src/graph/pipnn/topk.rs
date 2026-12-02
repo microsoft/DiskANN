@@ -32,8 +32,6 @@ use diskann_utils::{
 use diskann_wide::BitMask;
 use diskann_wide::{Architecture, Const, SIMDMask, SIMDPartialOrd, SIMDVector};
 
-/// PiPNN's private SIMD group width. This is a tuning decision of these ranking
-/// kernels rather than part of the result representation.
 const LANES: usize = 16;
 
 /// The ID of an output slot that holds no candidate.
@@ -370,7 +368,6 @@ fn load_group<A: Architecture>(arch: A, group: &[f32; LANES]) -> A::f32x16 {
     unsafe { A::f32x16::load_simd(arch, group.as_ptr()) }
 }
 
-/// Convert one comparison of PiPNN groups to its active lane bits.
 #[inline(always)]
 fn active_lanes<V>(values: V, thresholds: V) -> u64
 where

@@ -6,8 +6,6 @@
 //! The lowering of operations mimics a GEMM style operation with inplace application of the
 //! max-sim reduction operation. Currently, blocking across the contraction dimension "k"
 //! is not implemented. As such, expect a performance penalty for large-dimensional vectors.
-//! Dot tiles are shared with TopK; cache traversal lives in `blocks::packed_x_unpacked`.
-//! Each kernel applies its own reduction.
 //!
 //! The kernel is implemented as follows:
 //!
@@ -19,7 +17,7 @@
 //! There is plenty of room for improvement. This is just a starting point.
 
 use diskann_wide::{
-    SIMDMinMax, SIMDMulAdd, SIMDVector,
+    SIMDMinMax, SIMDVector,
     arch::{Architecture, Scalar},
 };
 
@@ -27,11 +25,12 @@ use crate::matrix_kernels::{
     Cache,
     blocks::{
         packed,
-        packed_x_unpacked::{PanelIndex, Params, RowIndex, visit_tiles},
+        packed_x_unpacked::{PanelIndex, Params, RowIndex, visit_a_panels_with_b_subviews},
         unpacked,
     },
     bounds, driver,
-    num::{DimK, Elements},
+    num::DimK,
+    packed_f32_x_unpacked_f32::{ExtraWide, dot_tile},
     ptr::{MutSlice, Slice},
     util::{self, Fold, Folder},
 };
@@ -216,7 +215,16 @@ where
                 };
 
                 // SAFETY: By class invariant, both views have dimension `self.k`.
-                unsafe { visit_tiles(self.a, self.b, self.params, self.k, panel_kernel) };
+                unsafe {
+                    visit_a_panels_with_b_subviews(
+                        self.a,
+                        self.b,
+                        self.params.a_panels_in_l2,
+                        self.params.b_cols_in_l1,
+                        self.k,
+                        panel_kernel,
+                    )
+                };
             },
         );
     }
@@ -374,7 +382,7 @@ unsafe fn micro_kernel<W, const MR: usize, const NR: usize>(
     c: &mut [f32; MR],
     k: DimK,
 ) where
-    W: ExtraWide<MR>,
+    W: MaxReduce<MR>,
     Folder: Fold<NR>,
 {
     bounds::check_eq!(a.k(), k, "contraction dimensions do not agree");
@@ -384,59 +392,6 @@ unsafe fn micro_kernel<W, const MR: usize, const NR: usize>(
     let acc = unsafe { dot_tile(wide, a, b, k) };
     wide.max_into(Folder::fold(acc, W::max), c);
 }
-
-/// Compute complete dots without reducing the candidate columns.
-///
-/// # Safety
-///
-/// Both panels must have contraction dimension `k`.
-#[inline(always)]
-pub(in crate::matrix_kernels) unsafe fn dot_tile<W, const MR: usize, const NR: usize>(
-    wide: W,
-    a: packed::Panel<'_, f32, MR>,
-    b: unpacked::Panel<'_, f32, NR>,
-    k: DimK,
-) -> [W::Wide; NR]
-where
-    W: ExtraWide<MR>,
-{
-    // Check that everyone agrees.
-    bounds::check_eq!(a.k(), k);
-    bounds::check_eq!(b.k(), k);
-
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-
-    let mut acc = [wide.default(); NR];
-
-    let astride = Elements::<f32>::new(MR);
-    let bstride = b.stride(k);
-
-    for i in 0..k.value().get() {
-        // SAFETY: By preconditions, `ap.len() == astride * k`. Since `i < k` and `astride == MR`:
-        //
-        // * The pointer offset is valid.
-        // * The subsequent truncation is valid.
-        // * The slice passed to `wide.load` has a length equal to `astride` (and hence `MR`).
-        let ai = unsafe { wide.load(ap.add(astride * i).truncate(astride)) };
-
-        for (j, acc) in acc.iter_mut().enumerate() {
-            // SAFETY: By precionditions, `bp.len() == bstride * NR`. Since `i < k` and `j < NR`:
-            //
-            // * The pointer offset is valid and readable.
-            let bj =
-                wide.splat(*unsafe { bp.add(bstride * j + Elements::new(i)).as_unit().as_ref() });
-
-            *acc = W::mul_add_splat(ai, bj, *acc);
-        }
-    }
-
-    acc
-}
-
-diskann_wide::alias!(f32x4<A> = f32x4);
-diskann_wide::alias!(f32x8<A> = f32x8);
-diskann_wide::alias!(f32x16<A> = f32x16);
 
 macro_rules! micro_kernel {
     ($arch:ty, $mr:literal, $nr:literal) => {
@@ -455,57 +410,12 @@ macro_rules! micro_kernel {
 
 micro_kernel!(Scalar, 8, { 2, 1 });
 
-pub(in crate::matrix_kernels) trait ExtraWide<const ELEMENTS: usize>:
-    Copy
-{
-    type Wide: Copy;
-    type Splat: Copy;
-
-    /// # Safety
-    ///
-    /// `slice.len()` must be exactly `ELEMENTS`.
-    unsafe fn load(self, slice: Slice<'_, f32>) -> Self::Wide;
-
-    fn default(self) -> Self::Wide;
-    fn splat(self, value: f32) -> Self::Splat;
-    fn mul_add_splat(a: Self::Wide, b: Self::Splat, acc: Self::Wide) -> Self::Wide;
+trait MaxReduce<const ELEMENTS: usize>: ExtraWide<ELEMENTS> {
     fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide;
     fn max_into(self, max: Self::Wide, into: &mut [f32; ELEMENTS]);
 }
 
-impl ExtraWide<8> for Scalar {
-    type Wide = [f32x4<Scalar>; 2];
-    type Splat = f32x4<Scalar>;
-
-    #[inline(always)]
-    fn default(self) -> Self::Wide {
-        [SIMDVector::default(self), SIMDVector::default(self)]
-    }
-
-    #[inline(always)]
-    unsafe fn load(self, slice: Slice<'_, f32>) -> Self::Wide {
-        bounds::check_eq!(slice.len(), 8);
-
-        // SAFETY: Since `slice.len()` must be 8, the pointer offset and 4-wide SIMD loads
-        // are valid.
-        unsafe {
-            [
-                SIMDVector::load_simd(self, slice.as_ptr()),
-                SIMDVector::load_simd(self, slice.add(Elements::new(4)).as_ptr()),
-            ]
-        }
-    }
-
-    #[inline(always)]
-    fn splat(self, value: f32) -> Self::Splat {
-        SIMDVector::splat(self, value)
-    }
-
-    #[inline(always)]
-    fn mul_add_splat(a: Self::Wide, b: Self::Splat, acc: Self::Wide) -> Self::Wide {
-        core::array::from_fn(|i| (a[i] * b) + acc[i])
-    }
-
+impl MaxReduce<8> for Scalar {
     #[inline(always)]
     fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
         core::array::from_fn(|i| lhs[i].max_simd(rhs[i]))
@@ -539,43 +449,7 @@ mod x86_64 {
     micro_kernel!(V4, 16, { 6, 5, 4, 3, 2, 1 });
     micro_kernel!(V4, 32, { 6, 5, 4, 3, 2, 1 });
 
-    //-----------//
-    // ExtraWide //
-    //-----------//
-
-    impl ExtraWide<16> for V3 {
-        type Wide = [f32x8<V3>; 2];
-        type Splat = f32x8<V3>;
-
-        #[inline(always)]
-        fn default(self) -> Self::Wide {
-            [SIMDVector::default(self), SIMDVector::default(self)]
-        }
-
-        #[inline(always)]
-        unsafe fn load(self, slice: Slice<'_, f32>) -> Self::Wide {
-            bounds::check_eq!(slice.len(), 16);
-
-            // SAFETY: Since `slice.len()` must be 16, the pointer offset and 8-wide SIMD loads
-            // are valid.
-            unsafe {
-                [
-                    SIMDVector::load_simd(self, slice.as_ptr()),
-                    SIMDVector::load_simd(self, slice.add(Elements::new(8)).as_ptr()),
-                ]
-            }
-        }
-
-        #[inline(always)]
-        fn splat(self, value: f32) -> Self::Splat {
-            SIMDVector::splat(self, value)
-        }
-
-        #[inline(always)]
-        fn mul_add_splat(a: Self::Wide, b: Self::Splat, acc: Self::Wide) -> Self::Wide {
-            core::array::from_fn(|i| a[i].mul_add_simd(b, acc[i]))
-        }
-
+    impl MaxReduce<16> for V3 {
         #[inline(always)]
         fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
             core::array::from_fn(|i| lhs[i].max_simd(rhs[i]))
@@ -595,33 +469,7 @@ mod x86_64 {
         }
     }
 
-    impl ExtraWide<16> for V4 {
-        type Wide = f32x16<V4>;
-        type Splat = f32x16<V4>;
-
-        #[inline(always)]
-        fn default(self) -> Self::Wide {
-            SIMDVector::default(self)
-        }
-
-        #[inline(always)]
-        unsafe fn load(self, slice: Slice<'_, f32>) -> Self::Wide {
-            bounds::check_eq!(slice.len(), 16);
-
-            // SAFETY: Since `slice.len()` must be 16, the 16-wide SIMD load is safe.
-            unsafe { SIMDVector::load_simd(self, slice.as_ptr()) }
-        }
-
-        #[inline(always)]
-        fn splat(self, value: f32) -> Self::Splat {
-            SIMDVector::splat(self, value)
-        }
-
-        #[inline(always)]
-        fn mul_add_splat(a: Self::Wide, b: Self::Splat, acc: Self::Wide) -> Self::Wide {
-            a.mul_add_simd(b, acc)
-        }
-
+    impl MaxReduce<16> for V4 {
         #[inline(always)]
         fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
             lhs.max_simd(rhs)
@@ -631,7 +479,7 @@ mod x86_64 {
         fn max_into(self, lhs: Self::Wide, into: &mut [f32; 16]) {
             // SAFETY: `into` has a length of exactly 16.
             let previous = unsafe { ExtraWide::<16>::load(self, Slice::new(into)) };
-            let max = <Self as ExtraWide<16>>::max(lhs, previous);
+            let max = <Self as MaxReduce<16>>::max(lhs, previous);
 
             // SAFETY: Since `into.len()` is 16, the store is valid.
             unsafe {
@@ -640,39 +488,7 @@ mod x86_64 {
         }
     }
 
-    impl ExtraWide<32> for V4 {
-        type Wide = [f32x16<V4>; 2];
-        type Splat = f32x16<V4>;
-
-        #[inline(always)]
-        fn default(self) -> Self::Wide {
-            [SIMDVector::default(self), SIMDVector::default(self)]
-        }
-
-        #[inline(always)]
-        unsafe fn load(self, slice: Slice<'_, f32>) -> Self::Wide {
-            bounds::check_eq!(slice.len(), 32);
-
-            // SAFETY: Since `slice.len()` must be 32, the pointer offset and 16-wide SIMD loads
-            // are valid.
-            unsafe {
-                [
-                    SIMDVector::load_simd(self, slice.as_ptr()),
-                    SIMDVector::load_simd(self, slice.add(Elements::new(16)).as_ptr()),
-                ]
-            }
-        }
-
-        #[inline(always)]
-        fn splat(self, value: f32) -> Self::Splat {
-            SIMDVector::splat(self, value)
-        }
-
-        #[inline(always)]
-        fn mul_add_splat(a: Self::Wide, b: Self::Splat, acc: Self::Wide) -> Self::Wide {
-            core::array::from_fn(|i| a[i].mul_add_simd(b, acc[i]))
-        }
-
+    impl MaxReduce<32> for V4 {
         #[inline(always)]
         fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
             core::array::from_fn(|i| lhs[i].max_simd(rhs[i]))
@@ -682,7 +498,7 @@ mod x86_64 {
         fn max_into(self, lhs: Self::Wide, into: &mut [f32; 32]) {
             // SAFETY: `into` has a length of exactly 32.
             let previous = unsafe { ExtraWide::<32>::load(self, Slice::new(into)) };
-            let max = <Self as ExtraWide<32>>::max(lhs, previous);
+            let max = <Self as MaxReduce<32>>::max(lhs, previous);
 
             // SAFETY: Since `into.len()` is 32, the pointer offset and 16-wide SIMD stores
             // are valid.
@@ -704,43 +520,7 @@ mod aarch64 {
 
     micro_kernel!(Neon, 8, { 6, 5, 4, 3, 2, 1 });
 
-    //-----------//
-    // ExtraWide //
-    //-----------//
-
-    impl ExtraWide<8> for Neon {
-        type Wide = [f32x4<Neon>; 2];
-        type Splat = f32x4<Neon>;
-
-        #[inline(always)]
-        fn default(self) -> Self::Wide {
-            [SIMDVector::default(self), SIMDVector::default(self)]
-        }
-
-        #[inline(always)]
-        unsafe fn load(self, slice: Slice<'_, f32>) -> Self::Wide {
-            bounds::check_eq!(slice.len(), 8);
-
-            // SAFETY: Since `slice.len()` must be 8, the pointer offset and 4-wide SIMD loads
-            // are valid.
-            unsafe {
-                [
-                    SIMDVector::load_simd(self, slice.as_ptr()),
-                    SIMDVector::load_simd(self, slice.add(Elements::new(4)).as_ptr()),
-                ]
-            }
-        }
-
-        #[inline(always)]
-        fn splat(self, value: f32) -> Self::Splat {
-            SIMDVector::splat(self, value)
-        }
-
-        #[inline(always)]
-        fn mul_add_splat(a: Self::Wide, b: Self::Splat, acc: Self::Wide) -> Self::Wide {
-            core::array::from_fn(|i| a[i].mul_add_simd(b, acc[i]))
-        }
-
+    impl MaxReduce<8> for Neon {
         #[inline(always)]
         fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
             core::array::from_fn(|i| lhs[i].max_simd(rhs[i]))
