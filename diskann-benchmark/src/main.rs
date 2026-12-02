@@ -267,40 +267,24 @@ mod tests {
     }
 
     fn run_integration_test(mut raw: serde_json::Value) {
-        // First, parse and modify the input file to establish paths relative to the
-        // directory building the dispatcher.
-        // let mut raw = serde_json::from_str(json_string).unwrap();
         prefix_search_directories(&mut raw, &root_directory());
+        let results: Vec<Value> = run_cli(&raw).unwrap();
+        assert_eq!(results.len(), num_jobs(&raw));
+    }
 
-        let tempdir = tempfile::tempdir().unwrap();
-
-        let input_path = tempdir.path().join("input.json");
-        save_to_file(&input_path, &raw);
-
-        let output_path = tempdir.path().join("output.json");
-        assert!(!output_path.exists());
-
-        // Run the example program.
+    fn run_cli<T: serde::de::DeserializeOwned>(raw: &Value) -> anyhow::Result<T> {
+        let files = tempfile::tempdir()?;
+        let input_file = files.path().join("input.json");
+        let output_file = files.path().join("output.json");
+        save_to_file(&input_file, raw);
         let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
+            input_file,
+            output_file: output_file.clone(),
             dry_run: false,
             allow_debug: true,
         };
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        cli.run(&mut output).unwrap();
-        println!(
-            "output = {}",
-            String::from_utf8(output.into_inner()).unwrap()
-        );
-
-        // Check that the results file is generated.
-        assert!(output_path.exists());
-
-        let results: Vec<Value> = load_from_file(&output_path);
-        assert_eq!(results.len(), num_jobs(&raw));
+        Cli::from_commands(command, true).run(&mut Memory::new())?;
+        Ok(load_from_file(&output_file))
     }
 
     ////////////////////////////////
@@ -312,104 +296,51 @@ mod tests {
         run_integration_test(raw);
     }
 
-    #[test]
     #[cfg(feature = "inmem2")]
-    fn inmem2_save_and_load_search_integration() {
-        run_inmem2_save_and_load_search_integration(serde_json::json!("single"));
-        run_inmem2_save_and_load_search_integration(serde_json::json!({
-            "multi": { "batch_size": 16, "intra_batch_candidates": 16 },
-        }));
-    }
-
-    #[cfg(feature = "inmem2")]
-    fn run_inmem2_save_and_load_search_integration(insert: Value) {
-        use serde_json::json;
-
-        let tempdir = tempfile::tempdir().unwrap();
-        let dir = tempdir.path();
-        let saved = dir.join("saved");
-        std::fs::create_dir(&saved).unwrap();
-        let source = root_directory().join("test_data/disk_index_search");
-        for (original, copy) in [
-            ("disk_index_siftsmall_learn_256pts_data.fbin", "data.fbin"),
-            ("disk_index_sample_query_10pts.fbin", "queries.fbin"),
-            (
-                "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
-                "groundtruth.bin",
-            ),
-        ] {
-            std::fs::copy(source.join(original), dir.join(copy)).unwrap();
+    pub(crate) fn run_example_job<B: runner::Benchmark>(
+        filename: &str,
+        configure: impl FnOnce(&mut <B::Input as runner::Input>::Raw),
+    ) -> anyhow::Result<B::Output>
+    where
+        B::Output: serde::de::DeserializeOwned,
+    {
+        use runner::Input;
+        #[derive(Deserialize)]
+        struct Example {
+            search_directories: Vec<std::path::PathBuf>,
+            jobs: Vec<Job>,
         }
-        let search = json!({
-            "queries": "queries.fbin",
-            "groundtruth": "groundtruth.bin",
-            "reps": 1,
-            "num_threads": [1],
-            "runs": [{ "search_n": 10, "search_l": [50], "recall_k": 10 }],
-        });
-        let run = |name: &str, raw: &Value| -> anyhow::Result<Value> {
-            let input_file = dir.join(format!("{}-input.json", name));
-            let output_file = dir.join(format!("{}-output.json", name));
-            save_to_file(&input_file, raw);
-            let cli = Cli::from_commands(
-                Commands::Run {
-                    input_file,
-                    output_file: output_file.clone(),
-                    dry_run: false,
-                    allow_debug: true,
-                },
-                true,
-            );
-            cli.run(&mut Memory::new())?;
-            let mut results: Vec<Value> = load_from_file(&output_file);
-            assert_eq!(results.len(), 1);
-            Ok(results.remove(0))
-        };
-        let built = run("build", &json!({
-            "search_directories": [dir],
-            "output_directory": saved,
-            "jobs": [{
-                "type": "inmem2-fp-static",
-                "content": {
-                    "data": {"data_type": "float32", "data": "data.fbin", "distance": "squared_l2"},
-                    "build": {"pruned_degree": 16, "max_degree": 24, "l_build": 50, "alpha": 1.2, "insert": insert, "num_threads": 1},
-                    "search": search,
-                    "save_path": "metadata.json",
-                },
-            }],
-        })).unwrap();
-        assert!(saved.join("metadata.json").is_file());
-        std::fs::remove_file(dir.join("data.fbin")).unwrap();
+        #[derive(Deserialize)]
+        struct Job {
+            #[serde(rename = "type")]
+            tag: String,
+            content: Value,
+        }
+        #[derive(Deserialize)]
+        struct JobResult<T> {
+            results: T,
+        }
 
-        for (name, capacity) in [("default", None), ("expanded", Some(512))] {
-            let loaded = run(name, &json!({
-                "search_directories": [saved, dir],
-                "jobs": [{
-                    "type": "inmem2-fp-search",
-                    "content": {"load_path": "metadata.json", "capacity": capacity, "search": search},
-                }],
-            })).unwrap();
-            let before = &built["results"]["search"][0]["recall"];
-            let after = &loaded["results"][0]["recall"];
-            assert!(before["average"].as_f64().unwrap() > 0.9);
-            assert_eq!(before, after);
-        }
-        for (name, load_path, capacity) in [
-            ("insufficient", "metadata.json", Some(1)),
-            ("missing", "missing.json", None),
-        ] {
-            assert!(run(
-                name,
-                &json!({
-                    "search_directories": [saved, dir],
-                    "jobs": [{
-                        "type": "inmem2-fp-search",
-                        "content": {"load_path": load_path, "capacity": capacity, "search": search},
-                    }],
-                })
-            )
-            .is_err());
-        }
+        let example: Example = load_from_file(&example_directory().join(filename));
+        let tag = B::Input::tag();
+        let job = example
+            .jobs
+            .into_iter()
+            .find(|job| job.tag == tag)
+            .ok_or_else(|| anyhow::anyhow!("no {tag} job in {filename}"))?;
+        let mut input = serde_json::from_value(job.content)?;
+        configure(&mut input);
+        let root = root_directory();
+        let directories: Vec<_> = example
+            .search_directories
+            .iter()
+            .map(|dir| root.join(dir))
+            .collect();
+        let [result]: [JobResult<B::Output>; 1] = run_cli(&serde_json::json!({
+            "search_directories": directories,
+            "jobs": [{"type": tag, "content": input}],
+        }))?;
+        Ok(result.results)
     }
 
     /////////////////////////

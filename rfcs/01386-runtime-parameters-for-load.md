@@ -123,7 +123,7 @@ Compaction and graph-row encoding/validation remain independent of vector layout
 
 The save path for in-mem 2.0 is a little more involved because the live ID space can contain 'holes' from deletions. So, on `Save`, live nodes must be compacted (**writes must be paused here**): 
 
-After deletions, run `DiskANNIndex::consolidate_vector` on live nodes and frozen start points before saving. Saving rejects any edge from a retained row to an omitted slot instead of silently dropping it: deleted rows can contain the replacement neighbors needed to preserve paths to live nodes, and cannot be recovered after loading.
+Consolidation after deletions is optional. Saving drops edges to deleted slots from both live and frozen rows, preserving the order of the surviving neighbors.
 
 1. The `Representation` scans readable slots in physical ID order, verifies that all frozen slots are retained, and assigns each retained slot its dense saved ID. This produces the compacted frozen range and the temporary `old ID -> new ID` map; the provider does not decide where frozen points are placed.
 2. The representation's snapshot owns writer exclusion and implements `Save`, writing vectors and graph rows in saved-ID order with remapped edges.

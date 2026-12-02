@@ -39,6 +39,9 @@
 //!
 //! NOTE: Slots can still be acquired and insertions published while writers are blocked.
 //! Callers must prevent concurrent insertions to obtain a consistent snapshot.
+//!
+//! Saving does not require consolidation after deletion. The snapshot drops edges to
+//! deleted nodes without changing the live graph or adding replacement edges. 
 
 pub(crate) mod persist;
 pub use persist::Loader;

@@ -1371,10 +1371,9 @@ mod tests {
                 (frozen_ids.start(), frozen_ids.end()),
             );
 
-            let error = compaction
-                .write_graph_row(1, &[0], &mut Vec::new())
-                .unwrap_err();
-            assert_contains!(error.to_string(), "consolidate");
+            let mut row = Vec::new();
+            compaction.write_graph_row(1, &[7, 0, 2], &mut row).unwrap();
+            assert_eq!(row, [2u32, 5, 1].map(u32::to_le_bytes).as_flattened());
         }
     }
 

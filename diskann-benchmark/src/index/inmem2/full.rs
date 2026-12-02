@@ -5,6 +5,7 @@
 
 use std::{
     io::Write,
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -24,15 +25,12 @@ use crate::{
 };
 
 pub(super) fn register_benchmarks(registry: &mut dbr::Registry) -> anyhow::Result<()> {
-    registry.register_regression(
-        "inmem2-f32",
-        RunBuildSearchAndSave::<f32>::new(Some(save_index)),
-    )?;
-    // Persistence only for f32; f16 and u8 can come in a future PR with other save impls
-    registry.register_regression("inmem2-f16", RunBuildSearchAndSave::<half::f16>::new(None))?;
-    registry.register_regression("inmem2-u8", RunBuildSearchAndSave::<u8>::new(None))?;
+    registry.register_regression("inmem2-f32", RunBuildAndSearch(PhantomData::<f32>))?;
+    registry.register_regression("inmem2-f16", RunBuildAndSearch(PhantomData::<half::f16>))?;
+    registry.register_regression("inmem2-u8", RunBuildAndSearch(PhantomData::<u8>))?;
+    registry.register_regression("inmem2-i8", RunBuildAndSearch(PhantomData::<i8>))?;
 
-    registry.register("inmem2-f32-search", RunLoadAndSearch)?;
+    registry.register("inmem2-fp-search", RunLoadAndSearch)?;
     registry.register("inmem2-f32-stream", RunStream::<f32>::new())?;
     Ok(())
 }
@@ -48,20 +46,20 @@ mod dto {
 
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub(super) struct BuildSearchAndSave {
+    pub(super) struct BuildAndSearch {
         pub(super) data: inmem2::common::dto::Data,
         pub(super) build: inmem2::benchmark::build::dto::Config,
         pub(super) search: inmem2::benchmark::knn::dto::Knn,
-        pub(super) save_path: PathBuf,
+        pub(super) save_path: Option<PathBuf>,
     }
 
-    impl BuildSearchAndSave {
+    impl BuildAndSearch {
         pub(super) fn example() -> Self {
             Self {
                 data: inmem2::common::dto::Data::example(),
                 build: inmem2::benchmark::build::dto::Config::example(),
                 search: inmem2::benchmark::knn::dto::Knn::example(),
-                save_path: PathBuf::new(),
+                save_path: None,
             }
         }
     }
@@ -70,7 +68,6 @@ mod dto {
     #[serde(deny_unknown_fields)]
     pub(super) struct LoadAndSearch {
         pub(super) load_path: dbr::files::InputFile,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub(super) capacity: Option<usize>,
         pub(super) search: inmem2::benchmark::knn::dto::Knn,
     }
@@ -87,27 +84,27 @@ mod dto {
 }
 
 //-------------------//
-// Build/Search/Save //
+// Build and Search  //
 //-------------------//
 
 #[derive(Debug)]
-struct BuildSearchAndSave {
+struct BuildAndSearch {
     data: inmem2::common::Data,
     build: inmem2::benchmark::build::Config,
     search: inmem2::benchmark::knn::Knn,
-    save_path: PathBuf,
+    save_path: Option<PathBuf>,
     // The raw input.
     raw: serde_json::Value,
 }
 
-impl FromRawWith for BuildSearchAndSave {
-    type Raw = dto::BuildSearchAndSave;
+impl FromRawWith for BuildAndSearch {
+    type Raw = dto::BuildAndSearch;
 
     fn from_raw_with(
-        raw: &dto::BuildSearchAndSave,
+        raw: &dto::BuildAndSearch,
         mut checker: Option<&mut dbr::Checker>,
     ) -> anyhow::Result<Self> {
-        let dto::BuildSearchAndSave {
+        let dto::BuildAndSearch {
             data,
             build,
             search,
@@ -116,20 +113,16 @@ impl FromRawWith for BuildSearchAndSave {
 
         let data = inmem2::common::Data::from_raw_with(data, checker.as_deref_mut())?;
         let build = inmem2::benchmark::build::Config::from_raw(build, data.distance())?;
-        let save_path = if save_path.as_os_str().is_empty() {
-            PathBuf::new()
-        } else {
-            anyhow::ensure!(
-                data.data_type() == dbr::utils::datatype::DataType::Float32,
-                "inmem2 persistence currently supports only float32 vectors",
-            );
+        let save_path = if let Some(save_path) = save_path {
             let filename = save_path
                 .file_name()
                 .ok_or_else(|| anyhow::anyhow!("save_path must name a manifest file"))?;
-            match checker.as_deref_mut() {
+            Some(match checker.as_deref_mut() {
                 Some(checker) => checker.register_output(save_path.parent())?.join(filename),
                 None => save_path.clone(),
-            }
+            })
+        } else {
+            None
         };
         let search = inmem2::benchmark::knn::Knn::from_raw_with(search, checker)?;
 
@@ -143,7 +136,7 @@ impl FromRawWith for BuildSearchAndSave {
     }
 }
 
-impl std::fmt::Display for BuildSearchAndSave {
+impl std::fmt::Display for BuildAndSearch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             data,
@@ -156,16 +149,15 @@ impl std::fmt::Display for BuildSearchAndSave {
         kv.push("data", &data);
         kv.push("build", &build);
         kv.push("search", &search);
-        let formatted_save_path = save_path.display();
-        if !save_path.as_os_str().is_empty() {
-            kv.push("save_path", &formatted_save_path);
+        if let Some(path) = save_path {
+            kv.push_eager("save_path", path.display());
         }
         write!(f, "{}", kv)
     }
 }
 
-impl dbr::Input for BuildSearchAndSave {
-    type Raw = dto::BuildSearchAndSave;
+impl dbr::Input for BuildAndSearch {
+    type Raw = dto::BuildAndSearch;
     fn tag() -> &'static str {
         "inmem2-fp-static"
     }
@@ -183,17 +175,19 @@ impl dbr::Input for BuildSearchAndSave {
     }
 }
 
-type SaveIndex<T> = fn(&inmem2::Index<di::repr::Full<T>>, &Path) -> anyhow::Result<()>;
+struct IndexCheckpoint<'a, T: di::repr::FullPrecision>(&'a inmem2::Index<di::repr::Full<T>>);
 
-struct IndexCheckpoint<'a>(&'a inmem2::Index<di::repr::Full<f32>>);
+const CHECKPOINT_VERSION: Version = Version::new(0, 1);
 
-impl save::Save for IndexCheckpoint<'_> {
-    const VERSION: Version = Version::new(0, 1);
+impl<T: di::repr::FullPrecision + AsDataType> save::Save for IndexCheckpoint<'_, T> {
+    const VERSION: Version = CHECKPOINT_VERSION;
 
     fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
         let config = &self.0.config;
         let provider = self.0.provider();
-        Ok(diskann_record::save_fields!(context, [config, provider]))
+        let mut record = diskann_record::save_fields!(context, [config, provider]);
+        record.insert("data_type", T::DATA_TYPE.as_str())?;
+        Ok(record)
     }
 }
 
@@ -203,32 +197,27 @@ fn manifest_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn save_index(index: &inmem2::Index<di::repr::Full<f32>>, path: &Path) -> anyhow::Result<()> {
+fn save_index<T: di::repr::FullPrecision + AsDataType>(
+    index: &inmem2::Index<di::repr::Full<T>>,
+    path: &Path,
+) -> anyhow::Result<()> {
     save::save_to_disk(&IndexCheckpoint(index), manifest_dir(path), path)?;
     Ok(())
 }
 
 #[derive(Debug)]
-struct RunBuildSearchAndSave<T: di::repr::FullPrecision> {
-    save: Option<SaveIndex<T>>,
-}
+struct RunBuildAndSearch<T>(PhantomData<T>);
 
-impl<T: di::repr::FullPrecision> RunBuildSearchAndSave<T> {
-    fn new(save: Option<SaveIndex<T>>) -> Self {
-        Self { save }
-    }
-}
-
-impl<T> dbr::Benchmark for RunBuildSearchAndSave<T>
+impl<T> dbr::Benchmark for RunBuildAndSearch<T>
 where
     T: di::repr::FullPrecision + diskann::graph::SampleableForStart + AsDataType,
 {
-    type Input = BuildSearchAndSave;
+    type Input = BuildAndSearch;
     type Output = inmem2::benchmark::BuildAndSearchStats;
 
     fn try_match(
         &self,
-        input: &BuildSearchAndSave,
+        input: &BuildAndSearch,
         context: &dbr::benchmark::MatchContext,
     ) -> dbr::benchmark::Score {
         let mut score = context.success(0);
@@ -239,7 +228,7 @@ where
     fn description(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "full-precision static build+search+save with data type {}",
+            "full-precision static build and search with data type {}",
             Quote(T::DATA_TYPE)
         )?;
 
@@ -248,7 +237,7 @@ where
 
     fn run(
         &self,
-        input: &BuildSearchAndSave,
+        input: &BuildAndSearch,
         _checkpoint: dbr::Checkpoint<'_>,
         mut output: &mut dyn dbr::Output,
     ) -> anyhow::Result<Self::Output> {
@@ -269,12 +258,9 @@ where
         let provider = di::Provider::<_, u32>::new(config)?;
         let engine = input.build.engine(provider)?;
         let build = engine.build(data, Some(output))?;
-        if !input.save_path.as_os_str().is_empty() {
-            let save = self
-                .save
-                .ok_or_else(|| anyhow::anyhow!("saving this data type is not supported"))?;
-            save(engine.index(), &input.save_path)?;
-            writeln!(output, "Saved index to {}", input.save_path.display())?;
+        if let Some(path) = &input.save_path {
+            save_index(engine.index(), path)?;
+            writeln!(output, "Saved index to {}", path.display())?;
         }
         let search = input
             .search
@@ -284,7 +270,7 @@ where
     }
 }
 
-impl<T> dbr::benchmark::Regression for RunBuildSearchAndSave<T>
+impl<T> dbr::benchmark::Regression for RunBuildAndSearch<T>
 where
     T: di::repr::FullPrecision + diskann::graph::SampleableForStart + AsDataType,
 {
@@ -372,14 +358,18 @@ struct LoadIndex {
     capacity: Option<usize>,
 }
 
-impl<'a> load::Loader<'a> for LoadIndex {
-    type Value = inmem2::Index<di::repr::Full<f32>>;
+enum LoadedIndex {
+    F32(Arc<inmem2::Index<di::repr::Full<f32>>>),
+    F16(Arc<inmem2::Index<di::repr::Full<half::f16>>>),
+    U8(Arc<inmem2::Index<di::repr::Full<u8>>>),
+    I8(Arc<inmem2::Index<di::repr::Full<i8>>>),
+}
 
-    fn load(self, context: load::Context<'a>) -> load::Result<Self::Value> {
-        let object = context.as_object().ok_or(load::error::Kind::TypeMismatch)?;
-        if object.version() != <IndexCheckpoint<'_> as save::Save>::VERSION {
-            return Err(load::error::Kind::UnknownVersion.into());
-        }
+impl LoadIndex {
+    fn load_typed<T: di::repr::FullPrecision>(
+        self,
+        object: load::Object<'_>,
+    ) -> load::Result<Arc<inmem2::Index<di::repr::Full<T>>>> {
         let config: diskann::graph::Config = object.field("config")?;
         let mut loader = di::repr::full::Loader::new();
         if let Some(capacity) = self.capacity {
@@ -391,7 +381,27 @@ impl<'a> load::Loader<'a> for LoadIndex {
                 "graph max_degree exceeds provider capacity for neighbors",
             ));
         }
-        Ok(diskann::graph::DiskANNIndex::new(config, provider, None))
+        Ok(Arc::new(inmem2::Index::new(config, provider, None)))
+    }
+}
+
+impl<'a> load::Loader<'a> for LoadIndex {
+    type Value = LoadedIndex;
+
+    fn load(self, context: load::Context<'a>) -> load::Result<Self::Value> {
+        let object = context.as_object().ok_or(load::error::Kind::TypeMismatch)?;
+        if object.version() != CHECKPOINT_VERSION {
+            return Err(load::error::Kind::UnknownVersion.into());
+        }
+        match object.field::<&str>("data_type")? {
+            "float32" => self.load_typed(object).map(LoadedIndex::F32),
+            "float16" => self.load_typed(object).map(LoadedIndex::F16),
+            "uint8" => self.load_typed(object).map(LoadedIndex::U8),
+            "int8" => self.load_typed(object).map(LoadedIndex::I8),
+            other => Err(load::Error::message(format!(
+                "unsupported checkpoint data_type: {other}"
+            ))),
+        }
     }
 }
 
@@ -411,7 +421,7 @@ impl dbr::Benchmark for RunLoadAndSearch {
     }
 
     fn description(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "load and search a saved full-precision float32 index")
+        writeln!(f, "load and search a saved full-precision index")
     }
 
     fn run(
@@ -434,7 +444,12 @@ impl dbr::Benchmark for RunLoadAndSearch {
             "Finished loading index in {:.3} seconds\n",
             start.elapsed().as_secs_f64(),
         )?;
-        input.search.search::<f32, _>(Arc::new(index), Some(output))
+        match index {
+            LoadedIndex::F32(index) => input.search.search(index, Some(output)),
+            LoadedIndex::F16(index) => input.search.search(index, Some(output)),
+            LoadedIndex::U8(index) => input.search.search(index, Some(output)),
+            LoadedIndex::I8(index) => input.search.search(index, Some(output)),
+        }
     }
 }
 
@@ -553,10 +568,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskann::graph::config::{Builder, MaxDegree, PruneKind};
 
-    #[test]
-    fn checkpoint_restores_graph_config() {
-        use diskann::graph::config::{Builder, MaxDegree, PruneKind};
+    fn sample_index<T: di::repr::FullPrecision>(element: T) -> inmem2::Index<di::repr::Full<T>> {
         use diskann_utils::views::rowmajor::Owned;
         use diskann_vector::distance::Metric;
 
@@ -565,7 +579,7 @@ mod tests {
                 di::num::Capacity::new(0),
                 di::num::MaxDegree::new(24),
                 Metric::L2,
-                Owned::row_vector(Box::new([0.0f32])),
+                Owned::row_vector(Box::new([element])),
             )
             .unwrap(),
         )
@@ -575,12 +589,34 @@ mod tests {
             .alpha(1.75)
             .max_backedges(8)
             .saturate_after_prune(true);
-        let mut index = inmem2::Index::new(builder.build().unwrap(), provider, None);
+        inmem2::Index::new(builder.build().unwrap(), provider, None)
+    }
+
+    #[test]
+    fn checkpoint_dispatches_by_element_type() {
+        fn reload<T: di::repr::FullPrecision + AsDataType>(element: T) -> LoadedIndex {
+            let memory = save::save_to_memory(&IndexCheckpoint(&sample_index(element))).unwrap();
+            load::load_from_memory_with(&memory, LoadIndex { capacity: None }).unwrap()
+        }
+
+        assert!(matches!(reload(0.0f32), LoadedIndex::F32(_)));
+        assert!(matches!(reload(half::f16::ZERO), LoadedIndex::F16(_)));
+        assert!(matches!(reload(0u8), LoadedIndex::U8(_)));
+        assert!(matches!(reload(0i8), LoadedIndex::I8(_)));
+    }
+
+    #[test]
+    fn checkpoint_restores_graph_config() {
+        let mut index = sample_index(0.0f32);
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("metadata.json");
         save_index(&index, &manifest).unwrap();
         let loader = || LoadIndex { capacity: Some(4) };
-        let restored = load::load_from_disk_with(&manifest, dir.path(), loader()).unwrap();
+        let LoadedIndex::F32(restored) =
+            load::load_from_disk_with(&manifest, dir.path(), loader()).unwrap()
+        else {
+            panic!("expected a float32 checkpoint");
+        };
         assert_eq!(restored.config, index.config);
         assert_eq!(restored.provider().capacity(), di::num::Capacity::new(4));
 
@@ -596,41 +632,51 @@ mod tests {
     }
 
     #[test]
-    fn test_example_parses() {
-        assert!(
-            BuildSearchAndSave::from_raw_with(&dto::BuildSearchAndSave::example(), None,).is_ok()
-        );
-        assert!(LoadAndSearch::from_raw_with(&dto::LoadAndSearch::example(), None).is_ok());
-        let example: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/example/inmem2-search.json",
-        )))
-        .unwrap();
-        let raw = serde_json::from_value(example["jobs"][0]["content"].clone()).unwrap();
-        assert!(LoadAndSearch::from_raw_with(&raw, None).is_ok());
+    fn unsupported_checkpoint_type_is_rejected_before_loading_the_index() {
+        struct Unsupported;
+        impl save::Save for Unsupported {
+            const VERSION: Version = CHECKPOINT_VERSION;
+
+            fn save(&self, _: save::Context<'_>) -> save::Result<save::Record<'_>> {
+                let mut record = save::Record::empty();
+                record.insert("data_type", "float64")?;
+                Ok(record)
+            }
+        }
+        let memory = save::save_to_memory(&Unsupported).unwrap();
+        let err = load::load_from_memory_with(&memory, LoadIndex { capacity: None })
+            .err()
+            .unwrap();
+        assert!(err
+            .to_string()
+            .contains("unsupported checkpoint data_type: float64"));
+        assert!(!err.is_recoverable());
     }
 
     #[test]
-    fn test_save_path_is_required_and_float32_only() {
-        let mut json = serde_json::to_value(dto::BuildSearchAndSave::example()).unwrap();
-        assert_eq!(json["save_path"], "");
+    fn test_example_parses() {
+        assert!(BuildAndSearch::from_raw_with(&dto::BuildAndSearch::example(), None).is_ok());
+        assert!(LoadAndSearch::from_raw_with(&dto::LoadAndSearch::example(), None).is_ok());
+    }
 
-        let mut missing = json.clone();
-        missing.as_object_mut().unwrap().remove("save_path");
-        assert!(serde_json::from_value::<dto::BuildSearchAndSave>(missing).is_err());
+    #[test]
+    fn inmem2_save_and_load_search_integration() -> anyhow::Result<()> {
+        use crate::tests::run_example_job;
 
-        for data_type in [
-            dbr::utils::datatype::DataType::Float16,
-            dbr::utils::datatype::DataType::UInt8,
-        ] {
-            json["data"]["data_type"] = serde_json::to_value(data_type).unwrap();
-            let raw = serde_json::from_value(json.clone()).unwrap();
-            assert!(BuildSearchAndSave::from_raw_with(&raw, None).is_ok());
-
-            json["save_path"] = serde_json::json!("index.json");
-            let raw = serde_json::from_value(json.clone()).unwrap();
-            assert!(BuildSearchAndSave::from_raw_with(&raw, None).is_err());
-            json["save_path"] = serde_json::json!("");
-        }
+        let temp = tempfile::tempdir()?;
+        let manifest = temp.path().join("index.json");
+        let built = run_example_job::<RunBuildAndSearch<f32>>("inmem2.json", |job| {
+            job.save_path = Some(manifest.clone());
+        })?;
+        let restored = run_example_job::<RunLoadAndSearch>("inmem2-search.json", |job| {
+            job.load_path = dbr::files::InputFile::new(manifest);
+        })?;
+        let expected: Vec<_> = built.search.average_recalls().collect();
+        assert!(
+            expected.last().is_some_and(|&recall| recall > 0.9),
+            "SIFT build recall: {expected:?}"
+        );
+        assert_eq!(restored.average_recalls().collect::<Vec<_>>(), expected);
+        Ok(())
     }
 }

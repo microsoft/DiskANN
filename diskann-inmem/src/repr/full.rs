@@ -505,6 +505,7 @@ impl<T: FullPrecision> Full<T> {
 impl<T: FullPrecision, I: Id + save::Saveable> save::Save for Provider<Full<T>, I> {
     const VERSION: Version = persist::VERSION;
 
+    /// Saves without requiring consolidation. Edges to deleted nodes are omitted.
     fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
         self.save_snapshot(&self.representation.snapshot()?, context)
     }
@@ -553,6 +554,8 @@ impl<T: FullPrecision> save::Save for Full<T> {
 
     /// Callers must prevent concurrent insertions and must not hold a writer/prune
     /// accessor on the saving thread, which would deadlock writer exclusion.
+    ///
+    /// Edges to deleted nodes are omitted.
     ///
     /// # Errors
     ///

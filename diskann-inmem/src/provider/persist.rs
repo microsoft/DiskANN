@@ -319,20 +319,21 @@ impl Compaction {
         neighbors: &[u32],
         writer: &mut impl Write,
     ) -> save::Result<()> {
+        let mut degree = 0usize;
         for &target in neighbors {
-            if target.into_usize() >= self.renaming.len() {
-                return Err(save::Error::message("graph edge is outside the provider"));
-            }
-            if self.renaming[target.into_usize()] == u32::MAX {
-                return Err(save::Error::message(format!(
-                    "graph edge {old} -> {target} targets an omitted slot; consolidate all live nodes and frozen points before saving",
-                )));
+            let saved = self.renaming.get(target.into_usize()).ok_or_else(|| {
+                save::Error::message(format!(
+                    "graph edge {old} -> {target} is outside the provider"
+                ))
+            })?;
+            if *saved != u32::MAX {
+                degree += 1;
             }
         }
-        let degree = u32::try_from(neighbors.len()).map_err(save::Error::new)?;
+        let degree = u32::try_from(degree).map_err(save::Error::new)?;
         writer.write_all(&degree.to_le_bytes())?;
-        for &target in neighbors {
-            writer.write_all(&self.renaming[target.into_usize()].to_le_bytes())?;
+        for saved in neighbors.iter().filter_map(|&target| self.saved_id(target)) {
+            writer.write_all(&saved.to_le_bytes())?;
         }
         Ok(())
     }
@@ -410,8 +411,7 @@ mod tests {
     use std::{io::Write, path::Path};
 
     use diskann::{
-        graph::{AdjacencyList, DiskANNIndex, search::Knn},
-        neighbor::Neighbor,
+        graph::AdjacencyList,
         provider::{Delete, SetElement},
     };
     use diskann_record::{Version, load, save};
@@ -426,7 +426,7 @@ mod tests {
     };
     use crate::{
         num::{Capacity, IdLimit, MaxDegree, Range},
-        provider::{Context, Strategy},
+        provider::Context,
         repr::{Full, FullPrecision, Insert, Search, full::Loader},
         store,
     };
@@ -707,18 +707,6 @@ mod tests {
             ["deleted", "a", "longer-external-id", "new"].map(str::to_owned),
         )
         .await;
-    }
-
-    fn make_index(provider: Provider<Full<f32>, u32>) -> DiskANNIndex<Provider<Full<f32>, u32>> {
-        let config = diskann::graph::config::Builder::new(
-            provider.max_degree().value(),
-            diskann::graph::config::MaxDegree::new(provider.max_degree().value()),
-            10,
-            provider.representation.metric().into(),
-        )
-        .build()
-        .unwrap();
-        DiskANNIndex::new(config, provider, None)
     }
 
     struct CheckPersistentFields;
@@ -1096,60 +1084,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_rejects_unconsolidated_deleted_neighbors() {
-        for source in [0, 2] {
-            let provider = sample_provider(2).await;
-            if source == 2 {
-                provider
-                    .representation
-                    .prune_accessor(provider.local_counters())
-                    .unwrap()
-                    .neighbors
-                    .set(0, &[2])
-                    .unwrap();
-            }
-            provider.delete(&Context, &10).await.unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            let metadata = dir.path().join("metadata.json");
-            let error = save::save_to_disk(&provider, dir.path(), &metadata).unwrap_err();
-            assert!(error.to_string().contains("consolidate"));
-            assert!(!metadata.exists());
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    async fn save_drops_unconsolidated_deleted_neighbors() {
+        let provider = sample_provider(2).await;
+        provider
+            .representation
+            .prune_accessor(provider.local_counters())
+            .unwrap()
+            .neighbors
+            .set(2, &[1, 0])
+            .unwrap();
+        provider.delete(&Context, &10).await.unwrap();
 
-            let accessor = provider
+        let restored = round_trip(&provider);
+        assert_eq!(restored.mapping.to_internal(&10), None);
+        assert_eq!(restored.mapping.to_internal(&20), Some(1));
+        let mut neighbors = AdjacencyList::new();
+        for (index, id, expected) in [
+            (&restored, 0, &[][..]),
+            (&restored, 1, &[0]),
+            (&provider, 0, &[1]),
+            (&provider, 2, &[1, 0]),
+        ] {
+            let accessor = index
                 .representation
-                .prune_accessor(provider.local_counters())
+                .prune_accessor(index.local_counters())
                 .unwrap();
-            let mut neighbors = AdjacencyList::new();
-            for (id, expected) in [(source, &[1][..]), (1, &[0, 2][..])] {
-                accessor.neighbors.get(id, &mut neighbors).unwrap();
-                assert_eq!(&neighbors[..], expected);
-            }
-            drop(accessor);
-
-            let index = make_index(provider);
-            for id in [0, 2] {
-                index
-                    .consolidate_vector(&Strategy, &Context, id)
-                    .await
-                    .unwrap();
-            }
-            save::save_to_disk(index.provider(), dir.path(), &metadata).unwrap();
-            let restored = load::load_from_disk(&metadata, dir.path()).unwrap();
-            let restored = make_index(restored);
-            let mut results = Vec::<Neighbor<u32>>::new();
-            restored
-                .search(
-                    Knn::new(1, None).unwrap(),
-                    &Strategy,
-                    &Context,
-                    &[3.0f32, 4.0],
-                    &mut results,
-                )
-                .await
-                .unwrap();
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0].as_tuple(), (20, 0.0));
+            accessor.neighbors.get(id, &mut neighbors).unwrap();
+            assert_eq!(&neighbors[..], expected);
         }
     }
 
@@ -1160,12 +1121,7 @@ mod tests {
         for external in [10, 20] {
             provider.delete(&context, &external).await.unwrap();
         }
-        let index = make_index(provider);
-        index
-            .consolidate_vector(&Strategy, &context, 0)
-            .await
-            .unwrap();
-        let restored = round_trip(index.provider());
+        let restored = round_trip(&provider);
         assert_eq!(restored.representation.capacity(), Capacity::new(0));
         assert_eq!(restored.representation.id_limit(), IdLimit::new(1));
         assert_eq!(restored.mapping.len(), 0);
