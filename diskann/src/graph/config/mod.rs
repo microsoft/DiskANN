@@ -5,6 +5,8 @@
 
 pub mod defaults;
 pub mod experimental;
+#[cfg(feature = "persistence")]
+mod persist;
 
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 
@@ -176,6 +178,10 @@ impl IntraBatchCandidates {
 ////////////
 
 /// Configuration state for index construction operations.
+///
+/// With the `persistence` feature, checkpoints store the resolved settings (for
+/// example, the maximum degree rather than its slack factor). Loading validates
+/// these settings through the same builder used for index construction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// The degree that adjacency lists are pruned to.

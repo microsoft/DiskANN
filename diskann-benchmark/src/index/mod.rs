@@ -39,6 +39,10 @@ pub(crate) fn register_benchmarks(registry: &mut Registry) -> anyhow::Result<()>
                 "Index build and search using `diskann-inmem` (full precison)",
             ),
             (
+                "inmem2-fp-search",
+                "Load and search a full-precision index using `diskann-inmem`",
+            ),
+            (
                 "inmem2-pq-static",
                 "Index build and search using `diskann-inmem` (product quantization)",
             ),

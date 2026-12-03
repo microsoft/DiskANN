@@ -199,6 +199,12 @@ impl From<Kind> for Error {
     }
 }
 
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -192,6 +192,18 @@ impl From<Handle> for Value<'_> {
     }
 }
 
+impl<'a> From<&'a str> for Value<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::String(Cow::Borrowed(value))
+    }
+}
+
+impl From<String> for Value<'_> {
+    fn from(value: String) -> Self {
+        Self::String(Cow::Owned(value))
+    }
+}
+
 impl Value<'_> {
     /// Convert this value into a fully owned [`Value<'static>`], deep-copying any borrowed
     /// string or byte data.
@@ -237,6 +249,14 @@ impl<'a> Record<'a> {
         }
     }
 
+    /// Construct a single-key enum record. Use `()` for a unit variant's payload.
+    /// Reserved tags are rejected just as in [`Self::insert`].
+    pub fn variant(tag: &'a str, payload: impl Into<Value<'a>>) -> crate::save::Result<Self> {
+        let mut record = Self::empty();
+        record.insert(tag, payload)?;
+        Ok(record)
+    }
+
     /// Returns `true` if a value is registered under `key`.
     pub fn contains_key(&self, key: &str) -> bool {
         self.record.contains_key(key)
@@ -266,6 +286,7 @@ impl<'a> Record<'a> {
     }
 
     /// Insert `value` under `key`.
+    /// NOTE: Inserting a `&str` borrows it for the record's lifetime.
     ///
     /// # Errors
     ///
@@ -418,15 +439,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn insert_scalars() {
+        let mut record = Record::empty();
+        macro_rules! check_number {
+            ($value:expr, $variant:ident, $expected:expr) => {{
+                let scalar = $value;
+                record.insert("direct", scalar).unwrap();
+                let memory = crate::save::save_to_memory(&scalar).unwrap();
+                let saved = crate::load::LoadContext::value(&memory).unwrap();
+                for value in [record.get("direct").unwrap(), saved] {
+                    assert!(matches!(value, Value::Number(Number::$variant(n)) if *n == $expected));
+                }
+            }};
+        }
+        check_number!(u64::MAX, U64, u64::MAX);
+        check_number!(17usize, U64, 17);
+        check_number!(i16::MIN, I64, -32768);
+        check_number!(1.25f32, F64, 1.25);
+        check_number!(std::num::NonZeroU32::MIN, U64, 1);
+
+        let metric = String::from("l2");
+        record.insert("metric", metric.as_str()).unwrap();
+        assert!(matches!(
+            record.get("metric"),
+            Some(Value::String(Cow::Borrowed("l2")))
+        ));
+        record.insert("owned", String::from("l2")).unwrap();
+        assert!(
+            matches!(record.get("owned"), Some(Value::String(Cow::Owned(value))) if value == "l2")
+        );
+    }
+
+    #[test]
     fn insert_rejects_reserved_key() {
         let mut record = Record::empty();
         record
-            .insert("$version", Value::Null)
+            .insert("$version", 1u32)
             .expect_err("reserved key must be rejected");
         record
-            .insert("ok", Value::Bool(true))
+            .insert("ok", true)
             .expect("normal key must be accepted");
-        assert!(record.contains_key("ok"));
+        assert!(matches!(record.get("ok"), Some(Value::Bool(true))));
         assert_eq!(record.len(), 1);
     }
 

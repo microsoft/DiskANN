@@ -165,7 +165,10 @@ impl LoadContext for MemoryContext {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
+    use std::{
+        io::{Read, Write},
+        marker::PhantomData,
+    };
 
     use super::*;
     use crate::{Version, load, save};
@@ -180,7 +183,7 @@ mod tests {
         const VERSION: Version = Version::new(1, 0);
         fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
             let mut io = context.write(Some("blob.bin"))?;
-            io.write_all(&self.blob).map_err(save::Error::new)?;
+            io.write_all(&self.blob)?;
             let mut record = crate::save_fields!(self, context, [name]);
             record.insert("blob", io.finish()?)?;
             Ok(record)
@@ -190,14 +193,49 @@ mod tests {
     impl load::Load<'_> for Doc {
         const VERSION: Version = Version::new(1, 0);
         fn load(object: load::Object<'_>) -> load::Result<Self> {
-            crate::load_fields!(object, [name: String, blob: save::Handle]);
-            let mut io = object.read(&blob)?;
+            let name = object.field("name")?;
             let mut blob = Vec::new();
-            io.read_to_end(&mut blob).map_err(load::Error::new)?;
+            object.read_field("blob")?.read_to_end(&mut blob)?;
             Ok(Self { name, blob })
         }
         fn load_legacy(_: load::Object<'_>) -> load::Result<Self> {
             Err(load::error::Kind::UnknownVersion.into())
+        }
+    }
+
+    struct DocDto<'a> {
+        name: &'a str,
+        blob: save::Handle,
+        object: load::Object<'a>,
+    }
+
+    impl<'a> load::Load<'a> for DocDto<'a> {
+        const VERSION: Version = <Doc as load::Load<'a>>::VERSION;
+
+        fn load(object: load::Object<'a>) -> load::Result<Self> {
+            crate::load_fields!(object, [name, blob]);
+            Ok(Self { name, blob, object })
+        }
+
+        fn load_legacy(_: load::Object<'a>) -> load::Result<Self> {
+            Err(load::error::Kind::UnknownVersion.into())
+        }
+    }
+
+    struct DocLoader<'r> {
+        blob: &'r mut Vec<u8>,
+    }
+
+    impl<'a, 'r> load::Loader<'a> for DocLoader<'r> {
+        type Value = (String, &'r mut Vec<u8>);
+
+        fn load(self, context: load::Context<'a>) -> load::Result<Self::Value> {
+            let dto: DocDto<'a> = context.load()?;
+            dto.object
+                .read(&dto.blob)?
+                .read_to_end(self.blob)
+                .map_err(load::Error::new)?;
+            Ok((dto.name.to_owned(), self.blob))
         }
     }
 
@@ -208,10 +246,104 @@ mod tests {
             blob: vec![1, 2, 3, 4, 5],
         };
 
-        let context = save::save(&doc, MemorySaveContext::new()).unwrap();
-        let restored: Doc = load::load(&context).unwrap();
+        let context = save::save_to_memory(&doc).unwrap();
+        let restored: Doc = load::load_from_memory(&context).unwrap();
+        let with_loader = load::load_from_memory_with(&context, PhantomData::<Doc>).unwrap();
 
         assert_eq!(doc, restored);
+        assert_eq!(restored, with_loader);
+    }
+
+    #[test]
+    fn loader_reads_borrowed_dto_into_caller_resource() {
+        let doc = Doc {
+            name: "example".to_owned(),
+            blob: vec![1, 2, 3, 4, 5],
+        };
+        let context = save::save_to_memory(&doc).unwrap();
+        let dto = load::load_from_memory_with(&context, PhantomData::<DocDto<'_>>).unwrap();
+        assert_eq!(dto.name, doc.name);
+
+        let mut blob = vec![0];
+        let (name, loaded) =
+            load::load_from_memory_with(&context, DocLoader { blob: &mut blob }).unwrap();
+        assert_eq!(name, doc.name);
+        assert_eq!(*loaded, [0, 1, 2, 3, 4, 5]);
+        loaded.push(6);
+        assert_eq!(blob, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[cfg(feature = "disk")]
+    #[test]
+    fn disk_loader_result_borrows_caller_resource_not_metadata() -> anyhow::Result<()> {
+        let doc = Doc {
+            name: "example".to_owned(),
+            blob: vec![1, 2, 3, 4, 5],
+        };
+        let temp_dir = tempfile::tempdir()?;
+        let dir = temp_dir.path();
+        let metadata = dir.join("metadata.json");
+        save::save_to_disk(&doc, dir, &metadata)?;
+        let restored: Doc = load::load_from_disk(&metadata, dir)?;
+        let with_loader = load::load_from_disk_with(&metadata, dir, PhantomData::<Doc>)?;
+        assert_eq!(restored, with_loader);
+
+        let mut blob = vec![0];
+        let (name, loaded) =
+            load::load_from_disk_with(&metadata, dir, DocLoader { blob: &mut blob })?;
+        drop(temp_dir);
+        assert_eq!(name, doc.name);
+        assert_eq!(*loaded, [0, 1, 2, 3, 4, 5]);
+        loaded.push(6);
+        assert_eq!(blob, [0, 1, 2, 3, 4, 5, 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_field_exact_checks_artifact_length_and_rewinds() {
+        for blob in [vec![], vec![31, 47]] {
+            let doc = Doc {
+                name: "example".into(),
+                blob,
+            };
+            let mut context = save::save(&doc, MemorySaveContext::new()).unwrap();
+            let dto: DocDto<'_> = load::load(&context).unwrap();
+            let length = doc.blob.len() as u64;
+            let mut bytes = Vec::new();
+            dto.object
+                .read_field_exact("blob", length)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, doc.blob);
+            for expected in [length.checked_sub(1), Some(length + 1)]
+                .into_iter()
+                .flatten()
+            {
+                let err = dto.object.read_field_exact("blob", expected).err().unwrap();
+                assert!(!err.is_recoverable());
+                assert!(err.to_string().contains(&format!(
+                    "blob artifact has {length} bytes, expected {expected}"
+                )));
+            }
+
+            for (key, kind) in [
+                ("absent", load::error::Kind::MissingField),
+                ("name", load::error::Kind::TypeMismatch),
+            ] {
+                let err = dto.object.read_field_exact(key, length).err().unwrap();
+                assert_eq!(err.is_recoverable(), kind.is_recoverable());
+                assert!(err.to_string().contains(kind.as_str()));
+            }
+            context.files.clear();
+            let dto: DocDto<'_> = load::load(&context).unwrap();
+            let err = dto.object.read_field_exact("blob", length).err().unwrap();
+            assert!(!err.is_recoverable());
+            assert!(
+                err.to_string()
+                    .contains(load::error::Kind::MissingFile.as_str())
+            );
+        }
     }
 
     #[test]
@@ -274,9 +406,16 @@ mod tests {
             files: HashMap::new(),
             value,
         };
-        let err = load::load::<Doc, _>(&context)
+        let err = load::load::<Doc>(&context)
             .expect_err("a version mismatch must dispatch to load_legacy, which refuses");
-        assert!(format!("{err}").contains("unknown version"));
+        let with_loader = load::load_with(&context, PhantomData::<Doc>).unwrap_err();
+        for error in [err, with_loader] {
+            let kind = std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<load::error::Kind>();
+            assert!(matches!(kind, Some(load::error::Kind::UnknownVersion)));
+            assert!(!error.is_recoverable());
+        }
     }
 
     // Regression for the NaN float-field bug, demonstrated end-to-end through the in-memory

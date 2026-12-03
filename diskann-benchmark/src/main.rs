@@ -267,40 +267,24 @@ mod tests {
     }
 
     fn run_integration_test(mut raw: serde_json::Value) {
-        // First, parse and modify the input file to establish paths relative to the
-        // directory building the dispatcher.
-        // let mut raw = serde_json::from_str(json_string).unwrap();
         prefix_search_directories(&mut raw, &root_directory());
+        let results: Vec<Value> = run_cli(&raw).unwrap();
+        assert_eq!(results.len(), num_jobs(&raw));
+    }
 
-        let tempdir = tempfile::tempdir().unwrap();
-
-        let input_path = tempdir.path().join("input.json");
-        save_to_file(&input_path, &raw);
-
-        let output_path = tempdir.path().join("output.json");
-        assert!(!output_path.exists());
-
-        // Run the example program.
+    fn run_cli<T: serde::de::DeserializeOwned>(raw: &Value) -> anyhow::Result<T> {
+        let files = tempfile::tempdir()?;
+        let input_file = files.path().join("input.json");
+        let output_file = files.path().join("output.json");
+        save_to_file(&input_file, raw);
         let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
+            input_file,
+            output_file: output_file.clone(),
             dry_run: false,
             allow_debug: true,
         };
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        cli.run(&mut output).unwrap();
-        println!(
-            "output = {}",
-            String::from_utf8(output.into_inner()).unwrap()
-        );
-
-        // Check that the results file is generated.
-        assert!(output_path.exists());
-
-        let results: Vec<Value> = load_from_file(&output_path);
-        assert_eq!(results.len(), num_jobs(&raw));
+        Cli::from_commands(command, true).run(&mut Memory::new())?;
+        Ok(load_from_file(&output_file))
     }
 
     ////////////////////////////////
@@ -310,6 +294,53 @@ mod tests {
     fn graph_index_integration() {
         let raw = value_from_file(&example_directory().join("graph-index.json"));
         run_integration_test(raw);
+    }
+
+    #[cfg(feature = "inmem2")]
+    pub(crate) fn run_example_job<B: runner::Benchmark>(
+        filename: &str,
+        configure: impl FnOnce(&mut <B::Input as runner::Input>::Raw),
+    ) -> anyhow::Result<B::Output>
+    where
+        B::Output: serde::de::DeserializeOwned,
+    {
+        use runner::Input;
+        #[derive(Deserialize)]
+        struct Example {
+            search_directories: Vec<std::path::PathBuf>,
+            jobs: Vec<Job>,
+        }
+        #[derive(Deserialize)]
+        struct Job {
+            #[serde(rename = "type")]
+            tag: String,
+            content: Value,
+        }
+        #[derive(Deserialize)]
+        struct JobResult<T> {
+            results: T,
+        }
+
+        let example: Example = load_from_file(&example_directory().join(filename));
+        let tag = B::Input::tag();
+        let job = example
+            .jobs
+            .into_iter()
+            .find(|job| job.tag == tag)
+            .ok_or_else(|| anyhow::anyhow!("no {tag} job in {filename}"))?;
+        let mut input = serde_json::from_value(job.content)?;
+        configure(&mut input);
+        let root = root_directory();
+        let directories: Vec<_> = example
+            .search_directories
+            .iter()
+            .map(|dir| root.join(dir))
+            .collect();
+        let [result]: [JobResult<B::Output>; 1] = run_cli(&serde_json::json!({
+            "search_directories": directories,
+            "jobs": [{"type": tag, "content": input}],
+        }))?;
+        Ok(result.results)
     }
 
     /////////////////////////
