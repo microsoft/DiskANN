@@ -257,26 +257,21 @@ has_id!(BatchInplaceDelete = u32);
 impl graph::algorithms::batch::inplace_delete::Standard for BatchInplaceDelete {
     type PruneAccessor<'a> = accessors::Prune<'a>;
 
-    async fn discover(
-        &mut self,
+    async fn discover<'a>(
+        &'a mut self,
         id: u32,
-        workspace: &mut graph::algorithms::batch::inplace_delete::Workspace<u32>,
-        edges: &mut graph::algorithms::batch::inplace_delete::Edges<u32>,
+        workspace: &'a mut graph::algorithms::batch::inplace_delete::Workspace<u32>,
         config: &graph::Config,
-    ) -> ANNResult<()> {
+    ) -> ANNResult<graph::algorithms::batch::inplace_delete::AppendIter<'a, u32>> {
         use graph::algorithms::inplace_delete::InplaceDeleteMethod as IDM;
 
         let mut access = InplaceDelete::new(self.index.prune_accessor(&self.options, None));
         match &self.kind {
-            IDM::OneHop(one_hop) => {
-                workspace
-                    .find_one_hop(edges, &mut access, one_hop, id)
-                    .await?;
-            }
+            IDM::OneHop(one_hop) => workspace.find_one_hop(&mut access, one_hop, id).await,
             IDM::TwoHopAndOneHop(two_hop) => {
                 workspace
-                    .find_two_hop_and_one_hop(edges, &mut access, two_hop, id)
-                    .await?;
+                    .find_two_hop_and_one_hop(&mut access, two_hop, id)
+                    .await
             }
             IDM::VisitedAndTopK(topk) => {
                 // Attempt to retrieve the data to create a search accessor.
@@ -291,11 +286,10 @@ impl graph::algorithms::batch::inplace_delete::Standard for BatchInplaceDelete {
                 let search = self.index.search_accessor(&data)?;
                 let mut access = TopKInplaceDelete::new(access, search);
                 workspace
-                    .find_visited_and_top_k(edges, &mut access, topk, id, config)
-                    .await?;
+                    .find_visited_and_top_k(&mut access, topk, id, config)
+                    .await
             }
         }
-        Ok(())
     }
 
     fn prune_accessor(&mut self) -> ANNResult<impl BorrowMut<Self::PruneAccessor<'_>> + Send> {

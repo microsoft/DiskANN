@@ -671,6 +671,10 @@ impl Index {
         match self.terms.entry(id) {
             Entry::Occupied(mut occupied) => {
                 if occupied.get_mut().try_protect() {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "we just marked the item as protected - so it's data is available"
+                    )]
                     Ok(Some(Protected::new(
                         self,
                         occupied
@@ -894,16 +898,6 @@ impl Index {
         Ok(SpawnCount(counter.value()))
     }
 
-    /// Run robust prune on `id`.
-    pub(super) async fn prune_id(&self, id: u32) -> ANNResult<()> {
-        let mut workspace = graph::algorithms::insert::Workspace::new();
-        let options = Options::default();
-        let mut accessor = self.prune_accessor(&options, None);
-        workspace
-            .prune_node(&mut accessor, id, &self.config.graph)
-            .await
-    }
-
     //--------//
     // Delete //
     //--------//
@@ -1036,6 +1030,17 @@ impl Index {
     // Test //
     //------//
 
+    /// Run robust prune on `id`.
+    #[cfg(test)]
+    pub(super) async fn prune_id(&self, id: u32) -> ANNResult<()> {
+        let mut workspace = graph::algorithms::insert::Workspace::new();
+        let options = Options::default();
+        let mut accessor = self.prune_accessor(&options, None);
+        workspace
+            .prune_node(&mut accessor, id, &self.config.graph)
+            .await
+    }
+
     #[cfg(test)]
     pub(crate) fn graph_config(&self) -> &graph::Config {
         &self.config.graph
@@ -1060,6 +1065,7 @@ impl<'a> SetGuard<'a> {
         Self { index, id }
     }
 
+    #[expect(clippy::panic, reason = "failure represents an unrecoverable error")]
     fn finish(self) {
         let me = ManuallyDrop::new(self);
 
@@ -1072,6 +1078,7 @@ impl<'a> SetGuard<'a> {
 }
 
 impl Drop for SetGuard<'_> {
+    #[expect(clippy::panic, reason = "failure represents an unrecoverable error")]
     fn drop(&mut self) {
         match self.index.terms.get_mut(&self.id) {
             Some(mut term) => term.protected_to_deleted(),
@@ -1109,6 +1116,7 @@ impl<'a> Protected<'a> {
     }
 
     /// Mark the protected item as deleted.
+    #[expect(clippy::panic, reason = "failure represents an unrecoverable error")]
     pub(super) fn delete(mut self) {
         // Free the data before blocking the rest of the `Drop` logic.
         //
@@ -1125,6 +1133,7 @@ impl<'a> Protected<'a> {
 }
 
 impl Drop for Protected<'_> {
+    #[expect(clippy::panic, reason = "failure represents an unrecoverable error")]
     fn drop(&mut self) {
         match self.index.terms.get_mut(&self.id) {
             Some(mut term) => term.protected_to_valid(),
@@ -1323,6 +1332,7 @@ impl Vector {
     /// # Panics
     ///
     /// Panics if `self` is not protected.
+    #[expect(clippy::panic, reason = "failure represents an unrecoverable error")]
     fn protected_to_deleted(&mut self) {
         if matches!(self, Self::Protected(_)) {
             *self = Self::Deleted;
@@ -1336,6 +1346,7 @@ impl Vector {
     /// # Panics
     ///
     /// Panics if `self` is not protected.
+    #[expect(clippy::panic, reason = "failure represents an unrecoverable error")]
     fn protected_to_valid(&mut self) {
         let (replacement, success) = match std::mem::replace(self, Self::Deleted) {
             Self::Valid(data) => (Self::Valid(data), false),

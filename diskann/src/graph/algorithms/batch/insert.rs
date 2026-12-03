@@ -223,8 +223,8 @@ impl<I> ForwardLists<I> {
     }
 
     /// Return an iterator over all lists.
-    pub fn iter(&self) -> ForwardListRefIter<'_, I> {
-        ForwardListRefIter {
+    pub fn iter(&self) -> ForwardListIter<'_, I> {
+        ForwardListIter {
             iter: self.lists.iter(),
         }
     }
@@ -261,11 +261,11 @@ impl<I> Extend<ForwardList<I>> for ForwardLists<I> {
 }
 
 impl<I> IntoIterator for ForwardLists<I> {
-    type IntoIter = ForwardListIter<I>;
+    type IntoIter = ForwardListIntoIter<I>;
     type Item = ForwardList<I>;
 
     fn into_iter(self) -> Self::IntoIter {
-        ForwardListIter {
+        ForwardListIntoIter {
             iter: self.lists.into_iter(),
         }
     }
@@ -276,11 +276,11 @@ impl<I> IntoIterator for ForwardLists<I> {
 /// This is created by the `into_iter` method on [`ForwardLists`] (provided by the
 /// [`IntoIterator`] trait).
 #[derive(Debug)]
-pub struct ForwardListIter<I> {
+pub struct ForwardListIntoIter<I> {
     iter: std::vec::IntoIter<ForwardList<I>>,
 }
 
-impl<I> Iterator for ForwardListIter<I> {
+impl<I> Iterator for ForwardListIntoIter<I> {
     type Item = ForwardList<I>;
 
     fn next(&mut self) -> Option<ForwardList<I>> {
@@ -292,17 +292,17 @@ impl<I> Iterator for ForwardListIter<I> {
     }
 }
 
-impl<I> ExactSizeIterator for ForwardListIter<I> {}
+impl<I> ExactSizeIterator for ForwardListIntoIter<I> {}
 
 /// An iterator over [`ForwardList`]s.
 ///
 /// This is created by [`ForwardLists::iter`].
 #[derive(Debug)]
-pub struct ForwardListRefIter<'a, I> {
+pub struct ForwardListIter<'a, I> {
     iter: std::slice::Iter<'a, ForwardList<I>>,
 }
 
-impl<'a, I> Iterator for ForwardListRefIter<'a, I> {
+impl<'a, I> Iterator for ForwardListIter<'a, I> {
     type Item = &'a ForwardList<I>;
 
     fn next(&mut self) -> Option<&'a ForwardList<I>> {
@@ -314,7 +314,7 @@ impl<'a, I> Iterator for ForwardListRefIter<'a, I> {
     }
 }
 
-impl<I> ExactSizeIterator for ForwardListRefIter<'_, I> {}
+impl<I> ExactSizeIterator for ForwardListIter<'_, I> {}
 
 //-----------//
 // BackLists //
@@ -864,7 +864,7 @@ where
                 Ok(response) => match response {
                     Ok(edges) => {
                         backward.extend(edges.iter());
-                        forward.extend(edges.into_iter());
+                        forward.extend(edges);
                     }
                     Err(err) => errors.push(err),
                 },
@@ -892,7 +892,7 @@ where
                 match response {
                     Ok(edges) => {
                         recomputed_backward.extend(edges.iter());
-                        recomputed_forward.extend(edges.into_iter());
+                        recomputed_forward.extend(edges);
                     }
                     Err(err) => errors.push(err),
                 }

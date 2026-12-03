@@ -732,7 +732,7 @@ impl<DP> DiskANNIndex<DP> {
             // Run multi-insert.
             algorithms::batch::insert::standard(
                 &ScopedSpawn(context),
-                internal_ids.into_iter(),
+                internal_ids,
                 &self.config,
                 || batch.clone(),
             )
@@ -924,13 +924,13 @@ where
     where
         Self: 'a;
 
-    fn discover(
-        &mut self,
+    fn discover<'a>(
+        &'a mut self,
         id: Self::Id,
-        workspace: &mut algorithms::batch::inplace_delete::Workspace<Self::Id>,
-        edges: &mut algorithms::batch::inplace_delete::Edges<Self::Id>,
+        workspace: &'a mut algorithms::batch::inplace_delete::Workspace<Self::Id>,
         config: &graph::Config,
-    ) -> impl SendFuture<ANNResult<()>> {
+    ) -> impl SendFuture<ANNResult<algorithms::batch::inplace_delete::AppendIter<'a, Self::Id>>>
+    {
         async move {
             let prune = self
                 .prune
@@ -949,11 +949,11 @@ where
             };
             match &self.kind {
                 inplace_delete::InplaceDeleteMethod::OneHop(kind) => {
-                    workspace.find_one_hop(edges, &mut access, kind, id).await
+                    workspace.find_one_hop(&mut access, kind, id).await
                 }
                 inplace_delete::InplaceDeleteMethod::TwoHopAndOneHop(kind) => {
                     workspace
-                        .find_two_hop_and_one_hop(edges, &mut access, kind, id)
+                        .find_two_hop_and_one_hop(&mut access, kind, id)
                         .await
                 }
                 inplace_delete::InplaceDeleteMethod::VisitedAndTopK(kind) => {
@@ -966,7 +966,7 @@ where
                         .into_ann_result()?;
                     let mut access = access.with_search(search);
                     workspace
-                        .find_visited_and_top_k(edges, &mut access, kind, id, config)
+                        .find_visited_and_top_k(&mut access, kind, id, config)
                         .await
                 }
             }
