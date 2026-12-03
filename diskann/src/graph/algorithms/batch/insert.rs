@@ -865,7 +865,7 @@ where
                     Ok(edges) => {
                         backward.extend(edges.iter());
                         forward.extend(edges.into_iter());
-                    },
+                    }
                     Err(err) => errors.push(err),
                 },
                 Err(err) => errors.push(ANNError::new(err)),
@@ -893,7 +893,7 @@ where
                     Ok(edges) => {
                         recomputed_backward.extend(edges.iter());
                         recomputed_forward.extend(edges.into_iter());
-                    },
+                    }
                     Err(err) => errors.push(err),
                 }
             }

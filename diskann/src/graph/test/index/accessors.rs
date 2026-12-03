@@ -9,7 +9,6 @@ use diskann_vector::PreprocessedDistanceFunction;
 
 use crate::{
     ANNResult, default_post_processor,
-    error::message,
     graph::{AdjacencyList, adjacencylist::Empty, glue, workingset},
     id::has_id,
     internal::counter::LocalCounter,
@@ -28,7 +27,7 @@ use super::{AccessedInvalidId, DimMismatch, Index};
 /// The [`glue::SearchAccessor`] for [`Index`].
 #[derive(Debug)]
 pub struct Search<'a> {
-    provider: &'a Index,
+    index: &'a Index,
     get_vector: LocalCounter<'a>,
     distance: <f32 as VectorRepr>::QueryDistance,
     neighbors: AdjacencyList<u32>,
@@ -37,39 +36,39 @@ pub struct Search<'a> {
 impl<'a> Search<'a> {
     /// Return the underlying [`Index`] reference.
     pub fn index(&self) -> &'a Index {
-        self.provider
+        self.index
     }
 
     /// Return the number of `get_vector` calls made by this accessor (local, not yet
-    /// flushed to the provider).
+    /// flushed to the index).
     pub fn get_vector_count(&self) -> usize {
         self.get_vector.value()
     }
 
     /// Creates an accessor with no flaky behavior (backward-compatible).
-    pub fn new(provider: &'a Index, query: &[f32]) -> Result<Self, DimMismatch> {
-        if query.len() != provider.dim() {
+    pub fn new(index: &'a Index, query: &[f32]) -> Result<Self, DimMismatch> {
+        if query.len() != index.dim() {
             Err(DimMismatch {
                 got: query.len(),
-                expected: provider.dim(),
+                expected: index.dim(),
             })
         } else {
             Ok(Self {
-                provider,
-                get_vector: provider.get_vector.local(),
-                distance: f32::query_distance(query, provider.distance_metric()),
+                index,
+                get_vector: index.get_vector.local(),
+                distance: f32::query_distance(query, index.distance_metric()),
                 neighbors: AdjacencyList::new(),
             })
         }
     }
 
-    fn get_distance(&mut self, id: u32) -> Result<Option<f32>, AccessedInvalidId> {
+    pub(super) fn get_distance(&mut self, id: u32) -> Result<Option<f32>, AccessedInvalidId> {
         let f = |data: &[f32]| -> f32 {
             self.get_vector.increment();
             self.distance.evaluate_similarity(data)
         };
 
-        self.provider.get(id, f)
+        self.index.get(id, f)
     }
 }
 
@@ -77,7 +76,7 @@ has_id!(Search<'_> = u32);
 
 impl glue::SearchAccessor for Search<'_> {
     fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<u32>>> + Send {
-        futures_util::future::ok(self.provider.start_point_ids().collect())
+        futures_util::future::ok(self.index.start_point_ids().collect())
     }
 
     async fn start_point_distances<F>(&mut self, mut f: F) -> ANNResult<()>
@@ -132,7 +131,7 @@ impl glue::DefaultPostProcessor<u32> for Search<'_> {
 
 #[derive(Debug)]
 pub struct Prune<'a> {
-    provider: &'a Index,
+    index: &'a Index,
     get_vector: LocalCounter<'a>,
     distance: <f32 as VectorRepr>::Distance,
     set: WorkingSet,
@@ -142,17 +141,17 @@ type WorkingSet = workingset::Map<u32, Box<[f32]>, workingset::map::Ref<[f32]>>;
 type View<'a> = workingset::map::View<'a, u32, Box<[f32]>, workingset::map::Ref<[f32]>>;
 
 impl<'a> Prune<'a> {
-    pub(super) fn new(provider: &'a Index, set: WorkingSet) -> Self {
+    pub(super) fn new(index: &'a Index, set: WorkingSet) -> Self {
         Self {
-            provider,
-            get_vector: provider.get_vector.local(),
-            distance: f32::distance(provider.distance_metric(), Some(provider.dim())),
+            index,
+            get_vector: index.get_vector.local(),
+            distance: f32::distance(index.distance_metric(), Some(index.dim())),
             set,
         }
     }
 
-    pub(super) fn provider(&self) -> &Index {
-        self.provider
+    pub(super) fn index(&self) -> &Index {
+        self.index
     }
 }
 
@@ -186,14 +185,14 @@ impl glue::PruneAccessor for Prune<'_> {
                 data.into()
             };
 
-            self.provider.get(i, f)
+            self.index.get(i, f)
         })?;
 
         Ok((view, self.distance))
     }
 
     fn neighbors(&mut self) -> impl BorrowMut<Self::Neighbors<'_>> + Send {
-        Neighbors::new(self.provider)
+        Neighbors::new(self.index)
     }
 }
 
@@ -204,12 +203,12 @@ impl glue::PruneAccessor for Prune<'_> {
 /// View into the neighbors for [`Index`].
 #[derive(Debug, Clone, Copy)]
 pub struct Neighbors<'a> {
-    provider: &'a Index,
+    index: &'a Index,
 }
 
 impl<'a> Neighbors<'a> {
-    pub fn new(provider: &'a Index) -> Self {
-        Self { provider }
+    pub fn new(index: &'a Index) -> Self {
+        Self { index }
     }
 }
 
@@ -221,70 +220,17 @@ impl glue::NeighborAccessor for Neighbors<'_> {
         id: Self::Id,
         neighbors: Empty<'_, Self::Id>,
     ) -> ANNResult<()> {
-        self.provider.get_neighbors(id, neighbors)?;
+        self.index.get_neighbors(id, neighbors)?;
         Ok(())
     }
 }
 
 impl glue::NeighborAccessorMut for Neighbors<'_> {
     async fn set_neighbors(&mut self, id: Self::Id, neighbors: &[Self::Id]) -> ANNResult<()> {
-        if neighbors.len() > self.provider.max_degree() {
-            return Err(message!(
-                "trying to assign neighbors with length {} when max degree is {}",
-                neighbors.len(),
-                self.provider.max_degree()
-            ));
-        }
-
-        match self.provider.terms.get_mut(&id) {
-            Some(mut term) => {
-                term.neighbors.clear();
-                term.neighbors.extend_from_slice(neighbors);
-
-                // Even if we return an error due to duplicate neighbors, the assignment
-                // still sticks. Since it doesn't exceed the graph degree, it's still a valid
-                // assignment.
-                self.provider.set_neighbors.increment();
-
-                // Check whether or not the input slice was unique. We can do this with
-                // a length check because `extend_from_slice` deduplicates.
-                //
-                // If `neighbors` did have duplicates, then the final length of `v` will
-                // be smaller.
-                if term.neighbors.len() != neighbors.len() {
-                    Err(message!("duplicate neighbors detected"))
-                } else {
-                    Ok(())
-                }
-            }
-            None => Err(ANNError::new(AccessedInvalidId(id))),
-        }
+        self.index.set_neighbors(id, neighbors)
     }
 
     async fn append_vector(&mut self, id: Self::Id, neighbors: &[Self::Id]) -> ANNResult<()> {
-        match self.provider.terms.get_mut(&id) {
-            Some(mut term) => {
-                // Do not allow `append_vector` to exceed the max degree.
-                if let Some(estimate) = term.neighbors.len().checked_add(neighbors.len()) {
-                    if estimate > self.provider.max_degree() {
-                        return Err(message!(
-                            "append neighbors to {} will exceed the max degree",
-                            id
-                        ));
-                    }
-                } else {
-                    return Err(message!("the number of neighbors is way too high"));
-                }
-
-                let added = term.neighbors.extend_from_slice(neighbors);
-                self.provider.append_neighbors.increment();
-                if added != neighbors.len() {
-                    Err(message!("duplicate ids in append-vector"))
-                } else {
-                    Ok(())
-                }
-            }
-            None => Err(ANNError::new(AccessedInvalidId(id))),
-        }
+        self.index.append_vector(id, neighbors)
     }
 }

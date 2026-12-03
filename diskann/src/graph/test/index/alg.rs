@@ -182,7 +182,7 @@ impl<'a> graph::algorithms::inplace_delete::Access for InplaceDelete<'a> {
     }
 
     async fn keep_live(&mut self, ids: &mut AdjacencyList<u32>) -> ANNResult<()> {
-        self.prune.provider().partition_live(ids, None);
+        self.prune.index().partition_live(ids, None);
         Ok(())
     }
 }

@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! A pedantic provider implementation used for testing alorithmic logic.
+//! A pedantic index implementation used for testing alorithmic logic.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -51,7 +51,7 @@ pub(super) mod alg;
 /// # Examples
 ///
 /// ```rust
-/// use diskann::graph::test::provider::StartPoint;
+/// use diskann::graph::test::index::StartPoint;
 ///
 /// // Create a starting point with ID 1 and a 3-dimensional vector
 /// let start_point = StartPoint::new(1, vec![0.5, 1.2, -0.8]);
@@ -91,12 +91,12 @@ impl IntoIterator for StartPoint {
     }
 }
 
-/// Configuration for the test provider.
+/// Configuration for the test index.
 ///
 /// # Examples
 ///
 /// ```rust
-/// use diskann::graph::test::provider::{Config, StartPoint};
+/// use diskann::graph::test::index::{Config, StartPoint};
 /// use diskann_vector::distance::Metric;
 ///
 /// let start_points = vec![
@@ -138,9 +138,10 @@ impl Config {
             .into_iter()
             .map(|point| {
                 match dim {
-                    None => {
-                        dim = NonZeroUsize::new(point.vector.len());
-                    }
+                    None => match NonZeroUsize::new(point.vector.len()) {
+                        Some(d) => dim = Some(d),
+                        None => return Err(ConfigError::DimCannotBeZero),
+                    },
                     Some(dim) => {
                         if dim.get() != point.vector.len() {
                             return Err(ConfigError::MismatchedDims);
@@ -189,9 +190,9 @@ pub enum ConfigError {
 
 convert_error!(ConfigError);
 
-/// A test data provider for validating DiskANN API guarantees.
+/// A test data index for validating DiskANN API guarantees.
 ///
-/// The following is a list of properties this provider seeks to maintain:
+/// The following is a list of properties this index seeks to maintain:
 ///
 /// * Start points provided at construction time are immutable and cannot be deleted or modified.
 /// * All calls to [`NeighborAccessorMut::set_neighbors`] do not contain duplicates.
@@ -202,9 +203,9 @@ convert_error!(ConfigError);
 /// * Scoped operatios to protect IDs during critical sections.
 /// * Attempting to retrieve and ID that is not present is an error.
 /// * All attempts to mutate the graph via [`NeighborAccessorMut`] must be preceeded
-///   by [`provider::SetElement`].
+///   by a successful insertion.
 ///
-/// This provider allows for some amount of concurrent access, but is not optimized for performance.
+/// This index allows for some amount of concurrent access, but is not optimized for performance.
 #[derive(Debug)]
 pub struct Index {
     terms: DashMap<u32, Term>,
@@ -219,9 +220,11 @@ pub struct Index {
 }
 
 impl Index {
+    //--------------//
+    // Constructors //
+    //--------------//
+
     /// Create a new [`Index`].
-    ///
-    /// All counters will be initialized to zero.
     pub fn new(config: Config) -> Self {
         let this = Self {
             terms: DashMap::new(),
@@ -248,7 +251,7 @@ impl Index {
 
     /// Create a new [`Index`] from the given configuration, start points, and points.
     ///
-    /// This method is used to pre-initialize a provider to assist with search-only tests
+    /// This method is used to pre-initialize an index to assist with search-only tests
     /// and performs the following checks:
     ///
     /// * All IDs yielded by the `start_points` iterator must indeed be start points in `config`.
@@ -304,7 +307,7 @@ impl Index {
 
             if data.len() != this.dim() {
                 return Err(message!(
-                    "data for id {} has length {} but the provider is expecting dim {}",
+                    "data for id {} has length {} but the index is expecting dim {}",
                     id,
                     data.len(),
                     this.dim(),
@@ -324,7 +327,7 @@ impl Index {
         Ok(this)
     }
 
-    /// Return a fully-formed provider with a grid of points.
+    /// Return a fully-formed index with a grid of points.
     ///
     /// The start point will have internal ID `u32::MAX`.
     ///
@@ -344,28 +347,32 @@ impl Index {
         )
         .build()?;
 
-        // Create the provider config with the grid start point.
-        let provider_config = Config::new(
+        // Create the index config with the grid start point.
+        let index_config = Config::new(
             graph_config,
             Metric::L2,
             StartPoint::new(setup.start_id(), setup.start_point()),
         )?;
 
-        // Initialize the provider.
-        Self::new_from(provider_config, setup.start_neighbors(), setup.setup())
+        // Initialize the index.
+        Self::new_from(index_config, setup.start_neighbors(), setup.setup())
     }
 
-    /// Return the dimensionality of data contained by this provider.
+    //---------//
+    // Queries //
+    //---------//
+
+    /// Return the dimensionality of data contained by this index.
     pub fn dim(&self) -> usize {
         self.config.dim.get()
     }
 
-    /// Return the largest degree this provider is capable of holding.
+    /// Return the largest degree this index is capable of holding.
     pub fn max_degree(&self) -> usize {
         self.config.graph.max_degree().get()
     }
 
-    /// Return the [`Metric`] used by this provider.
+    /// Return the [`Metric`] used by this index.
     pub fn distance_metric(&self) -> Metric {
         self.config.metric
     }
@@ -381,6 +388,24 @@ impl Index {
     /// Return `true` is `id` is a start point. Otherwise, return `false`.
     pub(crate) fn is_start_point(&self, id: u32) -> bool {
         self.config.start_points.contains_key(&id)
+    }
+
+    /// Return an iterator over all IDs, including soft deleted points and fixed start points.
+    pub fn all_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.terms.iter().map(|ref_multi| *ref_multi.key())
+    }
+
+    /// Return an iterator over all non-start-point IDs, including soft deleted points.
+    pub fn non_start_points_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.terms
+            .iter()
+            .map(|ref_multi| *ref_multi.key())
+            .filter(|id| !self.is_start_point(*id))
+    }
+
+    /// Return an iterator over the start point IDs.
+    pub fn start_point_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.config.start_points.keys().copied()
     }
 
     /// Return an approximation of the collection of internal IDs currently in the index.
@@ -404,7 +429,7 @@ impl Index {
                 if !all.contains(neighbor) {
                     return Err(message!(
                         "term with id {} has neighbors {:?} \
-                         but neighbor {} is not in the provider",
+                         but neighbor {} is not in the index",
                         id,
                         term.neighbors,
                         neighbor,
@@ -416,11 +441,11 @@ impl Index {
         Ok(())
     }
 
-    /// Return `true` if `id` is present in the provider but marked as deleted.
+    /// Return `true` if `id` is present in the index but marked as deleted.
     ///
     /// If `id` is present but not marked deleted, returns `false`.
     ///
-    /// An error is returned if `id` is not present in the provider.
+    /// An error is returned if `id` is not present in the index.
     fn is_deleted(&self, id: u32) -> Result<bool, InvalidId> {
         if let Some(term) = self.terms.get(&id) {
             Ok(term.is_deleted())
@@ -429,7 +454,7 @@ impl Index {
         }
     }
 
-    /// Return the metrics recorded in the provider.
+    /// Return the metrics recorded in the index.
     pub fn metrics(&self) -> Metrics {
         Metrics {
             get_vector: self.get_vector.value(),
@@ -440,9 +465,92 @@ impl Index {
         }
     }
 
-    /// Return a [`provider::NeighborAccessor`] for this provider.
+    //-----------//
+    // Neighbors //
+    //-----------//
+
+    /// Return a [`index::NeighborAccessor`] for this index.
     pub fn neighbors(&self) -> accessors::Neighbors<'_> {
         accessors::Neighbors::new(self)
+    }
+
+    /// Get the neighbors for `id`.
+    ///
+    /// Return `true` if the `id` is undeleted - otherwise return false.
+    pub(crate) fn get_neighbors(
+        &self,
+        id: u32,
+        neighbors: Empty<'_, u32>,
+    ) -> Result<bool, AccessedInvalidId> {
+        match self.terms.get(&id) {
+            Some(v) => {
+                self.get_neighbors.increment();
+                neighbors.take().overwrite_trusted(&v.neighbors);
+                Ok(!v.data.is_deleted())
+            }
+            None => Err(AccessedInvalidId(id)),
+        }
+    }
+
+    fn set_neighbors(&self, id: u32, neighbors: &[u32]) -> ANNResult<()> {
+        if neighbors.len() > self.max_degree() {
+            return Err(message!(
+                "trying to assign neighbors with length {} when max degree is {}",
+                neighbors.len(),
+                self.max_degree()
+            ));
+        }
+
+        match self.terms.get_mut(&id) {
+            Some(mut term) => {
+                term.neighbors.clear();
+                term.neighbors.extend_from_slice(neighbors);
+
+                // Even if we return an error due to duplicate neighbors, the assignment
+                // still sticks. Since it doesn't exceed the graph degree, it's still a valid
+                // assignment.
+                self.set_neighbors.increment();
+
+                // Check whether or not the input slice was unique. We can do this with
+                // a length check because `extend_from_slice` deduplicates.
+                //
+                // If `neighbors` did have duplicates, then the final length of `v` will
+                // be smaller.
+                if term.neighbors.len() != neighbors.len() {
+                    Err(message!("duplicate neighbors detected"))
+                } else {
+                    Ok(())
+                }
+            }
+            None => Err(ANNError::new(AccessedInvalidId(id))),
+        }
+    }
+
+    fn append_vector(&self, id: u32, neighbors: &[u32]) -> ANNResult<()> {
+        match self.terms.get_mut(&id) {
+            Some(mut term) => {
+                // Do not allow `append_vector` to exceed the max degree.
+                if let Some(estimate) = term.neighbors.len().checked_add(neighbors.len()) {
+                    if estimate > self.max_degree() {
+                        return Err(message!(
+                            "append neighbors to {} will exceed the max degree",
+                            id
+                        ));
+                    }
+                } else {
+                    return Err(message!("the number of neighbors is way too high"));
+                }
+
+                let added = term.neighbors.extend_from_slice(neighbors);
+                self.append_neighbors.increment();
+                if added != neighbors.len() {
+                    Err(message!("duplicate ids in append-vector"))
+                } else {
+                    Ok(())
+                }
+            }
+            None => Err(ANNError::new(AccessedInvalidId(id))),
+        }
     }
 
     /// Return the adjacency lists in `self` as `source -> { destinations ... }` pairs.
@@ -472,68 +580,32 @@ impl Index {
         neighbors
     }
 
-    /// Get the neighbors for `id`.
+    /// Remove all deleted items from the graph, modifying the adjacency lists of the
+    /// remaining terms to guarantee that the items deleted have no incoming edges.
     ///
-    /// Return `true` if the `id` is undeleted - otherwise return false.
-    pub(crate) fn get_neighbors(
-        &self,
-        id: u32,
-        neighbors: Empty<'_, u32>,
-    ) -> Result<bool, AccessedInvalidId> {
-        match self.terms.get(&id) {
-            Some(v) => {
-                self.get_neighbors.increment();
-                neighbors.take().overwrite_trusted(&v.neighbors);
-                Ok(!v.data.is_deleted())
+    /// This function receives by mutable reference to guarantee freedom from concurrent
+    /// mutation which could otherwise reform edges to the purged items.
+    ///
+    /// Returns the number of items reclaimed.
+    pub fn purge(&mut self) -> usize {
+        let mut deleted = HashSet::new();
+        self.terms.retain(|id, term| {
+            if term.is_deleted() {
+                deleted.insert(*id);
+                false
+            } else {
+                true
             }
-            None => Err(AccessedInvalidId(id)),
-        }
-    }
+        });
 
-    /// Return an iterator over all IDs, including soft deleted points and fixed start points.
-    pub fn all_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.terms.iter().map(|ref_multi| *ref_multi.key())
-    }
+        self.terms.iter_mut().for_each(|mut multi| {
+            multi
+                .value_mut()
+                .neighbors
+                .retain(|id| !deleted.contains(id));
+        });
 
-    /// Return an iterator over all non-start-point IDs, including soft deleted points.
-    pub fn non_start_points_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.terms
-            .iter()
-            .map(|ref_multi| *ref_multi.key())
-            .filter(|id| !self.is_start_point(*id))
-    }
-
-    /// Return an iterator over the start point IDs.
-    pub fn start_point_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.config.start_points.keys().copied()
-    }
-
-    /// Return a search accesor.
-    pub fn search_accessor(&self, query: &[f32]) -> Result<accessors::Search<'_>, DimMismatch> {
-        accessors::Search::new(self, query)
-    }
-
-    /// Return a prune accessor.
-    fn prune_accessor<'a>(
-        &'a self,
-        options: &'a Options,
-        overlay: Option<&workingset::map::Overlay<u32, workingset::map::Ref<[f32]>>>,
-    ) -> accessors::Prune<'a> {
-        let cap = if options.working_set_reuse {
-            workingset::map::Capacity::Default
-        } else {
-            workingset::map::Capacity::None
-        };
-
-        let builder = workingset::map::Builder::new(cap);
-        let builder = if let Some(overlay) = overlay {
-            builder.with_overlay(overlay.clone())
-        } else {
-            builder
-        };
-
-        let set = builder.build(self.config.graph.max_occlusion_size().get());
-        accessors::Prune::new(self, set)
+        deleted.len()
     }
 
     /// Run the provided closure on the associated term.
@@ -563,17 +635,31 @@ impl Index {
             return Err(SetError::WrongDim(vector.len(), self.dim()).into());
         }
 
-        match self.terms.entry(id) {
-            Entry::Occupied(_) => Err(SetError::AlreadyAssigned(id).into()),
+        let new_term = move || Term {
+            neighbors: AdjacencyList::new(),
+            data: Vector::Protected(vector.into()),
+        };
+
+        let result = match self.terms.entry(id) {
+            Entry::Occupied(mut o) => match o.get().data {
+                Vector::Valid(_) | Vector::Protected(_) => {
+                    Err(SetError::AlreadyAssigned(id).into())
+                }
+                Vector::Deleted => {
+                    o.insert(new_term());
+                    Ok(())
+                }
+            },
             Entry::Vacant(term) => {
-                term.insert(Term {
-                    neighbors: AdjacencyList::new(),
-                    data: Vector::Protected(vector.into()),
-                });
-                self.set_vector.increment();
-                Ok(SetGuard::new(self, id))
+                term.insert(new_term());
+                Ok(())
             }
-        }
+        };
+
+        result.map(|_: ()| {
+            self.set_vector.increment();
+            SetGuard::new(self, id)
+        })
     }
 
     /// Attempt to protect the `id`.
@@ -623,6 +709,17 @@ impl Index {
     // Search //
     //--------//
 
+    /// Return a search accesor for `query`.
+    ///
+    /// Returns an error if `query.len() != self.dim()`.
+    pub fn search_accessor(&self, query: &[f32]) -> Result<accessors::Search<'_>, DimMismatch> {
+        accessors::Search::new(self, query)
+    }
+
+    /// Conduct a search over `self` using [`graph::Search`], returning the neighbors.
+    ///
+    /// If `knn.is_some()`, the number of returned neighbors will be capped at `knn`.
+    /// Otherwise, the results are unbounded.
     pub async fn search<'a, P>(
         &'a self,
         search: P,
@@ -641,15 +738,20 @@ impl Index {
         Ok((buf.into_inner(), output))
     }
 
+    /// Construct a [`PagedSearch`] with `query`.
     pub async fn paged<'a>(
         &'a self,
-        vector: &'a [f32],
+        query: &'a [f32],
         l_value: NonZeroUsize,
     ) -> ANNResult<PagedSearch<accessors::Search<'a>>> {
-        let accessor = self.search_accessor(vector)?;
+        let accessor = self.search_accessor(query)?;
         PagedSearch::new(accessor, l_value).await
     }
 
+    /// Conduct a search over `self` using [`graph::FilteredSearch`], returning the neighbors.
+    ///
+    /// If `knn.is_some()`, the number of returned neighbors will be capped at `knn`.
+    /// Otherwise, the results are unbounded.
     pub async fn filtered<'a, P>(
         &'a self,
         search: P,
@@ -674,6 +776,29 @@ impl Index {
     // Insert //
     //--------//
 
+    /// Return a prune accessor.
+    fn prune_accessor<'a>(
+        &'a self,
+        options: &'a Options,
+        overlay: Option<&workingset::map::Overlay<u32, workingset::map::Ref<[f32]>>>,
+    ) -> accessors::Prune<'a> {
+        let cap = if options.working_set_reuse {
+            workingset::map::Capacity::Default
+        } else {
+            workingset::map::Capacity::None
+        };
+
+        let builder = workingset::map::Builder::new(cap);
+        let builder = if let Some(overlay) = overlay {
+            builder.with_overlay(overlay.clone())
+        } else {
+            builder
+        };
+
+        let set = builder.build(self.config.graph.max_occlusion_size().get());
+        accessors::Prune::new(self, set)
+    }
+
     fn insert_accessor<'a>(
         &'a self,
         vector: &'a [f32],
@@ -686,6 +811,10 @@ impl Index {
         ))
     }
 
+    /// Insert `vector` into the index with the given `id`.
+    ///
+    /// This function will fail if `id` is already in the index and is not deleted.
+    /// Additionally, `id` is protected against concurrent inserts or deletes for the duration.
     pub async fn insert(&self, vector: &[f32], id: u32, options: &Options) -> ANNResult<()> {
         // Step 1 - try to insert the vector.
         let guard = self.set(vector, id)?;
@@ -702,6 +831,22 @@ impl Index {
         Ok(())
     }
 
+    /// Insert all elements of `dat` into the index, associating each row with its entry in `ids`.
+    ///
+    /// This function will fail if:
+    ///
+    /// * The `ids` are not unique.
+    /// * Any `id` is already present in the index and is not deleted.
+    /// * The number of unique `ids` and `data` rows do not match.
+    ///
+    /// Additionally, all `ids` are protected against concurrent inserts or deletes for the
+    /// duration.
+    ///
+    /// Returns the number of tokio tasks spawns made through `handle`.
+    ///
+    /// # Cancel Safety
+    ///
+    /// This function is not cancel safe. The returned future must be polled to completion.
     pub async fn batch_insert(
         self: &Arc<Self>,
         data: Arc<rowmajor::Owned<f32>>,
@@ -716,6 +861,17 @@ impl Index {
             ));
         }
 
+        // Ensure that all ids are unique.
+        let mut seen = HashSet::new();
+        for &id in ids.iter() {
+            if !seen.insert(id) {
+                return Err(ANNError::message(lazy_format!(
+                    move,
+                    "id {id} seen more than once"
+                )));
+            }
+        }
+
         // Insert all IDs.
         let mut guards = Vec::new();
         for (vector, id) in std::iter::zip(data.rows(), ids.iter()) {
@@ -725,9 +881,12 @@ impl Index {
         let counter = Counter::new();
         let spawner = CountSpawns::new(&counter, handle);
         let overlay = workingset::map::Overlay::from_batch(data.clone(), ids.iter().cloned());
-        graph::algorithms::batch::insert::standard(&spawner, ids.iter().copied(), &self.config.graph, || {
-            alg::BatchInsert::new(self.clone(), overlay.clone(), options.clone())
-        })
+        graph::algorithms::batch::insert::standard(
+            &spawner,
+            ids.iter().copied(),
+            &self.config.graph,
+            || alg::BatchInsert::new(self.clone(), overlay.clone(), options.clone()),
+        )
         .await?;
 
         // Release our protection on the items we've inserted.
@@ -735,6 +894,7 @@ impl Index {
         Ok(SpawnCount(counter.value()))
     }
 
+    /// Run robust prune on `id`.
     pub(super) async fn prune_id(&self, id: u32) -> ANNResult<()> {
         let mut workspace = graph::algorithms::insert::Workspace::new();
         let options = Options::default();
@@ -748,6 +908,12 @@ impl Index {
     // Delete //
     //--------//
 
+    /// Delete `id` and run the specified inplace delete algorithm to repair the graph.
+    ///
+    /// Returns [`Bool::TRUE`] if the inplace delete algorithm was run and `id` was marked
+    /// as deleted. If `id` is already deleted or is protected, returns [`Bool::FALSE`].
+    ///
+    /// If an error is returned, `id` will not be marked as deleted.
     pub async fn delete(
         &self,
         id: u32,
@@ -788,6 +954,17 @@ impl Index {
         Ok(true.into())
     }
 
+    /// Delete `ids` and run the specified inplace delete algorithm to repair the graph.
+    ///
+    /// This function will fail if any `id` does not exist, is already deleted, or is being
+    /// protected by another concurrent operation. Additionally, all `ids` should be unique.
+    ///
+    /// One success, all `ids` will be marked as deleted. If an error is returned, no ids
+    /// are marked as such.
+    ///
+    /// # Cancel Safety
+    ///
+    /// This function is not cancel safe. The returned future must be polled to completion.
     pub async fn batch_delete(
         self: &Arc<Self>,
         ids: Arc<[u32]>,
@@ -847,6 +1024,10 @@ impl Index {
         graph::algorithms::consolidate::consolidate(&mut consolidate, id, &self.config.graph).await
     }
 
+    /// Return the consolidate implementation.
+    ///
+    /// This is used to test some error behaviors related to consolidation that cannot
+    /// be reached through normal channels.
     pub(super) fn consolidator<'a>(&'a self, options: &'a Options) -> alg::Consolidate<'a> {
         alg::Consolidate::new(self, self.prune_accessor(options, None))
     }
@@ -870,24 +1051,20 @@ impl Index {
 /// deleted.
 #[derive(Debug)]
 struct SetGuard<'a> {
-    provider: &'a Index,
+    index: &'a Index,
     id: u32,
 }
 
 impl<'a> SetGuard<'a> {
-    fn new(provider: &'a Index, id: u32) -> Self {
-        Self { provider, id }
-    }
-
-    fn id(&self) -> u32 {
-        self.id
+    fn new(index: &'a Index, id: u32) -> Self {
+        Self { index, id }
     }
 
     fn finish(self) {
         let me = ManuallyDrop::new(self);
 
         // Intentionally panic for out-of-bounds IDs.
-        match me.provider.terms.get_mut(&me.id) {
+        match me.index.terms.get_mut(&me.id) {
             Some(mut term) => term.protected_to_valid(),
             None => panic!("id {} should have been properly protected", me.id),
         }
@@ -896,24 +1073,32 @@ impl<'a> SetGuard<'a> {
 
 impl Drop for SetGuard<'_> {
     fn drop(&mut self) {
-        match self.provider.terms.get_mut(&self.id) {
+        match self.index.terms.get_mut(&self.id) {
             Some(mut term) => term.protected_to_deleted(),
             None => panic!("id {} should have been properly protected", self.id),
         }
     }
 }
 
+/// Protect data associated with `id` in `index`.
+///
+/// If dropped outside of [`Self::delete`], then `id` will be restored to [`Vector::Valid`].
 #[derive(Debug)]
 pub(super) struct Protected<'a> {
-    provider: &'a Index,
+    index: &'a Index,
     data: Vec<f32>,
     id: u32,
 }
 
 impl<'a> Protected<'a> {
-    fn new(provider: &'a Index, data: &[f32], id: u32) -> Self {
+    /// Protect `id`.
+    ///
+    /// This requires the data associated with `id` to be [`Vector::Protected`] in `index`.
+    /// We cannot assert this because this is constructed while under a `DashMap` lock
+    /// in `index`. Trying to check leads to a deadlock.
+    fn new(index: &'a Index, data: &[f32], id: u32) -> Self {
         Self {
-            provider,
+            index,
             data: data.into(),
             id,
         }
@@ -923,23 +1108,25 @@ impl<'a> Protected<'a> {
         &self.data
     }
 
-    pub(super) fn delete(self) {
+    /// Mark the protected item as deleted.
+    pub(super) fn delete(mut self) {
+        // Free the data before blocking the rest of the `Drop` logic.
+        //
+        // This relies on `Vec::new()` not allocating - so when we suppress its `Drop`, no
+        // one minds.
+        let _ = std::mem::take(&mut self.data);
         let me = ManuallyDrop::new(self);
 
-        match me.provider.terms.get_mut(&me.id) {
+        match me.index.terms.get_mut(&me.id) {
             Some(mut term) => term.protected_to_deleted(),
             None => panic!("id {} should have been properly protected", me.id),
         }
-    }
-
-    pub(super) fn release(self) {
-        // Let `Drop` return this back to `Valid`.
     }
 }
 
 impl Drop for Protected<'_> {
     fn drop(&mut self) {
-        match self.provider.terms.get_mut(&self.id) {
+        match self.index.terms.get_mut(&self.id) {
             Some(mut term) => term.protected_to_valid(),
             None => panic!("id {} should have been properly protected", self.id),
         }
@@ -1192,7 +1379,7 @@ crate::always_escalate!(InvalidId);
 convert_error!(InvalidId);
 
 #[derive(Debug, Clone, Copy, Error)]
-#[error("query has dim {} but the provider expected {}", self.got, self.expected)]
+#[error("query has dim {} but the index expected {}", self.got, self.expected)]
 pub struct DimMismatch {
     got: usize,
     expected: usize,
@@ -1244,6 +1431,8 @@ impl Default for Options {
 mod tests {
     use super::*;
 
+    use std::assert_matches;
+
     use crate::test::tokio::current_thread_runtime;
     use diskann_utils::assert_contains;
 
@@ -1278,7 +1467,7 @@ mod tests {
         // Error: no start points provided
         {
             let err = Config::new(graph.clone(), metric, []).unwrap_err();
-            assert!(matches!(err, ConfigError::NeedStartPoint));
+            assert_matches!(err, ConfigError::NeedStartPoint);
         }
 
         // Error: mismatched dimensions
@@ -1288,13 +1477,13 @@ mod tests {
                 StartPoint::new(1, vec![4.0, 5.0]), // Different dimension
             ];
             let err = Config::new(graph.clone(), metric, start_points).unwrap_err();
-            assert!(matches!(err, ConfigError::MismatchedDims));
+            assert_matches!(err, ConfigError::MismatchedDims);
         }
 
         // Error: zero dimension (empty vectors)
         {
             let err = Config::new(graph.clone(), metric, StartPoint::new(0, vec![])).unwrap_err();
-            assert!(matches!(err, ConfigError::DimCannotBeZero));
+            assert_matches!(err, ConfigError::DimCannotBeZero);
         }
 
         // Error: duplicate start point IDs
@@ -1304,52 +1493,102 @@ mod tests {
                 StartPoint::new(0, vec![3.0, 4.0]), // Same ID
             ];
             let err = Config::new(graph.clone(), metric, start_points).unwrap_err();
-            assert!(matches!(err, ConfigError::StartPointsNotUnique));
+            assert_matches!(err, ConfigError::StartPointsNotUnique);
+        }
+
+        // Error: zero leading dimension but valid second dimension
+        {
+            let start_points = [
+                StartPoint::new(0, vec![]), // Empty
+                StartPoint::new(1, vec![3.0, 4.0]),
+            ];
+            let err = Config::new(graph.clone(), metric, start_points).unwrap_err();
+            assert_matches!(err, ConfigError::DimCannotBeZero);
         }
     }
 
-    // #[test]
-    // fn test_vector() {
-    //     let vector = vec![1.0, 2.0, 3.0];
-    //     let ptr = vector.as_ptr();
-    //     let mut v = Vector::Valid(vector);
-    //     assert!(!v.is_deleted());
+    #[test]
+    fn test_vector() {
+        let data = [1.0, 2.0, 3.0];
+        let mut v = Vector::Valid(data.to_vec());
+        assert!(!v.is_deleted());
+        assert_eq!(v.get(), Some(data.as_slice()));
 
-    //     // `v.as_ptr` goes through `Deref` to a slice.
-    //     assert_eq!(v.as_ptr(), ptr);
+        assert!(v.try_protect());
+        assert!(!v.try_protect());
+        assert!(!v.is_deleted());
+        assert_eq!(v.get(), Some(data.as_slice()));
 
-    //     v.mark_deleted();
-    //     assert!(v.is_deleted());
-    //     assert_eq!(v.as_ptr(), ptr);
+        v.protected_to_valid();
+        assert!(!v.is_deleted());
+        assert_eq!(v.get(), Some(data.as_slice()));
+        assert!(v.try_protect());
 
-    //     v.mark_deleted();
-    //     assert!(v.is_deleted());
-    //     assert_eq!(v.as_ptr(), ptr);
-    // }
-
-    // #[test]
-    // fn test_term() {
-    //     let vector = vec![1.0, 2.0, 3.0];
-    //     let ptr = vector.as_ptr();
-    //     let mut t = Term {
-    //         neighbors: AdjacencyList::new(),
-    //         data: Vector::Valid(vector),
-    //     };
-
-    //     assert!(!t.is_deleted());
-    //     assert_eq!(t.data.as_ptr(), ptr);
-
-    //     t.mark_deleted();
-    //     assert!(t.is_deleted());
-    //     assert_eq!(t.data.as_ptr(), ptr);
-
-    //     t.mark_deleted();
-    //     assert!(t.is_deleted());
-    //     assert_eq!(t.data.as_ptr(), ptr);
-    // }
+        v.protected_to_deleted();
+        assert!(v.is_deleted());
+        assert_eq!(v.get(), None);
+        assert!(!v.try_protect());
+        assert!(v.is_deleted());
+        assert_eq!(v.get(), None);
+    }
 
     #[test]
-    fn test_provider_new_from() {
+    #[should_panic(expected = "invalid state")]
+    fn test_vector_valid_to_valid_panics() {
+        let mut vector = Vector::Valid(vec![1.0, 2.0, 3.0]);
+        vector.protected_to_valid();
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid state")]
+    fn test_vector_deleted_to_valid_panics() {
+        let mut vector = Vector::Deleted;
+        vector.protected_to_valid();
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid state")]
+    fn test_vector_valid_to_deleted_panics() {
+        let mut vector = Vector::Valid(vec![1.0, 2.0, 3.0]);
+        vector.protected_to_deleted();
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid state")]
+    fn test_vector_deleted_to_deleted_panics() {
+        let mut vector = Vector::Deleted;
+        vector.protected_to_deleted();
+    }
+
+    #[test]
+    fn test_term() {
+        let data = [1.0, 2.0, 3.0];
+        let neighbors = [4, 5];
+        let mut term = Term {
+            neighbors: AdjacencyList::from_iter_untrusted(neighbors),
+            data: Vector::Valid(data.to_vec()),
+        };
+
+        assert!(term.try_protect());
+        assert!(!term.try_protect());
+        assert!(!term.is_deleted());
+        assert_eq!(term.get(), Some(data.as_slice()));
+        assert_eq!(&*term.neighbors, &neighbors);
+
+        term.protected_to_valid();
+        assert!(term.try_protect());
+        assert_eq!(term.get(), Some(data.as_slice()));
+        assert_eq!(&*term.neighbors, &neighbors);
+
+        term.protected_to_deleted();
+        assert!(term.is_deleted());
+        assert_eq!(term.get(), None);
+        assert!(!term.try_protect());
+        assert_eq!(&*term.neighbors, &neighbors);
+    }
+
+    #[test]
+    fn test_index_new_from() {
         // A dummy graph config.
         let graph = graph::config::Builder::new(
             2,
@@ -1360,7 +1599,7 @@ mod tests {
         .build()
         .unwrap();
 
-        // Happy path - valid provider with start points and additional points
+        // Happy path - valid index with start points and additional points
         {
             let config = Config::new(
                 graph.clone(),
@@ -1379,17 +1618,17 @@ mod tests {
                 AdjacencyList::from_iter_untrusted([0, 1]),
             )];
 
-            let provider = Index::new_from(config, start_points, points).unwrap();
-            assert_eq!(provider.dim(), 2);
-            assert_eq!(provider.max_degree(), 2);
+            let index = Index::new_from(config, start_points, points).unwrap();
+            assert_eq!(index.dim(), 2);
+            assert_eq!(index.max_degree(), 2);
         }
 
         // Happy Path: empty iterators (only start points from config)
         {
             let config =
                 Config::new(graph.clone(), Metric::L2, [StartPoint::new(0, vec![1.0])]).unwrap();
-            let provider = Index::new_from(config, [], []).unwrap();
-            assert_eq!(provider.dim(), 1);
+            let index = Index::new_from(config, [], []).unwrap();
+            assert_eq!(index.dim(), 1);
         }
 
         // Error: start point neighbors exceed max degree
@@ -1454,11 +1693,11 @@ mod tests {
                 AdjacencyList::from_iter_unique(std::iter::once(999)),
             )]; // 999 doesn't exist
             let err = Index::new_from(config, [], points).unwrap_err();
-            assert_contains!(err.to_string(), "not in the provider");
+            assert_contains!(err.to_string(), "not in the index");
         }
     }
 
-    fn create_test_provider() -> Index {
+    fn create_test_index() -> Index {
         let graph_config = graph::config::Builder::new(
             4,
             graph::config::MaxDegree::same(),
@@ -1496,64 +1735,151 @@ mod tests {
                 AdjacencyList::from_iter_untrusted([0, 1, 2]),
             ),
         ];
-        let provider = Index::new_from(config, start_points, points).unwrap();
+        let index = Index::new_from(config, start_points, points).unwrap();
 
-        assert_eq!(provider.dim(), 2);
-        assert_eq!(provider.max_degree(), 4);
-        assert_eq!(provider.distance_metric(), Metric::L2);
+        assert_eq!(index.dim(), 2);
+        assert_eq!(index.max_degree(), 4);
+        assert_eq!(index.distance_metric(), Metric::L2);
 
-        provider
+        index
     }
 
-    // #[test]
-    // fn test_set() {
-    //     let provider = create_test_provider();
+    #[test]
+    fn test_purge() {
+        let mut index = create_test_index();
+        index.set(&[2.0, 2.0], 4).unwrap().finish();
+        index.set_neighbors(4, &[1, 2]).unwrap();
 
-    //     let query = vec![0.0; provider.dim()];
-    //     let mut accessor = super::Accessor::new(&provider, &query).unwrap();
-    //     let id = 5;
+        // Leave incoming edges and the cycle between 2 and 3 for purge to clean up.
+        for id in [2, 3] {
+            index.try_protect(id).unwrap().unwrap().delete();
+        }
 
-    //     assert!(accessor.get_distance(5).is_err());
+        assert_eq!(index.purge(), 2);
+        assert!(index.get(2, |_| ()).is_err());
+        assert!(index.get(3, |_| ()).is_err());
+        index.is_consistent().unwrap();
 
-    //     // Setting with the wrong dimension is an error.
-    //     {
-    //         let v = vec![1.0f32; provider.dim() + 1];
-    //         let err = provider.set(&v, id).unwrap_err();
-    //         let msg = err.to_string();
-    //         assert_contains!(msg, "wrong dim");
-    //         assert!(accessor.get_distance(id).is_err());
-    //     }
+        let expected = vec![
+            (0, AdjacencyList::from_iter_untrusted([1])),
+            (1, AdjacencyList::from_iter_untrusted([0])),
+            (4, AdjacencyList::from_iter_untrusted([1])),
+        ];
+        assert_eq!(index.dump_neighbors(true), expected);
 
-    //     // Setting with the correct dimension is successful.
-    //     {
-    //         let v = vec![1.0f32; provider.dim()];
-    //         provider.set(&v, id).unwrap();
+        assert_eq!(index.purge(), 0);
+        assert_eq!(index.dump_neighbors(true), expected);
+    }
 
-    //         let distance = accessor.get_distance(id).unwrap();
-    //         assert_eq!(distance, provider.dim() as f32);
-    //     }
+    #[test]
+    fn test_set() {
+        let index = create_test_index();
 
-    //     // Setting again is an error.
-    //     {
-    //         let v = vec![1.0f32; provider.dim()];
-    //         let err = provider.set(&v, id).unwrap_err();
-    //         let msg = err.to_string();
-    //         assert_contains!(msg, "vector id 5 is already assigned");
-    //     }
-    // }
+        let query = vec![0.0; index.dim()];
+        let mut accessor = index.search_accessor(&query).unwrap();
+        let id = 5;
+
+        assert!(accessor.get_distance(5).is_err());
+
+        // Setting with the wrong dimension is an error.
+        {
+            let v = vec![1.0f32; index.dim() + 1];
+            let err = index.set(&v, id).unwrap_err();
+            let msg = err.to_string();
+            assert_contains!(msg, "wrong dim");
+            assert!(accessor.get_distance(id).is_err());
+        }
+
+        // Setting with the correct dimension is successful.
+        {
+            let v = vec![1.0f32; index.dim()];
+            let guard = index.set(&v, id).unwrap();
+
+            let expected = index.dim() as f32;
+
+            // Before the guard completes, the change should be visible.
+            //
+            // This ensures that prunes can access this data.
+            assert_eq!(accessor.get_distance(id).unwrap().unwrap(), expected,);
+
+            // Dropping the guard before deleting should leave it unreachable.
+            drop(guard);
+            assert!(accessor.get_distance(id).unwrap().is_none());
+
+            // Let's try again, but this time let's make it succeed.
+            let guard = index.set(&v, id).unwrap();
+            assert_eq!(accessor.get_distance(id).unwrap().unwrap(), expected);
+            guard.finish();
+
+            assert_eq!(accessor.get_distance(id).unwrap().unwrap(), expected);
+        }
+
+        // Setting again is an error.
+        {
+            let v = vec![1.0f32; index.dim()];
+            let err = index.set(&v, id).unwrap_err();
+            let msg = err.to_string();
+            assert_contains!(msg, "vector id 5 is already assigned");
+        }
+    }
+
+    #[test]
+    fn test_protection_released_on_drop() {
+        let index = create_test_index();
+        let expected = [0.5, 0.5];
+        let guard = index.try_protect(2).unwrap().unwrap();
+
+        assert_eq!(guard.data(), &expected);
+        assert_eq!(
+            index.get(2, |data| data.to_vec()).unwrap(),
+            Some(expected.to_vec()),
+        );
+        assert!(index.try_protect(2).unwrap().is_none());
+        assert!(index.set(&[2.0, 2.0], 2).is_err());
+        assert_eq!(
+            index.get(2, |data| data.to_vec()).unwrap(),
+            Some(expected.to_vec()),
+        );
+
+        drop(guard);
+
+        let guard = index.try_protect(2).unwrap().unwrap();
+        assert_eq!(guard.data(), &expected);
+        drop(guard);
+        assert!(!index.is_deleted(2).unwrap());
+        assert_eq!(
+            index.get(2, |data| data.to_vec()).unwrap(),
+            Some(expected.to_vec()),
+        );
+    }
+
+    #[test]
+    fn test_protection_delete_preserves_neighbors() {
+        let index = create_test_index();
+        index.try_protect(2).unwrap().unwrap().delete();
+
+        assert!(index.is_deleted(2).unwrap());
+        assert_eq!(index.get(2, |data| data.to_vec()).unwrap(), None);
+        assert!(index.try_protect(2).unwrap().is_none());
+
+        let mut neighbors = AdjacencyList::new();
+        assert!(!index.get_neighbors(2, neighbors.as_empty()).unwrap());
+        assert_eq!(&*neighbors, &[0, 3]);
+        index.is_consistent().unwrap();
+    }
 
     #[test]
     fn test_neighbor_accessor() {
         use glue::NeighborAccessor;
 
-        let provider = create_test_provider();
-        let mut accessor = provider.neighbors();
+        let index = create_test_index();
+        let mut accessor = index.neighbors();
         let mut v = AdjacencyList::new();
 
         let rt = current_thread_runtime();
 
         // The following accesses should all be successful and reflact the initialization
-        // performed in `create_test_provider`.
+        // performed in `create_test_index`.
         rt.block_on(accessor.get_neighbors(0, v.as_empty()))
             .unwrap();
         assert_eq!(&*v, &[1, 2, 3]);
@@ -1581,8 +1907,8 @@ mod tests {
     fn test_set_neighbors() {
         use crate::graph::glue::{NeighborAccessor, NeighborAccessorMut};
 
-        let provider = create_test_provider();
-        let mut accessor = provider.neighbors();
+        let index = create_test_index();
+        let mut accessor = index.neighbors();
         let mut v = AdjacencyList::new();
 
         let rt = current_thread_runtime();
@@ -1592,19 +1918,19 @@ mod tests {
         rt.block_on(accessor.get_neighbors(2, v.as_empty()))
             .unwrap();
         assert!(v.is_empty());
-        assert_eq!(provider.set_neighbors.value(), 1);
+        assert_eq!(index.set_neighbors.value(), 1);
 
         // Adding a few neighbors behaves well.
         rt.block_on(accessor.set_neighbors(2, &[1, 3])).unwrap();
         rt.block_on(accessor.get_neighbors(2, v.as_empty()))
             .unwrap();
         assert_eq!(&*v, &[1, 3]);
-        assert_eq!(provider.set_neighbors.value(), 2);
+        assert_eq!(index.set_neighbors.value(), 2);
 
         // Adding too many neighbors is an error.
         {
             assert_eq!(
-                provider.max_degree(),
+                index.max_degree(),
                 4,
                 "if this changes - update this mini test"
             );
@@ -1619,7 +1945,7 @@ mod tests {
             assert_contains!(msg, "trying to assign neighbors with length 5");
 
             assert_eq!(
-                provider.set_neighbors.value(),
+                index.set_neighbors.value(),
                 2,
                 "number of successful `set_neighbors` should not change"
             );
@@ -1642,7 +1968,7 @@ mod tests {
             assert_contains!(msg, "duplicate neighbors detected");
 
             assert_eq!(
-                provider.set_neighbors.value(),
+                index.set_neighbors.value(),
                 3,
                 "number of successful `set_neighbors` should change"
             );
@@ -1663,8 +1989,8 @@ mod tests {
     fn test_append_vector() {
         use crate::graph::glue::{NeighborAccessor, NeighborAccessorMut};
 
-        let provider = create_test_provider();
-        let mut accessor = provider.neighbors();
+        let index = create_test_index();
+        let mut accessor = index.neighbors();
         let mut v = AdjacencyList::new();
 
         let rt = current_thread_runtime();
@@ -1678,7 +2004,7 @@ mod tests {
         rt.block_on(accessor.get_neighbors(2, v.as_empty()))
             .unwrap();
         assert_eq!(&*v, &[0, 3, 1]);
-        assert_eq!(provider.append_neighbors.value(), 1);
+        assert_eq!(index.append_neighbors.value(), 1);
 
         // We can add multiple neighbors.
         {
@@ -1687,7 +2013,7 @@ mod tests {
             rt.block_on(accessor.get_neighbors(2, v.as_empty()))
                 .unwrap();
             assert_eq!(&*v, &[1, 3, 4]);
-            assert_eq!(provider.append_neighbors.value(), 2);
+            assert_eq!(index.append_neighbors.value(), 2);
         }
 
         // Appending duplicates is an error.
@@ -1700,7 +2026,7 @@ mod tests {
             let msg = err.to_string();
             assert_contains!(msg, "duplicate ids in append-vector");
             assert_eq!(
-                provider.append_neighbors.value(),
+                index.append_neighbors.value(),
                 3,
                 "number of append calls should still increase",
             );
@@ -1719,7 +2045,7 @@ mod tests {
             let msg = err.to_string();
             assert_contains!(msg, "duplicate ids in append-vector");
             assert_eq!(
-                provider.append_neighbors.value(),
+                index.append_neighbors.value(),
                 4,
                 "number of append calls should still increase",
             );
@@ -1736,7 +2062,7 @@ mod tests {
 
             let msg = err.to_string();
             assert_contains!(msg, "will exceed the max degree");
-            assert_eq!(provider.append_neighbors.value(), 4);
+            assert_eq!(index.append_neighbors.value(), 4);
         }
 
         // Invalid IDs are caught.
@@ -1750,68 +2076,14 @@ mod tests {
         }
     }
 
-    // #[test]
-    // fn test_delete() {
-    //     let provider = create_test_provider();
+    #[test]
+    fn test_start_points_cannot_be_deleted() {
+        let index = create_test_index();
 
-    //     let ids = [0, 1, 2, 3];
-    //     let invalid_id = 5;
+        assert!(index.is_start_point(0));
+        assert!(index.is_start_point(1));
 
-    //     // Ensure the test provider is not updated too dramatically.
-    //     {
-    //         let mut check: Vec<_> = provider.all_internal_ids().into_iter().collect();
-    //         check.sort();
-    //         assert_eq!(&*check, &ids);
-
-    //         assert!(provider.is_start_point(0));
-    //         assert!(provider.is_start_point(1));
-    //         assert!(!provider.is_start_point(2));
-    //         assert!(!provider.is_start_point(3));
-    //     }
-
-    //     for i in ids {
-    //         let is_deleted = provider.is_deleted(i).unwrap();
-    //         assert!(!is_deleted);
-    //     }
-
-    //     // Accessing an invalid ID in all APIs returns an error.
-    //     {
-    //         let err = provider.is_deleted(invalid_id).unwrap_err();
-    //         assert_contains!(err.to_string(), "not initialized");
-    //     }
-
-    //     // Deleting works.
-    //     {
-    //         let id = 3;
-    //         provider.soft_delete(id).unwrap();
-    //         let is_deleted = provider.is_deleted(id).unwrap();
-    //         assert!(is_deleted);
-    //     }
-
-    //     // Releasing works and completely remove the id.
-    //     {
-    //         let id = 3;
-    //         provider.hard_delete(id).unwrap();
-    //         let err = provider.is_deleted(id).unwrap_err();
-    //         assert_contains!(err.to_string(), "not initialized");
-    //     }
-    // }
-
-    // #[test]
-    // fn test_start_points_cannot_be_deleted() {
-    //     let provider = create_test_provider();
-
-    //     assert!(provider.is_start_point(0));
-    //     assert!(provider.is_start_point(1));
-
-    //     let err = provider.soft_delete(0).unwrap_err();
-    //     let msg = err.to_string();
-    //     assert_contains!(msg, "cannot delete start point");
-    //     assert!(!provider.is_deleted(0).unwrap());
-
-    //     let err = provider.hard_delete(0).unwrap_err();
-    //     let msg = err.to_string();
-    //     assert_contains!(msg, "cannot delete start point");
-    //     assert!(!provider.is_deleted(0).unwrap());
-    // }
+        assert!(index.try_protect(0).is_err());
+        assert!(index.try_protect(1).is_err());
+    }
 }
