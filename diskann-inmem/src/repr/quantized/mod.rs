@@ -592,7 +592,7 @@ impl Quantized {
         Ok(())
     }
 
-    /// Create the [`crate::provider::SearchAccessor`].
+    /// Create the [`crate::index::accessors::Search`].
     ///
     /// # Panics
     ///

@@ -5,7 +5,7 @@
 
 //! # Full-Precision
 //!
-//! A concurrent data store for [`crate::Provider`] enabling full-precision searches and
+//! A concurrent data store for [`crate::Index`] enabling full-precision searches and
 //! inserts for collections consisting of `f32`, `f16`, `u8`, or `i8` data types.
 //!
 //! The [`FullPrecision`] generic bound can be used to constrain these data types.
@@ -440,24 +440,26 @@ where
     }
 }
 
-impl<T> Full<T>
-where
-    T: FullPrecision,
-{
-    pub(crate) fn get(&self, i: u32) -> ANNResult<Box<[T]>> {
-        let reader = self.reader(None)?;
-        let data = match reader.read(i) {
-            Some(data) => data,
-            None => {
-                return Err(ANNError::message("item could not be read"));
-            }
-        };
-
-        let mut buf: Box<[_]> = std::iter::repeat_n(T::zeroed(), self.dim()).collect();
-        bytemuck::must_cast_slice_mut::<T, u8>(&mut buf).copy_from_slice(data);
-        Ok(buf)
-    }
-}
+// FIXME: This will be needed when we restore the ability to use `VisitedAndTopK`.
+//
+// impl<T> Full<T>
+// where
+//     T: FullPrecision,
+// {
+//     pub(crate) fn get(&self, i: u32) -> ANNResult<Box<[T]>> {
+//         let reader = self.reader(None)?;
+//         let data = match reader.read(i) {
+//             Some(data) => data,
+//             None => {
+//                 return Err(ANNError::message("item could not be read"));
+//             }
+//         };
+//
+//         let mut buf: Box<[_]> = std::iter::repeat_n(T::zeroed(), self.dim()).collect();
+//         bytemuck::must_cast_slice_mut::<T, u8>(&mut buf).copy_from_slice(data);
+//         Ok(buf)
+//     }
+// }
 
 repr::internal::macros::representation!(
     { T } Full<T> where T: FullPrecision

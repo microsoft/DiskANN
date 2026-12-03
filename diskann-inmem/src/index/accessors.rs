@@ -27,7 +27,7 @@ use crate::{
 // Search //
 ////////////
 
-/// A [`glue::SearchAccessor`] for [`Provider`].
+/// A [`glue::SearchAccessor`] for [`super::Index`].
 ///
 /// This type intentionally avoids generic parameters and instead compiles optimized
 /// `expand_beam` kernels that get reused. The idea is to generate an efficient graph search
@@ -63,6 +63,10 @@ impl<'a> Search<'a> {
             start_points,
             counters,
         }
+    }
+
+    pub(super) fn start_points(&self) -> Range {
+        self.start_points
     }
 
     fn distances_to<Itr, F>(&mut self, itr: Itr, mut f: F) -> ANNResult<()>
@@ -148,25 +152,19 @@ impl<'a> Search<'a> {
         B: SearchOutputBuffer<M> + ?Sized,
     {
         let mapping = translate.0;
-        let mut count = 0;
+        let initial = output.current_len();
         let push = |neighbor: Neighbor<u32>| -> bool {
             if let Some(ext) = mapping.to_external(*neighbor.id()) {
-                if output
+                output
                     .push(Neighbor::new(ext, *neighbor.distance()))
                     .is_available()
-                {
-                    count += 1;
-                    true
-                } else {
-                    false
-                }
             } else {
                 true
             }
         };
 
         self.post_process_into(candidates, push)?;
-        Ok(count)
+        Ok(output.current_len().saturating_sub(initial))
     }
 
     pub(super) fn post_process_into<I, F>(&mut self, candidates: I, mut output: F) -> ANNResult<()>
@@ -357,7 +355,7 @@ impl glue::FilteredAccessor for Filtered<'_> {
 // Insert //
 ////////////
 
-/// The [`glue::PruneAccessor`] implementation for [`Provider`].
+/// The [`glue::PruneAccessor`] implementation for [`super::Index`].
 ///
 /// This type implements zero-copy access to the data within its parent during prunes.
 #[derive(Debug)]

@@ -192,9 +192,13 @@ impl PartialIndex for di::index::buildonly::Index<repr::Full<f32>> {
         knn: Knn,
         neighbors: &'a mut Vec<Neighbor<u64>>,
     ) -> anyhow::Result<KnnSearch> {
+        let exclude = di::index::buildonly::StartPoints::Exclude;
+
         let query = query.try_cast()?;
         let mut neighbors_u32 = Vec::<Neighbor<u32>>::new();
-        let stats = self.read()?.search(query, knn, &mut neighbors_u32)?;
+        let stats = self
+            .read()?
+            .search(query, knn, exclude, &mut neighbors_u32)?;
 
         neighbors.extend(
             neighbors_u32

@@ -62,7 +62,7 @@ macro_rules! set_guard {
     ($(#[$doc:meta])* for<$lt:lifetime> $exclusive:ty) => {
         $(#[$doc])*
         #[derive(Debug)]
-        pub struct Guard<$lt> {
+        pub(crate) struct Guard<$lt> {
             slot: $crate::store::Exclusive<$lt, $exclusive>,
         }
 

@@ -3,6 +3,140 @@
  * Licensed under the MIT license.
  */
 
+//! # The In-Memory Index
+//!
+//! The in-memory index for DiskANN.
+//!
+//! ## Quick-Start
+//!
+//! ```
+//! use diskann_vector::distance::Metric;
+//! use diskann_utils::views::rowmajor::{self, Owned};
+//! use diskann_inmem::{
+//!     Index,
+//!     repr::full,
+//!     num::{Capacity, MaxDegree}
+//! };
+//!
+//! // Configuration for the graph index.
+//! let graph_config = diskann::graph::config::Builder::new(
+//!     28,
+//!     diskann::graph::config::MaxDegree::new(32),
+//!     100,
+//!     (Metric::L2).into()
+//! ).build().unwrap();
+//!
+//! // Configuration for the data store.
+//! //
+//! // This contains a single start point at the origin.
+//! let repr_config = full::Config::new(
+//!     Capacity::new(30),
+//!     MaxDegree::new(graph_config.max_degree().get()),
+//!     Metric::L2,
+//!     Owned::row_vector([0.0, 0.0].into()),
+//! ).unwrap();
+//!
+//! // Create the index with strings as the keys.
+//! let index = Index::<_, String>::new(repr_config, graph_config).unwrap();
+//!
+//! // Insert four points into the graph.
+//! //
+//! // To do this, we need to acquire write privileges to the index.
+//! // This acquires an epoch guard to protect against data races during the insertion
+//! // algorithm. Keeping the `write` across multiple inserts avoids the need to constantly
+//! // acquire such guards.
+//! let write = index.write().unwrap();
+//! write.insert(&[1.0, 1.0], String::from("foo")).unwrap();
+//! write.insert(&[2.0, 2.0], String::from("bar")).unwrap();
+//! write.insert(&[3.0, 3.0], String::from("baz")).unwrap();
+//! write.insert(&[4.0, 4.0], String::from("cat")).unwrap();
+//!
+//! // The index can then be queried for its nearest neighbors.
+//! //
+//! // Like writing, search requires acquiring an epoch guard to protect against data races.
+//! let knn = diskann::graph::search::Knn::new_default(10).unwrap();
+//! let read = index.read().unwrap();
+//! let mut output = Vec::new();
+//!
+//! read.search(&[2.25, 2.25], knn, &mut output).unwrap();
+//! assert_eq!(output.len(), 4);
+//! assert_eq!(output[0].id(), "bar", "the nearest neighbor");
+//! assert_eq!(output[1].id(), "baz", "the second nearest");
+//! assert_eq!(output[2].id(), "foo", "and so on");
+//! assert_eq!(output[3].id(), "cat");
+//!
+//! // Filtered search is supported as a predicate over the external "ids".
+//! //
+//! // Here, we filter out the ids that start with the letter `b`.
+//! let mut filtered = read.filtered(&[2.25, 2.25], |id| !id.starts_with('b')).unwrap();
+//!
+//! let search = diskann::graph::search::InlineFilterSearch::new(knn, None);
+//! output.clear();
+//! filtered.inline_filtered(search, &mut output).unwrap();
+//!
+//! // Only two items satisfy the predicate.
+//! assert_eq!(output.len(), 2);
+//! assert_eq!(output[0].id(), "foo");
+//! assert_eq!(output[1].id(), "cat");
+//!
+//! // We can delete items too.
+//! write.delete(&String::from("bar")).unwrap();
+//!
+//! output.clear();
+//! read.search(&[2.25, 2.25], knn, &mut output).unwrap();
+//!
+//! assert_eq!(output.len(), 3);
+//! assert_eq!(output[0].id(), "baz", "now the nearest neighbor");
+//! assert_eq!(output[1].id(), "foo");
+//! assert_eq!(output[2].id(), "cat");
+//! ```
+//!
+//! ## Representation
+//!
+//! [`Index`] is parameterized by a [`repr::Representation`] and its associated traits for
+//! search and insertion. These traits are public **marker** traits with private
+//! implementation supertraits.
+//!
+//! ## Concepts
+//!
+//! The in-memory index uses epoch-based reclamation to manage the lifecycle of memory slots.
+//! Index operations are read heavy workloads. Ideally, reads should be performed without any
+//! writes to memory (e.g., acquiring a lock). A simple way to achieve this is to guard each
+//! data slot with a flag that says whether or not its associated data is readable or not.
+//! However, a naive application of this protocol has a race: a thread can check this flag
+//! and then get suspended. In the interim, the data being protected by this flag could be
+//! deleted. When the thread resumes, it is unaware of this deletion and accesses invalid
+//! memory.
+//!
+//! Epoch based reclamation prevents this by separating when data is retired from when the
+//! memory is reclaimed, with the latter only occurring when it is guaranteed that no thread
+//! is trying to access the retired data. For all index operations, workers acquire a scoped
+//! "epoch guard" establishing this protection. The functions [`Index::read`] and
+//! [`Index::write`] are examples of such functions.
+//!
+//! A consequence of this decision is that holding onto any epoch guard limits the memory
+//! that can be reclaimed. Epoch advancement (and thus memory reclamation) can be attempted
+//! with [`Index::reclaim`], and is attempted in a limited way during [`Write::insert`].
+//! As long as there is a consistent churn of [`Read`] and [`Write`] creation and destruction
+//! interspersed with attempts at [`Index::reclaim`], deletes should be reclaimable.
+//!
+//! Users are encouraged to only hold [`Read`], [`Write`], or any scoped structures derived
+//! from them for as short a time as possible to ensure memory can be reclaimed.
+//!
+//! ## Work In Progress Items
+//!
+//! DiskANN architectural refactors have recently changed the layout of this crate and
+//! the changes are still in flux and being fixed:
+//!
+//! * Insertions and deletions are not properly protected against concurrent operations on the
+//!   same external ID. There is a straight-forward path to fixing this and it should be
+//!   addressed shortly.
+//!
+//! * Translation from internal IDs to external IDs is currently slower than it needs to be.
+//!
+//! * The nature of index operation configuration (e.g. [`diskann::graph::Config`]) is in
+//!   flux, including how it is used to build an [`Index`].
+
 use std::num::NonZeroUsize;
 
 #[cfg(feature = "diskann-builtins")]
@@ -41,11 +175,19 @@ mod builtins;
 // Index //
 ///////////
 
-/// Aggregate trait for the external ID type of [`Provider`].
+/// Aggregate trait for the external ID type of [`Index`].
 pub trait Id: Send + Sync + std::hash::Hash + Eq + std::fmt::Debug + Clone + 'static {}
 
 impl<T> Id for T where T: Send + Sync + std::hash::Hash + std::fmt::Debug + Eq + Clone + 'static {}
 
+/// The in-memory index.
+///
+/// Generic parameter `R` is one of the [`repr::Representation`] implementations. This is
+/// used as a marker trait for generic code and is not intended for direct use for code
+/// outside of this crate.
+///
+/// Generic parameter `M` is the ID type for data within the index. This is the ID that gets
+/// returned from searches and accompanies data during insertion.
 #[derive(Debug)]
 pub struct Index<R, M>
 where
@@ -68,11 +210,12 @@ where
     R: repr::Representation, // FIXME: Remove structural bounds
     M: Id,                   // FIXME: Remove structural bounds
 {
-    // FIXME: Cut out `provider` once feasible.
+    /// Construct a new [`Index`] from the two configs.
     pub fn new<C>(config: C, graph: diskann::graph::Config) -> ANNResult<Self>
     where
         C: repr::RepresentationConfig<Representation = R>,
     {
+        // TODO: Reconcile graph and representation configuration, including degree limits.
         let representation = <_ as repr::RepresentationConfig>::build(config)?;
         let mapping = IdMap::new(representation.id_limit());
         Ok(Self {
@@ -88,7 +231,7 @@ where
     /// The resulting [`Read`] can be used for multiple read operations (e.g. search) without
     /// re-acquiring any epoch guards. However, it will prevent epoch advancement while alive,
     /// so should be held for as short a duration as possible, or during periods where the
-    /// index it not under heavy mutation.
+    /// index is not under heavy mutation.
     pub fn read(&self) -> ANNResult<Read<'_, R, M>> {
         let guard = repr::private::Representation::read_guard(&self.representation)?;
         Ok(Read { index: self, guard })
@@ -99,13 +242,18 @@ where
     /// The resulting [`Write`] can be used for multiple write operations (e.g. insert) without
     /// re-acquiring any epoch guards. However, it will prevent epoch advancement while alive,
     /// so should be held for as short a duration as possible, or during periods where the
-    /// index it not under deletion.
+    /// index is not under deletion.
     pub fn write(&self) -> ANNResult<Write<'_, R, M>> {
         let guard = repr::private::Representation::write_guard(&self.representation)?;
-        Ok(Write {
-            index: &self,
-            guard,
-        })
+        Ok(Write { index: self, guard })
+    }
+
+    /// Advance the epoch - returning the number of reclaimed IDs, if any.
+    ///
+    /// Returns `None` if the epoch could not be advanced. This should be called with some
+    /// regularity on a non-critical thread.
+    pub fn reclaim(&self) -> Option<usize> {
+        repr::private::Representation::reclaim(&self.representation)
     }
 
     /// Return the [`Capacity`] of the index.
@@ -118,17 +266,8 @@ where
         self.representation.max_degree()
     }
 
-    /// Advance the epoch - returning the number of reclaimed IDs, if any.
-    pub fn reclaim(&self) -> Option<usize> {
-        repr::private::Representation::reclaim(&self.representation)
-    }
-
     fn id_limit(&self) -> IdLimit {
         self.representation.id_limit()
-    }
-
-    fn mapping(&self) -> &IdMap<M> {
-        &self.mapping
     }
 
     fn temp_delete(&self, id: &M) -> ANNResult<u32> {
@@ -159,6 +298,8 @@ where
     // diskann-builtins //
     //------------------//
 
+    /// This is meant as a test of the built-in implementation in `diskann` in a non-trivial
+    /// context. It should not be used outside of that context.
     #[doc(hidden)]
     #[cfg(feature = "diskann-builtins")]
     pub fn batch_insert_builtin<'a, T>(
@@ -179,7 +320,7 @@ where
 
             // FIXME: allow all IDs to be rolled-back.
             // FIXME: assert lengths are the same.
-            let ids: std::sync::Arc<[u32]> = std::iter::zip(data.rows(), ids.iter())
+            let ids: Vec<u32> = std::iter::zip(data.rows(), ids.iter())
                 .map(|(v, id)| write.set(v, id.clone()))
                 .collect::<ANNResult<_>>()?;
 
@@ -206,9 +347,15 @@ where
     fn local_counters(&self) -> LocalCounters<'_> {
         self.counters.local()
     }
+
+    fn mapping(&self) -> &IdMap<M> {
+        &self.mapping
+    }
 }
 
 /// A read-only view over [`Index`].
+///
+/// Constructed from [`Index::read`].
 ///
 /// # Note
 ///
@@ -227,11 +374,15 @@ impl<R, M> Read<'_, R, M>
 where
     M: Id,
 {
-    // FIXME: Remove uneecessary lifetime bounds
+    // FIXME: Remove unnecessary lifetime bounds
+
+    /// Perform a K-nearest neighbors search over the index, storing the result in `output`.
+    ///
+    /// The number of results depends both on `output` and `knn`.
     pub fn search<'a, O>(
         &'a self,
         query: R::Query<'a>,
-        params: diskann::graph::search::Knn,
+        knn: diskann::graph::search::Knn,
         output: &mut O,
     ) -> ANNResult<diskann::graph::algorithms::SearchStats>
     where
@@ -246,7 +397,7 @@ where
         )?;
 
         let fut = <_ as diskann::graph::search::Search<u32>>::search(
-            params,
+            knn,
             &mut accessor,
             Translate(self.index.mapping()),
             output,
@@ -260,26 +411,24 @@ where
     /// The returned [`Filtered`] can be used for multiple filtered searches with the same
     /// `query`/`predicate` pair.
     ///
-    /// The `predicate` will be called at most once for each ID currently registered with
-    /// the parent [`Provider`].
-    ///
     /// # Note
     ///
-    /// While the [`Filtered`] is held, it prevents id reclamation of its parent [`Provider`].
+    /// While the [`Filtered`] is held, it prevents id reclamation of its parent [`Index`].
     /// It should only be held as long as necessary, or in situations where it is known the
-    /// parent [`Provider`] is not undergoing rapid inserts and deletes.
+    /// parent [`Index`] is not undergoing rapid inserts and deletes.
     ///
-    /// In addition, items inserted into the [`Provider`] after the [`Filtered`] is
+    /// In addition, items inserted into the [`Index`] after the [`Filtered`] is
     /// constructed will not be returned from searches.
     pub fn filtered<'x, F>(
         &'x self,
-        query: <R as repr::Search>::Query<'x>,
+        query: R::Query<'x>,
         predicate: F,
     ) -> ANNResult<Filtered<'x, M>>
     where
         R: repr::Search,
         F: FnMut(&M) -> bool,
     {
+        // FIXME: Make this infallible?
         let search = repr::private::Search::search_accessor(
             &self.index.representation,
             query,
@@ -296,7 +445,7 @@ where
 
     /// Evaluate the `predicate` on all current external-ids.
     ///
-    /// Return a [`BitVector`] of length [`Provider::id_limit`] with entries set to 1 if ane
+    /// Return a [`BitVector`] of length [`Index::id_limit`] with entries set to 1 if and
     /// only if the associated external-id satisfies `predicate`.
     fn evaluate<F>(&self, mut predicate: F) -> BitVector
     where
@@ -383,9 +532,9 @@ where
     }
 }
 
-/// A scoped view of a [`Provider`] with a pre-evaluate query and filter predicate.
+/// A scoped view of an [`Index`] with a pre-evaluated query and filter predicate.
 ///
-/// See: [`Scoped::filtered`].
+/// See: [`Read::filtered`].
 #[derive(Debug)]
 pub struct Filtered<'a, M>
 where
@@ -444,6 +593,8 @@ where
 
 /// A writable view over [`Index`].
 ///
+/// Constructed from [`Index::write`].
+///
 /// # Note
 ///
 /// Holding a [`Write`] will prevent deleted items from being reclaimed and thus should be
@@ -488,12 +639,20 @@ where
         Ok(internal)
     }
 
+    /// Insert `vector` into the index and associate it with `id`.
+    ///
+    /// Returns an error if `id` already exists or `vector` cannot be stored.
+    ///
+    /// # Pending Items
+    ///
+    /// Currently, there is no protection against concurrent deletion and reinsertion for
+    /// the same `id`. This will be addressed in the near future.
     pub fn insert<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<()>
     where
         R: repr::Insert,
         'a: 'q,
     {
-        // TODO: IT would be great to fuse setting with creation of the search accessor.
+        // TODO: It would be great to fuse setting with creation of the search accessor.
         //
         // For some quantization schemes, it could avoid compressing the vector twice.
         let internal = self.set(vector, id)?;
@@ -504,11 +663,22 @@ where
         poll(fut)
     }
 
-    // FIXME: Actually think this through.
+    /// Delete the `id` from the index and fix-up the graph around it.
+    ///
+    /// Returns an error if `id` does not exist in the index.
+    ///
+    /// # Pending Items
+    ///
+    /// Currently, there is no protection against concurrent reinsertion for the same `id`.
+    /// This will be addressed in the near future.
+    ///
+    /// Additionally, the algorithm is hard coded to use
+    /// [`diskann::graph::algorithms::inplace_delete::TwoHopAndOneHop`].
     pub fn delete(&self, id: &M) -> ANNResult<()>
     where
         R: repr::Insert,
     {
+        // FIXME: Actually think this through.
         use diskann::graph::algorithms::inplace_delete;
 
         const THREE: NonZeroUsize = NonZeroUsize::new(3).unwrap();
@@ -528,7 +698,7 @@ where
 
     /// Construct an [`algorithms::Insert`] with `vector`.
     ///
-    /// This function does *not* any persistent data.
+    /// This function does *not* modify any persistent data.
     fn insert_access<'q>(&self, vector: R::Vector<'q>) -> ANNResult<algorithms::Insert<'q>>
     where
         R: repr::Insert,
@@ -547,7 +717,7 @@ where
         Ok(insert)
     }
 
-    /// Construct an [`accessors::PruneAccessor`].
+    /// Construct an [`accessors::Prune`].
     fn prune_accessor(&self) -> ANNResult<accessors::Prune<'a>>
     where
         R: repr::Insert,
@@ -587,7 +757,7 @@ mod tests {
     /// The smoke test here uses a 2D grid of points to verify that our provider
     /// implementations are more-or-less correct.
     ///
-    /// Note that since `Provider` separates internal and external IDs, we multiply the
+    /// Note that since `Index` separates internal and external IDs, we multiply the
     /// coordinates of each element in the grid by 10 and add 1 to verify that the ID
     /// translation is behaving properly.
     ///
@@ -708,8 +878,8 @@ mod tests {
         read.search(&[0.0, 0.0], knn, &mut neighbors).unwrap();
 
         assert_eq!(neighbors[0].as_tuple(), (1, 0.0));
-        assert_eq!(neighbors[1].as_tuple(), (51, 1.0)); // this can be swapped with 2
-        assert_eq!(neighbors[2].as_tuple(), (11, 1.0));
+        assert_eq!(neighbors[1].as_tuple(), (11, 1.0)); // this can be swapped with 2
+        assert_eq!(neighbors[2].as_tuple(), (51, 1.0));
         assert_eq!(neighbors[3].as_tuple(), (101, 4.0)); // we can also accept "21"
 
         // This insert fails because even though there is an empty slot, it cannot be

@@ -18,21 +18,23 @@ use crate::{
     repr,
 };
 
+/// A simplified version of [`crate::Index`] with no support for internal/external ID
+/// translation or deletion.
+///
+/// This is means just as a tool for building graphs and users insert data by internal ID
+/// directly.
 #[derive(Debug)]
 pub struct Index<R> {
-    // Data representation and storage
     representation: R,
-    // The graph configuration.
     graph: diskann::graph::Config,
-    // `Counters` is only non-trivial under the `integration-test` feature flag. Otherwise,
-    // all counter related operations are no-ops.
     counters: Counters,
 }
 
 impl<R> Index<R>
 where
-    R: repr::Representation, // FIXME: Remove structural bounds
+    R: repr::Representation,
 {
+    /// See: [`crate::Index::new`].
     pub fn new<C>(config: C, graph: diskann::graph::Config) -> ANNResult<Self>
     where
         C: repr::RepresentationConfig<Representation = R>,
@@ -68,17 +70,16 @@ where
         repr::private::Representation::inspect_neighbors(&mut self.representation)
     }
 
+    /// See: [`crate::Index::read`].
     pub fn read(&self) -> ANNResult<Read<'_, R>> {
         let guard = repr::private::Representation::read_guard(&self.representation)?;
         Ok(Read { index: self, guard })
     }
 
+    /// See: [`crate::Index::Write`].
     pub fn write(&self) -> ANNResult<Write<'_, R>> {
         let guard = repr::private::Representation::write_guard(&self.representation)?;
-        Ok(Write {
-            index: &self,
-            guard,
-        })
+        Ok(Write { index: self, guard })
     }
 }
 
@@ -95,12 +96,7 @@ impl<R> Index<R> {
     }
 }
 
-/// A read-only view over [`Index`].
-///
-/// # Note
-///
-/// Holding a [`Read`] will prevent deleted items from being reclaimed and thus should be
-/// held for as short a duration as possible.
+/// See: [`crate::index::Read`].
 #[derive(Debug)]
 pub struct Read<'a, R> {
     index: &'a Index<R>,
@@ -108,11 +104,17 @@ pub struct Read<'a, R> {
 }
 
 impl<R> Read<'_, R> {
-    // FIXME: Remove uneecessary lifetime bounds
+    /// Search the index (see [`crate::index::Read`]).
+    ///
+    /// One difference is [`StartPoints`]: Since the start point for the build-only index
+    /// shares the same ID space as the rest of the data, there is not a clear policy on
+    /// whether or not the start point should be included in the results. The `start_points`
+    /// argument delegates this decision to the caller.
     pub fn search<'a, O>(
         &'a self,
         query: R::Query<'a>,
         params: diskann::graph::search::Knn,
+        start_points: StartPoints,
         output: &mut O,
     ) -> ANNResult<diskann::graph::algorithms::SearchStats>
     where
@@ -129,7 +131,7 @@ impl<R> Read<'_, R> {
         let fut = <_ as diskann::graph::search::Search<u32>>::search(
             params,
             &mut accessor,
-            PostProcess,
+            PostProcess(start_points),
             output,
         );
 
@@ -137,8 +139,26 @@ impl<R> Read<'_, R> {
     }
 }
 
+/// Control whether or not start points are included in the search results.
+#[derive(Debug, Default, Clone, Copy)]
+pub enum StartPoints {
+    #[default]
+    Exclude,
+    Include,
+}
+
+impl StartPoints {
+    #[must_use]
+    fn include(self, start_points: Range, id: u32) -> bool {
+        match self {
+            Self::Exclude => !start_points.contains(id),
+            Self::Include => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-struct PostProcess;
+struct PostProcess(StartPoints);
 
 impl glue::SearchPostProcess<accessors::Search<'_>, u32> for PostProcess {
     type Error = ANNError;
@@ -154,44 +174,33 @@ impl glue::SearchPostProcess<accessors::Search<'_>, u32> for PostProcess {
         B: SearchOutputBuffer<u32> + Send + ?Sized,
     {
         let work = || {
-            let mut count = 0;
+            let initial = output.current_len();
+            let start_points = accessor.start_points();
             let push = |neighbor: Neighbor<u32>| -> bool {
-                if output.push(neighbor).is_available() {
-                    count += 1;
-                    true
+                if self.0.include(start_points, *neighbor.id()) {
+                    output.push(neighbor).is_available()
                 } else {
-                    false
+                    true
                 }
             };
 
             accessor.post_process_into(candidates, push)?;
-            Ok(count)
+            Ok(output.current_len().saturating_sub(initial))
         };
 
         ready(work)
     }
 }
 
-/// A writable view over [`Index`].
-///
-/// # Note
-///
-/// Holding a [`Write`] will prevent deleted items from being reclaimed and thus should be
-/// held for as short a duration as possible.
+/// See: [`crate::index::Write`].
 #[derive(Debug)]
-pub struct Write<'a, R>
-where
-    R: repr::Representation, // FIXME: Remove structural bounds
-{
+pub struct Write<'a, R> {
     index: &'a Index<R>,
     guard: epoch::WriteGuard<'a>,
 }
 
-impl<'a, R> Write<'a, R>
-where
-    R: repr::Representation, // FIXME: Remove structural bounds
-{
-    // FIXME: Add a proper roll-back guard.
+impl<'a, R> Write<'a, R> {
+    /// See: [`crate::index::Write::set`].
     fn set<'q>(&self, vector: R::Vector<'q>, id: u32) -> ANNResult<u32>
     where
         R: repr::Insert,
@@ -217,6 +226,7 @@ where
         Ok(internal)
     }
 
+    /// See: [`crate::index::Write::insert`].
     pub fn insert<'q>(&self, vector: R::Vector<'q>, id: u32) -> ANNResult<()>
     where
         R: repr::Insert,
@@ -233,6 +243,7 @@ where
         poll(fut)
     }
 
+    /// Run the prune algorithm on the ids specified by `range`.
     pub fn prune_range(&self, range: Range) -> ANNResult<()>
     where
         R: repr::Insert,
@@ -250,9 +261,7 @@ where
         Ok(())
     }
 
-    /// Construct an [`algorithms::Insert`] with `vector`.
-    ///
-    /// This function does *not* any persistent data.
+    /// See: [`crate::index::Write::insert_access`].
     fn insert_access<'q>(&self, vector: R::Vector<'q>) -> ANNResult<algorithms::Insert<'q>>
     where
         R: repr::Insert,
@@ -269,7 +278,7 @@ where
         ))
     }
 
-    /// Construct an [`accessors::PruneAccessor`].
+    /// See: [`crate::index::Write::prune_access`].
     fn prune_accessor(&self) -> ANNResult<accessors::Prune<'a>>
     where
         R: repr::Insert,
@@ -332,7 +341,7 @@ mod tests {
             Capacity::new(grid.num_points(size)),
             MaxDegree::new(degree),
             Metric::L2,
-            rowmajor::Owned::row_vector(start.into()),
+            rowmajor::Owned::row_vector(start.clone().into()),
         )
         .unwrap()
         .locate_start_point_ids_at(Range::start_plus(start_id, 1).unwrap())
@@ -372,16 +381,26 @@ mod tests {
         // Searches should return something reasonable.
         let knn = Knn::new(10, None).unwrap();
         let mut neighbors = Vec::<Neighbor<u32>>::new();
-        index
-            .read()
-            .unwrap()
-            .search(&[0.0, 0.0], knn, &mut neighbors)
+        let read = index.read().unwrap();
+        read.search(&[0.0, 0.0], knn, StartPoints::Exclude, &mut neighbors)
             .unwrap();
 
         assert_eq!(neighbors[0].as_tuple(), (0, 0.0));
         assert_eq!(neighbors[1].as_tuple(), (1, 1.0)); // this can be swapped with 5
         assert_eq!(neighbors[2].as_tuple(), (5, 1.0));
         assert_eq!(neighbors[3].as_tuple(), (6, 2.0));
+
+        // Ensure that start point request is respected.
+        neighbors.clear();
+        read.search(&start, knn, StartPoints::Include, &mut neighbors)
+            .unwrap();
+        assert_eq!(neighbors[0].as_tuple(), (25, 0.0));
+        assert_eq!(neighbors[1].as_tuple(), (24, 2.0));
+
+        neighbors.clear();
+        read.search(&start, knn, StartPoints::Exclude, &mut neighbors)
+            .unwrap();
+        assert_eq!(neighbors[0].as_tuple(), (24, 2.0));
 
         // We can't insert an existing ID.
         assert!(write.insert(&[10.0, 10.0], 1).is_err());

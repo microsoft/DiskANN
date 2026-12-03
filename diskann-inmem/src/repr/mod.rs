@@ -5,11 +5,9 @@
 
 //! # Data Representation
 //!
-//! A simplified interface for [`crate::Provider`] to use for building a graph index.
+//! A simplified interface for [`crate::Index`] to use for building a graph index.
 
 mod internal_docs {
-    //! # FIXME: Document the trait split approach.
-    //!
     //! # Start Point Handling
     //!
     //! By default, start points get located at the beginning of the physical slot space.
@@ -64,7 +62,7 @@ mod test;
 
 /// Deferred creation of [`Representation`]s.
 ///
-/// This is used in APIs like [`crate::Provider::new`] to defer allocation of large
+/// This is used in APIs like [`crate::Index::new`] to defer allocation of large
 /// in-memory data structures.
 pub trait RepresentationConfig {
     /// The type of the resulting [`Representation`].
@@ -74,7 +72,7 @@ pub trait RepresentationConfig {
     fn build(self) -> ANNResult<Self::Representation>;
 }
 
-/// Configurable data representation for [`crate::Provider`].
+/// Configurable data representation for [`crate::Index`].
 ///
 /// A representation owns the adjacency lists and vector data for a concurrent in-memory graph
 /// index. Representations are expected to be indexed using `u32` IDs from
@@ -82,18 +80,15 @@ pub trait RepresentationConfig {
 ///
 /// See also:
 ///
-/// - [`Set`]: For assigning into the store.
-/// - [`Search`]: Search compatibility with [`crate::Provider`].
-/// - [`Insert`]: Insert compatibility with [`crate::Provider`].
+/// - [`Search`]: Search compatibility with [`crate::Index`].
+/// - [`Insert`]: Insert compatibility with [`crate::Index`].
 #[expect(private_bounds)]
 pub trait Representation: private::Representation {}
 
 /// Enable search over vectors defined by a [`Representation`].
 #[expect(private_bounds)]
 pub trait Search: Representation + for<'a> private::Search<'a, Self::Query<'a>> {
-    /// The type of the query. This should be equivalent to the generic parameter in
-    /// [`Set`], but needs to be replicated here due to limitations in the current trait
-    /// design.
+    /// The type of the query.
     type Query<'a>: Send + Sync + Copy; // FIXME: Remove unnecessary bounds
 }
 
@@ -110,7 +105,7 @@ pub trait Insert: Search + for<'a> private::Insert<'a, Self::Vector<'a>> {
 // Private Traits //
 //----------------//
 
-/// An insert guard for [`Set`] providing deferred commitment of pending writes.
+/// An insert guard providing deferred commitment of pending writes.
 ///
 /// Guards provide several services:
 ///
@@ -145,14 +140,14 @@ pub(crate) mod private {
 
         /// Protect the [`Representation`] against recycling IDs.
         ///
-        /// Holding onto the resulting [`ReadGuard`] prevents ID reuse in the parent and thus
-        /// should be held for as short a duration as possible.
+        /// Holding onto the resulting [`epoch::ReadGuard`] prevents ID reuse in the parent
+        /// and thus should be held for as short a duration as possible.
         fn read_guard(&self) -> Result<epoch::ReadGuard<'_>, epoch::Unavailable>;
 
         /// Protect the [`Representation`] against recycling IDs.
         ///
-        /// Holding onto the resulting [`ReadGuard`] prevents ID reuse in the parent and thus
-        /// should be held for as short a duration as possible.
+        /// Holding onto the resulting [`epoch::WriteGuard`] prevents ID reuse in the parent
+        /// and thus should be held for as short a duration as possible.
         fn write_guard(&self) -> Result<epoch::WriteGuard<'_>, epoch::Unavailable>;
 
         /// Return a snapshot of the current adjacency list.
@@ -160,7 +155,7 @@ pub(crate) mod private {
     }
 
     pub(crate) trait Search<'a, T>: 'static {
-        /// Construct a [`crate::provider::SearchAccessor`] for the query.
+        /// Construct a [`crate::index::accessors::Search`] for the query.
         ///
         /// # Panics
         ///

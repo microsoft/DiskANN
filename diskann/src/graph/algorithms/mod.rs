@@ -159,16 +159,14 @@ where
             )
             .await?;
 
+        scratch.cmps += neighbors.len() as u32;
+        scratch.hops += scratch.beam_nodes.len() as u32;
+
         // The predicate ensures that the contents of `neighbors` are unique.
         //
         // We insert into the priority queue outside of the expansion for
         // code-locality purposes.
-        neighbors
-            .iter()
-            .for_each(|neighbor| scratch.best.insert(*neighbor));
-
-        scratch.cmps += neighbors.len() as u32;
-        scratch.hops += scratch.beam_nodes.len() as u32;
+        scratch.best.batch_insert(&mut neighbors);
     }
 
     Ok(InternalSearchStats {

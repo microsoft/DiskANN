@@ -83,6 +83,12 @@ impl Metrics {
     }
 }
 
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<DP, T, S> Search for Range<DP, T, S>
 where
     DP: compat::DataProvider<Context: Default, ExternalId: search::Id>,
