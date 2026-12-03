@@ -471,7 +471,7 @@ where
     ) -> ANNResult<Self> {
         let computer = provider
             .aux_vectors
-            .query_computer(&*T::as_f32(query).into_ann_result()?, is_search)?;
+            .query_computer(&T::as_f32(query).into_ann_result()?, is_search)?;
         Ok(Self {
             provider,
             computer,
@@ -636,14 +636,14 @@ where
     }
 }
 
-impl<'a, const NBITS: usize, D, Ctx, T> DefaultPostProcessor<u32>
+impl<const NBITS: usize, D, Ctx, T> DefaultPostProcessor<u32>
     for QuantAccessor<'_, NBITS, FullPrecisionStore<T>, D, Ctx, T>
 where
     T: VectorRepr,
     D: AsyncFriendly + DeletionCheck,
     Ctx: ExecutionContext,
     Unsigned: Representation<NBITS>,
-    QueryComputer<NBITS>: for<'b> PreprocessedDistanceFunction<CVRef<'b, NBITS>, f32>,
+    QueryComputer<NBITS>: for<'a> PreprocessedDistanceFunction<CVRef<'a, NBITS>, f32>,
 {
     default_post_processor!(Pipeline<FilterStartPoints, Rerank<T>>);
 }
@@ -673,13 +673,13 @@ where
     }
 }
 
-impl<'a, const NBITS: usize, D, Ctx, T> DefaultPostProcessor<u32>
+impl<const NBITS: usize, D, Ctx, T> DefaultPostProcessor<u32>
     for QuantAccessor<'_, NBITS, NoStore, D, Ctx, T>
 where
     D: AsyncFriendly + DeletionCheck,
     Ctx: ExecutionContext,
     Unsigned: Representation<NBITS>,
-    QueryComputer<NBITS>: for<'b> PreprocessedDistanceFunction<CVRef<'b, NBITS>, f32>,
+    QueryComputer<NBITS>: for<'a> PreprocessedDistanceFunction<CVRef<'a, NBITS>, f32>,
     T: AsyncFriendly,
 {
     default_post_processor!(Pipeline<FilterStartPoints, RemoveDeletedIdsAndCopy>);

@@ -381,19 +381,8 @@ impl<'a> Prune<'a> {
     // FIXME: Can we move this behind a bulk method?
     //
     // IT currently does a dynamic dispatch for each deleted check.
-    pub(crate) fn partition_live(
-        &mut self,
-        ids: &mut AdjacencyList<u32>,
-        deleted: Option<Empty<'_, u32>>,
-    ) {
-        let mut deleted = deleted.map(Empty::take);
-        ids.retain(|i| {
-            let keep = self.prune.get(*i).is_some();
-            if keep && let Some(deleted) = deleted.as_mut() {
-                deleted.push(*i);
-            }
-            keep
-        });
+    pub(crate) fn partition_live(&mut self, ids: &mut AdjacencyList<u32>) {
+        ids.retain(|i| self.prune.get(*i).is_some());
     }
 
     #[cfg(test)]

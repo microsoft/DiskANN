@@ -2147,11 +2147,8 @@ pub(crate) mod tests {
         }
 
         // check that the graph has no self-loops or repeated vertices
-        check_graph_for_self_loops_or_duplicates(
-            neighbor_accessor,
-            (&index.provider()).into_iter(),
-        )
-        .await;
+        check_graph_for_self_loops_or_duplicates(neighbor_accessor, index.provider().into_iter())
+            .await;
     }
 
     #[rstest]
@@ -2257,11 +2254,8 @@ pub(crate) mod tests {
         }
 
         // check that the graph has no self-loops or repeated vertices
-        check_graph_for_self_loops_or_duplicates(
-            neighbor_accessor,
-            (&index.provider()).into_iter(),
-        )
-        .await;
+        check_graph_for_self_loops_or_duplicates(neighbor_accessor, index.provider().into_iter())
+            .await;
     }
 
     #[rstest]
@@ -2335,11 +2329,8 @@ pub(crate) mod tests {
         }
 
         // check that the graph has no self-loops or repeated vertices
-        check_graph_for_self_loops_or_duplicates(
-            neighbor_accessor,
-            (&index.provider()).into_iter(),
-        )
-        .await;
+        check_graph_for_self_loops_or_duplicates(neighbor_accessor, index.provider().into_iter())
+            .await;
     }
 
     #[tokio::test]
@@ -2506,7 +2497,7 @@ pub(crate) mod tests {
         .await;
 
         // Check that the adjacency lists formed for the two indexes are the same.
-        let iter = (&quant_index.provider()).into_iter();
+        let iter = quant_index.provider().into_iter();
         let mut from_quant = AdjacencyList::new();
         let mut from_full = AdjacencyList::new();
         for id in iter {

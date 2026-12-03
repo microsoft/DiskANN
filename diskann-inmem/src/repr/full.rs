@@ -812,6 +812,8 @@ impl FullPrecisionImpl for f16 {
         guard: Option<epoch::ReadGuard<'a>>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
+        full.check_dim(query.len())?;
+
         let mut as_f32: Box<[f32]> = std::iter::repeat_n(0.0, full.dim()).collect();
         diskann_wide::arch::dispatch2(SliceCast::new(), &mut *as_f32, query);
         let query = Calf::Owned(as_f32);
@@ -1507,6 +1509,31 @@ mod tests {
                 approx_eq(expected, got),
                 "{ctx} - expected {expected}, got {got}"
             );
+        }
+
+        // Ensure that larget and small vectors returns errors and don't panic.
+        {
+            let too_short = gen_vec::<T>(dim - 1, &mut rng);
+            let err = <T as FullPrecisionImpl>::make_search_accessor(
+                &full,
+                &too_short,
+                None,
+                counters.local(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_contains!(err, "expected slice of length");
+
+            let too_long = gen_vec::<T>(dim + 1, &mut rng);
+            let err = <T as FullPrecisionImpl>::make_search_accessor(
+                &full,
+                &too_long,
+                None,
+                counters.local(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_contains!(err, "expected slice of length");
         }
 
         // Prune

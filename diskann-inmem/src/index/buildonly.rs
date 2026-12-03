@@ -76,7 +76,7 @@ where
         Ok(Read { index: self, guard })
     }
 
-    /// See: [`crate::Index::Write`].
+    /// See: [`crate::Index::write`].
     pub fn write(&self) -> ANNResult<Write<'_, R>> {
         let guard = repr::private::Representation::write_guard(&self.representation)?;
         Ok(Write { index: self, guard })
@@ -278,7 +278,7 @@ impl<'a, R> Write<'a, R> {
         ))
     }
 
-    /// See: [`crate::index::Write::prune_access`].
+    /// See: [`crate::index::Write::prune_accessor`].
     fn prune_accessor(&self) -> ANNResult<accessors::Prune<'a>>
     where
         R: repr::Insert,

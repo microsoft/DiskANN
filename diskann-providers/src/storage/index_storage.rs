@@ -34,7 +34,7 @@ where
     where
         P: StorageWriteProvider,
     {
-        let start_id = get_and_validate_single_starting_point(&self.provider())?;
+        let start_id = get_and_validate_single_starting_point(self.provider())?;
 
         self.provider()
             .save_with(provider, &(start_id, ctx_prefix.clone()))
@@ -426,14 +426,14 @@ mod tests {
         // Test case 1: Single start point should succeed
         {
             let index = create_test_index(1);
-            let result = get_and_validate_single_starting_point(&index.provider());
+            let result = get_and_validate_single_starting_point(index.provider());
             assert!(result.is_ok(), "Failed to validate single start point");
         }
 
         // Test case 2: Multiple start points should fail
         {
             let index = create_test_index(2);
-            let result = get_and_validate_single_starting_point(&index.provider());
+            let result = get_and_validate_single_starting_point(index.provider());
             assert!(result.is_err());
             assert!(
                 result

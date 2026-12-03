@@ -2147,7 +2147,7 @@ mod disk_provider_tests {
         let search_list_size = 10;
         let result = search_engine
             .search(
-                &query_vector,
+                query_vector,
                 k as u32,
                 search_list_size,
                 Some(4),

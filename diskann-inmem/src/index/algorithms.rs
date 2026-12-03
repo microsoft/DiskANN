@@ -6,6 +6,7 @@
 use std::borrow::BorrowMut;
 
 use diskann::{ANNResult, graph::AdjacencyList};
+use diskann_utils::future::SendFuture;
 
 use crate::index::accessors::{Prune, Search};
 
@@ -78,8 +79,8 @@ impl<'a> diskann::graph::algorithms::inplace_delete::Access for InplaceDelete<'a
         &mut self.prune
     }
 
-    async fn keep_live(&mut self, ids: &mut AdjacencyList<u32>) -> ANNResult<()> {
-        self.prune.partition_live(ids, None);
-        Ok(())
+    fn keep_live(&mut self, ids: &mut AdjacencyList<u32>) -> impl SendFuture<ANNResult<()>> {
+        self.prune.partition_live(ids);
+        std::future::ready(Ok(()))
     }
 }

@@ -252,7 +252,7 @@ where
     ) -> ANNResult<Self> {
         let computer = provider
             .aux_vectors
-            .query_computer(&*T::as_f32(query).into_ann_result()?)?;
+            .query_computer(&T::as_f32(query).into_ann_result()?)?;
         Ok(Self {
             provider,
             computer,
