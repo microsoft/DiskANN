@@ -33,11 +33,6 @@ Two datasets are benchmarked in parallel via a matrix strategy
 Config and tolerance files live in
 [`diskann-benchmark/perf_test_inputs/`](../../diskann-benchmark/perf_test_inputs/).
 
-The shared setup action used by A/A and A/B benchmarks waits up to 300 seconds
-for the dpkg lock when installing system dependencies, allowing unattended
-upgrades to finish. Installation proceeds immediately when the lock is free
-and fails if the lock remains held after the timeout.
-
 ## Tolerance Thresholds
 
 Defined in
