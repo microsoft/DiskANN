@@ -8,14 +8,17 @@
 use diskann_utils::future::SendFuture;
 use thiserror::Error;
 
-use super::{FilteredSearch, Knn, record::SearchRecord, scratch::SearchScratch};
 use crate::{
     ANNResult, convert_error,
     error::IntoANNResult,
     graph::{
         algorithms::{self, SearchStats},
         glue::{self, FilteredAccessor, SearchPostProcess},
-        search::record::NoopSearchRecord,
+        search::{
+            FilteredSearch, Knn,
+            record::{NoopSearchRecord, SearchRecord},
+            scratch::SearchScratch,
+        },
         search_output_buffer::SearchOutputBuffer,
     },
     neighbor::{self, Neighbor},

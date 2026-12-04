@@ -22,7 +22,10 @@ use diskann::{
         self,
         ext::labeled::{self, QueryLabelProvider},
         glue::{self, DefaultPostProcessor, SearchPostProcess},
-        search::{AdaptiveL, InlineFilterSearch, Knn},
+        search::{
+            Knn,
+            filtered::{AdaptiveL, InlineFilterSearch},
+        },
         search_output_buffer::{self, BufferState, IdDistanceAssociatedData},
     },
     neighbor::{self, Neighbor},
@@ -1014,13 +1017,11 @@ where
     /// Create a new asynchronous disk searcher instance.
     ///
     /// # Arguments
-    /// * `num_threads` - The maximum number of threads to use.
     /// * `search_io_limit` - I/O operation limit.
     /// * `disk_index_reader` - The disk index reader.
     /// * `vertex_provider_factory` - The vertex provider factory.
     /// * `metric` - Distance metric used for vector similarity calculations.
     pub fn new(
-        num_threads: usize,
         search_io_limit: usize,
         disk_index_reader: &DiskIndexReader,
         vertex_provider_factory: ProviderFactory,
@@ -1520,7 +1521,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 5,
                 pq_pivot_file_path: TEST_PQ_PIVOT_100DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_100DIM,
                 index_path: TEST_INDEX_100DIM,
@@ -1563,7 +1563,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 5,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -1626,7 +1625,6 @@ mod disk_provider_tests {
         {
             let search_engine = create_disk_index_searcher::<GraphDataF32VectorU32Data>(
                 CreateDiskIndexSearcherParams {
-                    max_thread_num: 5,
                     pq_pivot_file_path: format!("{}_pq_pivots.bin", index_path_prefix).as_str(),
                     pq_compressed_file_path: format!("{}_pq_compressed.bin", index_path_prefix)
                         .as_str(),
@@ -1681,7 +1679,6 @@ mod disk_provider_tests {
     }
 
     struct CreateDiskIndexSearcherParams<'a> {
-        max_thread_num: usize,
         pq_pivot_file_path: &'a str,
         pq_compressed_file_path: &'a str,
         index_path: &'a str,
@@ -1693,7 +1690,6 @@ mod disk_provider_tests {
     impl Default for CreateDiskIndexSearcherParams<'_> {
         fn default() -> Self {
             Self {
-                max_thread_num: 1,
                 pq_pivot_file_path: "",
                 pq_compressed_file_path: "",
                 index_path: "",
@@ -1734,7 +1730,6 @@ mod disk_provider_tests {
         .unwrap();
 
         DiskIndexSearcher::<Data, DiskVertexProviderFactory<Data, _>>::new(
-            params.max_thread_num,
             params.io_limit,
             &disk_index_reader,
             vertex_provider_factory,
@@ -1981,7 +1976,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
 
         let params = CreateDiskIndexSearcherParams {
-            max_thread_num: 5,
             pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
             pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
             index_path: TEST_INDEX_128DIM,
@@ -2043,7 +2037,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2093,7 +2086,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED,
                 index_path: TEST_INDEX,
@@ -2173,7 +2165,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED,
                 index_path: TEST_INDEX,
@@ -2337,7 +2328,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED,
                 index_path: TEST_INDEX,
@@ -2621,7 +2611,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 5,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2692,7 +2681,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2750,7 +2738,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2786,7 +2773,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2846,7 +2832,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2898,7 +2883,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2970,7 +2954,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED,
                 index_path: TEST_INDEX,

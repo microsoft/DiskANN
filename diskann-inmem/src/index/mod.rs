@@ -551,7 +551,7 @@ where
     /// Run [`diskann::graph::search::InlineFilterSearch`] and store the results in `output`.
     pub fn inline_filtered<O>(
         &mut self,
-        params: diskann::graph::search::InlineFilterSearch,
+        params: diskann::graph::search::filtered::InlineFilterSearch,
         output: &mut O,
     ) -> ANNResult<diskann::graph::algorithms::SearchStats>
     where
@@ -570,7 +570,7 @@ where
     /// Run [`diskann::graph::search::MultihopFilterSearch`] and store the results in `output`.
     pub fn multihop_filtered<O>(
         &mut self,
-        params: diskann::graph::search::MultihopFilterSearch,
+        params: diskann::graph::search::filtered::MultihopFilterSearch,
         output: &mut O,
     ) -> ANNResult<diskann::graph::algorithms::SearchStats>
     where
@@ -739,7 +739,10 @@ mod tests {
 
     use diskann::{
         graph::{
-            search::{InlineFilterSearch, Knn, MultihopFilterSearch},
+            search::{
+                Knn,
+                filtered::{InlineFilterSearch, MultihopFilterSearch},
+            },
             test::synthetic::Grid,
         },
         neighbor::Neighbor,

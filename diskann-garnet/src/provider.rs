@@ -399,6 +399,10 @@ pub(crate) struct GarnetProvider<T: VectorRepr> {
 }
 
 impl<T: VectorRepr> GarnetProvider<T> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "too many arguments was the result of a refactor that needs future consolidation"
+    )]
     pub(crate) fn new(
         dim: usize,
         quant_type: VectorQuantType,

@@ -968,7 +968,6 @@ pub(crate) mod disk_index_builder_tests {
         )?;
 
         let search_engine = DiskIndexSearcher::<G, DiskVertexProviderFactory<G, _>>::new(
-            1,
             u32::MAX as usize,
             &index_reader,
             vertex_provider_factory,

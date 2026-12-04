@@ -20,7 +20,10 @@ use diskann::{
     graph::{
         SearchOutputBuffer,
         config::{self, defaults::GRAPH_SLACK_FACTOR},
-        search::{self, AdaptiveL},
+        search::{
+            self,
+            filtered::{AdaptiveL, InlineFilterSearch},
+        },
     },
     neighbor::Neighbor,
     utils::VectorRepr,
@@ -953,7 +956,7 @@ pub unsafe extern "C" fn search_vector(
             Ok(al) => al,
             Err(_) => return -1,
         };
-        let params = search::InlineFilterSearch::new(knn_params, Some(adaptive_l));
+        let params = InlineFilterSearch::new(knn_params, Some(adaptive_l));
 
         index
             .inner
@@ -1047,7 +1050,7 @@ pub unsafe extern "C" fn search_element(
             Ok(al) => al,
             Err(_) => return -1,
         };
-        let params = search::InlineFilterSearch::new(knn_params, Some(adaptive_l));
+        let params = InlineFilterSearch::new(knn_params, Some(adaptive_l));
 
         index
             .inner

@@ -224,11 +224,6 @@ where
 
     let searcher = &DiskIndexSearcher::<AdHoc<T>, _>::new(
         search_params.num_threads,
-        if let Some(lim) = search_params.search_io_limit {
-            lim
-        } else {
-            usize::MAX
-        },
         &index_reader,
         vertex_provider_factory,
         search_params.distance.into(),

@@ -14,7 +14,10 @@ use crate::{
     graph::{
         self, AdjacencyList,
         ext::labeled,
-        search::{AdaptiveL, InlineFilterSearch, Knn},
+        search::{
+            Knn,
+            filtered::{AdaptiveL, InlineFilterSearch},
+        },
         test::{self, index::Index, synthetic::Grid},
     },
     test::{

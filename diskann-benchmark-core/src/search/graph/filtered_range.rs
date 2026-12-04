@@ -112,7 +112,7 @@ where
     T: AsyncFriendly + Clone,
 {
     type Id = DP::ExternalId;
-    type Parameters = graph::search::FilteredRange;
+    type Parameters = graph::search::filtered::FilteredRange;
     type Output = Metrics;
 
     fn num_queries(&self) -> usize {
@@ -153,7 +153,7 @@ where
 #[non_exhaustive]
 pub struct Summary {
     pub setup: search::Setup,
-    pub parameters: graph::search::FilteredRange,
+    pub parameters: graph::search::filtered::FilteredRange,
     pub end_to_end_latencies: Vec<MicroSeconds>,
     pub mean_latencies: Vec<f64>,
     pub p90_latencies: Vec<MicroSeconds>,
@@ -173,7 +173,7 @@ impl<'a, I> Aggregator<'a, I> {
     }
 }
 
-impl<I> search::Aggregate<graph::search::FilteredRange, I, Metrics> for Aggregator<'_, I>
+impl<I> search::Aggregate<graph::search::filtered::FilteredRange, I, Metrics> for Aggregator<'_, I>
 where
     I: crate::recall::RecallCompatible,
 {
@@ -182,7 +182,7 @@ where
     #[inline(never)]
     fn aggregate(
         &mut self,
-        run: search::Run<graph::search::FilteredRange>,
+        run: search::Run<graph::search::filtered::FilteredRange>,
         mut results: Vec<search::SearchResults<I, Metrics>>,
     ) -> anyhow::Result<Summary> {
         let average_precision = match results.first() {

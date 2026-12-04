@@ -6,7 +6,9 @@
 use std::{num::NonZeroUsize, sync::Arc};
 
 use crate::{index::result::RangeSearchResults, inputs::graph_index::GraphRangeSearch};
-use diskann::graph::search::{FilteredRange as FilteredRangeParameters, Range as RangeParameters};
+use diskann::graph::search::{
+    filtered::FilteredRange as FilteredRangeParameters, Range as RangeParameters,
+};
 use diskann_benchmark_core::{self as benchmark_core, search as core_search};
 
 #[derive(Debug, Clone, Copy)]

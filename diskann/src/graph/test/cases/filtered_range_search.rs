@@ -16,7 +16,7 @@ use crate::{
     graph::{
         self,
         ext::labeled,
-        search::FilteredRange,
+        search::filtered::FilteredRange,
         test::{index::Index, synthetic::Grid},
     },
     neighbor::Neighbor,

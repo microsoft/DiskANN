@@ -7,9 +7,9 @@
 
 //! Scratch space for in-memory index based search
 
-use crate::{neighbor::NeighborPriorityQueue, utils::VectorId};
-use diskann_utils::object_pool::AsPooled;
 use hashbrown::HashSet;
+
+use crate::{neighbor::NeighborPriorityQueue, utils::VectorId};
 
 /// In-mem index related limits
 pub const GRAPH_SLACK_FACTOR: f64 = 1.3_f64;
@@ -170,38 +170,6 @@ pub(crate) fn estimate_node_visited_set_size(max_degree: usize, search_list_size
 
     (MARGIN_FACTOR * max_degree as f64 * GRAPH_SLACK_FACTOR * search_list_size as f64).ceil()
         as usize
-}
-
-impl<I> AsPooled<&SearchScratchParams> for SearchScratch<I, NeighborPriorityQueue<I>>
-where
-    I: VectorId,
-{
-    fn create(param: &SearchScratchParams) -> Self {
-        SearchScratch::new(
-            PriorityQueueConfiguration::Fixed(param.l_value + param.num_frozen_pts),
-            Some(estimate_node_visited_set_size(
-                param.max_degree,
-                param.l_value,
-            )),
-        )
-    }
-
-    fn modify(&mut self, param: &SearchScratchParams) {
-        self.clear();
-        if self.best.is_resizable() {
-            // Scratch is used only in Fixed configuration. If it is resizable, then convert to fixed.
-            self.best = NeighborPriorityQueue::new(param.l_value + param.num_frozen_pts);
-        } else {
-            self.best.reconfigure(param.l_value + param.num_frozen_pts);
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SearchScratchParams {
-    pub l_value: usize,
-    pub max_degree: usize,
-    pub num_frozen_pts: usize,
 }
 
 ///////////

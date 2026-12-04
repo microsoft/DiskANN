@@ -123,7 +123,8 @@ where
         let knn = parameters.knn;
         let max_two_hop_candidates =
             NonZeroUsize::new((self.index.config().max_degree().get() / 2).max(1));
-        let multihop_search = graph::search::MultihopFilterSearch::new(knn, max_two_hop_candidates);
+        let multihop_search =
+            graph::search::filtered::MultihopFilterSearch::new(knn, max_two_hop_candidates);
         let accessor = self
             .strategy
             .get(index)?

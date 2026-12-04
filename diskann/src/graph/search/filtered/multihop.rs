@@ -9,14 +9,17 @@ use std::{collections::HashSet, num::NonZeroUsize};
 
 use diskann_utils::future::SendFuture;
 
-use super::{FilteredSearch, Knn, record::SearchRecord, scratch::SearchScratch};
 use crate::{
     ANNResult,
     error::IntoANNResult,
     graph::{
         algorithms::{self, SearchStats},
         glue::{self, FilteredAccessor, SearchPostProcess},
-        search::record::NoopSearchRecord,
+        search::{
+            FilteredSearch, Knn,
+            record::{NoopSearchRecord, SearchRecord},
+            scratch::SearchScratch,
+        },
         search_output_buffer::SearchOutputBuffer,
     },
     neighbor::{self, Neighbor},
@@ -93,6 +96,7 @@ where
         async move {
             let num_starting_points = accessor.num_starting_points().await?;
             let max_degree = algorithms::max_degree_from_hint(accessor.max_degree_hint());
+
             let mut scratch = algorithms::search_scratch(
                 max_degree,
                 self.knn().l_value().get(),

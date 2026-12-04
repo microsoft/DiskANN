@@ -8,7 +8,7 @@ use std::sync::Arc;
 use diskann::{
     ANNResult,
     error::IntoANNResult,
-    graph::{self, compat, ext::labeled, glue, search::AdaptiveL},
+    graph::{self, compat, ext::labeled, glue, search::filtered::AdaptiveL},
 };
 use diskann_utils::{
     future::AsyncFriendly,
@@ -124,7 +124,8 @@ where
     {
         let context = DP::Context::default();
         let knn = parameters.knn;
-        let inline_search = graph::search::InlineFilterSearch::new(knn, self.adaptive_l.clone());
+        let inline_search =
+            graph::search::filtered::InlineFilterSearch::new(knn, self.adaptive_l.clone());
         let accessor = self
             .strategy
             .get(index)?

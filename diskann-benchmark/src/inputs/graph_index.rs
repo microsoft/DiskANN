@@ -277,8 +277,9 @@ pub(crate) struct AdaptiveL {
 
 impl AdaptiveL {
     pub(crate) fn validate(&self, _checker: &mut Checker) -> Result<(), anyhow::Error> {
-        let _ = graph::search::AdaptiveL::new(self.sample_count.into(), self.scale_factor)
-            .map_err(|e| anyhow::anyhow!("failed to create adaptive L: {}", e))?;
+        let _ =
+            graph::search::filtered::AdaptiveL::new(self.sample_count.into(), self.scale_factor)
+                .map_err(|e| anyhow::anyhow!("failed to create adaptive L: {}", e))?;
         Ok(())
     }
 }
@@ -313,9 +314,11 @@ impl InlineFilterSearchPhase {
         Ok(())
     }
 
-    pub(crate) fn adaptive_l(&self) -> Result<Option<graph::search::AdaptiveL>, anyhow::Error> {
+    pub(crate) fn adaptive_l(
+        &self,
+    ) -> Result<Option<graph::search::filtered::AdaptiveL>, anyhow::Error> {
         if let Some(ref adaptive_l) = self.adaptive_l {
-            let adaptive_l = graph::search::AdaptiveL::new(
+            let adaptive_l = graph::search::filtered::AdaptiveL::new(
                 adaptive_l.sample_count.into(),
                 adaptive_l.scale_factor,
             )?; // Safe to unwrap since we've already validated the input

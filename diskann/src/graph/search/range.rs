@@ -18,8 +18,7 @@ use crate::{
         algorithms::{self, InternalSearchStats, SearchStats},
         glue::{self, SearchAccessor},
         search::{
-            Knn, Search, filtered_range_search::FilteredRange, record::NoopSearchRecord,
-            scratch::SearchScratch,
+            Knn, Search, filtered::FilteredRange, record::NoopSearchRecord, scratch::SearchScratch,
         },
         search_output_buffer::SearchOutputBuffer,
     },
@@ -319,6 +318,7 @@ where
 
             let starting_l = self.starting_l().get();
             let max_degree = algorithms::max_degree_from_hint(accessor.max_degree_hint());
+
             let mut scratch = algorithms::search_scratch(max_degree, starting_l, num_start_ids);
 
             let initial_stats = algorithms::search(
@@ -489,7 +489,7 @@ impl<I> InRange<I> {
 ///
 /// Expands the search frontier to find all points within the specified radius.
 /// Called after the initial graph search has identified starting candidates.
-pub(crate) async fn range_search_internal<A>(
+pub(super) async fn range_search_internal<A>(
     max_degree_with_slack: usize,
     search_params: &Range,
     accessor: &mut A,

@@ -15,10 +15,10 @@ use crate::{
     graph::{
         algorithms::{self, InternalSearchStats, SearchStats},
         glue::{self, FilteredAccessor},
-        search::inline_filter_search::{Ret, inline_filter_search_internal},
         search::{
             FilteredSearch, Range, RangeSearchError,
-            range_search::{InRange, RangeBuilder},
+            filtered::inline::{Ret, inline_filter_search_internal},
+            range::{InRange, RangeBuilder},
             record::NoopSearchRecord,
             scratch::SearchScratch,
         },
@@ -250,7 +250,7 @@ where
 /// Expands the search frontier to find all points within the specified radius.
 /// Called after the initial graph search has identified starting candidates.
 /// Only returns points satisfying the filter predicate and within the radius.
-pub(crate) async fn filtered_range_search_internal<A>(
+pub(super) async fn filtered_range_search_internal<A>(
     max_degree_with_slack: usize,
     search_params: &FilteredRange,
     accessor: &mut A,

@@ -56,7 +56,7 @@ pub(crate) trait DynIndex: Send + Sync {
         &self,
         context: &Context,
         data: &[u8],
-        params: search::InlineFilterSearch,
+        params: search::filtered::InlineFilterSearch,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats>;
 
@@ -65,7 +65,7 @@ pub(crate) trait DynIndex: Send + Sync {
         &self,
         context: &Context,
         id: &GarnetId,
-        params: search::InlineFilterSearch,
+        params: search::filtered::InlineFilterSearch,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats>;
 
@@ -218,7 +218,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         &self,
         context: &Context,
         data: &[u8],
-        params: search::InlineFilterSearch,
+        params: search::filtered::InlineFilterSearch,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats> {
         if !self.disable_import(context) {
@@ -242,7 +242,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         &self,
         context: &Context,
         id: &GarnetId,
-        params: search::InlineFilterSearch,
+        params: search::filtered::InlineFilterSearch,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats> {
         if !self.disable_import(context) {

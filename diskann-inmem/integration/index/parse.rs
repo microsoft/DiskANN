@@ -779,7 +779,7 @@ pub(super) struct CommonFilter<'a> {
 
 #[derive(Debug)]
 pub(super) struct InlineFilter {
-    searches: Vec<(usize, dgs::InlineFilterSearch)>,
+    searches: Vec<(usize, dgs::filtered::InlineFilterSearch)>,
     predicates: InputFile,
     groundtruth: InputFile,
 }
@@ -812,7 +812,9 @@ impl InlineFilter {
             groundtruth.resolve(checker)?;
         }
 
-        fn make(s: dto::inline_filter::Params) -> anyhow::Result<(usize, dgs::InlineFilterSearch)> {
+        fn make(
+            s: dto::inline_filter::Params,
+        ) -> anyhow::Result<(usize, dgs::filtered::InlineFilterSearch)> {
             let dto::inline_filter::Params {
                 knn,
                 search_l,
@@ -825,11 +827,14 @@ impl InlineFilter {
                 Some(dto::inline_filter::AdaptiveL {
                     sample_count,
                     scale_factor,
-                }) => Some(dgs::AdaptiveL::new(sample_count, scale_factor)?),
+                }) => Some(dgs::filtered::AdaptiveL::new(sample_count, scale_factor)?),
                 None => None,
             };
 
-            Ok((knn, dgs::InlineFilterSearch::new(knn_search, adaptive_l)))
+            Ok((
+                knn,
+                dgs::filtered::InlineFilterSearch::new(knn_search, adaptive_l),
+            ))
         }
 
         let me = Self {
@@ -872,7 +877,7 @@ impl InlineFilter {
 
 #[derive(Debug)]
 pub(super) struct MultihopFilter {
-    searches: Vec<(usize, dgs::MultihopFilterSearch)>,
+    searches: Vec<(usize, dgs::filtered::MultihopFilterSearch)>,
     predicates: InputFile,
     groundtruth: InputFile,
 }
@@ -907,7 +912,7 @@ impl MultihopFilter {
 
         fn make(
             s: dto::multihop_filter::Params,
-        ) -> anyhow::Result<(usize, dgs::MultihopFilterSearch)> {
+        ) -> anyhow::Result<(usize, dgs::filtered::MultihopFilterSearch)> {
             let dto::multihop_filter::Params {
                 knn,
                 search_l,
@@ -915,7 +920,7 @@ impl MultihopFilter {
                 beam_width,
             } = s;
 
-            let multihop = dgs::MultihopFilterSearch::new(
+            let multihop = dgs::filtered::MultihopFilterSearch::new(
                 dgs::Knn::new(search_l, beam_width)?,
                 max_two_hop_candidates,
             );

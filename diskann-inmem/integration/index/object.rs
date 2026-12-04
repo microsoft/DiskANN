@@ -6,7 +6,10 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use diskann::{
-    graph::search::{InlineFilterSearch, Knn, MultihopFilterSearch},
+    graph::search::{
+        Knn,
+        filtered::{InlineFilterSearch, MultihopFilterSearch},
+    },
     neighbor::Neighbor,
 };
 use diskann_utils::views::rowmajor::Matrix;

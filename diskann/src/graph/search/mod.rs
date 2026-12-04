@@ -19,27 +19,24 @@ use crate::{
     },
 };
 
-mod filtered_range_search;
-mod inline_filter_search;
-mod knn_search;
-pub(crate) mod multihop_filter_search;
-mod range_search;
+// Unfiltered
+pub mod knn;
+pub mod range;
+
+pub use knn::{Knn, KnnSearchError, RecordedKnn};
+pub use range::{Range, RangeBuilder, RangeSearchError};
 
 mod paged;
 pub use paged::PagedSearch;
 
-pub use filtered_range_search::FilteredRange;
-pub use inline_filter_search::{AdaptiveL, InlineFilterSearch};
-pub use knn_search::{Knn, KnnSearchError, RecordedKnn};
-pub use multihop_filter_search::MultihopFilterSearch;
-pub use range_search::{Range, RangeBuilder, RangeSearchError};
+pub mod filtered;
 
 // Feature-gated diverse search.
 #[cfg(feature = "experimental_diversity_search")]
-mod diverse_search;
+mod diverse;
 
 #[cfg(feature = "experimental_diversity_search")]
-pub use diverse_search::{Diverse, DiverseSearchParams};
+pub use diverse::{Diverse, DiverseSearchParams};
 
 pub mod record;
 pub(crate) mod scratch;

@@ -19,7 +19,7 @@ use crate::{
     graph::{
         self, AdjacencyList,
         ext::labeled,
-        search::{Knn, MultihopFilterSearch},
+        search::{Knn, filtered::MultihopFilterSearch},
         test::{self, index::Index},
     },
     neighbor::Neighbor,
