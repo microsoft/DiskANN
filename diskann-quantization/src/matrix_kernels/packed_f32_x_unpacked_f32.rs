@@ -74,6 +74,12 @@ pub(super) trait ExtraWide<const ELEMENTS: usize>: Copy {
     /// `slice.len()` must be exactly `ELEMENTS`.
     unsafe fn load(self, slice: Slice<'_, f32>) -> Self::Wide;
 
+    #[inline(always)]
+    fn load_array(self, values: &[f32; ELEMENTS]) -> Self::Wide {
+        // SAFETY: `values` has static length `ELEMENTS`.
+        unsafe { self.load(Slice::new(values)) }
+    }
+
     fn default(self) -> Self::Wide;
     fn splat(self, value: f32) -> Self::Splat;
     fn mul_add_splat(a: Self::Wide, b: Self::Splat, acc: Self::Wide) -> Self::Wide;

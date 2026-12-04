@@ -85,18 +85,10 @@ where
     ///
     /// `c` does not require any specific initial value.
     ///
-    /// # Panics
-    ///
-    /// Panics if cache-blocking extents cannot be represented.
-    ///
     /// # Safety
     ///
     /// 1. `a.k()` and `b.k()` must be equal to `k`.
     /// 2. `c.len().div_ceil(MR)` must be equal to `a.blocks()`.
-    #[expect(
-        clippy::expect_used,
-        reason = "this driver has an infallible interface"
-    )]
     pub(crate) unsafe fn new(
         arch: A,
         a: packed::View<'a, A::AElem, MR, PACK>,
@@ -113,13 +105,12 @@ where
             "output length must occupy exactly the packed A blocks",
         );
 
-        let params = Params::try_new(
+        let params = Params::new(
             cache,
             a.block_stride(k).bytes(),
             b.stride(k).cast::<A::Elem>().bytes(),
             NR,
-        )
-        .expect("invalid packed x unpacked working set");
+        );
 
         // SAFETY: Inherited from caller.
         unsafe { Self::new_inner(arch, a, b, c, k, params) }
@@ -178,17 +169,19 @@ where
                 let mut c = MutSlice::new(self.c);
                 let mut b_scratch = A::Scratch::default();
 
-                let on_a_panels = |a_panels: packed::View<'_, A::AElem, MR, PACK>, a_block_base| {
-                    let on_b_panels = |b_panels: unpacked::View<'_, i8>, _| {
-                        // SAFETY: By class invariant, `b_panels.k()` is equal to `self.k`.
-                        let (b_panels, side) =
-                            unsafe { self.arch.prepare(b_panels, &mut b_scratch, self.k) };
+                let on_a_panels =
+                    |a_panels: packed::View<'_, A::AElem, MR, PACK>,
+                     a_block_base: packed::PanelIndex| {
+                        let on_b_panels = |b_panels: unpacked::View<'_, i8>, _| {
+                            // SAFETY: By class invariant, `b_panels.k()` is equal to `self.k`.
+                            let (b_panels, side) =
+                                unsafe { self.arch.prepare(b_panels, &mut b_scratch, self.k) };
 
-                        let panel_kernel =
-                            |a_panel: packed::Panel<'_, A::AElem, MR, PACK>, a_block_offset| {
+                            let panel_kernel = |a_panel: packed::Panel<'_, A::AElem, MR, PACK>,
+                                            a_block_offset: packed::PanelIndex| {
                                 // If we are in the very last block and we need to sub-fill, do
                                 // that. Otherwise, reference the output in place.
-                                let a_block = a_block_base + a_block_offset;
+                                let a_block = (a_block_base + a_block_offset).value();
                                 let handling_tail = a_block == last_a_block && remainder != 0;
 
                                 let bound = bounds::Bound::from_fn(|| {
@@ -239,18 +232,18 @@ where
                                 }
                             };
 
-                        // SAFETY: By class invariant, `a_panels.k() == self.k`.
+                            // SAFETY: By class invariant, `a_panels.k() == self.k`.
+                            unsafe {
+                                a_panels.visit_panels(self.k, panel_kernel);
+                            }
+                        };
+
+                        // SAFETY: By class invariant, `self.b.k() == self.k`.
                         unsafe {
-                            a_panels.visit_panels(self.k, panel_kernel);
+                            self.b
+                                .visit_sub_views(self.params.b_cols_in_l1, self.k, on_b_panels);
                         }
                     };
-
-                    // SAFETY: By class invariant, `self.b.k() == self.k`.
-                    unsafe {
-                        self.b
-                            .visit_sub_views(self.params.b_cols_in_l1, self.k, on_b_panels);
-                    }
-                };
 
                 // SAFETY: By class invariant, `self.a.k() == self.k`.
                 unsafe {
@@ -396,12 +389,21 @@ where
     for<'a> MicroKernel<'a, A, MR, NR, PACK>: driver::MicroKernel,
 {
     #[inline(always)]
-    fn visit(&mut self, b: unpacked::Panel<'_, A::Elem, NR>, start: usize) {
+    fn visit(&mut self, b: unpacked::Panel<'_, A::Elem, NR>, start: unpacked::BandIndex) {
         // SAFETY: This is only used on contexts where `self.a.k()`, `b.k()`, and `self.k`
         // are all equal, and where `b` is the panel at column `start` of the view returned
         // with `self.side`.
-        let mut micro =
-            unsafe { MicroKernel::new(self.arch, self.a, b, self.side, start, self.c, self.k) };
+        let mut micro = unsafe {
+            MicroKernel::new(
+                self.arch,
+                self.a,
+                b,
+                self.side,
+                start.value(),
+                self.c,
+                self.k,
+            )
+        };
         driver::MicroKernel::micro_kernel(&mut micro);
     }
 }
@@ -439,7 +441,7 @@ macro_rules! panel_kernel {
                                     self.a,
                                     b_panel,
                                     self.side,
-                                    b_tail.start(),
+                                    b_tail.start().value(),
                                     &mut self.c,
                                     self.k,
                                 )

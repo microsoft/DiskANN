@@ -258,10 +258,7 @@ fn offer_pairs<A, Nearest>(
                     let candidate = Candidate::new(source as u32, group_distances[lane]);
                     let target = first + lane;
                     kth_distances[target] =
-                        insert_sorted(neighborhoods[target].as_mut(), candidate, |a, b| {
-                            a.distance < b.distance
-                        })
-                        .distance;
+                        insert_candidate(neighborhoods[target].as_mut(), candidate);
                 }
             }
             // The tail has fewer than `LANES` pairs. Offer each pair to both points
@@ -271,19 +268,12 @@ fn offer_pairs<A, Nearest>(
                 let target = first + offset;
                 if distance < kth_distance {
                     let candidate = Candidate::new(target as u32, distance);
-                    kth_distance =
-                        insert_sorted(neighborhoods[source].as_mut(), candidate, |a, b| {
-                            a.distance < b.distance
-                        })
-                        .distance;
+                    kth_distance = insert_candidate(neighborhoods[source].as_mut(), candidate);
                 }
                 if distance < kth_distances[target] {
                     let candidate = Candidate::new(source as u32, distance);
                     kth_distances[target] =
-                        insert_sorted(neighborhoods[target].as_mut(), candidate, |a, b| {
-                            a.distance < b.distance
-                        })
-                        .distance;
+                        insert_candidate(neighborhoods[target].as_mut(), candidate);
                 }
             }
             kth_distances[source] = kth_distance;
@@ -292,6 +282,12 @@ fn offer_pairs<A, Nearest>(
         neighborhoods,
         kth_distances,
     );
+}
+
+#[inline(always)]
+fn insert_candidate(nearest: &mut [Candidate], candidate: Candidate) -> f32 {
+    insert_sorted(nearest, candidate, |a, b| a.distance < b.distance);
+    nearest.last().map_or(f32::INFINITY, |c| c.distance)
 }
 
 /// Offer the candidates of one group to a nearest set, and return the new k-th
@@ -325,8 +321,7 @@ where
         // An earlier insertion in this group can lower the k-th distance.
         if distances[lane] < kth_distance {
             let candidate = Candidate::new((first_candidate + lane) as u32, distances[lane]);
-            kth_distance =
-                insert_sorted(nearest, candidate, |a, b| a.distance < b.distance).distance;
+            kth_distance = insert_candidate(nearest, candidate);
         }
     }
     kth_distance
@@ -346,8 +341,7 @@ fn offer_each(
     for (offset, &distance) in distances.iter().enumerate() {
         if distance < kth_distance {
             let candidate = Candidate::new((first_candidate + offset) as u32, distance);
-            kth_distance =
-                insert_sorted(nearest, candidate, |a, b| a.distance < b.distance).distance;
+            kth_distance = insert_candidate(nearest, candidate);
         }
     }
     kth_distance

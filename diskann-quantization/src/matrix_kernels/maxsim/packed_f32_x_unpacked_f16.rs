@@ -51,18 +51,10 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
     ///
     /// `c` does not any specific initial value.
     ///
-    /// # Panics
-    ///
-    /// Panics if cache-blocking extents cannot be represented.
-    ///
     /// # Safety
     ///
     /// 1. `a.k()` and `b.k()` must be equal to `k`.
     /// 2. `c.len().div_ceil(MR)` must be equal to `a.blocks()`.
-    #[expect(
-        clippy::expect_used,
-        reason = "this driver has an infallible interface"
-    )]
     pub(crate) unsafe fn new(
         arch: A,
         a: packed::View<'a, f32, MR>,
@@ -79,13 +71,12 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
             "output length must occupy exactly the packed A blocks",
         );
 
-        let params = Params::try_new(
+        let params = Params::new(
             cache,
             a.block_stride(k).bytes(),
             b.stride(k).cast::<f32>().bytes(),
             NR,
-        )
-        .expect("invalid packed x unpacked working set");
+        );
 
         // SAFETY: Inherited from caller.
         unsafe { Self::new_inner(arch, a, b, c, k, params) }
@@ -145,24 +136,30 @@ where
 
                 let mut c = MutSlice::new(self.c);
 
-                let on_a_panels = |a_panels: packed::View<'_, f32, MR>, a_block_base| {
-                    let on_b_panels = |b_panels: unpacked::View<'_, f16>, _| {
-                        // Convert `f16` to `f32`.
-                        //
-                        // SAFETY: Class invariant - `self.b.k()` is equal to `self.k`.
-                        let b_flat = unsafe { b_panels.as_std_slice(self.k) };
-                        let b_converted = &mut self.b_converted[..b_flat.len()];
-                        Converter::new(self.arch).convert(b_converted, b_flat);
+                let on_a_panels =
+                    |a_panels: packed::View<'_, f32, MR>, a_block_base: packed::PanelIndex| {
+                        let on_b_panels = |b_panels: unpacked::View<'_, f16>, _| {
+                            // Convert `f16` to `f32`.
+                            //
+                            // SAFETY: Class invariant - `self.b.k()` is equal to `self.k`.
+                            let b_flat = unsafe { b_panels.as_std_slice(self.k) };
+                            let b_converted = &mut self.b_converted[..b_flat.len()];
+                            Converter::new(self.arch).convert(b_converted, b_flat);
 
-                        // SAFETY: `b_converted` has length `b_panels.extent() * self.k`.
-                        let b_panels_converted = unsafe {
-                            unpacked::View::new(Slice::new(b_converted), b_panels.extent(), self.k)
-                        };
+                            // SAFETY: `b_converted` has length `b_panels.extent() * self.k`.
+                            let b_panels_converted = unsafe {
+                                unpacked::View::new(
+                                    Slice::new(b_converted),
+                                    b_panels.extent(),
+                                    self.k,
+                                )
+                            };
 
-                        let panel_kernel = |a_panel: packed::Panel<'_, f32, MR>, a_block_offset| {
+                            let panel_kernel = |a_panel: packed::Panel<'_, f32, MR>,
+                                                a_block_offset: packed::PanelIndex| {
                             // If we are in the very last block and we need to sub-fill, do that.
                             // Otherwise, reference the output in place.
-                            let a_block = a_block_base + a_block_offset;
+                            let a_block = (a_block_base + a_block_offset).value();
                             let handling_tail = a_block == last_a_block && remainder != 0;
 
                             let bound =
@@ -213,18 +210,18 @@ where
                             }
                         };
 
-                        // SAFETY: By class invariant, `a_panels.k() == self.k`.
+                            // SAFETY: By class invariant, `a_panels.k() == self.k`.
+                            unsafe {
+                                a_panels.visit_panels(self.k, panel_kernel);
+                            }
+                        };
+
+                        // SAFETY: By class invariant, `self.b.k() == self.k`.
                         unsafe {
-                            a_panels.visit_panels(self.k, panel_kernel);
+                            self.b
+                                .visit_sub_views(self.params.b_cols_in_l1, self.k, on_b_panels);
                         }
                     };
-
-                    // SAFETY: By class invariant, `self.b.k() == self.k`.
-                    unsafe {
-                        self.b
-                            .visit_sub_views(self.params.b_cols_in_l1, self.k, on_b_panels);
-                    }
-                };
 
                 // SAFETY: By class invariant, `self.a.k() == self.k`.
                 unsafe {

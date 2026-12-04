@@ -151,13 +151,16 @@ impl<'a> TopKKernel<'a> {
     ///
     /// k is the output column count. NaN and positive infinity are ignored;
     /// unfilled slots hold `Candidate::EMPTY`. Cutoff ties may select any equal
-    /// candidate, without a cross-ISA ID guarantee. Native backends pack this
-    /// query batch for the duration of the call. Concurrent calls need distinct outputs.
+    /// candidate, without a cross-ISA ID guarantee. Squared L2 evaluates
+    /// `||a||² + ||b||² - 2 a·b`; finite-precision cancellation can affect
+    /// neighbor ordering when vector norms greatly exceed their pairwise
+    /// distance. Native backends pack this query batch for the duration of the
+    /// call. Concurrent calls need distinct outputs.
     ///
     /// # Errors
     ///
     /// Returns an error for mismatched dimensions or output rows, or overflowing
-    /// packed query or working extents. Output remains unchanged on these errors.
+    /// packed query extents. Output remains unchanged on these errors.
     pub fn compute_top_k(
         &self,
         queries: rowmajor::Ref<'_, f32>,
@@ -212,11 +215,11 @@ fn native<A: f32_kernel::Kernel<MR>, const MR: usize, const NR: usize>(
     match candidates {
         Candidates::InnerProduct(candidates) => {
             let packed = BlockTransposed::<f32, MR>::try_from_matrix_view(queries)?;
-            f32_kernel::compute_ip::<_, MR, NR>(arch, packed.as_view(), *candidates, output)?;
+            f32_kernel::compute_ip::<_, MR, NR>(arch, packed.as_view(), *candidates, output);
         }
         Candidates::L2(candidates) => {
             let packed = WithNorms::<BlockTransposed<f32, MR>>::try_pack(queries)?;
-            f32_kernel::compute_l2::<_, MR, NR>(arch, &packed, candidates, output)?;
+            f32_kernel::compute_l2::<_, MR, NR>(arch, &packed, candidates, output);
         }
     }
     Ok(())
@@ -256,10 +259,12 @@ fn reference_with(
             let neg_dot: f32 = InnerProduct::evaluate(query, doc);
             let distance = distance(i, id, neg_dot);
             if distance < kth {
-                kth = insert_sorted(nearest, Candidate::new(id as u32, distance), |a, b| {
+                insert_sorted(nearest, Candidate::new(id as u32, distance), |a, b| {
                     a.distance < b.distance
-                })
-                .distance;
+                });
+                if let Some(last) = nearest.last() {
+                    kth = last.distance;
+                }
             }
         }
     }
