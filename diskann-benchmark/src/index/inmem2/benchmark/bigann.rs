@@ -392,7 +392,7 @@ impl<R> Engine<'_, R> {
         R: di::repr::Insert,
     {
         let runner = Delete {
-            index: &self.build.index(),
+            index: self.build.index(),
             ids: dbc::build::ids::Range::new(ids),
         };
 
@@ -406,7 +406,7 @@ impl<R> Engine<'_, R> {
             )
         })?;
 
-        Ok(GenericStats::new("delete".into(), r)?)
+        GenericStats::new("delete".into(), r)
     }
 
     fn insert_inner<T>(
@@ -463,9 +463,9 @@ where
         &mut self,
         (queries, groundtruth): (Arc<rowmajor::Owned<T>>, &dyn dbc::recall::Rows<u32>),
     ) -> anyhow::Result<Self::Output> {
-        let stats =
-            self.search
-                .search(&self.build.index(), queries.as_view(), groundtruth, None)?;
+        let stats = self
+            .search
+            .search(self.build.index(), queries.as_view(), groundtruth, None)?;
 
         Ok(Step::Search(stats))
     }

@@ -257,7 +257,7 @@ fn run_quantized(
 
     // Run benchmarks.
     let build = engine.build(dataset, Some(output))?;
-    let search = search.search::<f32, _>(&engine.index(), Some(output))?;
+    let search = search.search::<f32, _>(engine.index(), Some(output))?;
 
     Ok(inmem2::benchmark::BuildAndSearchStats { build, search })
 }
