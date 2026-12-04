@@ -3,97 +3,25 @@
  * Licensed under the MIT license.
  */
 
-//! # Search
+//! # Accessors
 //!
-//! The [`SearchAccessor`] is the primary trait for implementing graph search algorithms.
-//! Graph search begins at [`starting_points`](SearchAccessor::starting_points) and performs
-//! several rounds of "beam expansion" via [`expand_beam`](SearchAccessor::expand_beam).
+//! DiskANN is designed as a sandwich: user code calls the algorithms defined in this crate
+//! and the algorithms in turn interact with the user's data store. Accessors provide the
+//! majority of the interface between DiskANN and the data store.
 //!
-//! The [`SearchAccessor`] has several duties. It must be able to retrieve adjacency list
-//! information from its underlying [`DataProvider`] and can compute distances between a
-//! fixed query and all elements in adjacency lists. See the documentation of
-//! [`expand_beam`](SearchAccessor::expand_beam) for a more detailed description of the
-//! required algorithm.
+//! Accessor methods generally take a mutable reference to `self` and use carefully selected,
+//! coarse-grained operations whenever possible. This allows accessors to use local
+//! workspaces and implement the coarse operations in a manner closely tied to their
+//! particular data access needs.
 //!
-//! Accessors are constructed via [`SearchStrategy::search_accessor`] and
-//! [`InsertStrategy::insert_search_accessor`] where they are provided with the query.
+//! The three main accessors to be familiar with are:
 //!
-//! # Build
+//! * [`SearchAccessor`]: Used for unfiltered search operations.
+//! * [`FilteredAccessor`]: Used for filtered search operations.
+//! * [`PruneAccessor`]: Used for index construction (currently under review).
 //!
-//! Index building consists of two main parts:
-//!
-//! 1. Adjacency list manipulation.
-//! 2. Neighbor pruning to compute new adjacency lists.
-//!
-//! Like search, there is a primary trait for extending this behavior: [`PruneAccessor`].
-//! Neighbor manipulation is done via [`PruneAccessor::neighbors`] whereas pruning is
-//! facilitated with [`PruneAccessor::fill`].
-//!
-//! A single [`PruneAccessor`] can be used for multiple rounds of pruning during a single
-//! insert or delete operation. As such, implementations may wish to cache a small number
-//! of vectors internally across calls to [`PruneAccessor::fill`] and are encouraged to use
-//! [`Map`](crate::graph::workingset::Map) for this cache.
-//!
-//! # Strategies
-//!
-//! Strategies provide the "glue" between [`DataProvider`]s and index operations like search,
-//! insertion, deletion, etc.
-//!
-//! They do this by tying together accessors, computers, and other operations required
-//! by the various indexing algorithms.
-//!
-//! The relationship between between strategies and indexing algorithms can feel like having
-//! "action at a distance", so this module-level documentation describes the logical flow
-//! behind the strategy types defined here.
-//!
-//! Type level documentation contains more detailed description behind the actual mechanics.
-//!
-//! * [`SearchStrategy`]: This is used for default graph-based searches. The flow of a search
-//!   is as follows:
-//!
-//!   1. Create the [`SearchAccessor`] defined by the strategy. This is the object that will
-//!      be used to retrieve data from the [`DataProvider`].
-//!
-//!   2. Run greedy-search using the accessor.
-//!
-//!   3. After search, post-processing is run, which enables operations like filtering
-//!      of start or deleted points, reranking etc.
-//!
-//!      See [`SearchPostProcess`].
-//!
-//! * [`SearchPostProcess`]/[`SearchPostProcessStep`]: These traits enable cascadable
-//!   post-processing pipelines for the results of search. The first is responsible for
-//!   transforming an input iterator of search results into a [`SearchOutputBuffer`].
-//!
-//!   The second enables modification of the input or output streams and associated accessors.
-//!
-//!   An arbitrary number of [`SearchPostProcessStep`]s can be cascaded together using
-//!   a [`Pipeline`].
-//!
-//! * [`InsertStrategy`]: Graph insertion consists of accepting the value to insert,
-//!   invoking [`provider::SetElement`] on that value,
-//!   then performing a graph search.
-//!
-//!   Following graph search, candidates are passed to a pruning phase.
-//!
-//!   Most of the [`InsertStrategy`] is dedicated to the initial graph search, delegating
-//!   pruning to an associated [`PruneStrategy`].
-//!
-//!   The graph search portion works by constructing a [`SearchAccessor`] with the value
-//!   that was just inserted.
-//!
-//!   This accessor is then used for search, followed by pruning.
-//!
-//! * [`PruneStrategy`]: The pruning strategy is simpler a deferred mechanism of constructing
-//!   a [`PruneAccessor`].
-//!
-//! * [`InplaceDeleteStrategy`]: This follows the trend of defining accessors and related
-//!   strategies. One difference for inplace-deletion is that we use an element accessed
-//!   from the [`DataProvider`] itself for search. Therefore, methods like
-//!   [`crate::graph::DiskANNIndex::inplace_delete`] also require the
-//!   [`InplaceDeleteStrategy`] to implement an appropriate [`SearchStrategy`].
-//!
-//!   Like insertion, this trait delegates pruning to a dedicated `PruneStrategy`.
+//! Auxiliary accessors include [`NeighborAccessor`] and [`NeighborAccessorMut`], both of
+//! which are currently under review for refactoring.
 
 use diskann_utils::{future::SendFuture, views::rowmajor::Matrix};
 use diskann_vector::DistanceFunction;
@@ -112,18 +40,14 @@ use crate::{
 
 /// An accessor that provides random-access neighbor retrieval from a graph.
 ///
-/// Generally, neighbor access and data access are logically decoupled, being served from
-/// different stores. However, there are situations where data and neighbors are
-/// interleaved in the underlying storage medium.
+/// # Known Issues
 ///
-/// As such, data accessors used in conjunction with graph operations need to additionally
-/// provide an implementation of this trait.
+/// This trait currently does not have a way to gracefully fail when attempting to access
+/// an adjacency list that has been deleted. This will be addressed in the future.
 pub trait NeighborAccessor: HasId + Send {
     /// Get the neighbors for the node associated with `id`.
     ///
     /// Populate the neighbors into the `neighbors` out parameter.
-    ///
-    /// Implementations are expected to clear `neighbors` prior to populating.
     fn get_neighbors(
         &mut self,
         id: Self::Id,
@@ -133,6 +57,14 @@ pub trait NeighborAccessor: HasId + Send {
 
 /// A mutable extension of [`NeighborAccessor`] that enables the underlying graph to be
 /// mutated.
+///
+/// # Known Issues
+///
+/// In addition to the lack of graceful failure noted in [`NeighborAccessor`], this trait
+/// currently does not provide a way of performing an atomic read-modify-write operation on
+/// an adjacency list, which is needed for a proper concurrent prune operation.
+///
+/// This will be addressed in the future.
 pub trait NeighborAccessorMut: NeighborAccessor {
     /// Overwrite the neighbor list for the node associated with `id`.
     fn set_neighbors(
@@ -151,28 +83,6 @@ pub trait NeighborAccessorMut: NeighborAccessor {
         neighbors: &[Self::Id],
     ) -> impl std::future::Future<Output = ANNResult<()>> + Send;
 
-    /// A potentially optimized bulk implementation of [`Self::set_neighbors`].
-    ///
-    /// For each `id`/`neighbors` pair in `iter`, set the adjacency list for the node associated
-    /// with `id` to `neighbors`.
-    ///
-    /// Implementations are allowed to commit entries out of order.
-    fn set_neighbors_bulk<I, T>(
-        &mut self,
-        iter: I,
-    ) -> impl std::future::Future<Output = ANNResult<()>> + Send
-    where
-        I: Iterator<Item = (Self::Id, T)> + Send,
-        T: std::ops::Deref<Target = [Self::Id]> + Send,
-    {
-        async move {
-            for (vector_id, neighbors) in iter {
-                self.set_neighbors(vector_id, neighbors.deref()).await?;
-            }
-            Ok(())
-        }
-    }
-
     //------------------//
     // Provided Methods //
     //------------------//
@@ -182,6 +92,10 @@ pub trait NeighborAccessorMut: NeighborAccessor {
         self.set_neighbors(id, &[])
     }
 }
+
+////////////////////
+// SearchAccessor //
+////////////////////
 
 /// The main extension point for graph search.
 ///
@@ -293,10 +207,14 @@ pub trait SearchAccessor: HasId + Send {
         P: HybridPredicate<Self::Id> + Send + Sync,
         F: FnMut(Self::Id, f32) + Send;
 
-    //////////////////////
+    //------------------//
     // Provided methods //
-    //////////////////////
+    //------------------//
 
+    /// Return the maximum degree of the graph if available.
+    ///
+    /// This is used to pre-allocate data structures during search: providing an accurate
+    /// bound can help performance.
     fn max_degree_hint(&self) -> Option<std::num::NonZeroUsize> {
         None
     }
@@ -333,6 +251,10 @@ pub trait SearchAccessor: HasId + Send {
             .map(|result: ANNResult<_>| result.map(|v: Vec<_>| v.len()))
     }
 }
+
+//////////////////////
+// FilteredAccessor //
+//////////////////////
 
 /// Mark that an ID has been accepted for purposes of filtering.
 ///
@@ -568,6 +490,10 @@ pub trait FilteredAccessor: HasId + Send {
     // Provided methods //
     //////////////////////
 
+    /// Return the maximum degree of the graph if available.
+    ///
+    /// This is used to pre-allocate data structures during search: providing an accurate
+    /// bound can help performance.
     fn max_degree_hint(&self) -> Option<std::num::NonZeroUsize> {
         None
     }
@@ -659,12 +585,6 @@ where
 impl<T> HybridPredicate<T> for NotInMut<'_, T> where T: Clone + Eq + std::hash::Hash {}
 
 /// Opt-in trait for strategies that have a default post-processor.
-///
-/// Strategies implementing this trait can be used with index-level search APIs such as
-/// [`crate::graph::DiskANNIndex::search`] when no explicit
-/// post-processor is specified. The search infrastructure will call
-/// `default_post_processor()` to obtain the processor and invoke its
-/// [`SearchPostProcess::post_process`] method.
 pub trait DefaultPostProcessor<O>: HasId + Sized
 where
     O: Send,
@@ -678,14 +598,6 @@ where
 
 /// Convenience macro for implementing [`DefaultPostProcessor`] when the processor
 /// is a [`Default`]-constructible type.
-///
-/// # Example
-///
-/// ```ignore
-/// impl DefaultPostProcessor<MyProvider, &[f32]> for MyStrategy {
-///     default_post_processor!(CopyIds);
-/// }
-/// ```
 #[macro_export]
 macro_rules! default_post_processor {
     ($Processor:ty) => {
@@ -760,8 +672,8 @@ where
     /// The accessor that will be passed to the next processing stage.
     type NextAccessor: HasId<Id = A::Id>;
 
-    /// Perform any modification the `input`, `output`, `accessor`, or `computer` objects
-    /// and invoke the [`SearchPostProcess`] routine `next` on stage.
+    /// Modify `accessor`, `candidates`, or `output` as needed, then invoke the
+    /// [`SearchPostProcess`] routine `next`.
     fn post_process_step<I, B, Next>(
         &self,
         next: &Next,
@@ -862,17 +774,15 @@ where
     }
 }
 
-////////////
-// Insert //
-////////////
+///////////////////
+// PruneAccessor //
+///////////////////
 
 /// The customization point for graph index construction.
 ///
 /// Index construction consists of adjacency list manipulation and candidate pruning.
 /// Adjacency list manipulation is facilitated by [`neighbors`](Self::neighbors) and provides
 /// an opportunity for implementations to delegate to a common implementation if needed.
-/// If [`provider::NeighborAccessorMut`] is already implemented, then [`provider::Neighbors`]
-/// can be used to return `&mut Self`.
 ///
 /// Pruning rounds happen using a sequence where [`fill`](Self::fill) is called on a
 /// collection of IDs to be pruned. Because a [`PruneAccessor`] may be used for multiple
@@ -949,12 +859,11 @@ pub trait PruneAccessor: HasId + Send + Sync {
 /// A batch of elements indexed positionally.
 ///
 /// This provides random access to elements given to
-/// [`multi_insert`](crate::graph::DiskANNIndex::multi_insert).
+/// [`batch insert`](crate::graph::algorithms::batch::insert).
 ///
 /// Elements are indexed in the range `[0, self.len())`.
 ///
-/// See: [`MultiInsertStrategy`] for usage as well as
-/// [`Overlay`](crate::graph::workingset::map::Overlay) for a working set seed compatible
+/// See: [`Overlay`](crate::graph::workingset::map::Overlay) for a working set seed compatible
 /// with [`Batch`].
 ///
 /// The primary implementation of this trait is [`Owned`](diskann_utils::views::rowmajor::Owned).

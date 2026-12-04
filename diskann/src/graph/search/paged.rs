@@ -25,8 +25,6 @@ use crate::{
 ///
 /// Each call to [`next_page`](Self::next_page) resumes the graph search and returns the
 /// next page of nearest-neighbor results. Returns an empty `Vec` when the search is exhausted.
-///
-/// See also: [`DiskANNIndex::paged_search`], [`DiskANNIndex::paged_search_with_init_ids`].
 #[derive(Debug)]
 pub struct PagedSearch<A>
 where
@@ -55,6 +53,10 @@ impl<A> PagedSearch<A>
 where
     A: SearchAccessor,
 {
+    /// Construct a new [`PagedSearch`] with `accessor`.
+    ///
+    /// Argument `l_value` controls the stopping condition for each search: each page will
+    /// be yielded when `l_value` new candidates have been explored.
     pub async fn new(mut accessor: A, l_value: NonZeroUsize) -> ANNResult<Self> {
         let start_ids = accessor.starting_points().await?;
         let num_start_points = start_ids.len();

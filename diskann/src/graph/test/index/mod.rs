@@ -195,15 +195,16 @@ convert_error!(ConfigError);
 /// The following is a list of properties this index seeks to maintain:
 ///
 /// * Start points provided at construction time are immutable and cannot be deleted or modified.
-/// * All calls to [`NeighborAccessorMut::set_neighbors`] do not contain duplicates.
-/// * All calls to [`NeighborAccessorMut::append_vector`] do not contain duplicates
-///   and are disjoint with the current adjacency list.
+/// * All calls to [`crate::graph::glue::NeighborAccessorMut::set_neighbors`] do not contain
+///   duplicates.
+/// * All calls to [`crate::graph::glue::NeighborAccessorMut::append_vector`] do not contain
+///   duplicates and are disjoint with the current adjacency list.
 /// * Vectors can be marked as deleted, removing access to their data but keeping access to
 ///   their adjacency lists.
 /// * Scoped operatios to protect IDs during critical sections.
 /// * Attempting to retrieve and ID that is not present is an error.
-/// * All attempts to mutate the graph via [`NeighborAccessorMut`] must be preceeded
-///   by a successful insertion.
+/// * All attempts to mutate the graph via [`crate::graph::glue::NeighborAccessorMut`] must
+///   be preceeded by a successful insertion.
 ///
 /// This index allows for some amount of concurrent access, but is not optimized for performance.
 #[derive(Debug)]
@@ -377,7 +378,7 @@ impl Index {
         self.config.metric
     }
 
-    /// Return the current [`DegreeStats`].
+    /// Return the current [`graph::stats::DegreeStats`].
     pub fn degree_stats(&self) -> graph::stats::DegreeStats {
         self.terms
             .iter()
@@ -469,7 +470,7 @@ impl Index {
     // Neighbors //
     //-----------//
 
-    /// Return a [`index::NeighborAccessor`] for this index.
+    /// Return a [`accessors::Neighbors`] for this index.
     pub fn neighbors(&self) -> accessors::Neighbors<'_> {
         accessors::Neighbors::new(self)
     }
