@@ -27,7 +27,7 @@ use crate::{
     bits::{Representation, Unsigned},
     matrix_kernels::{
         Cache,
-        blocks::{packed, unpacked},
+        blocks::{packed, packed_x_unpacked::Params, unpacked},
         bounds, driver,
         num::{Bytes, DimK, Elements},
         ptr::Slice,
@@ -36,8 +36,6 @@ use crate::{
     minmax::{Coefficients, DataRef, MinMaxMeta},
     multi_vector::{BlockTransposed, MatRef, Overflow},
 };
-
-use super::packed_f32_x_unpacked_f32::Params;
 
 diskann_wide::alias!(i8x32<W> = i8x32);
 diskann_wide::alias!(i8x64<W> = i8x64);
@@ -141,6 +139,7 @@ impl<T: Copy, const MR: usize, const PACK: usize> AView<'_, T, MR, PACK> {
         // SAFETY: PackedA constructs codes and coefficients with the same panel count and K.
         unsafe {
             self.codes.visit_panels(self.k, |codes, i| {
+                let i = i.value();
                 visitor(
                     APanel {
                         codes,
@@ -489,10 +488,10 @@ impl<W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: usize
     unpacked::PanelVisitor<W::BElem, N> for &mut PanelKernel<'_, W, MR, NR, PACK>
 {
     #[inline(always)]
-    fn visit(&mut self, codes: unpacked::Panel<'_, W::BElem, N>, start: usize) {
+    fn visit(&mut self, codes: unpacked::Panel<'_, W::BElem, N>, start: unpacked::BandIndex) {
         let this = &mut **self;
         // SAFETY: Both full and trailing panels come from this kernel's B tile.
-        let b = unsafe { this.b.bind_panel(codes, start) };
+        let b = unsafe { this.b.bind_panel(codes, start.value()) };
         let mut kernel = MicroKernel {
             arch: this.arch,
             a: this.a,
@@ -1846,15 +1845,16 @@ mod tests {
             decode_tile::<4, u8>,
         );
         let mut actual = Vec::new();
-        let visit = |codes: unpacked::Panel<'_, u8, 2>, start| {
+        let visit = |codes: unpacked::Panel<'_, u8, 2>, start: unpacked::BandIndex| {
             // SAFETY: The tile's traversal supplies this panel and its offset.
-            let panel = unsafe { tile.bind_panel(codes, start) };
+            let panel = unsafe { tile.bind_panel(codes, start.value()) };
             actual.extend(panel.meta.iter().map(|m| (m.a, m.b, m.n)));
         };
         // SAFETY: Preparation records the view's padded dimension.
         let tail = unsafe { tile.codes.visit_panels::<2>(tile.physical_k, visit) }.unwrap();
         // SAFETY: The remainder comes from the same tile and contains one row.
-        let panel = unsafe { tile.bind_panel(tail.try_as_panel::<1>().unwrap(), tail.start()) };
+        let panel =
+            unsafe { tile.bind_panel(tail.try_as_panel::<1>().unwrap(), tail.start().value()) };
         actual.extend(panel.meta.iter().map(|m| (m.a, m.b, m.n)));
         let expected: Vec<_> = source
             .rows()

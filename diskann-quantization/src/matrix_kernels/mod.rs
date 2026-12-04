@@ -31,6 +31,7 @@ use std::num::NonZeroUsize;
 
 // Kernels
 pub(crate) mod maxsim;
+pub(crate) mod topk;
 
 // Arguments
 pub(crate) mod blocks;
@@ -40,6 +41,7 @@ mod bounds;
 mod cache;
 mod driver;
 mod num;
+mod packed_f32_x_unpacked_f32;
 mod ptr;
 mod util;
 
