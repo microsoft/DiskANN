@@ -406,6 +406,9 @@ impl<R> Engine<'_, R> {
             )
         })?;
 
+        // TODO: Time reclamation.
+        self.build.index().try_reclaim_all();
+
         GenericStats::new("delete".into(), r)
     }
 

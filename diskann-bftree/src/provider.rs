@@ -469,12 +469,12 @@ impl DeleteQuant for NoStore {
 /// store is present, both the full-precision and quantized entries are removed.
 ///
 /// This has an important consequence for inplace delete: the
-/// [`diskann::graph::InplaceDeleteMethod::VisitedAndTopK`] strategy is **incompatible** with this provider
-/// because it requires reading the deleted vector's data (via
-/// [`InplaceDeleteStrategy::get_delete_element`]) *after* the delete has already been committed.
-/// Use [`diskann::graph::InplaceDeleteMethod::OneHop`] or
-/// [`diskann::graph::InplaceDeleteMethod::TwoHopAndOneHop`] instead, as these strategies
-/// only require neighbor topology (which remains accessible).
+/// [`diskann::graph::compat::InplaceDeleteMethod::VisitedAndTopK`] strategy is
+/// **incompatible** with this provider because it requires reading the deleted vector's data
+/// (via [`InplaceDeleteStrategy::get_delete_element`]) *after* the delete has already been
+/// committed. Use [`diskann::graph::compat::InplaceDeleteMethod::OneHop`] or
+/// [`diskann::graph::compat::InplaceDeleteMethod::TwoHopAndOneHop`] instead, as these
+/// strategies only require neighbor topology (which remains accessible).
 impl<T, Q, I> Delete for BfTreeProvider<T, Q, I>
 where
     T: VectorRepr,
@@ -1380,11 +1380,11 @@ where
 ///
 /// # Compatibility
 ///
-/// This strategy is used with [`diskann::graph::InplaceDeleteMethod::OneHop`] and
-/// [`diskann::graph::InplaceDeleteMethod::TwoHopAndOneHop`]. It is **not compatible** with
-/// [`diskann::graph::InplaceDeleteMethod::VisitedAndTopK`] because `BfTreeProvider` performs
-/// hard deletes — the vector data is erased before `get_delete_element` is called, causing
-/// it to fail.
+/// This strategy is used with [`diskann::graph::compat::InplaceDeleteMethod::OneHop`] and
+/// [`diskann::graph::compat::InplaceDeleteMethod::TwoHopAndOneHop`]. It is **not compatible**
+/// with [`diskann::graph::compat::InplaceDeleteMethod::VisitedAndTopK`] because
+/// `BfTreeProvider` performs hard deletes — the vector data is erased before
+/// `get_delete_element` is called, causing it to fail.
 impl<T, Q, I> InplaceDeleteStrategy<BfTreeProvider<T, Q, I>> for FullPrecision
 where
     T: VectorRepr,
@@ -1524,7 +1524,7 @@ where
 /// # Compatibility
 ///
 /// Same constraint as [`FullPrecision`]'s impl: not compatible with
-/// [`diskann::graph::InplaceDeleteMethod::VisitedAndTopK`] due to hard deletes.
+/// [`diskann::graph::compat::InplaceDeleteMethod::VisitedAndTopK`] due to hard deletes.
 impl<T, I> InplaceDeleteStrategy<BfTreeProvider<T, QuantVectorProvider, I>> for Quantized
 where
     T: VectorRepr,

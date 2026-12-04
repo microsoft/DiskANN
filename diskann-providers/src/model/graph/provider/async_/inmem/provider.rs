@@ -101,7 +101,7 @@ use crate::{
 /// ```
 /// use std::num::NonZeroUsize;
 ///
-/// use diskann::provider::DefaultContext;
+/// use diskann::graph::compat::DefaultContext;
 /// use diskann_providers::model::graph::provider::async_::{
 ///     inmem::{
 ///         DefaultProvider, DefaultProviderParameters,
@@ -140,7 +140,7 @@ use crate::{
 /// ```
 /// use std::num::NonZeroUsize;
 ///
-/// use diskann::provider::DefaultContext;
+/// use diskann::graph::compat::DefaultContext;
 /// use diskann_providers::model::{
 ///     pq::FixedChunkPQTable,
 ///     graph::provider::async_::{
@@ -189,7 +189,7 @@ use crate::{
 /// ```
 /// use std::num::NonZeroUsize;
 ///
-/// use diskann::provider::DefaultContext;
+/// use diskann::graph::compat::DefaultContext;
 /// use diskann_providers::model::{
 ///     pq::FixedChunkPQTable,
 ///     graph::provider::async_::{

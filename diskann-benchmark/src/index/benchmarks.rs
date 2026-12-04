@@ -132,7 +132,7 @@ type FullPrecisionProvider<T> = inmem::DefaultProvider<
     DefaultContext,
 >;
 
-/// Associate a type (usually a [`diskann::provider::DataProvider`]) with a full-precision
+/// Associate a type (usually a [`diskann::graph::compat::DataProvider`]) with a full-precision
 /// element type. This is used in implementations of [`plugins::Plugin`] to derive the
 /// correct query types to load.
 pub(crate) trait QueryType {

@@ -12,12 +12,6 @@
 //! For a slightly lower level interface where queries and groundtruth elements are provided
 //! externally, [`Plan`] can be used to queue up a collection of operating points, with
 //! [`Plan::search`] running the parameter sweep.
-//!
-//! To make an index Knn compatible, use the [`Search`] trait. This is used as a bridge
-//! to [`dbc::search::Search`]. We don't use the graph methods in [`diskann_benchmark_core`]
-//! directly since we're leaving open the possibility of tweaking strategies and search
-//! parameters at a finer level of granularity than [`diskann_benchmark_core`] allows at
-//! the time of writing.
 
 use std::{io::Write, num::NonZeroUsize, sync::Arc};
 

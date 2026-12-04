@@ -964,6 +964,10 @@ fn last_queue(epoch: u64) -> usize {
 }
 
 impl Registry {
+    /// The number of epoch advancements (in a [`Registry`] with no workers), required to
+    /// fully drain the reclamation queues.
+    pub(crate) const RECLAIM_DEPTH: usize = 3;
+
     /// Return the default number of guard slots.
     pub(crate) const fn default_guard_slots() -> NonZeroUsize {
         DEFAULT_GUARD_SLOTS

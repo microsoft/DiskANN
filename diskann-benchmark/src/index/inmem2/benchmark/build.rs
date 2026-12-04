@@ -4,7 +4,7 @@
  */
 
 //! Use [`Config`] to create a valid [`diskann::graph::Config`], then [`Config::engine`] to
-//! create a [`diskann::graph::DiskANNIndex`] and [`tokio::runtime::Runtime`].
+//! create a [`diskann_inmem::Index`] and [`rayon::ThreadPool`].
 //!
 //! Finally, [`Engine::build`] or [`Engine::build_for`] are used to run the actual index
 //! construction.
@@ -193,7 +193,7 @@ impl Config {
 
     /// Return an [`Engine`] to be used for index build operations around `provider`.
     ///
-    /// The resulting [`diskann::graph::DiskANNIndex`] will use the parsed
+    /// The resulting [`diskann_inmem::repr::RepresentationConfig`] will use the parsed
     /// [`diskann::graph::Config`] contained within `self`.
     pub(in crate::index::inmem2) fn engine<C>(
         &self,
@@ -241,7 +241,7 @@ impl std::fmt::Display for Config {
     }
 }
 
-/// An execution engine for running index builds on the [`diskann::graph::DiskANNIndex`]
+/// An execution engine for running index builds on the [`diskann_inmem::Index`]
 /// constructed from the [`di::repr::Representation`] `R`.
 #[derive(Debug)]
 pub(in crate::index::inmem2) struct Engine<R> {

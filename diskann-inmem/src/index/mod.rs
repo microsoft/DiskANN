@@ -70,7 +70,7 @@
 //! // Here, we filter out the ids that start with the letter `b`.
 //! let mut filtered = read.filtered(&[2.25, 2.25], |id| !id.starts_with('b')).unwrap();
 //!
-//! let search = diskann::graph::search::InlineFilterSearch::new(knn, None);
+//! let search = diskann::graph::search::filtered::InlineFilterSearch::new(knn, None);
 //! output.clear();
 //! filtered.inline_filtered(search, &mut output).unwrap();
 //!
@@ -116,9 +116,9 @@
 //!
 //! A consequence of this decision is that holding onto any epoch guard limits the memory
 //! that can be reclaimed. Epoch advancement (and thus memory reclamation) can be attempted
-//! with [`Index::reclaim`], and is attempted in a limited way during [`Write::insert`].
+//! with [`Index::try_reclaim`], and is attempted in a limited way during [`Write::insert`].
 //! As long as there is a consistent churn of [`Read`] and [`Write`] creation and destruction
-//! interspersed with attempts at [`Index::reclaim`], deletes should be reclaimable.
+//! interspersed with attempts at [`Index::try_reclaim`], deletes should be reclaimable.
 //!
 //! Users are encouraged to only hold [`Read`], [`Write`], or any scoped structures derived
 //! from them for as short a time as possible to ensure memory can be reclaimed.
@@ -229,9 +229,9 @@ where
     /// Return a scoped version of `self` with read capabilities.
     ///
     /// The resulting [`Read`] can be used for multiple read operations (e.g. search) without
-    /// re-acquiring any epoch guards. However, it will prevent epoch advancement while alive,
-    /// so should be held for as short a duration as possible, or during periods where the
-    /// index is not under heavy mutation.
+    /// re-acquiring any epoch guards. However, it will permit at most one epoch advancement
+    /// while alive, so should be held for as short a duration as possible, or during periods
+    /// where the index is not under heavy mutation.
     pub fn read(&self) -> ANNResult<Read<'_, R, M>> {
         let guard = repr::private::Representation::read_guard(&self.representation)?;
         Ok(Read { index: self, guard })
@@ -240,9 +240,9 @@ where
     /// Return a scoped version of `self` with write capabilities.
     ///
     /// The resulting [`Write`] can be used for multiple write operations (e.g. insert) without
-    /// re-acquiring any epoch guards. However, it will prevent epoch advancement while alive,
-    /// so should be held for as short a duration as possible, or during periods where the
-    /// index is not under deletion.
+    /// re-acquiring any epoch guards. However, it will permit at most one epoch advancement
+    /// while alive, so should be held for as short a duration as possible, or during periods
+    /// where the index is not under deletion.
     pub fn write(&self) -> ANNResult<Write<'_, R, M>> {
         let guard = repr::private::Representation::write_guard(&self.representation)?;
         Ok(Write { index: self, guard })
@@ -252,8 +252,27 @@ where
     ///
     /// Returns `None` if the epoch could not be advanced. This should be called with some
     /// regularity on a non-critical thread.
-    pub fn reclaim(&self) -> Option<usize> {
+    pub fn try_reclaim(&self) -> Option<usize> {
         repr::private::Representation::reclaim(&self.representation)
+    }
+
+    /// Attempt a more aggressive epoch advancement.
+    ///
+    /// If no [`Read`], [`Write`], structs derived from them, or any struct prevents epoch
+    /// advancement are active before and during this call, all currently retired items
+    /// will be reclaimed.
+    pub fn try_reclaim_all(&self) -> Option<usize> {
+        let mut total = None;
+        for _ in 0..epoch::Registry::RECLAIM_DEPTH {
+            match self.try_reclaim() {
+                Some(reclaimed) => {
+                    let total: &mut usize = total.get_or_insert_default();
+                    *total = (*total).saturating_add(reclaimed);
+                },
+                None => break,
+            }
+        }
+        total
     }
 
     /// Return the [`Capacity`] of the index.
@@ -548,7 +567,8 @@ impl<M> Filtered<'_, M>
 where
     M: Id,
 {
-    /// Run [`diskann::graph::search::InlineFilterSearch`] and store the results in `output`.
+    /// Run [`diskann::graph::search::filtered::InlineFilterSearch`] and store the results
+    /// in `output`.
     pub fn inline_filtered<O>(
         &mut self,
         params: diskann::graph::search::filtered::InlineFilterSearch,
@@ -567,7 +587,8 @@ where
         poll(fut)
     }
 
-    /// Run [`diskann::graph::search::MultihopFilterSearch`] and store the results in `output`.
+    /// Run [`diskann::graph::search::filtered::MultihopFilterSearch`] and store the results
+    /// in `output`.
     pub fn multihop_filtered<O>(
         &mut self,
         params: diskann::graph::search::filtered::MultihopFilterSearch,
@@ -899,12 +920,12 @@ mod tests {
             "could not allocate a new slot",
         );
 
-        assert!(index.reclaim().is_none());
+        assert!(index.try_reclaim().is_none());
         drop(filtered);
         drop(read);
 
         // Need to advance one epoch before the next implicit epoch advancement will succeed.
-        assert_eq!(index.reclaim(), Some(0));
+        assert_eq!(index.try_reclaim(), Some(0));
         let write = index.write().unwrap();
 
         // We can't insert an existing ID.

@@ -96,15 +96,22 @@ impl IntoIterator for StartPoint {
 /// # Examples
 ///
 /// ```rust
-/// use diskann::graph::test::index::{Config, StartPoint};
+/// use diskann::graph::{self, test::index::{Config, StartPoint}};
 /// use diskann_vector::distance::Metric;
+///
+/// let graph = graph::config::Builder::new(
+///    8,
+///    graph::config::MaxDegree::new(10),
+///    100,
+///    (Metric::L2).into(),
+/// ).build().unwrap();
 ///
 /// let start_points = vec![
 ///     StartPoint::new(0, vec![1.0, 2.0, 3.0]),
 ///     StartPoint::new(1, vec![4.0, 5.0, 6.0]),
 /// ];
 ///
-/// let config = Config::new(Metric::L2, 10, start_points).unwrap();
+/// let config = Config::new(graph, Metric::L2, start_points).unwrap();
 /// ```
 #[derive(Debug, Clone)]
 pub struct Config {

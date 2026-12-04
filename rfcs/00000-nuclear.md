@@ -41,6 +41,10 @@
 
 ### TODO List
 
+Outstanding landing work and explicit follow-ups are tracked in
+[Nuclear migration TODOs](00000-nuclear-todos.md). The file list below is a
+historical review inventory, not the current completion checklist.
+
 Cargo.toml
 src/lib.rs *
 src/id.rs *
