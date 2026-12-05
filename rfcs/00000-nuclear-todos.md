@@ -36,7 +36,7 @@ required for this PR.
 - [X] Correct inmem `read`/`write` documentation: a guard permits one epoch
   advancement, then prevents further advancement while its epoch remains old.
   Short guard lifetimes alone do not ensure immediate slot reuse.
-- [ ] Measure matched old/new disk search QPS, latency, and allocation behavior.
+- [X] Measure matched old/new disk search QPS, latency, and allocation behavior.
   Provider/PQ scratch pooling remains; graph candidate/visited/beam reuse was
   lost for callers that enabled the old pool. Decide whether a narrow bridge is
   needed without importing the deferred workspace redesign.
