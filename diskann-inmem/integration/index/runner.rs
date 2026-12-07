@@ -104,10 +104,7 @@ impl diskann_benchmark_runner::Benchmark for FullTest {
             data.as_view(),
         )?;
         let build = match build.insert {
-            parse::Insert::Single => {
-                let rt = diskann_benchmark_core::tokio::runtime(1)?;
-                ops::insert(&*index, data.as_view(), rt.handle())?
-            }
+            parse::Insert::Single => ops::insert(&*index, data.as_view())?,
             parse::Insert::Multi { batch_size } => {
                 let rt = diskann_benchmark_core::tokio::runtime(
                     build.config.max_minibatch_par().into(),
@@ -116,15 +113,13 @@ impl diskann_benchmark_runner::Benchmark for FullTest {
             }
         };
 
-        let rt = diskann_benchmark_core::tokio::runtime(1)?;
-
         let parse::Search {
             knn,
             inline_filter,
             multihop_filter,
         } = search;
 
-        let knn = ops::knn(&*index, knn, queries.as_view(), rt.handle())?;
+        let knn = ops::knn(&*index, knn, queries.as_view())?;
         let inline_filter = match inline_filter {
             Some(search) => {
                 ops::filter_search(&*index, &labels, search.common(), queries.as_view())?
@@ -238,17 +233,14 @@ impl diskann_benchmark_runner::Benchmark for PartialTest {
 
         let index = factory::create_partial(input.data.metric, &build.config, data.as_view())?;
 
-        let rt = diskann_benchmark_core::tokio::runtime(1)?;
         let build = match build.insert {
-            parse::Insert::Single => ops::insert(&*index, data.as_view(), rt.handle())?,
+            parse::Insert::Single => ops::insert(&*index, data.as_view())?,
             parse::Insert::Multi { .. } => {
                 anyhow::bail!("partial-tests do not support multi-insert");
             }
         };
 
-        let rt = diskann_benchmark_core::tokio::runtime(1)?;
-
-        let knn = ops::knn(&*index, search, queries.as_view(), rt.handle())?;
+        let knn = ops::knn(&*index, search, queries.as_view())?;
 
         let build_and_search = BuildAndSearch {
             build,
