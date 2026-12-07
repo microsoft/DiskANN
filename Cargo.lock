@@ -751,6 +751,7 @@ dependencies = [
  "flatbuffers",
  "half",
  "libc",
+ "num-traits",
  "rand",
  "rand_distr",
  "raw-cpuid",
