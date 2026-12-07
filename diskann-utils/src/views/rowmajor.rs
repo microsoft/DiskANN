@@ -1114,7 +1114,7 @@ impl<'a, T> ReborrowMut<'a> for Owned<T> {
 /// allocation. After either operation, every element holds a valid `T`, but the
 /// values are unspecified: write the matrix before you read it.
 ///
-/// To append rows while preserving existing values, use [`Resizable::expand_rows`].
+/// To append rows while preserving existing values, use [`Resizable::expand_rows_with`].
 ///
 /// ```
 /// use diskann_utils::views::rowmajor::{Matrix, MatrixMut, Resizable};
@@ -1124,9 +1124,9 @@ impl<'a, T> ReborrowMut<'a> for Owned<T> {
 /// scratch.as_mut_slice().fill(1.0);
 /// assert_eq!((scratch.nrows(), scratch.ncols()), (2, 3));
 ///
-/// scratch.expand_rows(1, || 2.0).unwrap();
+/// scratch.expand_rows_with(1, |rc| (rc.row + rc.col) as f32).unwrap();
 /// assert_eq!(scratch.row(1), &[1.0, 1.0, 1.0]);
-/// assert_eq!(scratch.row(2), &[2.0, 2.0, 2.0]);
+/// assert_eq!(scratch.row(2), &[2.0, 3.0, 4.0]);
 /// ```
 #[derive(Debug, Clone)]
 pub struct Resizable<T> {
@@ -1189,9 +1189,10 @@ impl<T> Resizable<T> {
 
     /// Append `by` rows, preserving the column count and all existing rows.
     ///
-    /// Elements outside the current shape may be dropped. `f` is called once
-    /// per new element in row-major order. Appending zero rows or growing a
-    /// matrix with zero columns does not call `f`.
+    /// Elements outside the current shape may be dropped. `f` receives each
+    /// new element's [`RowCol`] in the expanded matrix, once per element in
+    /// row-major order. Appending zero rows or growing a matrix with zero
+    /// columns does not call `f`.
     ///
     /// # Errors
     ///
@@ -1201,20 +1202,37 @@ impl<T> Resizable<T> {
     /// # Panics
     ///
     /// If `f` panics, the original shape and its elements are preserved.
-    pub fn expand_rows<F>(&mut self, by: usize, f: F) -> Result<(), ExpandRowsError>
+    pub fn expand_rows_with<F>(&mut self, by: usize, mut f: F) -> Result<(), ExpandRowsError>
     where
-        F: FnMut() -> T,
+        F: FnMut(RowCol) -> T,
     {
-        let nrows = self
-            .nrows()
+        let first_row = self.nrows();
+        let nrows = first_row
             .checked_add(by)
             .ok_or(ExpandRowsError::RowCountOverflow)?;
 
         let layout = Layout::new(nrows, self.ncols())?;
 
-        // Append at the end of the visible rows, not the end of an earlier shape.
+        // Append at the end of the visible rows.
         self.data.truncate(self.layout.num_elements());
-        self.data.resize_with(layout.num_elements(), f);
+
+        let mut cursor = RowCol {
+            row: first_row,
+            col: 0,
+        };
+
+        self.data.resize_with(layout.num_elements(), || {
+            let value = f(cursor);
+            cursor.col += 1;
+
+            if cursor.col == layout.ncols() {
+                cursor.col = 0;
+                cursor.row += 1;
+            }
+
+            value
+        });
+
         self.layout = layout;
         Ok(())
     }
@@ -1511,7 +1529,7 @@ impl<'a, T> ReborrowMut<'a> for Mut<'_, T> {
 // Errors //
 //--------//
 
-/// Errors from [`Resizable::expand_rows`].
+/// Errors from [`Resizable::expand_rows_with`].
 #[derive(Debug, Error, Clone, Copy)]
 pub enum ExpandRowsError {
     /// The sum of the current and additional row counts does not fit in a `usize`.
@@ -2822,7 +2840,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resizable_expand_rows() {
+    fn test_resizable_expand_rows_with() {
         let mut m = Resizable::with_capacity(8);
         assert!(m.capacity() >= 8);
         m.resize_with(4, 2, || NonZeroUsize::MAX).unwrap();
@@ -2830,28 +2848,33 @@ mod tests {
 
         let expected: Vec<_> = (1..=10).map(|i| NonZeroUsize::new(i).unwrap()).collect();
         m.as_mut_slice().copy_from_slice(&expected[..4]);
-        let mut values = expected[4..].iter().copied();
+        let mut indices = 4..expected.len();
 
         // Grow immediately after a shrink, append nothing, then grow past the original shape.
         for (by, nrows) in [(1, 3), (0, 3), (2, 5)] {
-            m.expand_rows(by, || values.next().unwrap()).unwrap();
+            m.expand_rows_with(by, |rc| {
+                let i = indices.next().unwrap();
+                assert_eq!((rc.row, rc.col), (i / 2, i % 2));
+                expected[i]
+            })
+            .unwrap();
             let len = nrows * 2;
             assert_eq!(m.nrows(), nrows);
             assert_eq!(m.ncols(), 2);
             assert_eq!(m.as_slice(), &expected[..len]);
-            assert_eq!(values.len(), expected.len() - len);
+            assert_eq!(indices.len(), expected.len() - len);
         }
     }
 
     #[test]
-    fn test_resizable_expand_rows_errors() {
+    fn test_resizable_expand_rows_with_errors() {
         let expected = Ref::row_vector(&[0u8, 1]);
         let mut m = Resizable::from(expected.to_rowmajor_owned());
 
         // Byte span and element count overflow, respectively.
         for by in [isize::MAX as usize / 2, usize::MAX - 1] {
             assert!(matches!(
-                m.expand_rows(by, || unreachable!()),
+                m.expand_rows_with(by, |_| unreachable!()),
                 Err(ExpandRowsError::Layout(_))
             ));
             assert_eq!(m.as_view(), expected);
@@ -2859,19 +2882,19 @@ mod tests {
 
         let mut values = std::iter::once(2);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            m.expand_rows(1, || values.next().expect("initializer ran out"))
+            m.expand_rows_with(1, |_| values.next().expect("initializer ran out"))
         }));
         assert!(result.is_err());
         assert_eq!(m.as_view(), expected);
 
         // Empty rows can reach the row count limit without allocating.
         m.clear();
-        m.expand_rows(usize::MAX, || unreachable!()).unwrap();
+        m.expand_rows_with(usize::MAX, |_| unreachable!()).unwrap();
         let layout = Layout::new(usize::MAX, 0).unwrap();
         assert_eq!(m.layout(), layout);
         assert!(m.as_slice().is_empty());
         assert!(matches!(
-            m.expand_rows(1, || unreachable!()),
+            m.expand_rows_with(1, |_| unreachable!()),
             Err(ExpandRowsError::RowCountOverflow)
         ));
         assert_eq!(m.layout(), layout);
