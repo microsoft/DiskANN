@@ -1,21 +1,21 @@
 # DiskANN3: A Composable Vector Indexing Library
 
-DiskANN3 is a composable library for bringing scalable, accurate and cost-effective vector indexing to multiple databases. It draws on research from the DiskANN project. See the [research overview](https://github.com/microsoft/DiskANN/wiki/DiskANN-Project-and-Research-Overview-(2018%E2%80%90present)) page for more details and references. 
+DiskANN3 is a composable library for bringing scalable, accurate and cost-effective vector indexing to multiple databases. It draws on research from the DiskANN project. See the [research overview](https://github.com/microsoft/DiskANN/wiki/DiskANN-Project-and-Research-Overview-(2018%E2%80%90present)) page for more details and references.
 
-To use DiskANN3 in your system, you would implement the `DataProvider` trait for your store to describe how index terms such as vectors, adjacency lists should be store and retrieved. DiskANN3 provides vector update and query API to users and internally uses the implementation of `DataProvider` trait to serve these requests.
+The core algorithms in the `diskann` crate provide building blocks for high-performance, storage-agnostic, concurrent vector indexing.
 
-This repo offers the following Provider implementations as illustrative examples: 
-- In-memory providers, for maximum performance. These are volatile and not intended for use in databases. DiskANN3 + in-memory providers [outperforms](https://github.com/microsoft/DiskANN/wiki/Perf:-In%E2%80%90memory-providers) HNSWlib on throughput.
-- Disk provider, for larger than memory support. This is intended to match the performormance of the first version of DiskANN reported in [NeurIPS'19 Paper](https://papers.nips.cc/paper/9527-rand-nsg-fast-accurate-billion-point-nearest-neighbor-search-on-a-single-node.pdf).
-- [Garnet](https://github.com/Microsoft/Garnet)-based provider for high-throughput scale up vector search, and as an example of mapping to a k-v store. This [outperforms](https://github.com/microsoft/DiskANN/wiki/Perf:-Garnet-Providers-vs-other-Vector-DBs-(Zilliz,-Pinecone,-etc.)) all vector DBs on throughput, latency and recall.
-- Bf-tree provider as an illustration of how to connect to a B-tree in your database. 
+This repo offers the following index implementations as illustrative examples:
+- In-memory indices, for maximum performance. These are volatile and not intended for use in databases. DiskANN3 + in-memory indices [outperforms](https://github.com/microsoft/DiskANN/wiki/Perf:-In%E2%80%90memory-providers) HNSWlib on throughput.
+- Disk index, for larger-than-memory support. This is intended to match the performance of the first version of DiskANN reported in [NeurIPS'19 Paper](https://papers.nips.cc/paper/9527-rand-nsg-fast-accurate-billion-point-nearest-neighbor-search-on-a-single-node.pdf).
+- [Garnet](https://github.com/Microsoft/Garnet)-based index for high-throughput scale-up vector search, and as an example of mapping to a k-v store. This [outperforms](https://github.com/microsoft/DiskANN/wiki/Perf:-Garnet-Providers-vs-other-Vector-DBs-(Zilliz,-Pinecone,-etc.)) all vector DBs on throughput, latency and recall.
+- Bf-tree provider as an illustration of how to connect to a B-tree in your database.
 
-The provider for [Cosmos DB NoSQL Vector Search](https://learn.microsoft.com/en-us/azure/cosmos-db/vector-search) is not included here but documented in the [VLDB'25 paper](https://www.vldb.org/pvldb/vol18/p5166-upreti.pdf). 
+The index for [Cosmos DB NoSQL Vector Search](https://learn.microsoft.com/en-us/azure/cosmos-db/vector-search) is not included here but documented in the [VLDB'25 paper](https://www.vldb.org/pvldb/vol18/p5166-upreti.pdf).
 
 The library supports the following algorithmic features
 - Real-time updates (using logic from [IP-DiskANN](https://arxiv.org/abs/2502.13826) and [Fresh-DiskANN](https://arxiv.org/abs/2105.09613)) that support stable recall under long update streams -- no merges, rebuilds, patches needed.
 - A diverse set of distance functions and quantizers (PQ, MinMax, Scalar, Spherical) implemented for x86 and aarch64.
-- Choice of memory tiers to allow operation at different price-performance points. 
+- Choice of memory tiers to allow operation at different price-performance points.
 - Vector search interfaces that allow pagination, range filters (e.g., dist<0.5), [diversity aware](https://arxiv.org/abs/2602.08742) top-k search.
 - Hooks to allow attribute filters (predicate) processing along with vector search.
 
