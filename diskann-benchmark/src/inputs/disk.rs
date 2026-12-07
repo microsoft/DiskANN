@@ -89,8 +89,11 @@ impl DiskSearchMode {
         post_processor: Option<&TopkPostProcessor>,
     ) -> SearchMode<'a> {
         let adaptive_l = self.adaptive_l.as_ref().map(|adaptive_l| {
-            graph::search::AdaptiveL::new(adaptive_l.sample_count.into(), adaptive_l.scale_factor)
-                .expect("validated adaptive L must construct")
+            graph::search::filtered::AdaptiveL::new(
+                adaptive_l.sample_count.into(),
+                adaptive_l.scale_factor,
+            )
+            .expect("validated adaptive L must construct")
         });
 
         match (
