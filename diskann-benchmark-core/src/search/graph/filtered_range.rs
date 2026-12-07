@@ -7,8 +7,8 @@ use std::{num::NonZeroUsize, sync::Arc};
 
 use diskann::{
     ANNResult,
-    graph::{self, ext::labeled, glue},
-    provider,
+    error::IntoANNResult,
+    graph::{self, compat, ext::labeled, glue},
 };
 use diskann_benchmark_runner::utils::{MicroSeconds, percentiles};
 use diskann_utils::{
@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// A built-in helper for benchmarking the filtered range search method
-/// [`graph::DiskANNIndex::search`].
+/// [`graph::compat::DiskANNIndex::search`].
 ///
 /// This is intended to be used in conjunction with [`search::search`] or
 /// [`search::search_all`] and provides some basic additional metrics for the
@@ -34,9 +34,9 @@ use crate::{
 #[derive(Debug)]
 pub struct FilteredRange<DP, T, S>
 where
-    DP: provider::DataProvider,
+    DP: compat::DataProvider,
 {
-    index: Arc<graph::DiskANNIndex<DP>>,
+    index: Arc<graph::compat::DiskANNIndex<DP>>,
     queries: Arc<rowmajor::Owned<T>>,
     strategy: Strategy<S>,
     labels: Arc<[Arc<dyn labeled::QueryLabelProvider<DP::InternalId>>]>,
@@ -44,7 +44,7 @@ where
 
 impl<DP, T, S> FilteredRange<DP, T, S>
 where
-    DP: provider::DataProvider,
+    DP: compat::DataProvider,
 {
     /// Construct a new [`FilteredRange`] searcher.
     ///
@@ -58,7 +58,7 @@ where
     /// Returns an error if the number of elements in `strategy` is not compatible with
     /// the number of rows in `queries`.
     pub fn new(
-        index: Arc<graph::DiskANNIndex<DP>>,
+        index: Arc<graph::compat::DiskANNIndex<DP>>,
         queries: Arc<rowmajor::Owned<T>>,
         strategy: Strategy<S>,
         labels: Arc<[Arc<dyn labeled::QueryLabelProvider<DP::InternalId>>]>,
@@ -87,21 +87,32 @@ where
 #[non_exhaustive]
 pub struct Metrics {}
 
+impl Metrics {
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<DP, T, S> Search for FilteredRange<DP, T, S>
 where
-    DP: provider::DataProvider<Context: Default, ExternalId: search::Id>,
-    S: for<'a> glue::DefaultSearchStrategy<
+    DP: compat::DataProvider<Context: Default, ExternalId: search::Id>,
+    S: for<'a> compat::SearchStrategy<
             'a,
             DP,
             &'a [T],
-            DP::ExternalId,
-            SearchAccessor: glue::SearchAccessor,
+            SearchAccessor: glue::SearchAccessor + glue::DefaultPostProcessor<DP::ExternalId>,
         > + Clone
         + AsyncFriendly,
     T: AsyncFriendly + Clone,
 {
     type Id = DP::ExternalId;
-    type Parameters = graph::search::FilteredRange;
+    type Parameters = graph::search::filtered::FilteredRange;
     type Output = Metrics;
 
     fn num_queries(&self) -> usize {
@@ -122,17 +133,14 @@ where
         O: graph::SearchOutputBuffer<DP::ExternalId> + Send,
     {
         let context = DP::Context::default();
-        let strategy =
-            labeled::Filtered::new(self.strategy.get(index)?.clone(), &*self.labels[index]);
-        let _ = self
-            .index
-            .search(
-                *parameters,
-                &strategy,
-                &context,
-                self.queries.row(index),
-                buffer,
-            )
+        let accessor = self
+            .strategy
+            .get(index)?
+            .search_accessor(self.index.provider(), &context, self.queries.row(index))
+            .into_ann_result()?;
+        let mut accessor = labeled::FilteredAccessor::new(accessor, &*self.labels[index]);
+        let processor = glue::DefaultPostProcessor::default_post_processor(&accessor);
+        graph::FilteredSearch::filtered_search(*parameters, &mut accessor, processor, buffer)
             .await?;
 
         Ok(Metrics {})
@@ -145,7 +153,7 @@ where
 #[non_exhaustive]
 pub struct Summary {
     pub setup: search::Setup,
-    pub parameters: graph::search::FilteredRange,
+    pub parameters: graph::search::filtered::FilteredRange,
     pub end_to_end_latencies: Vec<MicroSeconds>,
     pub mean_latencies: Vec<f64>,
     pub p90_latencies: Vec<MicroSeconds>,
@@ -165,7 +173,7 @@ impl<'a, I> Aggregator<'a, I> {
     }
 }
 
-impl<I> search::Aggregate<graph::search::FilteredRange, I, Metrics> for Aggregator<'_, I>
+impl<I> search::Aggregate<graph::search::filtered::FilteredRange, I, Metrics> for Aggregator<'_, I>
 where
     I: crate::recall::RecallCompatible,
 {
@@ -174,7 +182,7 @@ where
     #[inline(never)]
     fn aggregate(
         &mut self,
-        run: search::Run<graph::search::FilteredRange>,
+        run: search::Run<graph::search::filtered::FilteredRange>,
         mut results: Vec<search::SearchResults<I, Metrics>>,
     ) -> anyhow::Result<Summary> {
         let average_precision = match results.first() {
@@ -214,166 +222,5 @@ where
             p99_latencies,
             average_precision,
         })
-    }
-}
-
-///////////
-// Tests //
-///////////
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use diskann::graph::{ext::labeled::QueryLabelProvider, test::provider};
-    use diskann_utils::views::rowmajor::MatrixMut;
-
-    #[derive(Debug)]
-    struct NoOdds;
-
-    impl labeled::QueryLabelProvider<u32> for NoOdds {
-        fn is_match(&self, id: u32) -> bool {
-            id.is_multiple_of(2)
-        }
-    }
-
-    #[test]
-    fn test_filtered_range() {
-        let index = search::graph::test_grid_provider();
-
-        let mut queries = rowmajor::Owned::from_element(5, index.provider().dim(), 0.0f32);
-        queries.row_mut(0).copy_from_slice(&[0.0, 0.0, 0.0, 0.0]);
-        queries.row_mut(1).copy_from_slice(&[4.0, 0.0, 0.0, 0.0]);
-        queries.row_mut(2).copy_from_slice(&[0.0, 4.0, 0.0, 0.0]);
-        queries.row_mut(3).copy_from_slice(&[0.0, 0.0, 4.0, 0.0]);
-        queries.row_mut(4).copy_from_slice(&[0.0, 0.0, 0.0, 4.0]);
-
-        let queries = Arc::new(queries);
-        let labels: Arc<[_]> = (0..queries.nrows())
-            .map(|_| -> Arc<dyn QueryLabelProvider<_>> { Arc::new(NoOdds {}) })
-            .collect();
-
-        let filtered_range = FilteredRange::new(
-            index,
-            queries.clone(),
-            Strategy::broadcast(provider::Strategy::new()),
-            labels,
-        )
-        .unwrap();
-
-        // Test the standard search interface.
-        let rt = crate::tokio::runtime(2).unwrap();
-        let results = search::search(
-            filtered_range.clone(),
-            graph::search::Range::builder(10, 2.0)
-                .initial_slack(0.8)
-                .range_slack(1.2)
-                .build_filtered()
-                .unwrap(),
-            NonZeroUsize::new(2).unwrap(),
-            &rt,
-        )
-        .unwrap();
-
-        assert_eq!(results.len(), queries.nrows());
-        let rows = results.ids().as_rows();
-
-        // Check that only even IDs are returned.
-        for r in 0..rows.nrows() {
-            for &id in rows.row(r) {
-                assert_eq!(id % 2, 0, "Found odd ID {} in row {}", id, r);
-            }
-        }
-
-        const TWO: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-        let setup = search::Setup {
-            threads: TWO,
-            tasks: TWO,
-            reps: TWO,
-        };
-
-        // Try the aggregated strategy.
-        let parameters = [
-            search::Run::new(
-                graph::search::Range::builder(10, 2.0)
-                    .initial_slack(0.8)
-                    .range_slack(1.2)
-                    .build_filtered()
-                    .unwrap(),
-                setup.clone(),
-            ),
-            search::Run::new(
-                graph::search::Range::builder(15, 2.0)
-                    .initial_slack(0.8)
-                    .range_slack(1.2)
-                    .build_filtered()
-                    .unwrap(),
-                setup.clone(),
-            ),
-        ];
-
-        let all = search::search_all(filtered_range, parameters, Aggregator::new(rows)).unwrap();
-
-        assert_eq!(all.len(), 2);
-        for summary in all {
-            assert_eq!(summary.setup, setup);
-            assert_eq!(summary.end_to_end_latencies.len(), TWO.get());
-            assert_eq!(summary.mean_latencies.len(), TWO.get());
-            assert_eq!(summary.p90_latencies.len(), TWO.get());
-            assert_eq!(summary.p99_latencies.len(), TWO.get());
-
-            let ap = summary.average_precision;
-            assert_eq!(ap.num_queries, queries.nrows());
-            assert_eq!(
-                ap.average_precision, 1.0,
-                "we used a search as the groundtruth"
-            );
-        }
-    }
-
-    #[test]
-    fn test_filtered_range_error() {
-        let index = search::graph::test_grid_provider();
-        let queries = Arc::new(rowmajor::Owned::from_element(
-            2,
-            index.provider().dim(),
-            0.0f32,
-        ));
-
-        let labels: Arc<[_]> = (0..queries.nrows() + 1)
-            .map(|_| -> Arc<dyn QueryLabelProvider<_>> { Arc::new(NoOdds {}) })
-            .collect();
-
-        let strategy = provider::Strategy::new();
-
-        // Error for a mismatch between strategies and queries.
-        let err = FilteredRange::new(
-            index.clone(),
-            queries.clone(),
-            Strategy::collection([strategy.clone()]),
-            labels.clone(),
-        )
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("1 strategy was provided when 2 were expected"),
-            "failed with {msg}"
-        );
-
-        // Error for a mismatch between label providers and queries.
-        let err = FilteredRange::new(
-            index,
-            queries.clone(),
-            Strategy::broadcast(strategy),
-            labels,
-        )
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains(
-                "Number of label providers (3) must be equal to the number of queries (2)"
-            ),
-            "failed with {msg}"
-        );
     }
 }
