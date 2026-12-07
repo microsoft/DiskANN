@@ -15,9 +15,11 @@
 //! for binary vectors.
 
 mod quantizer;
+mod weighted;
 
 /////////////
 // Exports //
 /////////////
 
 pub use quantizer::BinaryQuantizer;
+pub use weighted::{QueryWeightedHamming, WeightedQueryError};
