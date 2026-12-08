@@ -3,21 +3,38 @@
  * Licensed under the MIT license.
  */
 
-use super::*;
-use diskann::ANNResult;
+//! Partition behavior through its public API, with a store that records every notification
+//! and can be made to reject writes.
+
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
+
+use diskann::{ANNError, ANNResult};
+use diskann_ivf::{
+    partition::{Partition, PartitionError},
+    store::{Placement, Relocation, VectorStore},
+    ListId, PointId,
+};
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 
 const A: ListId = ListId::new(5);
 const B: ListId = ListId::new(17);
 const C: ListId = ListId::new(200);
+const D: ListId = ListId::new(7);
+
+/// Mutating store calls allowed before the store rejects writes; `None` means unlimited.
+/// Shared with the test because the partition lends out its store only immutably.
+type WriteBudget = Rc<Cell<Option<usize>>>;
 
 /// One scalar per point. Track placements independently to catch stale or missing notifications.
 #[derive(Debug, Default)]
 struct TestStore {
     lists: HashSet<ListId>,
     rows: HashMap<PointId, (ListId, f32)>,
-    /// Mutating calls allowed before the store rejects writes; `None` means unlimited.
-    writes_left: Option<usize>,
+    writes_left: WriteBudget,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -33,11 +50,11 @@ enum TestStoreError {
 diskann::convert_error!(TestStoreError);
 
 impl TestStore {
-    fn check_write(&mut self) -> Result<(), TestStoreError> {
-        match &mut self.writes_left {
+    fn check_write(&self) -> Result<(), TestStoreError> {
+        match self.writes_left.get() {
             Some(0) => Err(TestStoreError::WriteRejected),
             Some(left) => {
-                *left -= 1;
+                self.writes_left.set(Some(left - 1));
                 Ok(())
             }
             None => Ok(()),
@@ -118,8 +135,12 @@ fn col(values: &[f32]) -> rowmajor::Ref<'_, f32> {
     rowmajor::Ref::column_vector(values)
 }
 
-fn populated() -> ANNResult<Partition<TestStore>> {
-    let mut p = Partition::new(TestStore::default());
+fn populated() -> ANNResult<(Partition<TestStore>, WriteBudget)> {
+    let budget = WriteBudget::default();
+    let mut p = Partition::new(TestStore {
+        writes_left: budget.clone(),
+        ..TestStore::default()
+    });
     p.create_list(A)?;
     p.create_list(B)?;
     p.insert_routed(
@@ -127,27 +148,29 @@ fn populated() -> ANNResult<Partition<TestStore>> {
         col(&[1.0, 2.0, 3.0, 4.0]),
         &[A, A, A, B],
     )?;
-    Ok(p)
+    Ok((p, budget))
 }
 
+/// The partition and the store agree on which lists are live and where every point lives.
 fn check_membership(p: &Partition<TestStore>) {
-    assert_eq!(p.lists.len(), p.store().lists.len());
+    let store = p.store();
+    for list in [A, B, C, D] {
+        assert_eq!(p.members(list).is_some(), store.lists.contains(&list));
+    }
     let mut seen = HashSet::new();
-    for &list in &p.store().lists {
-        for (slot, &id) in p.members(list).unwrap().iter().enumerate() {
+    for &list in &store.lists {
+        for &id in p.members(list).unwrap() {
             assert!(seen.insert(id));
-            assert_eq!(p.locations[&id].slot(), slot);
             assert!(p.contains(list, id));
-            assert_eq!(p.store().rows[&id].0, list);
+            assert_eq!(store.rows[&id].0, list);
         }
     }
-    assert_eq!(seen.len(), p.locations.len());
-    assert_eq!(seen.len(), p.store().rows.len());
+    assert_eq!(seen.len(), store.rows.len());
 }
 
 #[test]
 fn move_then_delete_uses_current_slots() -> ANNResult<()> {
-    let mut p = populated()?;
+    let (mut p, _) = populated()?;
     let [first, stay, last, other] = [42, 9, 13, 18].map(PointId::new);
     // Removing `first` swaps `last` into its slot; `last` is itself moved by this batch.
     p.reassign(&[(first, B), (stay, A), (last, B), (other, A)])?;
@@ -162,6 +185,7 @@ fn move_then_delete_uses_current_slots() -> ANNResult<()> {
     )?;
     assert_eq!(fit, [4.0, 1.0]);
 
+    // A stale slot after the moves would make this delete report `Inconsistent`.
     let touched = p.delete_batch(&[first, stay, first, last])?;
     assert_eq!(touched.len(), 2);
     assert!(touched.contains(&A) && touched.contains(&B));
@@ -180,7 +204,7 @@ fn move_then_delete_uses_current_slots() -> ANNResult<()> {
 
 #[test]
 fn direct_fitting_reads_return_the_store_error() -> ANNResult<()> {
-    let p = populated()?;
+    let (p, _) = populated()?;
     let id = PointId::new(100);
     let mut scratch = [0.0];
     let result = p.store().read_for_fit(
@@ -192,23 +216,10 @@ fn direct_fitting_reads_return_the_store_error() -> ANNResult<()> {
 }
 
 #[test]
-fn broken_bookkeeping_is_reported_instead_of_panicking() -> ANNResult<()> {
-    let mut p = populated()?;
-    let id = PointId::new(42);
-    // Point the reverse lookup past the end of the posting list.
-    p.locations.insert(id, Location::new(A, 99));
-    assert!(matches!(
-        p.delete_batch(&[id]),
-        Err(PartitionError::Inconsistent(bad)) if bad == id
-    ));
-    Ok(())
-}
-
-#[test]
 fn invalid_batches_publish_nothing() -> ANNResult<()> {
     use PartitionError::*;
 
-    let mut p = populated()?;
+    let (mut p, _) = populated()?;
     let live = PointId::new(42);
     let fresh = PointId::new(100);
     let before = p.store().rows.clone();
@@ -270,12 +281,12 @@ fn invalid_batches_publish_nothing() -> ANNResult<()> {
 
 #[test]
 fn store_errors_do_not_publish_membership_and_can_be_retried() -> ANNResult<()> {
-    let mut p = populated()?;
+    let (mut p, budget) = populated()?;
     let id = PointId::new(42);
     let fresh = PointId::new(77);
     p.create_list(C)?;
     let before = p.store().rows.clone();
-    p.vectors.writes_left = Some(0);
+    budget.set(Some(0));
     // A same-list move does not require the store even when it would reject a write.
     p.reassign(&[(id, A)])?;
     let err: ANNError = p.reassign(&[(id, B)]).unwrap_err().into();
@@ -285,12 +296,18 @@ fn store_errors_do_not_publish_membership_and_can_be_retried() -> ANNResult<()> 
     );
     assert!(p.insert_routed(&[fresh], col(&[5.0]), &[C]).is_err());
     assert!(p.delete_batch(&[id]).is_err());
-    assert!(p.retire_empty_list(C).is_err());
-    assert!(p.create_list(ListId::new(7)).is_err());
+    assert!(matches!(
+        p.retire_empty_list(C),
+        Err(PartitionError::Store { applied: 0, .. })
+    ));
+    assert!(matches!(
+        p.create_list(D),
+        Err(PartitionError::Store { applied: 0, .. })
+    ));
     assert_eq!(p.store().rows, before);
     check_membership(&p);
 
-    p.vectors.writes_left = None;
+    budget.set(None);
     p.reassign(&[(id, B)])?;
     p.delete_batch(&[id])?;
     p.retire_empty_list(C)?;
@@ -302,12 +319,12 @@ fn store_errors_do_not_publish_membership_and_can_be_retried() -> ANNResult<()> 
 fn store_failures_keep_the_applied_prefix() -> ANNResult<()> {
     use PartitionError::Store;
 
-    let mut p = populated()?;
+    let (mut p, budget) = populated()?;
     let [first, stay, last] = [42, 9, 13].map(PointId::new);
     let [x, y, z] = [7, 8, 11].map(PointId::new);
 
     // The second insert is rejected: `x` stays, and nothing after it is attempted.
-    p.vectors.writes_left = Some(1);
+    budget.set(Some(1));
     let result = p.insert_routed(&[x, y, z], col(&[7.0, 8.0, 11.0]), &[B, B, B]);
     assert!(matches!(result, Err(Store { applied: 1, .. })));
     assert!(p.contains(B, x));
@@ -315,21 +332,21 @@ fn store_failures_keep_the_applied_prefix() -> ANNResult<()> {
     check_membership(&p);
 
     // A same-list move takes effect without a store call; the second real move is rejected.
-    p.vectors.writes_left = Some(1);
+    budget.set(Some(1));
     let result = p.reassign(&[(first, A), (stay, B), (last, B)]);
     assert!(matches!(result, Err(Store { applied: 2, .. })));
     assert!(p.contains(A, first) && p.contains(B, stay) && p.contains(A, last));
     check_membership(&p);
 
     // A repeated ID counts toward `applied` without a second removal.
-    p.vectors.writes_left = Some(1);
+    budget.set(Some(1));
     let result = p.delete_batch(&[x, x, first]);
     assert!(matches!(result, Err(Store { applied: 2, .. })));
     assert!(p.list_of(x).is_none() && p.contains(A, first));
     check_membership(&p);
 
     // Retrying only the unapplied suffix completes each batch.
-    p.vectors.writes_left = None;
+    budget.set(None);
     p.insert_routed(&[y, z], col(&[8.0, 11.0]), &[B, B])?;
     p.reassign(&[(last, B)])?;
     p.delete_batch(&[first])?;

@@ -122,7 +122,10 @@ impl<P: VectorStore> Partition<P> {
 
         self.lists.try_reserve(1)?;
 
-        self.vectors.create_list(list).into_ann_result()?;
+        self.vectors
+            .create_list(list)
+            .into_ann_result()
+            .map_err(|source| PartitionError::Store { applied: 0, source })?;
 
         self.lists.insert(list, PostingList::default());
         Ok(())
@@ -144,7 +147,10 @@ impl<P: VectorStore> Partition<P> {
             return Err(PartitionError::ListNotEmpty { list, members });
         }
 
-        self.vectors.retire_empty_list(list).into_ann_result()?;
+        self.vectors
+            .retire_empty_list(list)
+            .into_ann_result()
+            .map_err(|source| PartitionError::Store { applied: 0, source })?;
 
         entry.remove();
         Ok(())
@@ -240,7 +246,9 @@ impl<P: VectorStore> Partition<P> {
             if !seen.insert(id) {
                 return Err(PartitionError::RepeatedReassignment(id));
             }
+            
             let from = self.list_of(id).ok_or(PartitionError::UnknownPoint(id))?;
+            
             if from != to {
                 arrivals.push(to);
             }
@@ -257,6 +265,7 @@ impl<P: VectorStore> Partition<P> {
                 .relocate(Relocation::new(id, from, to))
                 .into_ann_result()
                 .map_err(|source| PartitionError::Store { applied, source })?;
+
             self.unlink(id)?;
             let loc = self.append(id, to)?;
             // `unlink` confirmed `id` is present, so this overwrites without allocating.
@@ -361,4 +370,24 @@ impl<P: VectorStore> Partition<P> {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::store::{FlatStore, Plain};
+
+    #[test]
+    fn broken_bookkeeping_is_reported_instead_of_panicking() -> Result<(), PartitionError> {
+        let list = ListId::new(0);
+        let id = PointId::new(42);
+        let mut p = Partition::new(FlatStore::new(Plain::<f32>::new(1)));
+        p.create_list(list)?;
+        p.insert_routed(&[id], rowmajor::Ref::column_vector(&[1.0]), &[list])?;
+
+        // Point the reverse lookup past the end of the posting list.
+        p.locations.insert(id, Location::new(list, 99));
+        assert!(matches!(
+            p.delete_batch(&[id]),
+            Err(PartitionError::Inconsistent(bad)) if bad == id
+        ));
+        Ok(())
+    }
+}

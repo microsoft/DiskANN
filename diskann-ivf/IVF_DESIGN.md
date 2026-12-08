@@ -155,10 +155,17 @@ As in the [in-memory representation layer](../diskann-inmem/src/repr/mod.rs), se
 ```rust,ignore
 struct FlatStore<F: RowFormat> {
     format: F,
-    rows: Vec<F::Unit>,
+    slots: Slots<F::Unit>,
+    scratch: Vec<F::Unit>,  // one encoded row
+}
+
+struct Slots<U> {
+    rows: SlotRows<U>,
     slot_of: HashMap<PointId, usize>,
     free_slots: Vec<usize>,
 }
+
+struct SlotRows<U> { units: Vec<U>, width: usize, len: usize }
 
 trait RowFormat: Sealed {
     type Element;
@@ -172,9 +179,11 @@ trait RowFormat: Sealed {
 }
 ```
 
-`FlatStore<F>` stores one row of `F::Element` per insert. It checks the row's length, then passes the [format](src/store/format/mod.rs) the row and its slot; the format never sees point IDs, list IDs, or the free list. `RowFormat` is sealed rather than private because the store's public `Element` type names `F::Element`, and a private trait there does not compile. Callers can use the formats but cannot name or implement the trait. Each format has its own low-level error type, which need not convert to `ANNError`. [`FlatStoreError<E>`](src/store/flat.rs) carries it unchanged alongside the store's own validation errors and converts to `ANNError` as a whole. A rejected call leaves the stored rows unchanged; a slot outside the stored rows is reported as `Inconsistent`, a bug rather than bad input.
+`FlatStore<F>` stores one row of `F::Element` per insert. It checks the row's length and has the [format](src/store/format/mod.rs) encode it into one slot's worth of units; the format never sees point IDs, list IDs, or the free list. `RowFormat` is sealed rather than private because the store's public `Element` type names `F::Element`, and a private trait there does not compile. Callers can use the formats but cannot name or implement the trait. Each format has its own low-level error type, which need not convert to `ANNError`. [`FlatStoreError<E>`](src/store/flat/mod.rs) carries it unchanged alongside the store's own validation errors and converts to `ANNError` as a whole. A rejected call leaves the stored rows unchanged; broken slot bookkeeping is reported as `Inconsistent`, a bug rather than bad input.
 
-**Slot invariant:** For a fixed width `w = format.slot_width()` measured in `F::Unit`s, slot `s` occupies `rows[s * w .. (s + 1) * w]`. Between calls, each slot in `rows` is either mapped to one live point or appears exactly once in `free_slots`, so the slot count is `slot_of.len() + free_slots.len()` and zero-width rows need no special case. A store slot is independent of the point's offset in its posting list: creating or retiring an empty list and reassigning a point require no work in `FlatStore`.
+**Slot management:** [`Slots<U>`](src/store/flat/slots.rs) owns which point holds which slot and where each slot's units live; it stores already-encoded rows and never sees a format. `FlatStore` is left with shape checks and format calls, and never handles a slot number. Inside `Slots`, `SlotRows<U>` does the slot arithmetic and stores the slot count explicitly.
+
+**Slot invariant:** For a fixed width `w = format.slot_width()` measured in `F::Unit`s, slot `s` occupies `units[s * w .. (s + 1) * w]`. Between calls, each of the `len` slots is either mapped to one live point or appears exactly once in `free_slots`. Storing `len` means zero-width rows need no special case. A store slot is independent of the point's offset in its posting list: creating or retiring an empty list and reassigning a point require no work in `FlatStore`.
 
 | Row format | Slot contents | Write and read for fitting |
 | --- | --- | --- |
@@ -186,11 +195,15 @@ Each plain element type implements `RowFormat` directly rather than through `dis
 
 **Operations:**
 
-1. **Insert:** Check the row's length and that the point is new, and reserve one mapping. Reuse the most recently freed slot, or append one. Write the row, then pop the reused free entry and publish the mapping. If the write fails, truncate `rows` to its previous length: an appended slot disappears, a reused slot stays free, and no live row was overwritten.
+1. **Insert:** Check the row's length and encode it into `scratch`. Then `Slots` checks that the point is new and reserves one mapping, plus room for a slot if none is free. Only then does it copy the encoded row into the most recently freed slot or append one, pop the reused free entry, and publish the mapping; none of these steps can fail. A row the format rejects never reaches `Slots`, so nothing needs to be rolled back.
 2. **Delete:** Reserve one free-list entry before erasing the mapping, then recycle the slot; surviving rows do not shift. An unknown point is an error.
-3. **Read for fitting:** Validate the output shape once, gather slots by point ID in placement order, and delegate only the per-row decode to the format.
+3. **Read for fitting:** Validate the output shape once, look up each point's slot units in placement order, and delegate only the per-row decode to the format.
 
-**Rollback test case:** A failed write into a free slot leaves it free. After a retry fills that slot, a failed write into an appended slot is truncated. Neither failed ID becomes visible, and the live rows are unchanged. Plain rows cannot fail once the length is checked, so this test uses a failing format local to the store tests.
+- [x] Encode into scratch, then commit. Every fallible step precedes the first change, so a failed insert needs no undo.
+
+This costs one row copy per insert, which is small next to routing the row against every centroid. The alternative was a `diskann-inmem`-style guard, like its slot [`Exclusive`](../diskann-inmem/src/store/mod.rs): reserve a slot, let the format write in place, then `publish()`, with `Drop` removing an appended slot. It avoids the copy but adds a guard type, a `Drop` implementation, and undo cases for reused and appended slots. Keeping the slot map and the row table in one `Slots` type, rather than two types coordinated by `FlatStore`, gives the slot invariant a single owner. `SlotRows` is local rather than built on `rowmajor::Resizable`.
+
+**Rollback test cases:** A rejected encoding leaves `Slots` unchanged, whether the row would have reused a free slot or appended one, and the failed ID never becomes visible. Plain rows cannot fail once the length is checked, so the store's unit tests use a failing format of their own. `Slots` is tested directly for slot reuse, zero-width rows, and calls it rejects before changing anything.
 
 #### Search stays separate
 
@@ -325,7 +338,9 @@ src/
   partition.rs           Posting lists, reverse lookup, and membership changes
   store/
     mod.rs               VectorStore, Placement, Relocation
-    flat.rs              FlatStore: slots, ID lookup, and atomic per-point writes
+    flat/
+      mod.rs             FlatStore: shape checks and per-point format calls
+      slots.rs           Slots: slot ownership, row layout, and atomic per-point changes
     format/
       mod.rs             Sealed RowFormat contract
       plain.rs           Plain<T> for f32 and f16
@@ -342,15 +357,17 @@ src/
     insert.rs            Route inserts; decide splits and plan reassignment
     delete.rs            Remove points; decide merges and plan survivor moves
     query.rs             Probe centroids, scan live members, select top-k
+tests/
+  partition.rs           Partition scenarios through its public API, with a failure-injecting store
 ```
 
 Three boundaries keep extensions local:
 
 - **Routing is not clustering.** A future `centroids/graph.rs` implements centroid lifecycle, filtered lookup, and batch assignment as one backend. The index never synchronizes graph edges. A new fitter instead goes in `clustering/`: it works on the `f32` rows returned by `read_for_fit`, without allocating list IDs or moving points. The index decides **when** to split; the fitter decides **where** the child centers go.
-- **Encoding is not layout.** A new fixed-width encoding belongs beside `format/minmax.rs` and reuses `FlatStore`. A backend that physically packs rows by list belongs beside `store/flat.rs` and implements `VectorStore`. Neither changes `Partition`. A store with a new input element type needs a centroid backend that supports `AssignBatch` for that element; inputs that are not dense rows need the [input representation](#input-representation) revisited.
+- **Encoding is not layout.** A new fixed-width encoding belongs beside `format/minmax.rs` and reuses `FlatStore`. A backend that physically packs rows by list belongs beside `store/flat/` and implements `VectorStore`. Neither changes `Partition`. A store with a new input element type needs a centroid backend that supports `AssignBatch` for that element; inputs that are not dense rows need the [input representation](#input-representation) revisited.
 - **Search is not a build requirement.** `search.rs` owns the query-only contracts, not concrete backends. Searchable stores and centroid backends supply their implementations; `index/query.rs` composes them. `Partition` owns membership, not scanning or top-k.
 
-Expose the index and caller-facing configuration through the crate root and keep backend contracts available through their domain modules. Keep posting-list internals and slot offsets private, and seal `RowFormat`. Start Phase 1 with `ids.rs`, `partition.rs`, and `store/mod.rs`, with a failure-injecting store local to the partition tests. Add other modules and dependencies only when their first implementation lands.
+Expose the index and caller-facing configuration through the crate root and keep backend contracts available through their domain modules. Keep posting-list internals and slot offsets private, and seal `RowFormat`. Start Phase 1 with `ids.rs`, `partition.rs`, and `store/mod.rs`, with a failure-injecting store in the partition integration tests. Add other modules and dependencies only when their first implementation lands.
 
 ## Implementation conventions
 
@@ -359,4 +376,5 @@ Expose the index and caller-facing configuration through the crate root and keep
 - Follow the [in-memory provider's publication order](../diskann-inmem/src/provider/mod.rs): validate and reserve, call the fallible backend, then publish the bookkeeping without another fallible step. Borrow state rather than exposing mutable maps or adding locks where `&mut self` already excludes readers.
 - Give a component's expected validation failures concrete types, as in the [in-memory ID map](../diskann-inmem/src/ids.rs). Convert to [`ANNError`](../diskann/src/error/ann_error.rs) at algorithm boundaries with caller tracking; preserve the original cause of store failures. Report a broken private invariant as a distinct error rather than panicking.
 - As in the [in-memory representation tests](../diskann-inmem/src/repr/test/mod.rs), compare observable state with an independent reference. Include a handled failure followed by a retry, not just a successful build.
+- Test one component in an inline `#[cfg(test)] mod tests` in its module, even when the test uses only public methods; these tests may also inspect private state or implement sealed traits. Put multi-step scenarios that run through the public API, such as batches with injected store failures and retries, under `tests/`, mirroring the `src` module tree: one file per module, or a directory with `main.rs` for a module with submodules.
 - If an agreed contract cannot support an operation, stop at the failing case, identify the contract and the change it needs, and review it before proceeding. Do not add a fallback or a mutable accessor just to get past it.

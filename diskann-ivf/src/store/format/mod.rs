@@ -37,6 +37,8 @@ pub trait RowFormat: sealed::Sealed {
     /// Number of units in each slot.
     fn slot_width(&self) -> usize;
 
+    /// Encode `row` into `slot`. On success every unit of `slot` holds the encoding; on failure
+    /// its contents are unspecified.
     fn write_row(&self, row: &[Self::Element], slot: &mut [Self::Unit]) -> Result<(), Self::Error>;
 
     fn read_for_fit(&self, slot: &[Self::Unit], out: &mut [f32]) -> Result<(), Self::Error>;
