@@ -1619,6 +1619,10 @@ mod neighbor_priority_queue_test {
         queue.insert(Neighbor::new(2, 1.0));
         queue.insert(Neighbor::new(3, 2.0));
 
+        assert_eq!(
+            queue.iter().map(Neighbor::as_tuple).collect::<Vec<_>>(),
+            vec![(2, 1.0), (1, 1.0), (3, 2.0)],
+        );
         assert!(queue.remove(Neighbor::new(1, 1.0)));
         assert_eq!(queue.size(), 2);
         assert_eq!(queue.get(0).id, 2);
