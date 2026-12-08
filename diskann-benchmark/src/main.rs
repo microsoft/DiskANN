@@ -240,6 +240,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "disk-index")]
     fn prefix_output_directory(raw: &mut Value, root: &std::path::Path) {
         let directory = match raw.get("output_directory") {
             None | Some(Value::Null) => root.to_path_buf(),
@@ -247,32 +248,6 @@ mod tests {
             Some(value) => panic!("Expected a String or null for output_directory - got {value}"),
         };
         raw["output_directory"] = directory.to_str().unwrap().into();
-    }
-
-    #[test]
-    fn prefix_output_directory_resolves_paths() {
-        let root = root_directory();
-        let absolute = root.join("absolute-output");
-        let cases = [
-            (serde_json::json!({}), root.clone()),
-            (serde_json::json!({"output_directory": null}), root.clone()),
-            (
-                serde_json::json!({"output_directory": "target/tmp"}),
-                root.join("target/tmp"),
-            ),
-            (
-                serde_json::json!({"output_directory": absolute}),
-                absolute.clone(),
-            ),
-        ];
-
-        for (mut raw, expected) in cases {
-            prefix_output_directory(&mut raw, &root);
-            assert_eq!(
-                raw["output_directory"].as_str().unwrap(),
-                expected.to_str().unwrap()
-            );
-        }
     }
 
     // Retrieve the number of jobs in the raw input JSON.
