@@ -240,6 +240,15 @@ mod tests {
         }
     }
 
+    fn prefix_output_directory(raw: &mut Value, root: &std::path::Path) {
+        let directory = match raw.get("output_directory") {
+            None | Some(Value::Null) => root.to_path_buf(),
+                Some(Value::String(directory)) => root.join(directory),
+                    Some(value) => panic!("Expected a String or null for output_directory - got {value}"),
+        };
+        raw["output_directory"] = directory.to_str().unwrap().into();
+    }
+
     // Retrieve the number of jobs in the raw input JSON.
     //
     // The format is
@@ -787,16 +796,9 @@ mod tests {
     fn disk_index_filter_integration() {
         let mut raw = value_from_file(&example_directory().join("disk-index-filter.json"));
         prefix_search_directories(&mut raw, &root_directory());
+        prefix_output_directory(&mut raw, &root_directory());
 
         let tempdir = tempfile::tempdir().unwrap();
-        // Direct the index build artifacts into the tempdir (via the top-level
-        // output directory) so the test cleans up after itself instead of
-        // leaving them in the package directory.
-        raw["output_directory"] = tempdir
-            .path()
-            .to_str()
-            .expect("tempdir path should be valid UTF-8")
-            .into();
 
         let input_path = tempdir.path().join("disk-index-filter.json");
         save_to_file(&input_path, &raw);
