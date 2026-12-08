@@ -1,0 +1,288 @@
+/*
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT license.
+ */
+
+use super::*;
+use diskann::ANNResult;
+use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+
+const A: ListId = ListId::new(5);
+const B: ListId = ListId::new(17);
+const C: ListId = ListId::new(200);
+
+/// One scalar per point. Track placements independently to catch stale or missing notifications.
+#[derive(Debug, Default)]
+struct TestStore {
+    lists: HashSet<ListId>,
+    rows: HashMap<PointId, (ListId, f32)>,
+    reject_writes: bool,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+enum TestStoreError {
+    #[error("test store rejected write")]
+    WriteRejected,
+    #[error("wrong row count")]
+    RowCount,
+    #[error("wrong fitting scratch shape")]
+    FitShape,
+    #[error("test store has no row for {0:?}")]
+    MissingRow(PointId),
+}
+
+diskann::convert_error!(TestStoreError);
+
+impl TestStore {
+    fn check_write(&self) -> Result<(), TestStoreError> {
+        if self.reject_writes {
+            return Err(TestStoreError::WriteRejected);
+        }
+        Ok(())
+    }
+}
+
+impl VectorStore for TestStore {
+    type Vectors<'a> = &'a [f32];
+    type Error = TestStoreError;
+
+    fn logical_dim(&self) -> usize {
+        1
+    }
+
+    fn create_list(&mut self, list: ListId) -> Result<(), Self::Error> {
+        self.check_write()?;
+        assert!(self.lists.insert(list));
+        Ok(())
+    }
+
+    fn retire_empty_list(&mut self, list: ListId) -> Result<(), Self::Error> {
+        self.check_write()?;
+        assert!(self.rows.values().all(|&(source, _)| source != list));
+        assert!(self.lists.remove(&list));
+        Ok(())
+    }
+
+    fn insert(&mut self, placements: &[Placement], vectors: &[f32]) -> Result<(), Self::Error> {
+        self.check_write()?;
+        if placements.len() != vectors.len() {
+            return Err(TestStoreError::RowCount);
+        }
+        for (placement, &value) in placements.iter().zip(vectors) {
+            let list = placement.list();
+            assert!(self.lists.contains(&list));
+            assert!(self.rows.insert(placement.id(), (list, value)).is_none());
+        }
+        Ok(())
+    }
+
+    fn relocate(&mut self, moves: &[Relocation]) -> Result<(), Self::Error> {
+        self.check_write()?;
+        for change in moves {
+            let from = change.source();
+            let to = change.destination();
+            assert_ne!(from, to);
+            assert!(self.lists.contains(&to));
+            let (source, _) = self.rows.get_mut(&change.id()).unwrap();
+            assert_eq!(*source, from);
+            *source = to;
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, points: &[Placement]) -> Result<(), Self::Error> {
+        self.check_write()?;
+        for p in points {
+            assert_eq!(self.rows.remove(&p.id()).unwrap().0, p.list());
+        }
+        Ok(())
+    }
+
+    fn read_for_fit(
+        &self,
+        points: &[Placement],
+        mut out: rowmajor::Mut<'_, f32>,
+    ) -> Result<(), Self::Error> {
+        if out.nrows() != points.len() || out.ncols() != self.logical_dim() {
+            return Err(TestStoreError::FitShape);
+        }
+        for (p, value) in points.iter().zip(out.as_mut_slice()) {
+            let id = p.id();
+            let &(source, stored) = self.rows.get(&id).ok_or(TestStoreError::MissingRow(id))?;
+            assert_eq!(p.list(), source);
+            *value = stored;
+        }
+        Ok(())
+    }
+}
+
+fn populated() -> ANNResult<Partition<TestStore>> {
+    let mut p = Partition::new(TestStore::default());
+    p.create_list(A)?;
+    p.create_list(B)?;
+    p.insert_routed(
+        &[42, 9, 13, 18].map(PointId::new),
+        &[1.0, 2.0, 3.0, 4.0],
+        &[A, A, A, B],
+    )?;
+    Ok(p)
+}
+
+fn check_membership(p: &Partition<TestStore>) {
+    assert_eq!(p.lists.len(), p.store().lists.len());
+    let mut seen = HashSet::new();
+    for &list in &p.store().lists {
+        for (slot, &id) in p.members(list).unwrap().iter().enumerate() {
+            assert!(seen.insert(id));
+            assert_eq!(p.locations[&id].slot(), slot);
+            assert!(p.contains(list, id));
+            assert_eq!(p.store().rows[&id].0, list);
+        }
+    }
+    assert_eq!(seen.len(), p.locations.len());
+    assert_eq!(seen.len(), p.store().rows.len());
+}
+
+#[test]
+fn move_then_delete_uses_current_slots() -> ANNResult<()> {
+    let mut p = populated()?;
+    let [first, stay, last, other] = [42, 9, 13, 18].map(PointId::new);
+    // Removing `first` swaps `last` into its slot; `last` is itself moved by this batch.
+    p.reassign(&[(first, B), (stay, A), (last, B), (other, A)])?;
+    check_membership(&p);
+    assert!(p.contains(B, first) && p.contains(B, last));
+    assert!(p.contains(A, stay) && p.contains(A, other));
+
+    let mut fit = [0.0; 2];
+    p.store().read_for_fit(
+        &[Placement::new(other, A), Placement::new(first, B)],
+        rowmajor::Mut::column_vector(&mut fit),
+    )?;
+    assert_eq!(fit, [4.0, 1.0]);
+
+    let touched = p.delete_batch(&[first, stay, first, last])?;
+    assert_eq!(touched.len(), 2);
+    assert!(touched.contains(&A) && touched.contains(&B));
+    check_membership(&p);
+    assert_eq!(p.members(A), Some([other].as_slice()));
+    assert_eq!(p.members(B), Some([].as_slice()));
+    assert!(p.list_of(first).is_none());
+    p.retire_empty_list(B)?;
+    assert!(p.members(B).is_none());
+    assert!(p.delete_batch(&[first]).is_err());
+    p.insert_routed(&[first], &[8.0], &[A])?;
+    check_membership(&p);
+    assert_eq!(p.store().rows[&first], (A, 8.0));
+    Ok(())
+}
+
+#[test]
+fn direct_fitting_reads_return_the_store_error() -> ANNResult<()> {
+    let p = populated()?;
+    let id = PointId::new(100);
+    let mut scratch = [0.0];
+    let result = p.store().read_for_fit(
+        &[Placement::new(id, A)],
+        rowmajor::Mut::column_vector(&mut scratch),
+    );
+    assert_eq!(result, Err(TestStoreError::MissingRow(id)));
+    Ok(())
+}
+
+#[test]
+fn broken_bookkeeping_is_reported_instead_of_panicking() -> ANNResult<()> {
+    let mut p = populated()?;
+    let id = PointId::new(42);
+    // Point the reverse lookup past the end of the posting list.
+    p.locations.insert(id, Location::new(A, 99));
+    assert!(matches!(
+        p.delete_batch(&[id]),
+        Err(PartitionError::Inconsistent(bad)) if bad == id
+    ));
+    Ok(())
+}
+
+#[test]
+fn invalid_batches_publish_nothing() -> ANNResult<()> {
+    use PartitionError::*;
+
+    let mut p = populated()?;
+    let live = PointId::new(42);
+    let fresh = PointId::new(100);
+    let before = p.store().rows.clone();
+    assert!(matches!(
+        p.insert_routed(&[fresh], &[5.0], &[]),
+        Err(DestinationCountMismatch {
+            ids: 1,
+            destinations: 0
+        })
+    ));
+    assert!(
+        matches!(p.insert_routed(&[fresh, fresh], &[5.0, 6.0], &[A, B]), Err(DuplicateInsert(id)) if id == fresh)
+    );
+    assert!(
+        matches!(p.insert_routed(&[fresh, live], &[5.0, 6.0], &[A, B]), Err(PointAlreadyPresent(id)) if id == live)
+    );
+    assert!(matches!(
+        p.insert_routed(&[fresh], &[5.0], &[C]),
+        Err(UnknownList(C))
+    ));
+    assert!(matches!(p.insert_routed(&[], &[5.0], &[]), Err(Store(err))
+        if err.downcast_ref::<TestStoreError>() == Some(&TestStoreError::RowCount)));
+
+    assert!(matches!(p.reassign(&[(live, B), (fresh, B)]), Err(UnknownPoint(id)) if id == fresh));
+    assert!(
+        matches!(p.reassign(&[(live, B), (live, A)]), Err(RepeatedReassignment(id)) if id == live)
+    );
+    assert!(matches!(p.reassign(&[(live, C)]), Err(UnknownList(C))));
+    assert!(matches!(p.delete_batch(&[live, fresh]), Err(UnknownPoint(id)) if id == fresh));
+    assert!(matches!(
+        p.retire_empty_list(A),
+        Err(ListNotEmpty {
+            list: A,
+            members: 3
+        })
+    ));
+    let err: ANNError = p.retire_empty_list(C).unwrap_err().into();
+    assert!(matches!(
+        err.downcast_ref::<PartitionError>(),
+        Some(UnknownList(C))
+    ));
+    assert!(matches!(p.create_list(A), Err(ListAlreadyExists(A))));
+
+    p.insert_routed(&[], &[], &[])?;
+    assert!(p.delete_batch(&[])?.is_empty());
+    assert_eq!(p.store().rows, before);
+    check_membership(&p);
+    Ok(())
+}
+
+#[test]
+fn store_errors_do_not_publish_membership_and_can_be_retried() -> ANNResult<()> {
+    let mut p = populated()?;
+    let id = PointId::new(42);
+    let fresh = PointId::new(77);
+    p.create_list(C)?;
+    let before = p.store().rows.clone();
+    p.vectors.reject_writes = true;
+    // A same-list move does not require the store even when it would reject a write.
+    p.reassign(&[(id, A)])?;
+    let err: ANNError = p.reassign(&[(id, B)]).unwrap_err().into();
+    assert_eq!(
+        err.downcast_ref::<TestStoreError>(),
+        Some(&TestStoreError::WriteRejected)
+    );
+    assert!(p.insert_routed(&[fresh], &[5.0], &[C]).is_err());
+    assert!(p.delete_batch(&[id]).is_err());
+    assert!(p.retire_empty_list(C).is_err());
+    assert!(p.create_list(ListId::new(7)).is_err());
+    assert_eq!(p.store().rows, before);
+    check_membership(&p);
+
+    p.vectors.reject_writes = false;
+    p.reassign(&[(id, B)])?;
+    p.delete_batch(&[id])?;
+    p.retire_empty_list(C)?;
+    check_membership(&p);
+    Ok(())
+}
