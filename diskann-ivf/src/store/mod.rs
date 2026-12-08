@@ -5,8 +5,14 @@
 
 //! Build-side storage for points whose destinations have already been chosen.
 
+mod flat;
+mod format;
+
 use diskann::error::StandardError;
 use diskann_utils::views::rowmajor;
+
+pub use flat::{FlatStore, FlatStoreError};
+pub use format::{LengthMismatch, Plain};
 
 use crate::{ListId, PointId};
 
@@ -59,11 +65,12 @@ impl Relocation {
 
 /// Owns stored rows. Routing, posting-list membership and search are separate concerns.
 ///
-/// Each mutating call is all-or-nothing: on `Err`, live rows and their placements must be
-/// unchanged. The partition relies on this to publish its membership changes *after* success.
+/// Each mutating call changes at most one point and is all-or-nothing: on `Err`, live rows and
+/// their placements must be unchanged. The partition relies on this to publish each membership
+/// change *after* the store accepts it.
 pub trait VectorStore {
-    /// Input batch accepted by this store. The partition forwards it without inspecting rows.
-    type Vectors<'a>;
+    /// Element of an input row. A row holds [`Self::logical_dim`] elements.
+    type Element;
 
     /// Backend failure, kept concrete until a caller needs an algorithm-level error.
     type Error: StandardError;
@@ -77,22 +84,17 @@ pub trait VectorStore {
     /// Release any list-local storage. The partition has already verified the list is empty.
     fn retire_empty_list(&mut self, list: ListId) -> Result<(), Self::Error>;
 
-    /// Own the contents of row `i` under `placements[i]`.
+    /// Own the contents of `row` under `point`.
     ///
     /// # Errors
-    /// Reject mismatched row counts, invalid dimensions, or unencodable rows before publishing
-    /// any point in this call. This includes a nonempty batch with no placements.
-    fn insert(
-        &mut self,
-        placements: &[Placement],
-        vectors: Self::Vectors<'_>,
-    ) -> Result<(), Self::Error>;
+    /// Reject a row of the wrong length, an already-stored point, or an unencodable row.
+    fn insert(&mut self, point: Placement, row: &[Self::Element]) -> Result<(), Self::Error>;
 
-    /// Relocate live points without re-encoding them or changing their interpretation.
-    fn relocate(&mut self, moves: &[Relocation]) -> Result<(), Self::Error>;
+    /// Relocate a live point without re-encoding it or changing its interpretation.
+    fn relocate(&mut self, change: Relocation) -> Result<(), Self::Error>;
 
-    /// Remove the listed live points from their source lists in the store.
-    fn remove(&mut self, points: &[Placement]) -> Result<(), Self::Error>;
+    /// Remove a live point from its source list in the store.
+    fn remove(&mut self, point: Placement) -> Result<(), Self::Error>;
 
     /// Gather fitting coordinates into caller scratch in placement order.
     ///

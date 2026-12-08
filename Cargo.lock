@@ -672,6 +672,8 @@ version = "0.63.0"
 dependencies = [
  "diskann",
  "diskann-utils",
+ "diskann-vector",
+ "half",
  "thiserror 2.0.21",
 ]
 

@@ -8,6 +8,7 @@
 use std::collections::{hash_map::Entry, HashMap, HashSet, TryReserveError};
 
 use diskann::{error::IntoANNResult, ANNError};
+use diskann_utils::views::rowmajor::{self, Matrix};
 use thiserror::Error;
 
 use crate::{
@@ -27,6 +28,10 @@ pub enum PartitionError {
     ListNotEmpty { list: ListId, members: usize },
     #[error("expected one destination per point: {ids} IDs, {destinations} destinations")]
     DestinationCountMismatch { ids: usize, destinations: usize },
+    #[error("expected one row per point: {ids} IDs, {rows} rows")]
+    RowCountMismatch { ids: usize, rows: usize },
+    #[error("expected rows of {expected} elements but found {actual}")]
+    DimensionMismatch { expected: usize, actual: usize },
     #[error("{0:?} is already present in the partition")]
     PointAlreadyPresent(PointId),
     #[error("duplicate insert for {0:?} within the same batch")]
@@ -37,8 +42,10 @@ pub enum PartitionError {
     UnknownPoint(PointId),
     #[error("could not reserve space for partition membership")]
     Reserve(#[from] TryReserveError),
-    #[error("{0}")]
-    Store(#[from] ANNError),
+    /// The store rejected an entry. The first `applied` entries of the call stay published;
+    /// list operations report 0.
+    #[error("store failed after {applied} entries took effect")]
+    Store { applied: usize, source: ANNError },
     /// Internal bookkeeping is broken. This is a bug, not bad input. The store may already
     /// reflect the call, so discard the partition.
     #[error("partition bookkeeping is inconsistent for {0:?}")]
@@ -49,8 +56,9 @@ impl From<PartitionError> for ANNError {
     #[track_caller]
     fn from(error: PartitionError) -> Self {
         match error {
-            // Forward the converted store error without wrapping it again.
-            PartitionError::Store(source) => source,
+            // Forward the converted store error without wrapping it again. Callers that need
+            // `applied` read it before converting.
+            PartitionError::Store { source, .. } => source,
             other => Self::new(other),
         }
     }
@@ -83,8 +91,9 @@ impl Location {
 
 /// Owns the live lists, their reverse lookup, and the store holding their vectors.
 ///
-/// Every live point's location names its exact list entry. Mutations validate and reserve
-/// membership changes before calling the store; they publish them only after the store succeeds.
+/// Every live point's location names its exact list entry. A batch mutation validates and
+/// reserves for the whole batch before its first store call, then applies one point at a time,
+/// publishing each membership change only after the store accepts it.
 #[derive(Debug)]
 pub struct Partition<P> {
     lists: HashMap<ListId, PostingList>,
@@ -112,6 +121,7 @@ impl<P: VectorStore> Partition<P> {
         }
 
         self.lists.try_reserve(1)?;
+
         self.vectors.create_list(list).into_ann_result()?;
 
         self.lists.insert(list, PostingList::default());
@@ -157,15 +167,16 @@ impl<P: VectorStore> Partition<P> {
         &self.vectors
     }
 
-    /// Insert one point per destination in input order. The store validates the opaque rows.
+    /// Insert row `i` of `rows` as `ids[i]` into `destinations[i]`, in input order.
     ///
     /// # Errors
-    /// Rejects inconsistent lengths, duplicate or already-live point IDs, unknown destinations,
-    /// and store errors without publishing any member of this call.
+    /// Inconsistent lengths or row widths, duplicate or already-live point IDs, and unknown
+    /// destinations publish nothing. If the store rejects a row, the earlier rows stay published
+    /// and [`PartitionError::Store`] reports how many.
     pub fn insert_routed(
         &mut self,
         ids: &[PointId],
-        vectors: P::Vectors<'_>,
+        rows: rowmajor::Ref<'_, P::Element>,
         destinations: &[ListId],
     ) -> Result<(), PartitionError> {
         if ids.len() != destinations.len() {
@@ -174,31 +185,42 @@ impl<P: VectorStore> Partition<P> {
                 destinations: destinations.len(),
             });
         }
+        if rows.nrows() != ids.len() {
+            return Err(PartitionError::RowCountMismatch {
+                ids: ids.len(),
+                rows: rows.nrows(),
+            });
+        }
+        let dim = self.vectors.logical_dim();
+        if rows.ncols() != dim {
+            return Err(PartitionError::DimensionMismatch {
+                expected: dim,
+                actual: rows.ncols(),
+            });
+        }
 
         let mut seen = HashSet::with_capacity(ids.len());
-        let mut placements = Vec::with_capacity(ids.len());
-
-        for (&id, &list) in ids.iter().zip(destinations) {
+        for &id in ids {
             if self.locations.contains_key(&id) {
                 return Err(PartitionError::PointAlreadyPresent(id));
             }
             if !seen.insert(id) {
                 return Err(PartitionError::DuplicateInsert(id));
             }
-            placements.push(Placement::new(id, list));
         }
 
         self.reserve_destinations(destinations.iter().copied())?;
         self.locations.try_reserve(ids.len())?;
 
-        // Even when ids is empty, the store must check that the batch has zero rows.
-        self.vectors
-            .insert(&placements, vectors)
-            .into_ann_result()?;
+        for (applied, ((&id, &list), row)) in
+            ids.iter().zip(destinations).zip(rows.rows()).enumerate()
+        {
+            self.vectors
+                .insert(Placement::new(id, list), row)
+                .into_ann_result()
+                .map_err(|source| PartitionError::Store { applied, source })?;
 
-        for placement in placements {
-            let id = placement.id();
-            let loc = self.append(id, placement.list())?;
+            let loc = self.append(id, list)?;
             self.locations.insert(id, loc);
         }
         Ok(())
@@ -207,11 +229,12 @@ impl<P: VectorStore> Partition<P> {
     /// Apply one destination per point; unchanged placements do not reach the store.
     ///
     /// # Errors
-    /// Rejects repeated or missing point IDs, unknown destinations, and store errors.
-    /// No memberships change on error.
+    /// Repeated or missing point IDs and unknown destinations change nothing. If the store
+    /// rejects a move, the earlier moves stay published and [`PartitionError::Store`] reports
+    /// how many entries took effect.
     pub fn reassign(&mut self, moves: &[(PointId, ListId)]) -> Result<(), PartitionError> {
         let mut seen = HashSet::with_capacity(moves.len());
-        let mut changes = Vec::with_capacity(moves.len());
+        let mut arrivals = Vec::new();
 
         for &(id, to) in moves {
             if !seen.insert(id) {
@@ -219,21 +242,23 @@ impl<P: VectorStore> Partition<P> {
             }
             let from = self.list_of(id).ok_or(PartitionError::UnknownPoint(id))?;
             if from != to {
-                changes.push(Relocation::new(id, from, to));
+                arrivals.push(to);
             }
         }
 
-        if changes.is_empty() {
-            return Ok(());
-        }
+        self.reserve_destinations(arrivals.into_iter())?;
 
-        self.reserve_destinations(changes.iter().map(Relocation::destination))?;
-        self.vectors.relocate(&changes).into_ann_result()?;
-
-        for change in changes {
-            let id = change.id();
+        for (applied, &(id, to)) in moves.iter().enumerate() {
+            let from = self.list_of(id).ok_or(PartitionError::Inconsistent(id))?;
+            if from == to {
+                continue;
+            }
+            self.vectors
+                .relocate(Relocation::new(id, from, to))
+                .into_ann_result()
+                .map_err(|source| PartitionError::Store { applied, source })?;
             self.unlink(id)?;
-            let loc = self.append(id, change.destination())?;
+            let loc = self.append(id, to)?;
             // `unlink` confirmed `id` is present, so this overwrites without allocating.
             self.locations.insert(id, loc);
         }
@@ -245,30 +270,31 @@ impl<P: VectorStore> Partition<P> {
     /// a single delete set denotes the same removal; it is not removed or counted twice.
     ///
     /// # Errors
-    /// Rejects missing points (including points deleted in a prior call) and store errors,
-    /// leaving all memberships unchanged.
+    /// Missing points (including points deleted in a prior call) change nothing. If the store
+    /// rejects a removal, the earlier entries stay deleted and [`PartitionError::Store`] reports
+    /// how many took effect.
     pub fn delete_batch(&mut self, ids: &[PointId]) -> Result<Vec<ListId>, PartitionError> {
-        let mut seen = HashSet::with_capacity(ids.len());
-        let mut placements = Vec::with_capacity(ids.len());
         let mut touched = Vec::new();
         let mut seen_lists = HashSet::new();
         for &id in ids {
-            if seen.insert(id) {
-                let list = self.list_of(id).ok_or(PartitionError::UnknownPoint(id))?;
-                placements.push(Placement::new(id, list));
-                if seen_lists.insert(list) {
-                    touched.push(list);
-                }
+            let list = self.list_of(id).ok_or(PartitionError::UnknownPoint(id))?;
+            if seen_lists.insert(list) {
+                touched.push(list);
             }
         }
-        if !placements.is_empty() {
-            self.vectors.remove(&placements).into_ann_result()?;
 
-            for placement in placements {
-                let id = placement.id();
-                self.unlink(id)?;
-                self.locations.remove(&id);
-            }
+        for (applied, &id) in ids.iter().enumerate() {
+            // A repeated ID was already removed by its first occurrence.
+            let Some(list) = self.list_of(id) else {
+                continue;
+            };
+            self.vectors
+                .remove(Placement::new(id, list))
+                .into_ann_result()
+                .map_err(|source| PartitionError::Store { applied, source })?;
+
+            self.unlink(id)?;
+            self.locations.remove(&id);
         }
         Ok(touched)
     }
