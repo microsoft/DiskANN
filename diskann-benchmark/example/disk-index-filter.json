@@ -2,6 +2,7 @@
   "search_directories": [
     "test_data/disk_index_search"
   ],
+  "output_directory": "target/tmp",
   "jobs": [
     {
       "type": "disk-index",
