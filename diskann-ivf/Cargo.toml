@@ -10,6 +10,7 @@ readme = "IVF_DESIGN.md"
 
 [dependencies]
 diskann.workspace = true
+diskann-quantization.workspace = true
 diskann-utils.workspace = true
 diskann-vector.workspace = true
 half.workspace = true

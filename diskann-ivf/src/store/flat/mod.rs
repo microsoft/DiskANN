@@ -93,15 +93,18 @@ impl<F: RowFormat> VectorStore for FlatStore<F> {
 
     fn insert(&mut self, point: Placement, row: &[F::Element]) -> Result<(), Self::Error> {
         let dim = self.format.logical_dim();
+
         if row.len() != dim {
             return Err(FlatStoreError::Dimension {
                 expected: dim,
                 actual: row.len(),
             });
         }
+
         self.format
             .write_row(row, &mut self.scratch)
             .map_err(FlatStoreError::Format)?;
+
         self.slots.insert(point.id(), &self.scratch)
     }
 
@@ -138,6 +141,7 @@ impl<F: RowFormat> VectorStore for FlatStore<F> {
                 .read_for_fit(units, coordinates)
                 .map_err(FlatStoreError::Format)?;
         }
+
         Ok(())
     }
 }

@@ -292,7 +292,36 @@ self.partition.insert_routed(ids, rows, &destinations)?;
 
 **Search stays separate:** Probing centroids with an arbitrary query vector and a caller-selected metric is a search-side operation, not a build-side `nearest_lists` overload. A full probe can use `iter_live()` rather than depend on approximate routing.
 
-### 5. IvfIndex
+### 5. Clustering
+
+- [x] One concrete fitter, `KMeans`, fits the children of a list that splits. A fitter trait waits for a second fitter.
+
+```rust,ignore
+struct KMeans { k: NonZeroUsize, iterations: usize }
+
+impl KMeans {
+    const fn new(k: NonZeroUsize, iterations: usize) -> Self;
+    const fn k(&self) -> NonZeroUsize;
+    fn fit(&self, rows: rowmajor::Ref<'_, f32>) -> Result<Clusters, KMeansError>;
+}
+
+impl Clusters {
+    fn centers(&self) -> rowmajor::Ref<'_, f32>; // k × dim
+    fn nearest(&self) -> &[usize];               // one center index per row
+}
+```
+
+**Fitting:** The first `k` rows seed the centers, and [`lloyds`](../diskann-quantization/src/algorithms/kmeans/lloyds.rs) refines them for exactly `iterations` rounds; with none, the seeds are the centers. Lloyd's assigns rows before its last update, so `fit` discards those assignments and makes one more pass: `nearest[i]` is the index of the center nearest row `i` by squared L2, the first of equally near centers. Fitting is deterministic and needs no random generator.
+
+**Degenerate fits:** A center that a round leaves without rows moves to the origin. Repeated seeds therefore restart a center at the origin, and a list of identical rows keeps them all in one child and leaves the others empty. Both are valid splits.
+
+**Errors:** [`KMeansError`](src/clustering.rs) reports fewer rows than `k` and Lloyd's packing failure, and converts to `ANNError` as a whole. The index can't reach the first: `IvfConfig` requires `2 <= k <= split_threshold`, and only lists of at least `split_threshold` points split.
+
+**Index use:** `IvfConfig` holds the `KMeans` value. Planning a split reads the parent's rows and fits them; `fit` takes `&self`, so parents can be planned in parallel. Committing opens one child per center, in center order, then moves each point to the child at its `nearest` index.
+
+Alternatives considered: k-means++ seeding needs a random generator per parent and fails when a list has fewer distinct rows than `k`. A seeding or assignment policy parameter, as in #1187, adds generics with no second policy to choose. Grouping members by child is unnecessary, because `Partition::reassign` takes `(PointId, ListId)` pairs.
+
+### 6. IvfIndex
 
 **Draft public API:** Keep insert, split, reassignment, and merge in one index. `C` is the single centroid component. Search takes a logical `f32` query regardless of storage format; its search-side centroid probing bound is not yet specified.
 
@@ -365,9 +394,7 @@ src/
   centroids/
     mod.rs               CentroidRouter, Assign<E>, and AssignAmong<E>
     flat.rs              FlatCentroids: dense table and exact routing
-  clustering/
-    mod.rs               Fitting boundary: point coordinates in, child centers out
-    kmeans.rs            First fitter
+  clustering.rs          KMeans: Lloyd's algorithm seeded with a list's first rows
   search.rs              SearchParams and query-only contracts, including SearchAccessor
   index/
     mod.rs               IvfIndex, IvfConfig, and seeded construction
@@ -384,7 +411,7 @@ tests/
 
 Three boundaries keep extensions local:
 
-- **Routing is not clustering.** A future `centroids/graph.rs` implements centroid lifecycle, filtered lookup, and batch assignment as one backend. The index never synchronizes graph edges. A new fitter instead goes in `clustering/`: it works on the `f32` rows returned by `read_for_fit`, without allocating list IDs or moving points. The index decides **when** to split; the fitter decides **where** the child centers go.
+- **Routing is not clustering.** A future `centroids/graph.rs` implements centroid lifecycle, filtered lookup, and batch assignment as one backend. The index never synchronizes graph edges. Fitting instead lives in `clustering.rs`: it works on the `f32` rows returned by `read_for_fit`, without allocating list IDs or moving points, and a second fitter would turn the module into a directory with a shared contract. The index decides **when** to split; the fitter decides **where** the child centers go.
 - **Encoding is not layout.** A new fixed-width encoding belongs beside `format/minmax.rs` and reuses `FlatStore`. A backend that physically packs rows by list belongs beside `store/flat/` and implements `VectorStore`. Neither changes `Partition`. A store with a new input element type needs a centroid backend that supports `Assign` for that element; inputs that are not dense rows need the [input representation](#input-representation) revisited.
 - **Search is not a build requirement.** `search.rs` owns the query-only contracts, not concrete backends. Searchable stores and centroid backends supply their implementations; `index/query.rs` composes them. `Partition` owns membership, not scanning or top-k.
 

@@ -6,6 +6,7 @@
 //! Online, in-memory inverted-file (IVF) indexing for DiskANN.
 
 pub mod centroids;
+pub mod clustering;
 mod ids;
 pub mod partition;
 pub mod store;

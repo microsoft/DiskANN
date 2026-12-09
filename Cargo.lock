@@ -671,6 +671,7 @@ name = "diskann-ivf"
 version = "0.63.0"
 dependencies = [
  "diskann",
+ "diskann-quantization",
  "diskann-utils",
  "diskann-vector",
  "half",
