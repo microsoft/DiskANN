@@ -16,22 +16,19 @@
 //!
 //! There is plenty of room for improvement. This is just a starting point.
 
-use diskann_wide::{
-    SIMDMinMax, SIMDVector,
-    arch::{Architecture, Scalar},
-};
+use diskann_wide::arch::{Architecture, Scalar};
 
 use crate::matrix_kernels::{
     Cache,
     blocks::{
         packed,
-        packed_x_unpacked::{PanelIndex, Params, RowIndex, visit_a_panels_with_b_subviews},
+        packed_x_unpacked::{Params, visit_a_panels_with_b_subviews},
         unpacked,
     },
     bounds, driver,
+    microkernel::packed_x_unpacked::{MaxReduce, dot_tile},
     num::DimK,
-    packed_f32_x_unpacked_f32::{ExtraWide, dot_tile},
-    ptr::{MutSlice, Slice},
+    ptr::MutSlice,
     util::{self, Fold, Folder},
 };
 
@@ -67,18 +64,10 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
     ///
     /// `c` does not any specific initial value.
     ///
-    /// # Panics
-    ///
-    /// Panics if cache-blocking extents cannot be represented.
-    ///
     /// # Safety
     ///
     /// 1. `a.k()` and `b.k()` must be equal to `k`.
     /// 2. `c.len().div_ceil(MR)` must be equal to `a.blocks()`.
-    #[expect(
-        clippy::expect_used,
-        reason = "this driver has an infallible interface"
-    )]
     pub(crate) unsafe fn new(
         arch: A,
         a: packed::View<'a, f32, MR>,
@@ -103,8 +92,7 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
                 b,
                 c,
                 k,
-                Params::try_new(cache, a.block_stride(k).bytes(), b.stride(k).bytes(), NR)
-                    .expect("invalid packed x unpacked working set"),
+                Params::new(cache, a.block_stride(k).bytes(), b.stride(k).bytes(), NR),
             )
         }
     }
@@ -162,8 +150,8 @@ where
 
                 let panel_kernel = |a_panel: packed::Panel<'_, f32, MR>,
                                     b_panels: unpacked::View<'_, f32>,
-                                    a_block: PanelIndex,
-                                    _: RowIndex| {
+                                    a_block: packed::PanelIndex,
+                                    _: unpacked::BandIndex| {
                     let a_block = a_block.value();
                     // If we are in the very last block and we need to sub-fill, do that.
                     // Otherwise, reference the output in place.
@@ -284,7 +272,7 @@ where
     for<'a> MicroKernel<'a, A, MR, NR>: driver::MicroKernel,
 {
     #[inline(always)]
-    fn visit(&mut self, b: unpacked::Panel<'_, f32, NR>, _: usize) {
+    fn visit(&mut self, b: unpacked::Panel<'_, f32, NR>, _: unpacked::BandIndex) {
         // SAFETY: This is only used on contexts where `self.a.k()`, `b.k()`, and `self.k`
         // are all equal.
         let mut micro = unsafe { MicroKernel::new(self.arch, self.a, b, self.c, self.k) };
@@ -410,31 +398,6 @@ macro_rules! micro_kernel {
 
 micro_kernel!(Scalar, 8, { 2, 1 });
 
-trait MaxReduce<const ELEMENTS: usize>: ExtraWide<ELEMENTS> {
-    fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide;
-    fn max_into(self, max: Self::Wide, into: &mut [f32; ELEMENTS]);
-}
-
-impl MaxReduce<8> for Scalar {
-    #[inline(always)]
-    fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
-        core::array::from_fn(|i| lhs[i].max_simd(rhs[i]))
-    }
-
-    #[inline(always)]
-    fn max_into(self, lhs: Self::Wide, into: &mut [f32; 8]) {
-        // SAFETY: `into` has a length of exactly 8.
-        let previous = unsafe { self.load(Slice::new(into)) };
-        let max = Self::max(lhs, previous);
-
-        // SAFETY: Since `into.len()` is 8, the pointer offset and 4-wide SIMD stores are valid.
-        unsafe {
-            max[0].store_simd(into.as_mut_ptr());
-            max[1].store_simd(into.as_mut_ptr().add(4));
-        }
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
 mod x86_64 {
     use super::*;
@@ -448,66 +411,6 @@ mod x86_64 {
     micro_kernel!(V3, 16, { 6, 5, 4, 3, 2, 1 });
     micro_kernel!(V4, 16, { 6, 5, 4, 3, 2, 1 });
     micro_kernel!(V4, 32, { 6, 5, 4, 3, 2, 1 });
-
-    impl MaxReduce<16> for V3 {
-        #[inline(always)]
-        fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
-            core::array::from_fn(|i| lhs[i].max_simd(rhs[i]))
-        }
-
-        #[inline(always)]
-        fn max_into(self, lhs: Self::Wide, into: &mut [f32; 16]) {
-            // SAFETY: `into` has a length of exactly 16.
-            let previous = unsafe { self.load(Slice::new(into)) };
-            let max = Self::max(lhs, previous);
-
-            // SAFETY: Since `into.len()` is 16, the pointer offset and 8-wide SIMD stores are valid.
-            unsafe {
-                max[0].store_simd(into.as_mut_ptr());
-                max[1].store_simd(into.as_mut_ptr().add(8));
-            }
-        }
-    }
-
-    impl MaxReduce<16> for V4 {
-        #[inline(always)]
-        fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
-            lhs.max_simd(rhs)
-        }
-
-        #[inline(always)]
-        fn max_into(self, lhs: Self::Wide, into: &mut [f32; 16]) {
-            // SAFETY: `into` has a length of exactly 16.
-            let previous = unsafe { ExtraWide::<16>::load(self, Slice::new(into)) };
-            let max = <Self as MaxReduce<16>>::max(lhs, previous);
-
-            // SAFETY: Since `into.len()` is 16, the store is valid.
-            unsafe {
-                max.store_simd(into.as_mut_ptr());
-            }
-        }
-    }
-
-    impl MaxReduce<32> for V4 {
-        #[inline(always)]
-        fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
-            core::array::from_fn(|i| lhs[i].max_simd(rhs[i]))
-        }
-
-        #[inline(always)]
-        fn max_into(self, lhs: Self::Wide, into: &mut [f32; 32]) {
-            // SAFETY: `into` has a length of exactly 32.
-            let previous = unsafe { ExtraWide::<32>::load(self, Slice::new(into)) };
-            let max = <Self as MaxReduce<32>>::max(lhs, previous);
-
-            // SAFETY: Since `into.len()` is 32, the pointer offset and 16-wide SIMD stores
-            // are valid.
-            unsafe {
-                max[0].store_simd(into.as_mut_ptr());
-                max[1].store_simd(into.as_mut_ptr().add(16));
-            }
-        }
-    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -519,27 +422,6 @@ mod aarch64 {
     panel_kernel!(Neon, 8, 6, [1, 2, 3, 4, 5]);
 
     micro_kernel!(Neon, 8, { 6, 5, 4, 3, 2, 1 });
-
-    impl MaxReduce<8> for Neon {
-        #[inline(always)]
-        fn max(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
-            core::array::from_fn(|i| lhs[i].max_simd(rhs[i]))
-        }
-
-        #[inline(always)]
-        fn max_into(self, lhs: Self::Wide, into: &mut [f32; 8]) {
-            // SAFETY: `into` has a length of exactly 8.
-            let previous = unsafe { self.load(Slice::new(into)) };
-            let max = Self::max(lhs, previous);
-
-            // SAFETY: Since `into.len()` is 8, the pointer offset and 8-wide SIMD stores are
-            // valid.
-            unsafe {
-                max[0].store_simd(into.as_mut_ptr());
-                max[1].store_simd(into.as_mut_ptr().add(4));
-            }
-        }
-    }
 }
 
 ///////////
@@ -552,6 +434,7 @@ mod tests {
 
     use super::*;
 
+    use crate::matrix_kernels::ptr::Slice;
     use diskann_utils::views::rowmajor::Matrix;
     use rand::{SeedableRng, rngs::StdRng};
 

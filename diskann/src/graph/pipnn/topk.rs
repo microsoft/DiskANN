@@ -29,10 +29,9 @@ use diskann_utils::{
     slice::insert_sorted,
     views::rowmajor::{self, Matrix, MatrixMut},
 };
-use diskann_wide::BitMask;
-use diskann_wide::{Architecture, Const, SIMDMask, SIMDPartialOrd, SIMDVector};
+use diskann_wide::{SIMDPartialOrd, SIMDVector};
 
-const LANES: usize = 16;
+use super::simd::{LANES, Simd};
 
 /// The ID of an output slot that holds no candidate.
 pub(super) const UNASSIGNED: u32 = u32::MAX;
@@ -77,7 +76,7 @@ impl Default for Candidate {
 /// row has fewer than k distances that are not NaN or positive infinity, the
 /// remaining slots hold [`UNASSIGNED`]. `scratch` is reusable storage for values
 /// of k without a fixed-size nearest set.
-pub(super) fn select_top_k_ids<A: Architecture>(
+pub(super) fn select_top_k_ids<A: Simd>(
     arch: A,
     distances: rowmajor::Ref<'_, f32>,
     output: rowmajor::Mut<'_, u32>,
@@ -116,7 +115,7 @@ pub(super) fn select_top_k_ids<A: Architecture>(
 /// select either point. Slots that no pair fills hold [`Candidate::EMPTY`].
 /// `kth_distances` is reusable storage. It holds the k-th distance of each point
 /// after the scan.
-pub(super) fn select_top_k_symmetric<A: Architecture>(
+pub(super) fn select_top_k_symmetric<A: Simd>(
     arch: A,
     distances: rowmajor::Ref<'_, f32>,
     output: rowmajor::Mut<'_, Candidate>,
@@ -151,7 +150,7 @@ fn select_ids_with<A, Nearest>(
     mut output: rowmajor::Mut<'_, u32>,
     nearest: &mut Nearest,
 ) where
-    A: Architecture,
+    A: Simd,
     Nearest: AsMut<[Candidate]> + ?Sized,
 {
     for (ids, distances) in std::iter::zip(output.rows_mut(), distances.rows()) {
@@ -169,7 +168,7 @@ fn select_ids_with<A, Nearest>(
 #[inline]
 fn select_nearest<A, Nearest>(arch: A, nearest: &mut Nearest, distances: &[f32])
 where
-    A: Architecture,
+    A: Simd,
     Nearest: AsMut<[Candidate]> + ?Sized,
 {
     arch.run2(
@@ -199,7 +198,7 @@ fn scan_pairs<A, Nearest>(
     neighborhoods: &mut [Nearest],
     kth_distances: &mut Vec<f32>,
 ) where
-    A: Architecture,
+    A: Simd,
     Nearest: AsMut<[Candidate]>,
 {
     // The k-th distances live in their own array. One SIMD load then reads the
@@ -230,7 +229,7 @@ fn offer_pairs<A, Nearest>(
     neighborhoods: &mut [Nearest],
     kth_distances: &mut [f32],
 ) where
-    A: Architecture,
+    A: Simd,
     Nearest: AsMut<[Candidate]>,
 {
     arch.run3(
@@ -251,17 +250,14 @@ fn offer_pairs<A, Nearest>(
                 // different target, so the mask stays correct while lanes insert.
                 // `offer_group` must check again, because all its lanes share one set.
                 let target_kth = load_group(arch, &kth_distances.as_chunks::<LANES>().0[group]);
-                let mut eligible = active_lanes(values, target_kth);
+                let mut eligible = A::active_lanes(values.lt_simd(target_kth));
                 while eligible != 0 {
                     let lane = eligible.trailing_zeros() as usize;
                     eligible &= eligible - 1;
                     let candidate = Candidate::new(source as u32, group_distances[lane]);
                     let target = first + lane;
                     kth_distances[target] =
-                        insert_sorted(neighborhoods[target].as_mut(), candidate, |a, b| {
-                            a.distance < b.distance
-                        })
-                        .distance;
+                        insert_candidate(neighborhoods[target].as_mut(), candidate);
                 }
             }
             // The tail has fewer than `LANES` pairs. Offer each pair to both points
@@ -271,19 +267,12 @@ fn offer_pairs<A, Nearest>(
                 let target = first + offset;
                 if distance < kth_distance {
                     let candidate = Candidate::new(target as u32, distance);
-                    kth_distance =
-                        insert_sorted(neighborhoods[source].as_mut(), candidate, |a, b| {
-                            a.distance < b.distance
-                        })
-                        .distance;
+                    kth_distance = insert_candidate(neighborhoods[source].as_mut(), candidate);
                 }
                 if distance < kth_distances[target] {
                     let candidate = Candidate::new(source as u32, distance);
                     kth_distances[target] =
-                        insert_sorted(neighborhoods[target].as_mut(), candidate, |a, b| {
-                            a.distance < b.distance
-                        })
-                        .distance;
+                        insert_candidate(neighborhoods[target].as_mut(), candidate);
                 }
             }
             kth_distances[source] = kth_distance;
@@ -294,39 +283,40 @@ fn offer_pairs<A, Nearest>(
     );
 }
 
+#[inline(always)]
+fn insert_candidate(nearest: &mut [Candidate], candidate: Candidate) -> f32 {
+    insert_sorted(nearest, candidate, |a, b| a.distance < b.distance);
+    nearest.last().map_or(f32::INFINITY, |c| c.distance)
+}
+
 /// Offer the candidates of one group to a nearest set, and return the new k-th
 /// distance.
 ///
 /// `first_candidate` is the candidate ID of `distances[0]`, and `values` holds
 /// the same distances as `distances`.
 #[inline(always)]
-fn offer_group<V>(
-    arch: V::Arch,
+fn offer_group<A: Simd>(
+    arch: A,
     nearest: &mut [Candidate],
     first_candidate: usize,
     distances: &[f32; LANES],
-    values: V,
+    values: A::Vector,
     mut kth_distance: f32,
-) -> f32
-where
-    V: SIMDVector<Scalar = f32, ConstLanes = Const<LANES>> + SIMDPartialOrd,
-{
+) -> f32 {
     // An unfilled nearest set accepts every distance that is not NaN or positive
     // infinity, so a scalar scan skips the mask. On AVX2, removing this path cost
     // 3% of leaf ranking time at k = 3 and 20% for 100-leader rows at k = 3.
     if kth_distance == f32::INFINITY {
         return offer_each(nearest, first_candidate, distances, kth_distance);
     }
-    let mask: BitMask<LANES, V::Arch> = values.lt_simd(V::splat(arch, kth_distance)).into();
-    let mut eligible = mask.to_underlying();
+    let mut eligible = A::active_lanes(values.lt_simd(A::Vector::splat(arch, kth_distance)));
     while eligible != 0 {
         let lane = eligible.trailing_zeros() as usize;
         eligible &= eligible - 1;
         // An earlier insertion in this group can lower the k-th distance.
         if distances[lane] < kth_distance {
             let candidate = Candidate::new((first_candidate + lane) as u32, distances[lane]);
-            kth_distance =
-                insert_sorted(nearest, candidate, |a, b| a.distance < b.distance).distance;
+            kth_distance = insert_candidate(nearest, candidate);
         }
     }
     kth_distance
@@ -346,8 +336,7 @@ fn offer_each(
     for (offset, &distance) in distances.iter().enumerate() {
         if distance < kth_distance {
             let candidate = Candidate::new((first_candidate + offset) as u32, distance);
-            kth_distance =
-                insert_sorted(nearest, candidate, |a, b| a.distance < b.distance).distance;
+            kth_distance = insert_candidate(nearest, candidate);
         }
     }
     kth_distance
@@ -359,23 +348,13 @@ fn offer_each(
 /// large loop. Each group then pays a store and a dependent reload: on AVX2 that
 /// cost 11% of leaf ranking time.
 #[inline(always)]
-fn load_group<A: Architecture>(arch: A, group: &[f32; LANES]) -> A::f32x16 {
+fn load_group<A: Simd>(arch: A, group: &[f32; LANES]) -> A::Vector {
     // A vector with more lanes than `LANES` would read past `group`. Both sides
     // are constants, so a mismatch fails to compile.
-    const { assert!(A::f32x16::LANES == LANES) };
+    const { assert!(A::Vector::LANES == LANES) };
     // SAFETY: the assertion above proves that the load reads exactly the
     // `group.len()` readable values of `group`.
-    unsafe { A::f32x16::load_simd(arch, group.as_ptr()) }
-}
-
-#[inline(always)]
-fn active_lanes<V>(values: V, thresholds: V) -> u64
-where
-    V: SIMDVector<Scalar = f32, ConstLanes = Const<LANES>> + SIMDPartialOrd,
-    u64: From<<BitMask<LANES, V::Arch> as SIMDMask>::Underlying>,
-{
-    let mask: BitMask<LANES, V::Arch> = values.lt_simd(thresholds).into();
-    u64::from(mask.to_underlying())
+    unsafe { A::Vector::load_simd(arch, group.as_ptr()) }
 }
 
 #[cfg(test)]
@@ -487,8 +466,8 @@ mod tests {
         struct SelectionGrid;
 
         impl ArchCheck for SelectionGrid {
-            fn check<A: Architecture>(&self, arch: A) {
-                let lanes = LANES;
+            fn check<A: Simd>(&self, arch: A) {
+                let lanes = A::Vector::LANES;
                 let arch_name = std::any::type_name::<A>();
                 // An empty distance row has no matrix form here. The `empty_input` case of
                 // the selection test covers it.
@@ -576,8 +555,8 @@ mod tests {
         }
 
         impl ArchCheck for FloatBits {
-            fn check<A: Architecture>(&self, arch: A) {
-                let lanes = LANES;
+            fn check<A: Simd>(&self, arch: A) {
+                let lanes = A::Vector::LANES;
                 let arch_name = std::any::type_name::<A>();
                 // The first and last lanes of a group, the first lane of the next group,
                 // and the scalar tail.
@@ -649,8 +628,8 @@ mod tests {
         struct PairScanGrid;
 
         impl ArchCheck for PairScanGrid {
-            fn check<A: Architecture>(&self, arch: A) {
-                let lanes = LANES;
+            fn check<A: Simd>(&self, arch: A) {
+                let lanes = A::Vector::LANES;
                 let arch_name = std::any::type_name::<A>();
                 for point_count in [
                     lanes,

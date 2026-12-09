@@ -12,16 +12,7 @@ use diskann_utils::{
     views::rowmajor::{self, Matrix, MatrixMut},
 };
 use diskann_vector::{Norm, norm::FastL2NormSquared};
-use diskann_wide::{Architecture, SIMDFloat, SIMDMask, arch::Scalar};
-
-#[cfg(target_arch = "aarch64")]
-use diskann_wide::arch::aarch64::Neon;
-#[cfg(target_arch = "x86_64")]
-use diskann_wide::arch::x86_64::{V3, V4};
-
-diskann_wide::alias!(f32x4<A> = f32x4);
-diskann_wide::alias!(f32x8<A> = f32x8);
-diskann_wide::alias!(f32x16<A> = f32x16);
+use diskann_wide::Architecture;
 
 use crate::{
     matrix_kernels::{
@@ -31,8 +22,8 @@ use crate::{
             packed_x_unpacked::{Params, visit_a_panels_with_b_subviews},
             unpacked,
         },
+        microkernel::packed_x_unpacked::{TopKWide, dot_tile},
         num::{Bytes, DimK},
-        packed_f32_x_unpacked_f32::{ExtraWide, dot_tile},
     },
     multi_vector::{BlockTransposed, BlockTransposedRef, Candidate, Overflow},
 };
@@ -75,6 +66,7 @@ impl<const MR: usize> WithNorms<BlockTransposed<f32, MR>> {
 }
 
 fn squared_norms(matrix: rowmajor::Ref<'_, f32>, padded_rows: usize) -> Vec<f32> {
+    assert!(padded_rows >= matrix.nrows());
     if matrix.ncols() == 0 {
         return Vec::new();
     }
@@ -100,199 +92,157 @@ impl<N> Scoring<N> {
     }
 }
 
-impl Scoring<(&[f32], f32)> {
-    #[inline(always)]
-    fn distances<V, const N: usize>(self, arch: V::Arch, dot: V) -> V
-    where
-        V: SIMDFloat<Scalar = f32, ConstLanes = diskann_wide::Const<N>>,
-        diskann_wide::Const<N>: diskann_wide::SupportedLaneCount,
-    {
-        match self {
-            Self::InnerProduct => V::splat(arch, -1.0) * dot,
-            Self::L2((norms, b)) => {
-                assert_eq!(norms.len(), N);
-                // SAFETY: the checked norm slice covers all N lanes, including padding.
-                let a = unsafe { V::load_simd(arch, norms.as_ptr()) };
-                (a + V::splat(arch, b)) - V::splat(arch, 2.0) * dot
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
-struct Norms<'a> {
-    a: &'a [f32],
+struct Norms<'a, const MR: usize> {
+    a: &'a [[f32; MR]],
     b: &'a [f32],
 }
 
-impl Scoring<Norms<'_>> {
-    fn params<const MR: usize, const NR: usize>(
-        self,
-        cache: Cache,
-        dim: usize,
-        width: usize,
-    ) -> Option<Params> {
+impl<const MR: usize> Scoring<Norms<'_, MR>> {
+    fn params<const NR: usize>(self, cache: Cache, dim: usize, width: usize) -> Params {
         let norm = if matches!(self, Self::L2(_)) {
             size_of::<f32>()
         } else {
             0
         };
-        let codes = dim.checked_mul(size_of::<f32>())?;
+        let codes = dim.saturating_mul(size_of::<f32>());
         let row = codes
-            .checked_add(width.checked_mul(size_of::<Candidate>())?)?
-            .checked_add(size_of::<f32>())?
-            .checked_add(norm)?;
-        Params::try_new(
+            .saturating_add(width.saturating_mul(size_of::<Candidate>()))
+            .saturating_add(size_of::<f32>())
+            .saturating_add(norm);
+        Params::new(
             cache,
-            Bytes::new(MR.checked_mul(row)?),
-            Bytes::new(codes.checked_add(norm)?),
+            Bytes::new(MR.saturating_mul(row)),
+            Bytes::new(codes.saturating_add(norm)),
             NR,
         )
     }
 }
 
+#[derive(Debug)]
+struct Ones(u64);
+
+impl Ones {
+    #[inline(always)]
+    fn from_bits(bits: u64, valid: usize) -> Self {
+        debug_assert!(valid <= u64::BITS as usize);
+        let active = if valid == 0 {
+            0
+        } else {
+            u64::MAX >> (u64::BITS as usize - valid)
+        };
+        Self(bits & active)
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl Iterator for Ones {
+    type Item = usize;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            None
+        } else {
+            let next = self.0.trailing_zeros() as usize;
+            self.0 &= self.0 - 1;
+            Some(next)
+        }
+    }
+}
+
 #[expect(
     private_bounds,
-    reason = "callers need a backend bound, not the private SIMD selection interface"
+    reason = "only the backend bound is exposed outside matrix_kernels"
 )]
-pub(crate) trait Kernel<const MR: usize>: SelectionKernel<MR> {}
+pub(crate) trait Kernel<const MR: usize>: TopKWide<MR> + Architecture {}
 
-impl<A: SelectionKernel<MR>, const MR: usize> Kernel<MR> for A {}
+impl<A: TopKWide<MR> + Architecture, const MR: usize> Kernel<MR> for A {}
 
-trait SelectionKernel<const MR: usize>: ExtraWide<MR> + Architecture {
-    fn offer(
-        self,
-        column: Self::Wide,
-        rows: &mut SelectionRows<'_>,
-        score: Scoring<(&[f32], f32)>,
-        id: u32,
-    );
+/// Panel-aligned candidate rows paired with their padded cutoffs.
+struct SelectionPanels<'a, const MR: usize> {
+    candidates: rowmajor::Mut<'a, Candidate>,
+    cutoffs: Vec<[f32; MR]>,
 }
 
-/// Subviews retain a whole number of nonempty rows and padding only in cutoffs.
-/// Each logical cutoff equals its candidate row's last distance; padded cutoffs stay infinite.
-struct SelectionRows<'a> {
-    candidates: &'a mut [Candidate],
-    cutoffs: &'a mut [f32],
-    width: NonZeroUsize,
-    valid: usize,
-}
+impl<'a, const MR: usize> SelectionPanels<'a, MR> {
+    fn new(mut candidates: rowmajor::Mut<'a, Candidate>, panels: usize) -> Self {
+        const { assert!(MR > 0 && MR <= u64::BITS as usize) };
+        assert_eq!(candidates.nrows().div_ceil(MR), panels);
+        candidates.as_mut_slice().fill(Candidate::EMPTY);
+        Self {
+            candidates,
+            cutoffs: vec![[f32::INFINITY; MR]; panels],
+        }
+    }
 
-impl<'a> SelectionRows<'a> {
+    #[inline(always)]
     #[expect(
         clippy::expect_used,
-        reason = "a nonempty TopK scan has positive width and a representable padded row count"
+        reason = "panel index comes from the packed view that matches candidates.nrows()"
     )]
-    fn new<const MR: usize>(
-        mut output: rowmajor::Mut<'a, Candidate>,
-        cutoffs: &'a mut [f32],
-    ) -> Self {
-        const { assert!(MR > 0) };
-        let width = NonZeroUsize::new(output.ncols()).expect("nonempty TopK scan");
-        let valid = output.nrows();
-        let required = valid
-            .checked_next_multiple_of(MR)
-            .expect("padded row count overflow");
-        assert!(
-            cutoffs.len() >= required,
-            "cutoffs must cover the padded A rows"
-        );
-        output.as_mut_slice().fill(Candidate::EMPTY);
-        cutoffs.fill(f32::INFINITY);
-        Self {
-            candidates: output.into_mut_slice(),
-            cutoffs,
-            width,
-            valid,
+    fn panel_mut(&mut self, panel: packed::PanelIndex) -> SelectionGroup<'_, MR> {
+        let index = panel.value();
+        let first = index * MR;
+        let end = (first + MR).min(self.candidates.nrows());
+        SelectionGroup {
+            candidates: self
+                .candidates
+                .subview_mut(first..end)
+                .expect("panel rows in bounds"),
+            cutoffs: &mut self.cutoffs[index],
+        }
+    }
+}
+
+/// Logical candidate rows (`<= MR`) paired with their static-length cutoffs.
+/// Each logical cutoff equals its candidate row's last distance; padded cutoffs stay infinite.
+struct SelectionGroup<'a, const MR: usize> {
+    candidates: rowmajor::Mut<'a, Candidate>,
+    cutoffs: &'a mut [f32; MR],
+}
+
+impl<'a, const MR: usize> SelectionGroup<'a, MR> {
+    #[inline(always)]
+    fn offer_distances<A: TopKWide<MR>>(&mut self, arch: A, distances: A::Wide, id: u32) {
+        const { assert!(MR > 0 && MR <= u64::BITS as usize) };
+        let thresholds = arch.load_array(self.cutoffs);
+        let mask = Ones::from_bits(A::lt_mask(distances, thresholds), self.candidates.nrows());
+        if !mask.is_empty() {
+            self.insert_masked(mask, A::to_array(distances), id);
         }
     }
 
-    #[inline(always)]
-    fn sub_rows(&mut self, first: usize, padded_rows: usize) -> SelectionRows<'_> {
-        let valid = (self.valid - first).min(padded_rows);
-        let width = self.width.get();
-        SelectionRows {
-            candidates: &mut self.candidates[first * width..(first + valid) * width],
-            cutoffs: &mut self.cutoffs[first..first + padded_rows],
-            width: self.width,
-            valid,
-        }
-    }
-
-    #[inline(always)]
-    fn offer_distances<V, const N: usize>(&mut self, arch: V::Arch, distances: V, id: u32)
-    where
-        V: SIMDFloat<Scalar = f32, ConstLanes = diskann_wide::Const<N>>,
-        diskann_wide::Const<N>: diskann_wide::SupportedLaneCount,
-        u64: From<<<V::Mask as SIMDMask>::BitMask as SIMDMask>::Underlying>,
-    {
-        const { assert!(N > 0 && N <= u64::BITS as usize) };
-        assert_eq!(self.cutoffs.len(), N);
-        // SAFETY: sub_rows provides exactly N initialized cutoffs, including padded lanes.
-        let thresholds = unsafe { V::load_simd(arch, self.cutoffs.as_ptr()) };
-        let mut mask = u64::from(distances.lt_simd(thresholds).bitmask().to_underlying())
-            & (u64::MAX >> (u64::BITS as usize - self.valid));
-        if mask == 0 {
-            return;
-        }
-        let distances = distances.to_array();
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
+    #[cold]
+    #[inline(never)]
+    fn insert_masked(&mut self, mask: Ones, distances: [f32; MR], id: u32) {
+        for lane in mask {
             self.insert(lane, Candidate::new(id, distances[lane]));
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn insert(&mut self, lane: usize, candidate: Candidate) {
-        let width = self.width.get();
-        let row = &mut self.candidates[lane * width..(lane + 1) * width];
-        self.cutoffs[lane] = insert_sorted(row, candidate, |a, b| a.distance < b.distance).distance;
+        let row = self.candidates.row_mut(lane);
+        insert_sorted(row, candidate, |a, b| a.distance < b.distance);
+        if let Some(last) = row.last() {
+            self.cutoffs[lane] = last.distance;
+        }
     }
 }
-
-macro_rules! kernel {
-    ($arch:ty, $mr:literal, $lanes:literal, $vector:ty) => {
-        impl SelectionKernel<$mr> for $arch {
-            #[inline(always)]
-            fn offer(
-                self,
-                column: Self::Wide,
-                rows: &mut SelectionRows<'_>,
-                score: Scoring<(&[f32], f32)>,
-                id: u32,
-            ) {
-                for (group, dot) in column.into_iter().enumerate() {
-                    let first = group * $lanes;
-                    if first >= rows.valid {
-                        break;
-                    }
-                    let mut group_rows = rows.sub_rows(first, $lanes);
-                    let score = score.map(|(a, b)| (&a[first..first + $lanes], b));
-                    let distances = score.distances::<$vector, $lanes>(self, dot);
-                    group_rows.offer_distances::<$vector, $lanes>(self, distances, id);
-                }
-            }
-        }
-    };
-}
-
-kernel!(Scalar, 8, 4, f32x4<Scalar>);
-#[cfg(target_arch = "x86_64")]
-kernel!(V3, 16, 8, f32x8<V3>);
-#[cfg(target_arch = "x86_64")]
-kernel!(V4, 32, 16, f32x16<V4>);
-#[cfg(target_arch = "aarch64")]
-kernel!(Neon, 8, 4, f32x4<Neon>);
 
 /// The output is a nonempty-width view of the logical rows in this A panel.
 /// L2 norms cover this A panel and the remaining B subview; candidate IDs stay global.
 struct Tile<'a, A, const MR: usize> {
     arch: A,
     a: packed::Panel<'a, f32, MR>,
-    selection: SelectionRows<'a>,
-    score: Scoring<Norms<'a>>,
-    first_b: usize,
+    selection: SelectionGroup<'a, MR>,
+    score: Scoring<(&'a [f32; MR], &'a [f32])>,
+    first_b: unpacked::BandIndex,
     dim: DimK,
 }
 
@@ -304,28 +254,33 @@ impl<A: Kernel<MR>, const MR: usize, const NR: usize> unpacked::PanelVisitor<f32
         clippy::expect_used,
         reason = "B norms cover every remaining panel in the subview"
     )]
-    fn visit(&mut self, b: unpacked::Panel<'_, f32, NR>, start: usize) {
+    fn visit(&mut self, b: unpacked::Panel<'_, f32, NR>, start: unpacked::BandIndex) {
         // SAFETY: compute derives both panels from matrices with the same checked dim.
         let dots = unsafe { dot_tile(self.arch, self.a, b, self.dim) };
-        let first_b = self.first_b + start;
-        let score = match &mut self.score {
-            Scoring::InnerProduct => Scoring::InnerProduct,
-            Scoring::L2(norms) => {
-                let (b_norms, remaining) = norms
-                    .b
+        let first_b = (self.first_b + start).value();
+        match &mut self.score {
+            Scoring::InnerProduct => {
+                let negative = self.arch.splat(-1.0);
+                for (j, &dot) in dots.iter().enumerate() {
+                    let distances = A::mul_splat(dot, negative);
+                    self.selection
+                        .offer_distances(self.arch, distances, (first_b + j) as u32);
+                }
+            }
+            Scoring::L2((a_norms, b_remaining)) => {
+                let (b_norms, remaining) = b_remaining
                     .split_first_chunk::<NR>()
                     .expect("B norms must cover the current panel");
-                norms.b = remaining;
-                Scoring::L2((norms.a, b_norms))
+                *b_remaining = remaining;
+                let a = self.arch.load_array(a_norms);
+                let two = self.arch.splat(2.0);
+                for (j, (&dot, &b)) in dots.iter().zip(b_norms).enumerate() {
+                    let distances =
+                        A::sub(A::add_splat(a, self.arch.splat(b)), A::mul_splat(dot, two));
+                    self.selection
+                        .offer_distances(self.arch, distances, (first_b + j) as u32);
+                }
             }
-        };
-        for (j, column) in dots.into_iter().enumerate() {
-            self.arch.offer(
-                column,
-                &mut self.selection,
-                score.map(|(a, b)| (a, b[j])),
-                (first_b + j) as u32,
-            );
         }
     }
 }
@@ -336,10 +291,6 @@ impl<A: Kernel<MR>, const MR: usize, const NR: usize> unpacked::PanelVisitor<f32
 /// `output` must have one row per A row and positive width; B may have at most
 /// `u32::MAX` rows. `MR` and `NR` must be positive.
 ///
-/// # Errors
-///
-/// Returns [`Overflow`] for unrepresentable working extents, leaving output unchanged.
-///
 /// # Panics
 ///
 /// Panics if these shape requirements are not met.
@@ -348,29 +299,31 @@ pub(crate) fn compute_ip<A: Kernel<MR>, const MR: usize, const NR: usize>(
     a: BlockTransposedRef<'_, f32, MR>,
     b: rowmajor::Ref<'_, f32>,
     output: rowmajor::Mut<'_, Candidate>,
-) -> Result<(), Overflow> {
-    compute_with_scoring::<_, MR, NR>(arch, a, b, output, Scoring::InnerProduct)
+) {
+    compute_with_scoring::<_, MR, NR>(arch, a, b, output, Scoring::InnerProduct);
 }
 
 /// Squared-L2 scan over matrices whose row norms and padding are bound at construction.
 ///
-/// Has the same shape requirements, errors and panics as [`compute_ip`].
+/// Has the same shape requirements and panics as [`compute_ip`].
 pub(crate) fn compute_l2<A: Kernel<MR>, const MR: usize, const NR: usize>(
     arch: A,
     a: &WithNorms<BlockTransposed<f32, MR>>,
     b: &WithNorms<rowmajor::Ref<'_, f32>>,
     output: rowmajor::Mut<'_, Candidate>,
-) -> Result<(), Overflow> {
+) {
+    let (a_norms, remainder) = a.norms.as_chunks::<MR>();
+    debug_assert!(remainder.is_empty());
     compute_with_scoring::<_, MR, NR>(
         arch,
         a.matrix.as_view(),
         b.matrix,
         output,
         Scoring::L2(Norms {
-            a: &a.norms,
+            a: a_norms,
             b: &b.norms,
         }),
-    )
+    );
 }
 
 fn compute_with_scoring<A: Kernel<MR>, const MR: usize, const NR: usize>(
@@ -378,14 +331,10 @@ fn compute_with_scoring<A: Kernel<MR>, const MR: usize, const NR: usize>(
     a: BlockTransposedRef<'_, f32, MR>,
     b: rowmajor::Ref<'_, f32>,
     output: rowmajor::Mut<'_, Candidate>,
-    score: Scoring<Norms<'_>>,
-) -> Result<(), Overflow> {
-    let width = output.ncols();
-    let params = score
-        .params::<MR, NR>(Cache::detect(), a.ncols(), width)
-        .ok_or_else(|| Overflow::for_type::<Candidate>(MR, width))?;
+    score: Scoring<Norms<'_, MR>>,
+) {
+    let params = score.params::<NR>(Cache::detect(), a.ncols(), output.ncols());
     compute::<_, MR, NR>(arch, a, b, output, score, params);
-    Ok(())
 }
 
 #[expect(
@@ -397,16 +346,16 @@ fn compute<A: Kernel<MR>, const MR: usize, const NR: usize>(
     a: BlockTransposedRef<'_, f32, MR>,
     b: rowmajor::Ref<'_, f32>,
     output: rowmajor::Mut<'_, Candidate>,
-    score: Scoring<Norms<'_>>,
+    score: Scoring<Norms<'_, MR>>,
     params: Params,
 ) {
-    const { assert!(NR != 0) };
+    const { assert!(MR > 0 && NR != 0) };
     assert_eq!(a.ncols(), b.ncols());
     assert_eq!(a.nrows(), output.nrows());
+    assert!(output.ncols() > 0);
     assert!(b.nrows() <= u32::MAX as usize);
     let dim = DimK::new(NonZeroUsize::new(a.ncols()).expect("nonempty dimension"));
-    let mut cutoffs = vec![0.0; a.padded_nrows()];
-    let mut selection = SelectionRows::new::<MR>(output, &mut cutoffs);
+    let mut selection = SelectionPanels::<MR>::new(output, a.num_blocks());
     let a = packed::View::from_block_transposed(a).expect("nonempty query");
     let b = unpacked::View::from_matrix_view(b).expect("nonempty documents");
 
@@ -424,22 +373,23 @@ fn compute<A: Kernel<MR>, const MR: usize, const NR: usize>(
                     dim,
                     #[inline(always)]
                     |a, b, a_panel_index, b_row_offset| {
-                        let first_a = a_panel_index.value() * MR;
                         let first_b = b_row_offset.value();
-                        let score = score.map(|norms| Norms {
-                            a: &norms.a[first_a..first_a + MR],
-                            b: &norms.b[first_b..first_b + b.extent().get()],
+                        let score = score.map(|norms| {
+                            (
+                                &norms.a[a_panel_index.value()],
+                                &norms.b[first_b..first_b + b.extent().get()],
+                            )
                         });
                         let mut tile = Tile {
                             arch,
                             a,
-                            selection: selection.sub_rows(first_a, MR),
+                            selection: selection.panel_mut(a_panel_index),
                             score,
-                            first_b,
+                            first_b: b_row_offset,
                             dim,
                         };
                         if let Some(tail) = b.visit_panels::<NR>(dim, &mut tile) {
-                            tile.first_b += tail.start();
+                            tile.first_b = tile.first_b + tail.start();
                             let complete =
                                 tail.into_view().visit_panels::<1>(dim, &mut tile).is_none();
                             debug_assert!(complete);
@@ -458,40 +408,38 @@ mod tests {
     use diskann_wide::arch::Scalar;
 
     #[test]
-    #[should_panic(expected = "cutoffs must cover the padded A rows")]
-    fn selection_rows_rejects_unpadded_cutoffs() {
-        let mut output = rowmajor::Owned::from_element(5, 2, Candidate::EMPTY);
-        let mut cutoffs = [0.0; 5];
-        SelectionRows::new::<8>(output.as_view_mut(), &mut cutoffs);
-    }
-
-    #[test]
-    fn selection_subviews_keep_cutoffs_in_sync_and_ignore_padding() {
+    fn selection_panels_keep_cutoffs_in_sync_and_ignore_padding() {
         let mut output = rowmajor::Owned::from_element(5, 2, Candidate::new(99, -10.0));
-        let mut cutoffs = [0.0; 8];
+        let mut panels = SelectionPanels::<4>::new(output.as_view_mut(), 2);
         {
-            let mut rows = SelectionRows::new::<4>(output.as_view_mut(), &mut cutoffs);
-            {
-                let mut tail = rows.sub_rows(4, 4);
-                tail.insert(0, Candidate::new(1, 3.0));
-                tail.insert(0, Candidate::new(2, 1.0));
-                tail.insert(0, Candidate::new(3, 2.0));
-                assert_eq!(
-                    tail.cutoffs,
-                    &[2.0, f32::INFINITY, f32::INFINITY, f32::INFINITY]
-                );
-                assert_eq!(
-                    tail.candidates,
-                    &[Candidate::new(2, 1.0), Candidate::new(3, 2.0)]
-                );
-            }
-            assert!(rows.candidates[..8].iter().all(|c| *c == Candidate::EMPTY));
-            let mut first = rows.sub_rows(0, 4);
+            let mut tail = panels.panel_mut(packed::PanelIndex::new(1));
+            tail.insert(0, Candidate::new(1, 3.0));
+            tail.insert(0, Candidate::new(2, 1.0));
+            tail.insert(0, Candidate::new(3, 2.0));
+            assert_eq!(
+                tail.cutoffs,
+                &[2.0, f32::INFINITY, f32::INFINITY, f32::INFINITY]
+            );
+            assert_eq!(
+                tail.candidates.row(0),
+                &[Candidate::new(2, 1.0), Candidate::new(3, 2.0)]
+            );
+        }
+        assert!(
+            panels
+                .candidates
+                .as_slice()
+                .iter()
+                .take(8)
+                .all(|c| *c == Candidate::EMPTY)
+        );
+        {
+            let mut first = panels.panel_mut(packed::PanelIndex::new(0));
             first.insert(1, Candidate::new(4, -1.0));
             assert_eq!(first.cutoffs[1], f32::INFINITY);
         }
-        assert_eq!(cutoffs[4], 2.0);
-        assert!(cutoffs[..4].iter().all(|&x| x == f32::INFINITY));
+        assert_eq!(panels.cutoffs[1][0], 2.0);
+        assert!(panels.cutoffs[0].iter().all(|&x| x == f32::INFINITY));
     }
 
     #[test]
@@ -505,6 +453,8 @@ mod tests {
         let dim = DimK::new(NonZeroUsize::new(1).unwrap());
         let mut output = rowmajor::Owned::from_element(1, 5, Candidate::EMPTY);
         let mut cutoffs = [f32::INFINITY; 8];
+        let (a_norms, rem) = packed.norms.as_chunks::<8>();
+        assert!(rem.is_empty());
 
         // SAFETY: Both views have contraction dimension 1.
         unsafe {
@@ -512,16 +462,16 @@ mod tests {
                 let mut tile = Tile {
                     arch: Scalar::new(),
                     a,
-                    selection: SelectionRows::new::<8>(output.as_view_mut(), &mut cutoffs),
-                    score: Scoring::L2(Norms {
-                        a: &packed.norms,
-                        b: candidates.norms(),
-                    }),
-                    first_b: 11,
+                    selection: SelectionGroup {
+                        candidates: output.as_view_mut(),
+                        cutoffs: &mut cutoffs,
+                    },
+                    score: Scoring::L2((&a_norms[0], candidates.norms())),
+                    first_b: unpacked::BandIndex::new(11),
                     dim,
                 };
                 assert!(b.visit_panels::<1>(dim, &mut tile).is_none());
-                assert!(matches!(tile.score, Scoring::L2(Norms { b: [], .. })));
+                assert!(matches!(tile.score, Scoring::L2((_, []))));
             });
         }
 
@@ -545,6 +495,8 @@ mod tests {
         let d = rowmajor::Owned::from_fn(count, dim, |pos| pos.row as f32);
         let packed = WithNorms::<BlockTransposed<f32, MR>>::try_pack(q.as_view()).unwrap();
         let candidates = WithNorms::new(d.as_view());
+        let (a_norms, rem) = packed.norms.as_chunks::<MR>();
+        assert!(rem.is_empty());
         // Under the interpreter retain a partial A panel, B remainders and multiple B blocks.
         let (widths, blocks): (&[usize], &[usize]) = if cfg!(miri) {
             (&[3], &[7])
@@ -554,7 +506,7 @@ mod tests {
         for score in [
             Scoring::InnerProduct,
             Scoring::L2(Norms {
-                a: &packed.norms,
+                a: a_norms,
                 b: candidates.norms(),
             }),
         ] {
@@ -628,16 +580,20 @@ mod tests {
     }
 
     #[test]
-    fn top_k_working_set_arithmetic_is_checked() {
+    fn top_k_working_set_params_fall_back_on_overflow() {
         let cache = Cache::detect();
-        let score = Scoring::InnerProduct;
-        assert!(score.params::<32, 6>(cache, 17, 10).is_some());
-        assert!(score.params::<1, 1>(cache, usize::MAX, 1).is_none());
-        assert!(score.params::<1, 1>(cache, 1, usize::MAX).is_none());
-        assert!(
-            score
-                .params::<1, 1>(cache, isize::MAX as usize / 4, 1)
-                .is_none()
-        );
+        let score: Scoring<Norms<'_, 1>> = Scoring::InnerProduct;
+        let normal = Scoring::<Norms<'_, 32>>::InnerProduct.params::<6>(cache, 17, 10);
+        assert!(normal.a_panels_in_l2.get() >= 1);
+        assert!(normal.b_cols_in_l1.get() >= 6);
+        for (dim, width) in [
+            (usize::MAX, 1),
+            (1, usize::MAX),
+            (isize::MAX as usize / 4, 1),
+        ] {
+            let fallback = score.params::<1>(cache, dim, width);
+            assert_eq!(fallback.a_panels_in_l2.get(), 1);
+            assert_eq!(fallback.b_cols_in_l1.get(), 1);
+        }
     }
 }

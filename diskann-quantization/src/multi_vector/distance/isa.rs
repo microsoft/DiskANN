@@ -55,19 +55,7 @@ impl MaxSimIsa {
     /// Feature-gated variants may return `false` even when compiled for
     /// the matching target architecture.
     pub fn is_available(self) -> bool {
-        match self {
-            Self::Auto | Self::Scalar | Self::Reference => true,
-            #[cfg(target_arch = "x86_64")]
-            Self::X86_64_V3 => diskann_wide::arch::x86_64::V3::new_checked().is_some(),
-            #[cfg(target_arch = "x86_64")]
-            Self::X86_64_V4 => diskann_wide::arch::x86_64::V4::new_checked().is_some(),
-            #[cfg(not(target_arch = "x86_64"))]
-            Self::X86_64_V3 | Self::X86_64_V4 => false,
-            #[cfg(target_arch = "aarch64")]
-            Self::Neon => diskann_wide::arch::aarch64::Neon::new_checked().is_some(),
-            #[cfg(not(target_arch = "aarch64"))]
-            Self::Neon => false,
-        }
+        RuntimeArch::resolve(self).is_ok()
     }
 }
 
@@ -75,46 +63,19 @@ impl MaxSimIsa {
 // Builder, input, and reference expressions are evaluated only in the selected branch.
 macro_rules! dispatch_isa {
     ($isa:expr, $builder:expr, $input:expr, $reference:expr $(,)?) => {{
-        use diskann_wide::{Architecture as _, arch};
-        use $crate::multi_vector::distance::isa::{MaxSimIsa, NotSupported};
+        use diskann_wide::arch::Target1 as _;
+        use $crate::multi_vector::distance::isa::RuntimeArch;
 
-        let isa = $isa;
-        match isa {
-            MaxSimIsa::Auto => Ok::<_, NotSupported>(arch::dispatch1_no_features($builder, $input)),
-            MaxSimIsa::Scalar => Ok(arch::Scalar::new().run1($builder, $input)),
+        RuntimeArch::resolve($isa).map(|arch| match arch {
+            RuntimeArch::Scalar(a) => $builder.run(a, $input),
             #[cfg(target_arch = "x86_64")]
-            MaxSimIsa::X86_64_V3 => arch::x86_64::V3::new_checked()
-                .ok_or(NotSupported {
-                    isa,
-                    reason: "AVX2/FMA unavailable on this CPU",
-                })
-                .map(|arch| arch.run1($builder, $input)),
+            RuntimeArch::V3(a) => $builder.run(a, $input),
             #[cfg(target_arch = "x86_64")]
-            MaxSimIsa::X86_64_V4 => arch::x86_64::V4::new_checked()
-                .ok_or(NotSupported {
-                    isa,
-                    reason: "AVX-512 unavailable on this CPU",
-                })
-                .map(|arch| arch.run1($builder, $input)),
+            RuntimeArch::V4(a) => $builder.run(a, $input),
             #[cfg(target_arch = "aarch64")]
-            MaxSimIsa::Neon => arch::aarch64::Neon::new_checked()
-                .ok_or(NotSupported {
-                    isa,
-                    reason: "Neon unavailable on this CPU",
-                })
-                .map(|arch| arch.run1($builder, $input)),
-            MaxSimIsa::Reference => Ok($reference),
-            #[cfg(not(target_arch = "x86_64"))]
-            MaxSimIsa::X86_64_V3 | MaxSimIsa::X86_64_V4 => Err(NotSupported {
-                isa,
-                reason: "x86_64 target only",
-            }),
-            #[cfg(not(target_arch = "aarch64"))]
-            MaxSimIsa::Neon => Err(NotSupported {
-                isa,
-                reason: "aarch64 target only",
-            }),
-        }
+            RuntimeArch::Neon(a) => $builder.run(a, $input),
+            RuntimeArch::Reference => $reference,
+        })
     }};
 }
 
@@ -135,10 +96,6 @@ pub(crate) enum RuntimeArch {
 
 impl RuntimeArch {
     pub(crate) fn resolve(isa: MaxSimIsa) -> Result<Self, NotSupported> {
-        let unavailable = || NotSupported {
-            isa,
-            reason: "requested ISA unavailable on this host",
-        };
         Ok(match isa {
             MaxSimIsa::Auto => {
                 #[cfg(target_arch = "x86_64")]
@@ -159,15 +116,34 @@ impl RuntimeArch {
             MaxSimIsa::Scalar => Self::Scalar(Scalar::new()),
             MaxSimIsa::Reference => Self::Reference,
             #[cfg(target_arch = "x86_64")]
-            MaxSimIsa::X86_64_V3 => Self::V3(V3::new_checked().ok_or_else(unavailable)?),
+            MaxSimIsa::X86_64_V3 => Self::V3(V3::new_checked().ok_or(NotSupported {
+                isa,
+                reason: "AVX2/FMA unavailable on this CPU",
+            })?),
             #[cfg(target_arch = "x86_64")]
-            MaxSimIsa::X86_64_V4 => Self::V4(V4::new_checked().ok_or_else(unavailable)?),
+            MaxSimIsa::X86_64_V4 => Self::V4(V4::new_checked().ok_or(NotSupported {
+                isa,
+                reason: "AVX-512 unavailable on this CPU",
+            })?),
             #[cfg(not(target_arch = "x86_64"))]
-            MaxSimIsa::X86_64_V3 | MaxSimIsa::X86_64_V4 => return Err(unavailable()),
+            MaxSimIsa::X86_64_V3 | MaxSimIsa::X86_64_V4 => {
+                return Err(NotSupported {
+                    isa,
+                    reason: "x86_64 target only",
+                });
+            }
             #[cfg(target_arch = "aarch64")]
-            MaxSimIsa::Neon => Self::Neon(Neon::new_checked().ok_or_else(unavailable)?),
+            MaxSimIsa::Neon => Self::Neon(Neon::new_checked().ok_or(NotSupported {
+                isa,
+                reason: "Neon unavailable on this CPU",
+            })?),
             #[cfg(not(target_arch = "aarch64"))]
-            MaxSimIsa::Neon => return Err(unavailable()),
+            MaxSimIsa::Neon => {
+                return Err(NotSupported {
+                    isa,
+                    reason: "aarch64 target only",
+                });
+            }
         })
     }
 }

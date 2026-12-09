@@ -139,6 +139,7 @@ impl<T: Copy, const MR: usize, const PACK: usize> AView<'_, T, MR, PACK> {
         // SAFETY: PackedA constructs codes and coefficients with the same panel count and K.
         unsafe {
             self.codes.visit_panels(self.k, |codes, i| {
+                let i = i.value();
                 visitor(
                     APanel {
                         codes,
@@ -245,13 +246,12 @@ impl<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: u
             dim <= max,
             "contraction dimension {dim} exceeds the MinMax{a_bits} x MinMax{b_bits} limit of {max}",
         );
-        let b_rows_per_tile = Params::try_new(
+        let b_rows_per_tile = Params::new(
             cache,
             a_bytes,
             BScratch::<W::BElem>::row_bytes::<PACK>(a.k),
             NR,
         )
-        .expect("invalid packed x unpacked working set")
         .b_cols_in_l1;
         Self {
             arch,
@@ -488,10 +488,10 @@ impl<W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: usize
     unpacked::PanelVisitor<W::BElem, N> for &mut PanelKernel<'_, W, MR, NR, PACK>
 {
     #[inline(always)]
-    fn visit(&mut self, codes: unpacked::Panel<'_, W::BElem, N>, start: usize) {
+    fn visit(&mut self, codes: unpacked::Panel<'_, W::BElem, N>, start: unpacked::BandIndex) {
         let this = &mut **self;
         // SAFETY: Both full and trailing panels come from this kernel's B tile.
-        let b = unsafe { this.b.bind_panel(codes, start) };
+        let b = unsafe { this.b.bind_panel(codes, start.value()) };
         let mut kernel = MicroKernel {
             arch: this.arch,
             a: this.a,
@@ -1809,9 +1809,7 @@ mod tests {
 
         let previous_row_bytes = Bytes::new(4 * size_of::<i16>() + size_of::<MinMaxCompensation>());
         driver.b_rows_per_tile =
-            Params::try_new(cache, packed.panel_bytes(), previous_row_bytes, 2)
-                .unwrap()
-                .b_cols_in_l1;
+            Params::new(cache, packed.panel_bytes(), previous_row_bytes, 2).b_cols_in_l1;
         assert_eq!(driver.b_rows_per_tile.get(), 4);
         driver::Drive::drive(&mut driver);
         assert_scores_close(
@@ -1847,15 +1845,16 @@ mod tests {
             decode_tile::<4, u8>,
         );
         let mut actual = Vec::new();
-        let visit = |codes: unpacked::Panel<'_, u8, 2>, start| {
+        let visit = |codes: unpacked::Panel<'_, u8, 2>, start: unpacked::BandIndex| {
             // SAFETY: The tile's traversal supplies this panel and its offset.
-            let panel = unsafe { tile.bind_panel(codes, start) };
+            let panel = unsafe { tile.bind_panel(codes, start.value()) };
             actual.extend(panel.meta.iter().map(|m| (m.a, m.b, m.n)));
         };
         // SAFETY: Preparation records the view's padded dimension.
         let tail = unsafe { tile.codes.visit_panels::<2>(tile.physical_k, visit) }.unwrap();
         // SAFETY: The remainder comes from the same tile and contains one row.
-        let panel = unsafe { tile.bind_panel(tail.try_as_panel::<1>().unwrap(), tail.start()) };
+        let panel =
+            unsafe { tile.bind_panel(tail.try_as_panel::<1>().unwrap(), tail.start().value()) };
         actual.extend(panel.meta.iter().map(|m| (m.a, m.b, m.n)));
         let expected: Vec<_> = source
             .rows()

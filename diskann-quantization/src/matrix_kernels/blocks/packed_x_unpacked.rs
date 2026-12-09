@@ -22,49 +22,42 @@ pub(in crate::matrix_kernels) struct Params {
 }
 
 impl Params {
-    /// Return `None` for zero panel sizes, oversized extents, or blocking overflow.
-    pub(in crate::matrix_kernels) fn try_new(
+    /// Compute cache-blocking parameters.
+    ///
+    /// `a_panels_in_l2` falls back to `1` when `a_panel` is zero. `b_cols_in_l1`
+    /// falls back to `nr.max(1)` when `b_col` is zero or blocking arithmetic
+    /// overflows.
+    pub(in crate::matrix_kernels) fn new(
         cache: Cache,
         a_panel: Bytes,
         b_col: Bytes,
         nr: usize,
-    ) -> Option<Self> {
-        let a_panel = NonZeroUsize::new(a_panel.value())?.get();
-        let b_group = NonZeroUsize::new(nr.checked_mul(b_col.value())?)?.get();
-        if a_panel > isize::MAX as usize || b_group > isize::MAX as usize {
-            return None;
-        }
+    ) -> Self {
+        let nr = value_or_one(nr);
+        let a_panel = a_panel.value();
+        let a_panels_in_l2 = match NonZeroUsize::new(a_panel) {
+            Some(a_panel) => value_or_one(cache.l2().get() / a_panel.get()),
+            None => NonZeroUsize::MIN,
+        };
 
-        let a_panels_in_l2 = value_or_one(cache.l2().get() / a_panel);
+        let b_cols_in_l1 = match b_col
+            .value()
+            .checked_mul(nr.get())
+            .and_then(NonZeroUsize::new)
+        {
+            Some(b_group) => {
+                // Keep at least one B panel even when an A panel exhausts the L1 budget.
+                let b_budget = cache.l1().get().saturating_sub(a_panel).max(1);
+                let groups = b_budget.div_ceil(b_group.get());
+                nr.checked_mul(value_or_one(groups)).unwrap_or(nr)
+            }
+            None => nr,
+        };
 
-        // Keep at least one B panel even when an A panel exhausts the L1 budget.
-        let b_budget = cache.l1().get().saturating_sub(a_panel).max(1);
-        let b_cols_in_l1 = value_or_one(nr.checked_mul(b_budget.div_ceil(b_group))?);
-
-        Some(Self {
+        Self {
             a_panels_in_l2,
             b_cols_in_l1,
-        })
-    }
-}
-
-/// Global A-panel index, not an A-row offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::matrix_kernels) struct PanelIndex(usize);
-
-impl PanelIndex {
-    pub(in crate::matrix_kernels) fn value(self) -> usize {
-        self.0
-    }
-}
-
-/// Global row offset in B.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::matrix_kernels) struct RowIndex(usize);
-
-impl RowIndex {
-    pub(in crate::matrix_kernels) fn value(self) -> usize {
-        self.0
+        }
     }
 }
 
@@ -84,7 +77,12 @@ pub(in crate::matrix_kernels) unsafe fn visit_a_panels_with_b_subviews<const MR:
     a_panels_per_subview: NonZeroUsize,
     b_bands_per_subview: NonZeroUsize,
     k: DimK,
-    mut visit: impl FnMut(packed::Panel<'_, f32, MR>, unpacked::View<'_, f32>, PanelIndex, RowIndex),
+    mut visit: impl FnMut(
+        packed::Panel<'_, f32, MR>,
+        unpacked::View<'_, f32>,
+        packed::PanelIndex,
+        unpacked::BandIndex,
+    ),
 ) {
     bounds::check_eq!(a.k(), k, "contraction dimensions do not agree");
     bounds::check_eq!(b.k(), k, "contraction dimensions do not agree");
@@ -104,14 +102,7 @@ pub(in crate::matrix_kernels) unsafe fn visit_a_panels_with_b_subviews<const MR:
                         a_view.visit_panels(
                             k,
                             #[inline(always)]
-                            |a_panel, a_offset| {
-                                visit(
-                                    a_panel,
-                                    b_view,
-                                    PanelIndex(a_base + a_offset),
-                                    RowIndex(b_base),
-                                )
-                            },
+                            |a_panel, a_offset| visit(a_panel, b_view, a_base + a_offset, b_base),
                         );
                     },
                 );
@@ -127,28 +118,32 @@ mod tests {
     use diskann_utils::views::rowmajor::{self, Matrix};
 
     #[test]
-    fn checked_params_preserve_blocking_and_reject_invalid_extents() {
+    fn params_preserve_blocking_and_fallback_on_invalid_extents() {
         let cache = Cache::new(
             NonZeroUsize::new(64).unwrap(),
             NonZeroUsize::new(128).unwrap(),
         );
         for (a, a_panels, b_cols) in [(16, 8, 12), (64, 2, 6), (256, 1, 6)] {
-            let params = Params::try_new(cache, Bytes::new(a), Bytes::new(4), 6).unwrap();
+            let params = Params::new(cache, Bytes::new(a), Bytes::new(4), 6);
             assert_eq!(params.a_panels_in_l2.get(), a_panels);
             assert_eq!(params.b_cols_in_l1.get(), b_cols);
         }
-        for (a, b, nr) in [
-            (0, 4, 6),
-            (16, 0, 6),
-            (16, 4, 0),
-            (usize::MAX, 4, 6),
-            (16, usize::MAX, 6),
-            (16, isize::MAX as usize, 2),
+        for (a, b, nr, expected_a, expected_b) in [
+            (0, 4, 6, 1, 18),
+            (16, 0, 6, 8, 6),
+            (16, 4, 0, 8, 12),
+            (usize::MAX, 4, 6, 1, 6),
+            (16, usize::MAX, 6, 8, 6),
+            (16, isize::MAX as usize, 2, 8, 2),
         ] {
-            assert!(Params::try_new(cache, Bytes::new(a), Bytes::new(b), nr).is_none());
+            let params = Params::new(cache, Bytes::new(a), Bytes::new(b), nr);
+            assert_eq!(params.a_panels_in_l2.get(), expected_a);
+            assert_eq!(params.b_cols_in_l1.get(), expected_b);
         }
         let cache = Cache::new(NonZeroUsize::MAX, NonZeroUsize::MIN);
-        assert!(Params::try_new(cache, Bytes::new(1), Bytes::new(1), 4).is_none());
+        let params = Params::new(cache, Bytes::new(1), Bytes::new(1), 4);
+        assert_eq!(params.a_panels_in_l2.get(), 1);
+        assert_eq!(params.b_cols_in_l1.get(), 4);
     }
 
     #[test]
