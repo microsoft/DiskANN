@@ -20,6 +20,18 @@
 //! | [`crate::graph::Search`]                    | [`knn_search`]                             | No        |
 //! | [`crate::graph::glue::SearchPostProcess`]   | [`crate::graph::glue::SearchPostProcess`]  | Yes       |
 //!
+//! With the `binary-flat-search` feature, `binary_knn_search` scans precomputed sign
+//! signatures and rescores a bounded shortlist using the visitor's original distance metric.
+//! Query magnitude weights sign mismatches by default. Use `unweighted_binary_knn_search`
+//! for ordinary Hamming distance. The caller supplies the nonzero rescoring factor.
+#[cfg(feature = "binary-flat-search")]
+mod binary;
+#[cfg(feature = "binary-flat-search")]
+pub use binary::{
+    BinaryScan, BinarySearchStats, BinarySignatureEncoder, DenseSignatures, binary_knn_search,
+    unweighted_binary_knn_search, weighted_binary_knn_search,
+};
+
 pub mod index;
 pub mod strategy;
 
