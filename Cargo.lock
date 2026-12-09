@@ -105,9 +105,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bf-tree"
-version = "0.5.7"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02bbc92a29be7cf03c666d8268d0a1bf5077d16f5b9c41babe1e434bf0f345e8"
+checksum = "a3424d582ca7af60a7682570db323bce6ce4710cfe03d376cb3c0a4af28f5148"
 dependencies = [
  "cfg-if",
  "io-uring",
