@@ -389,11 +389,12 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
             return false;
         }
 
-        // Use get_lower_bound to find where the neighbor with this distance would be
-        let index = self.get_lower_bound(&nbr);
+        let start = self.get_lower_bound(&nbr);
+        let index = (start..self.size)
+            .take_while(|&i| self.distances[i] == nbr.distance)
+            .find(|&i| self.id_visiteds[i].0 == nbr.id);
 
-        // Check if we found the exact neighbor (both id and distance must match)
-        if index < self.size && self.get_unchecked(index).id == nbr.id {
+        if let Some(index) = index {
             // Remove the neighbor from both collections
             self.id_visiteds.remove(index);
             self.distances.remove(index);
@@ -1609,6 +1610,24 @@ mod neighbor_priority_queue_test {
 
         // Try removing from empty queue again
         assert!(!queue.remove(Neighbor::new(1, 1.0)));
+    }
+
+    #[test]
+    fn test_remove_with_equal_distances() {
+        let mut queue = NeighborPriorityQueue::new(4);
+        queue.insert(Neighbor::new(1, 1.0));
+        queue.insert(Neighbor::new(2, 1.0));
+        queue.insert(Neighbor::new(3, 2.0));
+
+        assert_eq!(
+            queue.iter().map(Neighbor::as_tuple).collect::<Vec<_>>(),
+            vec![(2, 1.0), (1, 1.0), (3, 2.0)],
+        );
+        assert!(queue.remove(Neighbor::new(1, 1.0)));
+        assert_eq!(queue.size(), 2);
+        assert_eq!(queue.get(0).id, 2);
+        assert!(!queue.remove(Neighbor::new(3, 1.5)));
+        assert_eq!(queue.get(1).id, 3);
     }
 
     #[test]
