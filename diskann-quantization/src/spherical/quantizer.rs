@@ -387,8 +387,10 @@ where
     /// Rescale the argument `v` to be in the rough dynamic range of the training dataset.
     pub fn rescale(&self, v: &mut [f32]) {
         let norm = FastL2Norm.evaluate(&*v);
-        let m = self.mean_norm.into_inner() / norm;
-        v.iter_mut().for_each(|i| *i *= m);
+        if norm != 0.0 {
+            let m = self.mean_norm.into_inner() / norm;
+            v.iter_mut().for_each(|i| *i *= m);
+        }
     }
 
     /// Private helper function to do common data pre-processing.
@@ -441,6 +443,17 @@ where
         })
     }
 
+    /// Construct an [`iface::Impl`] `self`.
+    pub fn as_quantizer_impl<const NBITS: usize>(
+        self,
+    ) -> Result<iface::Impl<NBITS, A>, AllocatorError>
+    where
+        A: 'static,
+        iface::Impl<NBITS, A>: iface::Constructible<A> + iface::Quantizer,
+    {
+        iface::Impl::<NBITS, A>::new(self)
+    }
+
     /// Construct an [`iface::Quantizer`] trait object from `self`.
     pub fn as_quantizer<const NBITS: usize>(
         self,
@@ -449,7 +462,7 @@ where
         A: 'static,
         iface::Impl<NBITS, A>: iface::Constructible<A> + iface::Quantizer,
     {
-        let iface = iface::Impl::<NBITS, A>::new(self)?;
+        let iface = self.as_quantizer_impl()?;
         crate::poly!({ iface::Quantizer }, iface, GlobalAllocator)
     }
 }
@@ -720,6 +733,24 @@ impl FinishCompressing for DataMut<'_, 1> {
 }
 
 impl FinishCompressing for DataMut<'_, 2> {
+    fn finish_compressing(
+        &mut self,
+        preprocessed: &Preprocessed<'_>,
+        transformed: &[f32],
+        transformed_norm: f32,
+        allocator: ScopedAllocator<'_>,
+    ) -> Result<(), CompressionError> {
+        compress_via_maximum_cosine(
+            self.reborrow_mut(),
+            preprocessed,
+            transformed,
+            transformed_norm,
+            allocator,
+        )
+    }
+}
+
+impl FinishCompressing for DataMut<'_, 3> {
     fn finish_compressing(
         &mut self,
         preprocessed: &Preprocessed<'_>,
@@ -2377,6 +2408,7 @@ mod tests {
 
             test_quantizer::<4, 1, BitTranspose>(&setup, &mut rng);
             test_quantizer::<2, 2, Dense>(&setup, &mut rng);
+            test_quantizer::<3, 3, Dense>(&setup, &mut rng);
             test_quantizer::<4, 4, Dense>(&setup, &mut rng);
             test_quantizer::<8, 8, Dense>(&setup, &mut rng);
 
@@ -2390,6 +2422,7 @@ mod tests {
             };
             test_quantizer::<4, 1, BitTranspose>(&setup, &mut rng);
             test_quantizer::<2, 2, Dense>(&setup, &mut rng);
+            test_quantizer::<3, 3, Dense>(&setup, &mut rng);
             test_quantizer::<4, 4, Dense>(&setup, &mut rng);
             test_quantizer::<8, 8, Dense>(&setup, &mut rng);
         }

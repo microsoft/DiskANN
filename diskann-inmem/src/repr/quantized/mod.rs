@@ -16,7 +16,8 @@ use thiserror::Error;
 
 use crate::{
     counters::LocalCounters,
-    num::{Bytes, Capacity, IdLimit, MaxDegree},
+    epoch,
+    num::{Bytes, Capacity, IdLimit, MaxDegree, Range},
     repr,
     store::{
         self, Store,
@@ -30,6 +31,7 @@ use crate::{
 // Built-in quantizers
 pub mod product;
 pub mod scalar;
+pub mod spherical;
 
 /// Plug-in for a generalized quantizer compatible with [`Quantized`].
 ///
@@ -108,6 +110,16 @@ pub trait Quantizer: std::fmt::Debug + Send + Sync + 'static {
     {
         self.query_distance(query, visitor)
     }
+
+    /// Construct the [`Backend`] from `self`.
+    fn into_backend(self) -> Backend
+    where
+        Self: Sized,
+    {
+        Backend {
+            inner: inner::Quantizer::new(self),
+        }
+    }
 }
 
 /// Return the distance between two raw byte slices.
@@ -140,12 +152,61 @@ pub trait QueryDistanceVisitor<'a> {
         D: QueryDistance + 'a;
 }
 
+/// The opaque backend quantizer for [`Quantized`].
+///
+/// This is left opaque to allow for future optimization and customization and is
+/// constructible from all types that implement [`Quantizer`] either through
+/// [`Quantizer::into_backend`] or the blanket implementation of [`IntoBackend`].
+///
+/// Since this type is [`IntoBackend`] for itself, it can be used as a type-erased container
+/// for multiple [`Quantizer`] implementations, which can simplify quantizer preparation.
+#[derive(Debug)]
+pub struct Backend {
+    inner: inner::Quantizer,
+}
+
+impl Backend {
+    /// Construct a new [`Backend`] using [`IntoBackend`].
+    pub fn new<T>(quantizer: T) -> Self
+    where
+        T: IntoBackend,
+    {
+        quantizer.into_backend()
+    }
+
+    fn into_inner(self) -> inner::Quantizer {
+        self.inner
+    }
+}
+
+/// Custom conversion to [`Backend`].
+pub trait IntoBackend {
+    fn into_backend(self) -> Backend;
+}
+
+impl IntoBackend for Backend {
+    fn into_backend(self) -> Backend {
+        self
+    }
+}
+
+impl<Q> IntoBackend for Q
+where
+    Q: Quantizer,
+{
+    fn into_backend(self) -> Backend {
+        Quantizer::into_backend(self)
+    }
+}
+
 /// Configuration for [`Quantized`].
 #[derive(Debug)]
 pub struct Config {
     /// The underlying quantizer for the compressed store.
     quantizer: inner::Quantizer,
+    capacity: Capacity,
     start_points: rowmajor::Owned<f32>,
+    start_point_ids: Range,
     layout: store::Layout,
     store: store::Config,
     lookahead: Option<NonZeroUsize>,
@@ -185,10 +246,10 @@ impl Config {
         rerank: Rerank,
     ) -> Result<Self, ConfigError>
     where
-        T: Quantizer,
+        T: IntoBackend,
     {
         Self::new_inner(
-            inner::Quantizer::new(quantizer),
+            quantizer.into_backend().into_inner(),
             capacity,
             max_degree,
             start_points,
@@ -208,19 +269,27 @@ impl Config {
             return Err(ConfigError::dim_mismatch(dim, start_points.ncols()));
         }
 
-        if start_points.nrows() == 0 {
+        let num_start_points = start_points.nrows();
+        if num_start_points == 0 {
             return Err(ConfigError::empty_start_points());
         }
 
-        let num_start_points: u32 = start_points
-            .nrows()
-            .try_into()
-            .map_err(|_| ConfigError::too_many_start_points(start_points.nrows()))?;
+        let too_many_points = || ConfigError::too_many_points(capacity, num_start_points);
+        let start_point_ids =
+            Range::start_plus_usize(0, num_start_points).ok_or_else(too_many_points)?;
+
+        let id_limit = capacity
+            .value()
+            .checked_add(num_start_points)
+            .and_then(|id_limit| u32::try_from(id_limit).map(IdLimit::new).ok())
+            .ok_or_else(too_many_points)?;
 
         Ok(Self {
             quantizer,
+            capacity,
             start_points,
-            layout: store::Layout::new(capacity, max_degree, num_start_points),
+            start_point_ids,
+            layout: store::Layout::new(id_limit, max_degree),
             store: store::Config::default(),
             lookahead: Some(DEFAULT_LOOKAHEAD),
             rerank,
@@ -241,6 +310,27 @@ impl Config {
     pub fn prefetch(mut self, lookahead: Option<NonZeroUsize>) -> Self {
         self.lookahead = lookahead;
         self
+    }
+
+    /// Manually control the internal IDs used for the start points.
+    ///
+    /// This requires:
+    ///
+    /// * `at.len()` to be equal to the number of start points.
+    /// * `at.end()` to be less than the sum of `self`'s construction `Capacity` and the
+    ///   number of start points.
+    pub fn locate_start_point_ids_at(mut self, at: crate::num::Range) -> Result<Self, ConfigError> {
+        if at.len() != self.start_points.nrows() {
+            Err(ConfigError::relocated_point_mismatch(
+                at.len(),
+                self.start_points.nrows(),
+            ))
+        } else if at.end() > self.layout.id_limit().value() {
+            Err(ConfigError::invalid_range(at.end(), self.layout.id_limit()))
+        } else {
+            self.start_point_ids = at;
+            Ok(self)
+        }
     }
 
     /// Build the [`Quantized`] from `self`.
@@ -282,9 +372,27 @@ impl ConfigError {
         }
     }
 
-    fn too_many_start_points(num_start_points: usize) -> Self {
+    fn too_many_points(capacity: Capacity, num_start_points: usize) -> Self {
         Self {
-            inner: ConfigErrorInner::TooManyStartPoints { num_start_points },
+            inner: ConfigErrorInner::TooManyPoints {
+                capacity,
+                num_start_points,
+            },
+        }
+    }
+
+    fn relocated_point_mismatch(num_relocated_ids: usize, num_start_points: usize) -> Self {
+        Self {
+            inner: ConfigErrorInner::RelocatedPointMismatch {
+                num_relocated_ids,
+                num_start_points,
+            },
+        }
+    }
+
+    fn invalid_range(end: u32, id_limit: IdLimit) -> Self {
+        Self {
+            inner: ConfigErrorInner::InvalidRange { end, id_limit },
         }
     }
 }
@@ -302,8 +410,26 @@ enum ConfigErrorInner {
     },
     #[error("at least one start point must be provided")]
     EmptyStartPoints,
-    #[error("{} start points exceed u32::MAX", num_start_points)]
-    TooManyStartPoints { num_start_points: usize },
+    #[error(
+        "requested number of points ({} + {} start points) exceeds u32::MAX",
+        capacity,
+        num_start_points
+    )]
+    TooManyPoints {
+        capacity: Capacity,
+        num_start_points: usize,
+    },
+    #[error(
+        "number of relocated start point ids ({}) differs from number of start points ({})",
+        num_relocated_ids,
+        num_start_points
+    )]
+    RelocatedPointMismatch {
+        num_relocated_ids: usize,
+        num_start_points: usize,
+    },
+    #[error("end of relocated range ({}) exceeds {}", end, id_limit)]
+    InvalidRange { end: u32, id_limit: IdLimit },
 }
 
 /// Choose how data is reranked.
@@ -361,6 +487,8 @@ const DEFAULT_LOOKAHEAD: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 #[derive(Debug)]
 pub struct Quantized {
     store: Store<Cons<Intrusive, Optional<Simple>>>,
+    capacity: Capacity,
+    start_point_ids: Range,
     quantizer: inner::Quantizer,
     lookahead: Option<NonZeroUsize>,
     reranker: repr::internal::quantization::Reranker,
@@ -382,7 +510,7 @@ impl Quantized {
         rerank: Rerank,
     ) -> Result<Config, ConfigError>
     where
-        T: Quantizer,
+        T: IntoBackend,
     {
         Config::new(quantizer, capacity, max_degree, start_points, rerank)
     }
@@ -392,7 +520,9 @@ impl Quantized {
 
         let Config {
             quantizer,
+            capacity,
             start_points,
+            start_point_ids,
             layout,
             store,
             lookahead,
@@ -413,6 +543,8 @@ impl Quantized {
         let store = Store::new(layout, store, slots)?;
         let this = Self {
             store,
+            capacity,
+            start_point_ids,
             quantizer,
             lookahead,
             reranker,
@@ -421,7 +553,7 @@ impl Quantized {
         // Initialize start points.
         let num_start_points = start_points.nrows();
         for (i, (slot_index, row)) in
-            std::iter::zip(this.store.frozen(), start_points.rows()).enumerate()
+            std::iter::zip(start_point_ids, start_points.rows()).enumerate()
         {
             #[expect(
                 clippy::expect_used,
@@ -460,10 +592,16 @@ impl Quantized {
         Ok(())
     }
 
+    /// Create the [`crate::provider::SearchAccessor`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`repr::ReadGuard`] is provided and wasn't obtained from `self.store`.
     fn create_accessor<'a>(
         &'a self,
         query: &'a [f32],
         provider: &'a (dyn std::any::Any + Send + Sync),
+        guard: Option<repr::ReadGuard<'a>>,
         counters: LocalCounters<'a>,
         args: AccessorArgs,
     ) -> ANNResult<crate::provider::SearchAccessor<'a>> {
@@ -483,7 +621,9 @@ impl Quantized {
             )));
         }
 
-        let (expand_beam, post_process) = self.store.guard(|cons, guard| -> ANNResult<_> {
+        let make_objects = |cons: &'a Cons<Intrusive, Optional<Simple>>,
+                            guard: epoch::ReadGuard<'a>|
+         -> ANNResult<_> {
             // This will result in some wasted work if `expand_beam` errors, but that should
             // be a relatively rare occurrence.
             let rerank_if_enabled = !insert;
@@ -508,14 +648,20 @@ impl Quantized {
             )?;
 
             Ok((expand_beam, post_process))
-        })??;
+        };
+
+        // Use the provided guard if present.
+        let (expand_beam, post_process) = match guard {
+            Some(guard) => make_objects(self.store.slots(), guard.into_inner())?,
+            None => self.store.read_guard(make_objects)??,
+        };
 
         Ok(crate::provider::SearchAccessor::new(
             self.store.neighbors(),
             expand_beam,
             post_process,
             provider,
-            self.store.frozen(),
+            self.start_point_ids,
             counters,
         ))
     }
@@ -566,9 +712,16 @@ impl repr::Search for Quantized {
         &'a self,
         query: &'a [f32],
         provider: &'a (dyn std::any::Any + Send + Sync),
+        guard: Option<repr::ReadGuard<'a>>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::provider::SearchAccessor<'a>> {
-        self.create_accessor(query, provider, counters, AccessorArgs { insert: false })
+        self.create_accessor(
+            query,
+            provider,
+            guard,
+            counters,
+            AccessorArgs { insert: false },
+        )
     }
 }
 
@@ -577,9 +730,16 @@ impl repr::Insert for Quantized {
         &'a self,
         query: Self::Query<'a>,
         provider: &'a (dyn std::any::Any + Send + Sync),
+        guard: Option<repr::ReadGuard<'a>>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::provider::SearchAccessor<'a>> {
-        self.create_accessor(query, provider, counters, AccessorArgs { insert: true })
+        self.create_accessor(
+            query,
+            provider,
+            guard,
+            counters,
+            AccessorArgs { insert: true },
+        )
     }
 
     fn prune_accessor<'a>(
@@ -588,7 +748,7 @@ impl repr::Insert for Quantized {
     ) -> ANNResult<crate::provider::PruneAccessor<'a>> {
         let reader = self
             .store
-            .guard(|slots, guard| slots.first().reader(guard))?;
+            .write_guard(|slots, guard| slots.first().reader(guard.into_read_guard()))?;
 
         let prune = self.quantizer.prune(reader);
 
@@ -597,6 +757,38 @@ impl repr::Insert for Quantized {
             self.store.neighbors(),
             counters,
         ))
+    }
+}
+
+// Temporary Traits
+
+impl repr::SetAt<&[f32]> for Quantized {
+    fn set_at(&self, id: u32, v: &[f32]) -> ANNResult<Guard<'_>> {
+        // Easy check to reject invalid vectors before acquiring an epoch guard.
+        let vlen = v.len();
+        let dim = self.dim();
+        if vlen != dim {
+            return Err(ANNError::message(lazy_format!(
+                move,
+                "vector dim {} does not match quantizer dim {}",
+                vlen,
+                dim
+            )));
+        }
+
+        let mut slot = self
+            .store
+            .slot(id)
+            .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
+
+        self.set(v, slot.data())?;
+        Ok(Guard::new(slot))
+    }
+}
+
+impl repr::InspectNeighbors for Quantized {
+    fn inspect_neighbors(&mut self) -> repr::NeighborSnapshot<'_> {
+        self.store.neighbors_mut().snapshot()
     }
 }
 
@@ -751,7 +943,7 @@ mod inner {
     }
 
     /// A new-type wrapper around [`super::Quantized`] to bridge into [`ErasedQuantizer`].
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct Super<Q>(Q);
 
     impl<Q> ErasedQuantizer for Super<Q>
@@ -997,6 +1189,61 @@ mod tests {
     /// See the description in [`make_test_repr`].
     const TEST_LIMIT: IdLimit = IdLimit::new(11);
 
+    #[test]
+    fn test_locate_start_point_ids_at() {
+        let mut start_points = rowmajor::Owned::from_element(2, 2, -2.0f32);
+        start_points.row_mut(1).fill(2.0);
+        let round = Round::new(2, Metric::SquaredL2);
+        let make_config = || {
+            Quantized::config(
+                round,
+                Capacity::new(4),
+                MaxDegree::new(0),
+                start_points.clone(),
+                Rerank::None,
+            )
+            .unwrap()
+        };
+
+        for count in [1, 3] {
+            let err = make_config()
+                .locate_start_point_ids_at(Range::start_plus(0, count).unwrap())
+                .unwrap_err();
+            assert_contains!(
+                err.to_string(),
+                format!(
+                    "number of relocated start point ids ({count}) differs from number of start points (2)"
+                ),
+            );
+        }
+
+        let err = make_config()
+            .locate_start_point_ids_at(Range::new(5, 7).unwrap())
+            .unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "end of relocated range (7) exceeds IdLimit(6)"
+        );
+
+        for start in [2, 4] {
+            let at = Range::start_plus(start, 2).unwrap();
+            let quantized = make_config()
+                .locate_start_point_ids_at(at)
+                .unwrap()
+                .build()
+                .unwrap();
+            let reader = quantized
+                .store
+                .read_guard(|slots, guard| slots.first().reader(guard))
+                .unwrap();
+            for (id, point) in std::iter::zip(at, start_points.rows()) {
+                let mut expected = [0u8; 2];
+                round.quantize(&mut expected, point).unwrap();
+                assert_eq!(reader.read(id.into_usize()).unwrap(), expected);
+            }
+        }
+    }
+
     // Use the canonical grid layout, but center the data around the origin.
     //
     // This allows cosine distances to return reasonable results as the data is distributed
@@ -1040,6 +1287,10 @@ mod tests {
         let quantized = config.build().unwrap();
 
         assert_eq!(repr::Representation::id_limit(&quantized), TEST_LIMIT);
+        assert_eq!(
+            repr::Representation::capacity(&quantized).value(),
+            data.nrows()
+        );
         assert_eq!(quantized.dim(), usize::from(grid.dim()));
 
         let mut reference = Reference::new(grid.dim().into());
@@ -1054,9 +1305,15 @@ mod tests {
             }
         }
 
-        // Insert frozen points.
-        for (slot, point) in quantized.store.frozen().zip(start_points.rows()) {
-            reference.insert(LogicalId(slot.into_usize()), SlotId(slot), point);
+        // Insert frozen points into the reference.
+        //
+        // We give frozen points logical IDs at the end of the ID space.
+        for (slot, point) in std::iter::zip(quantized.start_point_ids, start_points.rows()) {
+            reference.insert(
+                LogicalId(slot.into_usize() + data.nrows()),
+                SlotId(slot),
+                point,
+            );
         }
 
         (quantized, reference)
@@ -1144,6 +1401,7 @@ mod tests {
                 quantized,
                 insert_vector.as_slice(),
                 &(),
+                None,
                 counters.local(),
             )
             .unwrap();
@@ -1170,6 +1428,7 @@ mod tests {
                 quantized,
                 query_vector.as_slice(),
                 &(),
+                None,
                 counters.local(),
             )
             .unwrap();
@@ -1352,7 +1611,9 @@ mod tests {
         .unwrap_err();
 
         let msg = err.to_string();
-        assert_contains!(msg, "start points exceed u32::MAX");
+        assert_contains!(msg, "number of points");
+        assert_contains!(msg, "start points");
+        assert_contains!(msg, "exceeds u32::MAX");
     }
 
     #[test]
@@ -1409,8 +1670,8 @@ mod tests {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
 
         let counters = Counters::new();
-        let err =
-            repr::Search::search_accessor(&quantized, &[1.0], &(), counters.local()).unwrap_err();
+        let err = repr::Search::search_accessor(&quantized, &[1.0], &(), None, counters.local())
+            .unwrap_err();
 
         assert_contains!(
             err.to_string(),
@@ -1429,7 +1690,8 @@ mod tests {
         );
 
         // Free up one slot.
-        repr::Representation::retire(&quantized, 0).unwrap();
+        let slot = quantized.start_point_ids.end();
+        repr::Representation::retire(&quantized, slot).unwrap();
 
         // Insert something that is incompressible.
         let err = repr::Set::set(&quantized, &[f32::INFINITY, f32::INFINITY]).unwrap_err();
@@ -1437,6 +1699,6 @@ mod tests {
 
         // If we insert again, this should succeed.
         let guard = repr::Set::set(&quantized, &[1.0, 2.0]).unwrap();
-        assert_eq!(repr::Guard::id(&guard), 0);
+        assert_eq!(repr::Guard::id(&guard), slot);
     }
 }

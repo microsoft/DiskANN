@@ -25,10 +25,6 @@ use crate::{
 /// Choose how data is reranked.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::repr) enum Rerank {
-    /// No reranking will be performed and no space for higher-precision vectors will be
-    /// allocated.
-    None,
-
     /// Use 16-bit floating-point numbers to store the higher-precision representation.
     /// These will be used automatically during search to rerank candidates.
     F16,
@@ -37,7 +33,6 @@ pub(in crate::repr) enum Rerank {
 impl Rerank {
     fn bytes_for(&self, dim: usize) -> Result<Bytes, Overflow> {
         match self {
-            Self::None => Ok(Bytes::new(0)),
             Self::F16 => match dim.checked_mul(2) {
                 Some(bytes) => Ok(Bytes::new(bytes)),
                 None => Err(Overflow { kind: *self, dim }),
@@ -47,7 +42,6 @@ impl Rerank {
 
     fn as_str(&self) -> &'static str {
         match self {
-            Self::None => "none",
             Self::F16 => "f16",
         }
     }
@@ -84,7 +78,6 @@ impl Reranker {
         dim: usize,
     ) -> Result<(Self, Option<simple::Config>), Overflow> {
         match rerank {
-            Rerank::None => Ok(Self::disabled()),
             Rerank::F16 => {
                 let distance = Distance::new(metric.as_vector_metric(), Some(dim));
 
@@ -116,7 +109,7 @@ impl Reranker {
     pub(in crate::repr) fn post_process<'a>(
         &'a self,
         query: &'a [f32],
-        guard: &epoch::Guard<'a>,
+        guard: &epoch::ReadGuard<'a>,
         slots: &'a Optional<store::simple::Simple>,
         counters: &LocalCounters<'a>,
     ) -> Option<Box<dyn repr::PostProcess + 'a>> {
@@ -226,7 +219,7 @@ mod tests {
 
     use crate::{
         counters::Counters,
-        num::{Capacity, LogicalId, MaxDegree, SlotId},
+        num::{IdLimit, LogicalId, MaxDegree, SlotId},
         repr::test::Reference,
         store::Store,
     };
@@ -234,11 +227,15 @@ mod tests {
     const TEST_DIM: usize = 1;
 
     /// Create a reranker with the test dimension for the given configuration and metric.
-    fn make_store(rerank: Rerank, metric: Metric) -> (Reranker, Store<Optional<Simple>>) {
-        let (reranker, config) = Reranker::new_with_config(rerank, metric, TEST_DIM).unwrap();
+    fn make_store(rerank: Option<Rerank>, metric: Metric) -> (Reranker, Store<Optional<Simple>>) {
+        let (reranker, config) = if let Some(rerank) = rerank {
+            Reranker::new_with_config(rerank, metric, TEST_DIM).unwrap()
+        } else {
+            Reranker::disabled()
+        };
 
         let store = Store::new(
-            store::Layout::new(Capacity::new(10), MaxDegree::new(0), 0),
+            store::Layout::new(IdLimit::new(10), MaxDegree::new(0)),
             store::Config::new(),
             config,
         )
@@ -255,7 +252,7 @@ mod tests {
 
     #[test]
     fn test_disabled_rerank() {
-        let (reranker, store) = make_store(Rerank::None, Metric::SquaredL2);
+        let (reranker, store) = make_store(None, Metric::SquaredL2);
         assert_matches!(reranker, Reranker::None);
         assert!(
             store.slots().slots().is_none(),
@@ -266,7 +263,9 @@ mod tests {
         let counters = Counters::new();
 
         let post_processor = store
-            .guard(|slots, guard| reranker.post_process(query, &guard, slots, &counters.local()))
+            .read_guard(|slots, guard| {
+                reranker.post_process(query, &guard, slots, &counters.local())
+            })
             .unwrap();
 
         assert!(post_processor.is_none());
@@ -275,7 +274,7 @@ mod tests {
     #[test]
     fn test_reranker_f16() {
         for metric in Metric::all() {
-            let (reranker, store) = make_store(Rerank::F16, metric);
+            let (reranker, store) = make_store(Some(Rerank::F16), metric);
             let mut map = Reference::new(TEST_DIM);
 
             // Insert the following values by logical id:
@@ -347,7 +346,7 @@ mod tests {
 
             // Create the post-processor.
             let mut post_process = store
-                .guard(|slots, guard| {
+                .read_guard(|slots, guard| {
                     reranker
                         .post_process(query, &guard, slots, &counters.local())
                         .unwrap()

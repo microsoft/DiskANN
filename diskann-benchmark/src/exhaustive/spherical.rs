@@ -12,6 +12,7 @@ const NAME: &str = "spherical-exhaustive-search";
 pub(super) fn register_benchmarks(registry: &mut Registry) -> anyhow::Result<()> {
     registry.register(NAME, imp::SphericalQ::<1>)?;
     registry.register(NAME, imp::SphericalQ::<2>)?;
+    registry.register(NAME, imp::SphericalQ::<3>)?;
     registry.register(NAME, imp::SphericalQ::<4>)?;
     registry.register(NAME, imp::SphericalQ::<8>)?;
 
@@ -420,7 +421,6 @@ mod imp {
             let mut data = rowmajor::Owned::try_from_element(input.nrows(), bytes, 0)?;
 
             // Compress the data.
-            #[expect(clippy::disallowed_methods)]
             data.par_rows_mut().zip(input.par_rows()).try_for_each(
                 |(d, i)| -> anyhow::Result<()> {
                     let c =

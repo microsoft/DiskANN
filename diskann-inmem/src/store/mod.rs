@@ -9,15 +9,13 @@ mod internal_docs {
     //! A concurrent in-memory data store for driving [`slots::Slots`].
     //!
     //! This supports concurrent data access, deletes, and inserts through a safe interface.
-    //! Data is stored internally in slots indexed from `[0..N)` with `K` points reserved at the
-    //! end at positions `[N..N+K)`.
     //!
     //! ## Reading
     //!
     //! A [`Store`] provides no direct way of reading data. Instead, the [`slots::Slots`] is
-    //! responsible for exposing an appropriate reader (e.g., [`intrusive::Intrusive::reader`])
-    //! in accordance with its lifecycle implementation. [`Store::guard`] can be used for
-    //! this purpose by acquiring an [`epoch::Guard`] for a [`Store`].
+    //! responsible for exposing an appropriate reader (e.g., [`packed::Packed::reader`])
+    //! in accordance with its lifecycle implementation. [`Store::read_guard`] can be used
+    //! for this purpose by acquiring an [`epoch::ReadGuard`] for a [`Store`].
     //!
     //! ## Writing
     //!
@@ -76,15 +74,18 @@ use crate::{
     epoch::{self, Registry},
     freelist::{self, Freelist},
     neighbors::{Neighbors, NeighborsError},
-    num::{Capacity, IdLimit, MaxDegree},
+    num::{IdLimit, MaxDegree},
     tag::{self, AtomicTag, Tag},
 };
 
 // Unconditional
-pub(crate) mod intrusive;
+pub(crate) mod packed;
 pub(crate) mod slots;
 
 // Quantization
+#[cfg(any(feature = "quantization", feature = "integration-test"))]
+pub(super) mod intrusive;
+
 #[cfg(feature = "quantization")]
 pub(crate) mod cons;
 
@@ -185,32 +186,27 @@ impl Default for Config {
 /// Layout parameters for [`Store`] and the corresponding [`slots::Slots`].
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
-    /// The number of non-frozen slots to create space for.
-    capacity: Capacity,
+    /// The number of slots to create space for.
+    id_limit: IdLimit,
 
     /// The maximum number of neighbors in each adjacency list.
     max_degree: MaxDegree,
-
-    /// The number of immutable points to reserve at the end of the [`Store`].
-    frozen: u32,
 }
 
 impl Layout {
-    /// Create a new [`Layout`] capable of holding `capacity` non-frozen points and `frozen`
-    /// reserved points at the end.
-    ///
-    /// After construction, the only distinction between non-frozen and frozen points is that
-    /// IDs for frozen points will not be selected through [`Store::acquire`]. Frozen slots
-    /// IDs can be obtained via [`Store::frozen`], and direct acquisition can be done with
-    /// [`Store::slot`].
+    /// Create a new [`Layout`] capable of holding `id_limit` points.
     ///
     /// All adjacency lists will have a maximum capacity of `max_degree`.
-    pub(crate) fn new(capacity: Capacity, max_degree: MaxDegree, frozen: u32) -> Self {
+    pub(crate) fn new(id_limit: IdLimit, max_degree: MaxDegree) -> Self {
         Self {
-            capacity,
+            id_limit,
             max_degree,
-            frozen,
         }
+    }
+
+    /// Return the [`IdLimit`] of `self`.
+    pub(crate) fn id_limit(&self) -> IdLimit {
+        self.id_limit
     }
 }
 
@@ -219,9 +215,6 @@ impl Layout {
 pub(crate) struct Store<T> {
     // The [`slots::Slots`] managed by this [`Store`].
     slots: T,
-
-    // The number of unfrozen points.
-    unfrozen: Capacity,
 
     // The authoritative source of truth for the state of each slot.
     tags: tag::Authoritative,
@@ -266,27 +259,14 @@ where
         C: slots::SlotsConfig<Slots = T>,
     {
         let Layout {
-            capacity,
+            id_limit,
             max_degree,
-            frozen,
         } = layout;
 
         let Config {
             epoch_guard_slots,
             freelist_recycle_capacity,
         } = config;
-
-        let too_many_entries = || StoreError::too_many_entries(capacity, frozen);
-
-        // We have a hard upper-bound of `u32::MAX` total slots.
-        //
-        // This enforces that bound.
-        let entries: u32 = capacity
-            .value()
-            .try_into()
-            .map_err(|_| too_many_entries())?;
-
-        let id_limit = IdLimit::new(entries.checked_add(frozen).ok_or_else(too_many_entries)?);
 
         let max_degree: u32 = max_degree
             .value()
@@ -307,12 +287,8 @@ where
 
         let me = Self {
             slots,
-            unfrozen: capacity,
             tags,
-
-            // NOTE: The `Freelist` is initialized to `entries` and not `total` because
-            // we do not want it to release frozen IDs.
-            freelist: Freelist::new(entries, freelist_recycle_capacity),
+            freelist: Freelist::new(id_limit, freelist_recycle_capacity),
             registry,
             neighbors: Neighbors::new(id_limit, max_degree)?,
         };
@@ -325,11 +301,6 @@ where
         &self.slots
     }
 
-    /// Return the range of slots containing frozen items in `self`.
-    pub(crate) fn frozen(&self) -> std::ops::Range<u32> {
-        (self.unfrozen.value() as u32)..self.neighbors.entries()
-    }
-
     /// Return the [`IdLimit`] for this store.
     pub(crate) fn id_limit(&self) -> IdLimit {
         // The numeric cast is safe: We verify during construction that `self.tags.len()` fits
@@ -337,14 +308,14 @@ where
         IdLimit::new(self.tags.len() as u32)
     }
 
-    /// Return the [`Capacity`] for this store.
-    pub(crate) fn capacity(&self) -> Capacity {
-        self.unfrozen
-    }
-
     /// Return the [`Neighbors`] for this store.
     pub(crate) fn neighbors(&self) -> &Neighbors {
         &self.neighbors
+    }
+
+    /// Return the [`Neighbors`] for this store.
+    pub(crate) fn neighbors_mut(&mut self) -> &mut Neighbors {
+        &mut self.neighbors
     }
 
     /// Attempt to reclaim retired slots.
@@ -394,17 +365,44 @@ where
         Some(items)
     }
 
-    /// Create an [`epoch::Guard`] for the [`epoch::Registry`] within `self` and invoke `f`
-    /// with that guard, returning the result.
+    /// Create an [`epoch::ReadGuard`] for the [`epoch::Registry`] within `self` and invoke
+    /// `f` with that guard, returning the result.
     ///
     /// This can be used by [`slots::Slots`] readers to establish a verifiable chain of
-    /// custody for an [`epoch::Guard`] over the slots.
-    pub(crate) fn guard<'a, F, R>(&'a self, f: F) -> Result<R, epoch::Unavailable>
+    /// custody for an [`epoch::ReadGuard`] over the slots.
+    pub(crate) fn read_guard<'a, F, R>(&'a self, f: F) -> Result<R, epoch::Unavailable>
     where
-        F: FnOnce(&'a T, epoch::Guard<'a>) -> R,
+        F: FnOnce(&'a T, epoch::ReadGuard<'a>) -> R,
     {
-        let guard = self.registry.guard()?;
+        let guard = self.registry.read_guard()?;
         Ok(f(self.slots(), guard))
+    }
+
+    /// Create an [`epoch::WriteGuard`] for the [`epoch::Registry`] within `self` and invoke
+    /// `f` with that guard, returning the result.
+    ///
+    /// This can be used by [`slots::Slots`] readers to establish a verifiable chain of
+    /// custody for an [`epoch::WriteGuard`] over the slots.
+    pub(crate) fn write_guard<'a, F, R>(&'a self, f: F) -> Result<R, epoch::Unavailable>
+    where
+        F: FnOnce(&'a T, epoch::WriteGuard<'a>) -> R,
+    {
+        let guard = self.registry.write_guard()?;
+        Ok(f(self.slots(), guard))
+    }
+
+    /// Attempt to exclude all workers from the [`Store`], potentially blocking as it waits
+    /// for current workers to finish.
+    #[expect(unused, reason = "this will be used for serialization")]
+    pub(crate) fn try_exclude_workers(&self) -> Option<epoch::WorkerExclusionGuard<'_>> {
+        self.registry.try_exclude_workers()
+    }
+
+    /// Attempt to exclude all workers from the [`Store`], potentially blocking as it waits
+    /// for current workers to finish.
+    #[expect(unused, reason = "this will be used for serialization")]
+    pub(crate) fn try_exclude_writers(&self) -> Option<epoch::WriterExclusionGuard<'_>> {
+        self.registry.try_exclude_writers()
     }
 
     /// Attempt to acquire a new [`Exclusive`] for writing.
@@ -443,7 +441,7 @@ where
     /// * The slot index `i` is out-of-bounds.
     /// * The slot is not in a state that can be retired (e.g., it is already retired or
     ///   is owned by a different thread).
-    /// * An [`epoch::Guard`] could not be obtained due to registration slot exhaustion.
+    /// * An [`epoch::ReadGuard`] could not be obtained due to registration slot exhaustion.
     /// * An attempt to acquire the slot after these checks races with another thread and
     ///   the race was lost.
     pub(crate) fn retire(&self, i: usize) -> Result<(), RetireError> {
@@ -457,7 +455,7 @@ where
 
         let guard = self
             .registry
-            .guard()
+            .retire()
             .map_err(RetireError::GuardUnavailable)?;
 
         let retiring = Tag::RETIRING;
@@ -493,7 +491,11 @@ where
     fn scan_acquire(&self) -> Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> {
         // This is potentially quite slow, so scan approximately `1 / SCAN_ADVANCE_RETRY_LIMIT`
         // of the writable range. The outer retry loop provides broader coverage.
-        let mut remaining = self.unfrozen.value().div_ceil(SCAN_ADVANCE_RETRY_LIMIT);
+        let mut remaining = self
+            .id_limit()
+            .value()
+            .into_usize()
+            .div_ceil(SCAN_ADVANCE_RETRY_LIMIT);
         let mut chunks_since_freelist_check = 0;
         let mut acquired: Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> = None;
 
@@ -605,11 +607,6 @@ where
             .get(i)
             .map(|tag| tag.load(Ordering::Relaxed).can_read())
     }
-
-    #[cfg(test)]
-    fn writable(&self) -> std::ops::Range<u32> {
-        0..self.unfrozen.value() as u32
-    }
 }
 
 /// Errors occurring during [`Store::new`].
@@ -618,13 +615,6 @@ where
 pub(crate) struct StoreError(StoreErrorInner);
 
 impl StoreError {
-    fn too_many_entries(capacity: Capacity, frozen: u32) -> Self {
-        Self(StoreErrorInner::TooManyEntries {
-            entries: capacity.value(),
-            frozen,
-        })
-    }
-
     fn too_many_neighbors(neighbors: MaxDegree) -> Self {
         Self(StoreErrorInner::TooManyNeighbors {
             neighbors: neighbors.value(),
@@ -660,12 +650,6 @@ diskann::convert_error!(StoreError);
 
 #[derive(Debug, Error)]
 enum StoreErrorInner {
-    #[error(
-        "total points ({} + {} frozen) must not exceed `u32::MAX`",
-        entries,
-        frozen
-    )]
-    TooManyEntries { entries: usize, frozen: u32 },
     #[error("number of neighbors ({}) may not exceed `u32::MAX`", neighbors)]
     TooManyNeighbors { neighbors: usize },
     #[error(transparent)]
@@ -687,7 +671,7 @@ pub(crate) enum RetireError {
     /// The slot cannot be retired because it is in a reserved state.
     #[error("slot is reserved: {}", tag)]
     SlotIsReserved { tag: Tag },
-    /// An [`epoch::Guard`] could not be acquired.
+    /// An [`epoch::ReadGuard`] could not be acquired.
     #[error(transparent)]
     GuardUnavailable(epoch::Unavailable),
     /// Another thread won the retirement race.
@@ -791,8 +775,6 @@ mod tests {
 
     use std::assert_matches;
 
-    use diskann_utils::assert_contains;
-
     /// A faulty config for [`Checked`] that doesn't respect the [`IdLimit`].
     #[derive(Debug)]
     struct FaultyConfig;
@@ -817,12 +799,12 @@ mod tests {
         let config =
             Config::__exhaustive(NonZeroUsize::new(10).unwrap(), NonZeroU32::new(16).unwrap());
 
-        let layout = Layout::new(Capacity::new(entries), MaxDegree::new(0), frozen);
+        let id_limit: u32 = (entries + frozen as usize).try_into().unwrap();
+        let layout = Layout::new(IdLimit::new(id_limit), MaxDegree::new(0));
         let store = Store::new(layout, config, Checked::config())?;
-        assert_eq!(store.frozen().len(), frozen.into_usize());
 
-        for (i, id) in store.frozen().enumerate() {
-            let mut slot = store.slot(id).unwrap();
+        for (i, id) in (entries..(entries + frozen as usize)).enumerate() {
+            let mut slot = store.slot(id.try_into().unwrap()).unwrap();
             slot.data().set(i as u64);
             slot.freeze();
         }
@@ -831,7 +813,9 @@ mod tests {
     }
 
     fn reader(store: &Store<Checked>) -> checked::Reader<'_> {
-        store.guard(|checked, guard| checked.reader(guard)).unwrap()
+        store
+            .read_guard(|checked, guard| checked.reader(guard))
+            .unwrap()
     }
 
     //------------------------//
@@ -839,26 +823,9 @@ mod tests {
     //------------------------//
 
     #[test]
-    fn new_rejects_total_slot_overflow() {
-        // `entries` alone fits in u32, but `entries + frozen` overflows it.
-        let err = Store::new(
-            Layout::new(Capacity::new(u32::MAX as usize), MaxDegree::new(0), 1),
-            Config::default(),
-            Checked::config(),
-        )
-        .unwrap_err();
-        assert_matches!(err.0, StoreErrorInner::TooManyEntries { .. });
-        assert_contains!(err.to_string(), "must not exceed `u32::MAX`");
-    }
-
-    #[test]
     fn new_rejects_too_many_neighbors() {
         let err = Store::new(
-            Layout::new(
-                Capacity::new(4),
-                MaxDegree::new(u32::MAX.into_usize() + 1),
-                0,
-            ),
+            Layout::new(IdLimit::new(4), MaxDegree::new(u32::MAX.into_usize() + 1)),
             Config::default(),
             Checked::config(),
         )
@@ -869,7 +836,7 @@ mod tests {
     #[test]
     fn new_rejects_faulty_slots() {
         let err = Store::new(
-            Layout::new(Capacity::new(4), MaxDegree::new(10), 0),
+            Layout::new(IdLimit::new(4), MaxDegree::new(10)),
             Config::default(),
             FaultyConfig,
         )
@@ -885,8 +852,7 @@ mod tests {
     fn frozen_range_follows_writable_slots() {
         let s = store(4, 2).unwrap();
 
-        // Writable slots are [0, 4); frozen points occupy [4, 6).
-        assert_eq!(s.frozen(), 4..6);
+        assert_eq!(s.id_limit().value(), 6);
 
         let reader = reader(&s);
         for i in 0u32..4 {
@@ -984,7 +950,7 @@ mod tests {
             Err(RetireError::SlotIsReserved { .. })
         ));
         // A frozen slot is likewise reserved.
-        let frozen = s.frozen().start as usize;
+        let frozen = 4;
         assert!(matches!(
             s.retire(frozen),
             Err(RetireError::SlotIsReserved { .. })
@@ -1030,7 +996,7 @@ mod tests {
 
         let s = store(entries, 2).unwrap();
 
-        assert_eq!(s.writable().len(), entries);
+        assert_eq!(s.id_limit().value() as usize, entries + 2);
 
         // Claim all slots.
         let mut count = 0;
@@ -1050,7 +1016,7 @@ mod tests {
         }
 
         // Now that all slots are claimed - retire all slots.
-        for i in s.writable() {
+        for i in 0..entries {
             s.retire(i.into_usize()).unwrap();
         }
 

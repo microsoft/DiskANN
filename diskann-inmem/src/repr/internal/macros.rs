@@ -29,7 +29,11 @@ macro_rules! representation {
             }
 
             fn capacity(&self) -> Capacity {
-                self.store.capacity()
+                self.capacity
+            }
+
+            fn read_guard(&self) -> ANNResult<$crate::repr::ReadGuard<'_>> {
+                Ok($crate::repr::ReadGuard::new(self.store.read_guard(|_, g| g)?))
             }
         }
     };
