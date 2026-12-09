@@ -1371,7 +1371,7 @@ mod tests {
         };
 
         // This is the same as `case1`, but with valid rows going all the way to the end of
-        // the SIMD tacker. They should be ignored.
+        // the SIMD tracker. They should be ignored.
         let case2 = Case {
             total: 16,
             low: 1,
@@ -1394,7 +1394,7 @@ mod tests {
 
         // Here, there is a conflict on the same lane 1.
         //
-        // We verify that earlier results take precedent over later ones.
+        // We verify that earlier results take precedence over later ones.
         let case5 = Case {
             total: 16,
             low: 1,
