@@ -246,9 +246,9 @@ impl<P: VectorStore> Partition<P> {
             if !seen.insert(id) {
                 return Err(PartitionError::RepeatedReassignment(id));
             }
-            
+
             let from = self.list_of(id).ok_or(PartitionError::UnknownPoint(id))?;
-            
+
             if from != to {
                 arrivals.push(to);
             }

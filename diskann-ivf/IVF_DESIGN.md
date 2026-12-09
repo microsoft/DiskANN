@@ -228,7 +228,7 @@ struct FlatCentroids {
 
 **Growth and retirement:** Preparing an addition checks `next_id` for exhaustion, reserves space in both mappings, and fills the next unpublished matrix row, growing the matrix if needed. Publishing installs the mappings; abandoning the preparation can leave spare capacity. Publishing a prepared retirement moves the last live row into the hole, fixes its mapping, and shortens the live prefix. Physical rows can be reused; `ListId`s remain monotonic.
 
-**Matrix dependency (separate PR):** This uses a planned `resize_rows_preserving(new_rows)` on [`rowmajor::Resizable`](../diskann-utils/src/views/rowmajor.rs), not the existing scratch `resize`. It must preserve the column count (even at zero rows) and the first `min(old_rows, new_rows)` rows, including across reallocation; an invalid shape leaves the matrix unchanged. Fill new rows before publishing their IDs. Implementing this helper is outside the IVF work.
+**Matrix growth:** Grow the table with [`Resizable::expand_rows_with`](../diskann-utils/src/views/rowmajor.rs) (#1625), not the scratch `resize`. It appends rows and preserves the column count and every existing row; its closure writes each new element, so a new centroid is written as its row is added. An invalid shape, or a panic in the closure, leaves the matrix unchanged. Because it only appends, the table never shrinks: a retired row stays in the matrix as spare capacity, and the next addition refills a spare row before growing. Start an empty table with `resize(0, dim)` so that it knows its width before any rows exist. Unlike the crate's `try_reserve` calls, growth cannot report an allocation failure; it aborts, like `Vec::push`.
 
 ### 4. CentroidRouter
 
@@ -358,7 +358,11 @@ src/
     delete.rs            Remove points; decide merges and plan survivor moves
     query.rs             Probe centroids, scan live members, select top-k
 tests/
-  partition.rs           Partition scenarios through its public API, with a failure-injecting store
+  partition/
+    main.rs              Partition behavior through its public API
+    harness.rs           Reference model, seeded element sampling, and the shared checker
+    scenarios.rs         Generic scenarios, run on every real store configuration
+    test_store.rs        A store double that asserts notifications and injects failures
 ```
 
 Three boundaries keep extensions local:
@@ -375,6 +379,14 @@ Expose the index and caller-facing configuration through the crate root and keep
 - Use [typed IDs and sizes](../diskann-inmem/src/num.rs) to distinguish caller identities, list identities, and physical offsets. The first implementation uses distinct `u32` newtypes for point and list IDs; offsets stay private.
 - Follow the [in-memory provider's publication order](../diskann-inmem/src/provider/mod.rs): validate and reserve, call the fallible backend, then publish the bookkeeping without another fallible step. Borrow state rather than exposing mutable maps or adding locks where `&mut self` already excludes readers.
 - Give a component's expected validation failures concrete types, as in the [in-memory ID map](../diskann-inmem/src/ids.rs). Convert to [`ANNError`](../diskann/src/error/ann_error.rs) at algorithm boundaries with caller tracking; preserve the original cause of store failures. Report a broken private invariant as a distinct error rather than panicking.
-- As in the [in-memory representation tests](../diskann-inmem/src/repr/test/mod.rs), compare observable state with an independent reference. Include a handled failure followed by a retry, not just a successful build.
-- Test one component in an inline `#[cfg(test)] mod tests` in its module, even when the test uses only public methods; these tests may also inspect private state or implement sealed traits. Put multi-step scenarios that run through the public API, such as batches with injected store failures and retries, under `tests/`, mirroring the `src` module tree: one file per module, or a directory with `main.rs` for a module with submodules.
 - If an agreed contract cannot support an operation, stop at the failing case, identify the contract and the change it needs, and review it before proceeding. Do not add a fallback or a mutable accessor just to get past it.
+
+### Testing
+
+These rules follow the in-memory provider's tests, such as [`repr/full.rs`](../diskann-inmem/src/repr/full.rs) and its [reference model](../diskann-inmem/src/repr/test/mod.rs).
+
+- **Where tests live.** Test one component in an inline `#[cfg(test)] mod tests` in its module, even when the test uses only public methods; these tests may also inspect private state or implement sealed traits. Put multi-step scenarios through the public API under `tests/`, one target per `src` module, using a directory with `main.rs` when a target needs several files.
+- **Write each behavior once.** Make a scenario generic over what varies and run it for each configuration, including degenerate shapes the code supports, such as zero-dimensional rows. Integration tests can't name the sealed `RowFormat`, so they are generic over the store (`S: VectorStore`) and receive a constructed one. A macro that expands every scenario for each configuration keeps the configurations from drifting apart; covering `f16` or a new store is one line.
+- **Check against an independent reference.** Keep the expected state in a simple model, update it alongside the system, and after every step check everything a caller can observe through one shared checker. Compute expected values without the code under test, for example by widening `f16` with `half` rather than the store's SIMD conversion.
+- **Make runs reproducible and failures specific.** Generate data through a small per-element trait from a `StdRng` with a fixed seed. Pass a context naming the configuration, seed, and step into shared checkers, and include it in every assertion message.
+- **Cover failures, not just success.** Include a rejected or failed call followed by a retry. Match errors by variant with `assert_matches!`.

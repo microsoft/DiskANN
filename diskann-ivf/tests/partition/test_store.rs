@@ -3,8 +3,8 @@
  * Licensed under the MIT license.
  */
 
-//! Partition behavior through its public API, with a store that records every notification
-//! and can be made to reject writes.
+//! Partition tests with a store double that asserts every notification it receives and can be made
+//! to reject writes.
 
 use std::{
     cell::Cell,

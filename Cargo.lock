@@ -674,6 +674,7 @@ dependencies = [
  "diskann-utils",
  "diskann-vector",
  "half",
+ "rand",
  "thiserror 2.0.21",
 ]
 

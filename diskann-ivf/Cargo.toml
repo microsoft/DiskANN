@@ -15,5 +15,8 @@ diskann-vector.workspace = true
 half.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+rand.workspace = true
+
 [lints]
 workspace = true
