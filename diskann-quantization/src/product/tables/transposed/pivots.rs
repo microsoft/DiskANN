@@ -325,7 +325,7 @@ impl Chunk {
             min_indices.to_array().iter(),
             min_distances.to_array().iter(),
         ) {
-            if d < minimum_distance {
+            if d < minimum_distance || (d == minimum_distance && i < minimum_index) {
                 minimum_distance = d;
                 minimum_index = i;
             }
@@ -681,7 +681,7 @@ impl Chunk {
             let mut minimum_distance = f32::INFINITY;
             let mut minimum_index = u32::MAX;
             for (&i, &d) in std::iter::zip(indices.to_array().iter(), distances.to_array().iter()) {
-                if d < minimum_distance {
+                if d < minimum_distance || (d == minimum_distance && i < minimum_index) {
                     minimum_distance = d;
                     minimum_index = i;
                 }
@@ -1114,7 +1114,10 @@ impl ProcessInto<DotAndNorm> for Cosine {
 mod tests {
     use diskann_utils::{
         lazy_format,
-        views::{self, rowmajor::Matrix},
+        views::{
+            self,
+            rowmajor::{self, Matrix, MatrixMut},
+        },
     };
     use diskann_vector::{Norm, PureDistanceFunction, SimilarityScore, distance, norm::FastL2Norm};
     use rand::{
@@ -1333,6 +1336,120 @@ mod tests {
                 }
             }
         }
+    }
+
+    type TieCheck<'a> = dyn Fn(&Chunk, &[f32], usize, usize, &dyn std::fmt::Display);
+
+    // Lowest distances are gathered in SIMD lanes along with their corresponding index.
+    //
+    // This test verifies that we select the lowest positional index when breaking ties.
+    //
+    // We do this by filling the pivot data with a far-away value (10.0).
+    //
+    // Then, we strategically pick two rows, one (low) populated with `-1.0` and the other
+    // (high) populated with `+1.0`. With an all-zero query, these two rows are equidistant.
+    //
+    // The location of `low` and `high` control where the final distances end up in the SIMD
+    // tracking register. With the right selection, the value from "high" occurs earlier in
+    // the register than "low", ensuring that we properly compare the indices as well for
+    // distance matching rows.
+    fn check_tie_breaking(check: &TieCheck) {
+        #[derive(Clone, Copy)]
+        struct Case {
+            total: usize,
+            low: usize,
+            high: usize,
+        }
+
+        // In this case, `low` ends up in lane 1 while `high` is in lane 0.
+        //
+        // There are no valid rows after `high` so they should be properly rejected.
+        let case1 = Case {
+            total: 9,
+            low: 1,
+            high: 8,
+        };
+
+        // This is the same as `case1`, but with valid rows going all the way to the end of
+        // the SIMD tacker. They should be ignored.
+        let case2 = Case {
+            total: 16,
+            low: 1,
+            high: 8,
+        };
+
+        // Here, `low` ends up in lane 7 while `high` is in lane 0.
+        let case3 = Case {
+            total: 17,
+            low: 7,
+            high: 16,
+        };
+
+        // Again, `low` is in lane 7 and `high` is in lane 0.
+        let case4 = Case {
+            total: 32,
+            low: 15,
+            high: 24,
+        };
+
+        // Here, there is a conflict on the same lane 1.
+        //
+        // We verify that earlier results take precedent over later ones.
+        let case5 = Case {
+            total: 16,
+            low: 1,
+            high: 9,
+        };
+
+        let cases = [case1, case2, case3, case4, case5];
+
+        // Cross-lane ties must not favor lane order over center index order.
+        // The last case also checks that same-lane ties retain the earlier center.
+        for Case { total, low, high } in cases {
+            assert!(low < high);
+            for dim in 1..=3 {
+                let mut data = rowmajor::Owned::from_element(total, dim, 10.0);
+                data.row_mut(low).fill(-1.0);
+                data.row_mut(high).fill(1.0);
+
+                let chunk = Chunk::new(Strided::from(data.as_view())).unwrap();
+
+                // Zero is equidistant; one makes the higher index strictly closer.
+                for (value, expected) in [(0.0, low), (1.0, high)] {
+                    let query = vec![value; dim];
+                    check(
+                        &chunk,
+                        &query,
+                        expected,
+                        low,
+                        &lazy_format!(
+                            "total {}, dim {}, centers ({}, {}), query {}",
+                            total,
+                            dim,
+                            low,
+                            high,
+                            value
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_find_closest_tie_breaking() {
+        check_tie_breaking(&|chunk, query, expected, _, context| {
+            assert_eq!(
+                chunk.find_closest(query).unwrap() as usize,
+                expected,
+                "{context}"
+            );
+        });
+    }
+
+    #[test]
+    fn test_find_closest_batch_tie_breaking() {
+        check_tie_breaking(&test_batch);
     }
 
     fn test_chunk(dim: usize, total: usize) {
