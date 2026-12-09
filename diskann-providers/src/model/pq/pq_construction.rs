@@ -116,7 +116,7 @@ where
         parameters.max_k_means_reps(),
     );
 
-    let full_pivot_data = pool.install(|| -> Result<Vec<f32>, ANNError> {
+    let basic_table = pool.install(|| -> Result<_, ANNError> {
         let result = trainer
             .train(
                 rowmajor::Ref::try_from_data(train_data, parameters.num_train(), parameters.dim())
@@ -126,13 +126,12 @@ where
                 &random_provider,
                 &diskann_quantization::cancel::DontCancel,
             )
-            .map_err(ANNError::new)?
-            .flatten();
+            .map_err(ANNError::new)?;
         Ok(result)
     })?;
 
     pq_storage.write_pivot_data(
-        &full_pivot_data,
+        basic_table.view_pivots().as_slice(),
         centroid.as_deref(),
         chunk_offsets.as_slice(),
         parameters.num_centers(),
@@ -200,7 +199,7 @@ pub fn generate_pq_pivots_from_membuf<T: Copy + Into<f32>>(
     );
 
     let rng_builder = create_rnd_provider_from_seed(rand::distr::StandardUniform {}.sample(rng));
-    let trained = pool.install(|| -> Result<Vec<f32>, ANNError> {
+    let basic_table = pool.install(|| -> Result<_, ANNError> {
         // SAFETY: The pointer for `cancellation_token` is valid for this local lifetime,
         // and we do not otherwise access `cancellation_token`.
         //
@@ -216,7 +215,7 @@ pub fn generate_pq_pivots_from_membuf<T: Copy + Into<f32>>(
         let atomic_bool: &AtomicBool = unsafe { AtomicBool::from_ptr(cancellation_token) };
         let cancelation = diskann_quantization::cancel::AtomicCancelation::new(atomic_bool);
 
-        let result = trainer
+        let table = trainer
             .train(
                 rowmajor::Ref::try_from_data(
                     train_data.as_slice(),
@@ -229,12 +228,12 @@ pub fn generate_pq_pivots_from_membuf<T: Copy + Into<f32>>(
                 &rng_builder,
                 &cancelation,
             )
-            .map_err(ANNError::new)?
-            .flatten();
-        Ok(result)
+            .map_err(ANNError::new)?;
+
+        Ok(table)
     })?;
 
-    full_pivot_data.copy_from_slice(&trained);
+    full_pivot_data.copy_from_slice(basic_table.view_pivots().as_slice());
     Ok(())
 }
 
@@ -498,20 +497,22 @@ mod pq_test {
     };
 
     use crate::storage::VirtualStorageProvider;
+    #[cfg(not(coverage))]
     use approx::assert_relative_eq;
     use diskann::utils::IntoUsize;
     use diskann_utils::test_data_root;
+    #[cfg(not(coverage))]
     use rand_distr::{Distribution, Uniform};
     use rstest::rstest;
+    #[cfg(not(coverage))]
     use vfs::OverlayFS;
 
     use super::*;
+    #[cfg(not(coverage))]
+    use crate::{model::pq::debug, utils::ParallelIteratorInPool};
     use crate::{
-        model::{
-            FixedChunkPQTable,
-            pq::{METADATA_SIZE, debug},
-        },
-        utils::{ParallelIteratorInPool, create_thread_pool_for_test, read_bin_from},
+        model::{FixedChunkPQTable, pq::METADATA_SIZE},
+        utils::{create_thread_pool_for_test, read_bin_from},
     };
 
     /// Test helper: Gets all instances of a chunk from the training data for all records
@@ -858,6 +859,7 @@ mod pq_test {
         assert!(!table.get_pq_table().contains(&f32::MAX));
     }
 
+    #[cfg(not(coverage))]
     #[rstest]
     #[case(false, 16)]
     #[case(false, 32)]
@@ -1183,6 +1185,7 @@ mod pq_test {
         assert_eq!(result, vec!(0.3, 0.4, 0.5, 1.3, 1.4, 1.5));
     }
 
+    #[cfg(not(coverage))]
     #[rstest]
     #[case("l2", 31)]
     #[case("l2", 32)]

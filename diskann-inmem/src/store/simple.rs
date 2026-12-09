@@ -117,7 +117,7 @@ impl Simple {
     /// # Panics
     ///
     /// Panics if `guard` does not belong to `self`'s [`epoch::Registry`].
-    pub(crate) fn reader<'a>(&'a self, guard: epoch::Guard<'a>) -> Reader<'a> {
+    pub(crate) fn reader<'a>(&'a self, guard: epoch::ReadGuard<'a>) -> Reader<'a> {
         self.handle.assert_guard_belongs(&guard);
         Reader {
             buffer: &self.buffer,
@@ -195,7 +195,7 @@ pub(crate) struct Reader<'a> {
     buffer: &'a Buffer,
     bytes: Bytes,
     tags: &'a tag::ReadOnly,
-    _guard: epoch::Guard<'a>,
+    _guard: epoch::ReadGuard<'a>,
 }
 
 impl<'a> Reader<'a> {
@@ -293,7 +293,7 @@ mod tests {
     };
 
     use crate::{
-        num::{Capacity, MaxDegree},
+        num::MaxDegree,
         store::{self, Store},
     };
 
@@ -306,9 +306,8 @@ mod tests {
     ) -> Result<Store<Simple>, store::StoreError> {
         let store = Store::new(
             store::Layout::new(
-                Capacity::new(entries),
+                IdLimit::new((entries + frozen).try_into().unwrap()),
                 MaxDegree::new(0),
-                frozen.try_into().unwrap(),
             ),
             store::Config::__exhaustive(
                 NonZeroUsize::new(10).unwrap(),
@@ -317,8 +316,8 @@ mod tests {
             Config::new(Bytes::new(entry_bytes)),
         )?;
 
-        for (base, id) in store.frozen().enumerate() {
-            let mut slot = store.slot(id).unwrap();
+        for (base, id) in (entries..(entries + frozen)).enumerate() {
+            let mut slot = store.slot(id.try_into().unwrap()).unwrap();
             slot.data().as_mut_slice().fill(base as u8);
             slot.freeze();
         }
@@ -334,10 +333,10 @@ mod tests {
     fn frozen_range_follows_writable_slots() {
         let s = store(4, 8, 2).unwrap();
 
-        // Writable slots are [0, 4); frozen points occupy [4, 6).
-        assert_eq!(s.frozen(), 4..6);
-
-        let reader = s.guard(|intrusive, guard| intrusive.reader(guard)).unwrap();
+        assert_eq!(s.id_limit().value(), 6);
+        let reader = s
+            .read_guard(|intrusive, guard| intrusive.reader(guard))
+            .unwrap();
         for i in 0..4 {
             assert!(!s.can_read_approximate(i).unwrap());
             assert!(reader.read(i).is_none());
@@ -362,7 +361,7 @@ mod tests {
         let s = store(4, 8, 1).unwrap();
 
         let reader = s
-            .guard(|simple, guard| simple.reader(guard))
+            .read_guard(|simple, guard| simple.reader(guard))
             .expect("reader guard available");
 
         let idx = {
@@ -388,7 +387,7 @@ mod tests {
         let s = store(4, 8, 1).unwrap();
 
         let reader = s
-            .guard(|simple, guard| simple.reader(guard))
+            .read_guard(|simple, guard| simple.reader(guard))
             .expect("reader guard available");
 
         let idx = {
@@ -438,7 +437,7 @@ mod tests {
         // An untouched writable slot is AVAILABLE, which is a reserved state.
         assert_matches!(s.retire(0), Err(store::RetireError::SlotIsReserved { .. }));
         // A frozen slot is likewise reserved.
-        let frozen = s.frozen().start as usize;
+        let frozen = 4;
         assert_matches!(
             s.retire(frozen),
             Err(store::RetireError::SlotIsReserved { .. })
@@ -464,7 +463,7 @@ mod tests {
 
         // A reader opened after retirement must not observe the retired slot.
         let reader = s
-            .guard(|simple, guard| simple.reader(guard))
+            .read_guard(|simple, guard| simple.reader(guard))
             .expect("reader guard available");
 
         assert_eq!(reader.read(idx), None);
@@ -493,10 +492,10 @@ mod tests {
             count += 1;
         }
 
-        assert_eq!(count, s.writable().len());
+        assert_eq!(count, entries);
 
         // Now that all slots are claimed - retire all slots.
-        for i in s.writable() {
+        for i in 0..entries {
             s.retire(i.into_usize()).unwrap();
         }
 
@@ -507,6 +506,6 @@ mod tests {
             count += 1;
         }
 
-        assert_eq!(count, s.writable().len());
+        assert_eq!(count, entries);
     }
 }

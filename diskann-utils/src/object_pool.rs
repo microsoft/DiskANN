@@ -53,6 +53,14 @@ impl<T> ObjectPool<T> {
         }
     }
 
+    /// Create an empty [`ObjectPool`] with the requested capacity.
+    pub fn with_capacity(capacity: Option<usize>) -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::with_capacity(capacity.unwrap_or(0))),
+            capacity,
+        }
+    }
+
     /// Create an object pool consisting of `initial_size` object initialized using
     /// [`TryAsPooled::try_create`].
     ///
@@ -75,6 +83,11 @@ impl<T> ObjectPool<T> {
             queue: Mutex::new(queue),
             capacity,
         })
+    }
+
+    /// Return the capacity of the pool.
+    pub fn capacity(&self) -> Option<usize> {
+        self.capacity
     }
 
     /// Try to retrieve an object from the pool. If the pool is non-empty, then invoke
@@ -539,14 +552,17 @@ mod tests {
     fn test_pool_basic_tests() {
         let pool = ObjectPool::<TestItem>::new(42, 2, None);
         assert_eq!(pool.len(), 2);
+        assert_eq!(pool.capacity(), None);
 
         let item1 = pool.get_ref(100);
         assert_eq!(*item1.value, 100);
         assert_eq!(pool.len(), 1);
+        assert_eq!(pool.capacity(), None);
 
         let item2 = pool.get_ref(200);
         assert_eq!(*item2.value, 200);
         assert_eq!(pool.len(), 0);
+        assert_eq!(pool.capacity(), None);
 
         let item = pool.get_ref(300);
         assert_eq!(*item.value, 300);
@@ -570,6 +586,38 @@ mod tests {
         let pool = ObjectPool::<TestItem>::new(42, 1, None);
         let item = pool.get_ref(100);
         assert_eq!(*item.value, 100);
+    }
+
+    #[test]
+    fn test_pool_with_capacity() {
+        let pool = ObjectPool::<TestItem>::with_capacity(Some(4));
+        assert!(pool.is_empty());
+        assert_eq!(pool.capacity(), Some(4));
+
+        let _ = pool.get_ref(100);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.capacity(), Some(4));
+
+        {
+            let _v0 = pool.get_ref(100);
+            let _v1 = pool.get_ref(100);
+        }
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.capacity(), Some(4));
+
+        {
+            let _v0 = pool.get_ref(100);
+            let _v1 = pool.get_ref(100);
+            let _v2 = pool.get_ref(100);
+            let _v3 = pool.get_ref(100);
+            let _v4 = pool.get_ref(100);
+            let _v5 = pool.get_ref(100);
+        }
+        assert_eq!(
+            pool.len(),
+            4,
+            "pool should max out at the requested capacity."
+        );
     }
 
     #[test]
