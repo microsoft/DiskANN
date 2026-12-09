@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Compare vector-only, post-reranked, and metadata-aware search on held-out queries.
+//! Compare vector-only, post-reranked, metadata-aware, and retention search.
 //!
 //! # Reading This Experiment
 //!
@@ -11,8 +11,8 @@
 //! vector distance means a closer numerical match. We add made-up timestamps to ask:
 //! can search find newer items without giving up too much vector similarity?
 //!
-//! All three methods use the same graph. One ignores timestamps, one uses them only
-//! after graph exploration, and one uses them during exploration as well as final ranking.
+//! All methods use the same graph. Retention scores discoveries independently while
+//! leaving vector-only exploration unchanged; metadata-aware search also changes traversal.
 //! The comparison measures both answer quality and the extra time required.
 //!
 //! Here, `k` is the number of answers requested, `L` is the candidate-list budget used
@@ -27,13 +27,17 @@
 //! cargo run --release -p diskann-tools --bin timestamp_scoring_bench -- \
 //!   --data test_data/sift1m/sift_base.fbin --points 100000 --queries 100 \
 //!   --l 20,50,100,200 --weights 0,0.25,1 --repeats 3 \
+//!   --methods vanilla,post-rerank,metadata-aware,retention --query-timestamp 365 \
 //!   --output target/timestamp-scoring-100k.json
 //! ```
 //!
 //! Input is fbin (u32 rows, u32 dimensions, row-major f32 data, all little-endian).
 //! The tool L2-normalizes vectors and uses the following rows as held-out queries.
 //! Synthetic timestamps are independent of vectors and uniform over the previous year.
-//! Exact GT minimizes squared L2 + weight * age / 365. Relevance is measured separately
+//! Exact GT minimizes squared L2 + weight * max(query_timestamp - timestamp, 0) / 365.
+//! Query timestamps use the same day units as document timestamps; future items have
+//! zero age. Retention capacity defaults to L and can be set with --retention-capacity.
+//! Relevance is measured separately
 //! against each query's vector-only top `relevance_pool`, including ties at the boundary.
 //!
 //! # Reference Run
@@ -63,9 +67,13 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use diskann::{
-    graph::{self, ext::scored::Scored, search::Knn},
+    graph::{
+        self,
+        ext::{retained::Retained, scored::Scored},
+        search::Knn,
+    },
     neighbor::{self, BackInserter, Neighbor},
     provider::DefaultContext,
 };
@@ -100,6 +108,17 @@ struct Args {
     l: Vec<usize>,
     #[arg(long, value_delimiter = ',', default_value = "0,0.25,1")]
     weights: Vec<f32>,
+    #[arg(long, default_value_t = 365.0)]
+    query_timestamp: f32,
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        default_value = "vanilla,post-rerank,metadata-aware,retention"
+    )]
+    methods: Vec<Method>,
+    #[arg(long)]
+    retention_capacity: Option<NonZeroUsize>,
     #[arg(long, default_value = "8")]
     threads: NonZeroUsize,
     #[arg(long, default_value = "3")]
@@ -110,6 +129,100 @@ struct Args {
     seed: u64,
     #[arg(long)]
     output: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Method {
+    Vanilla,
+    PostRerank,
+    MetadataAware,
+    Retention,
+}
+
+impl Method {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Vanilla => "vanilla",
+            Self::PostRerank => "post_rerank",
+            Self::MetadataAware => "metadata_aware",
+            Self::Retention => "retention",
+        }
+    }
+}
+
+/// Runtime arguments for one query, independent of graph construction.
+#[derive(Clone, Copy)]
+struct QueryOptions {
+    method: Method,
+    weight: f32,
+    timestamp: f32,
+    l: usize,
+    k: usize,
+    retention_capacity: NonZeroUsize,
+}
+
+fn age_days(query_timestamp: f32, timestamp: f32) -> f32 {
+    (query_timestamp - timestamp).max(0.0)
+}
+
+async fn search_query(
+    index: &MemoryIndex<f32>,
+    vector: &[f32],
+    timestamps: &[f32],
+    options: QueryOptions,
+    output: &mut Vec<Neighbor<u32>>,
+) -> Result<graph::index::SearchStats> {
+    let score = |id: u32, distance: f32| {
+        distance
+            + timestamps.get(id as usize).map_or(0.0, |&timestamp| {
+                options.weight * age_days(options.timestamp, timestamp) / 365.0
+            })
+    };
+    let params = Knn::new_default(options.l)?;
+    let context = DefaultContext;
+    if options.method == Method::PostRerank {
+        let stats = index
+            .search(params, &FullPrecision, &context, vector, output)
+            .await?;
+        for neighbor in output.iter_mut() {
+            let (id, distance) = neighbor.as_tuple();
+            *neighbor = Neighbor::new(id, score(id, distance));
+        }
+        output.sort_unstable_by(neighbor::ord::fast_distance);
+        output.truncate(options.k);
+        return Ok(stats);
+    }
+
+    let mut fixed = vec![Neighbor::default(); options.k];
+    let mut buffer = BackInserter::new(&mut fixed);
+    let stats = match options.method {
+        Method::Vanilla => {
+            index
+                .search(params, &FullPrecision, &context, vector, &mut buffer)
+                .await?
+        }
+        Method::MetadataAware => {
+            let strategy = Scored::new(FullPrecision, score, |id: &u32, d| score(*id, d));
+            index
+                .search(params, &strategy, &context, vector, &mut buffer)
+                .await?
+        }
+        Method::Retention => {
+            let strategy = Retained::new(
+                FullPrecision,
+                options.retention_capacity,
+                |id: u32, d| timestamps.get(id as usize).map(|_| score(id, d)),
+                |id: &u32, d| score(*id, d),
+            );
+            index
+                .search(params, &strategy, &context, vector, &mut buffer)
+                .await?
+        }
+        Method::PostRerank => unreachable!(),
+    };
+    fixed.truncate(stats.result_count as usize);
+    *output = fixed;
+    Ok(stats)
 }
 
 // Save both the experiment setup and its measurements, so the numbers can be interpreted
@@ -126,6 +239,7 @@ struct Report {
     relevance_pool: usize,
     normalized_vectors: bool,
     timestamp_model: &'static str,
+    query_timestamp: f32,
     build_seconds: f64,
     ground_truth_seconds: f64,
     measurements: Vec<Measurement>,
@@ -138,6 +252,7 @@ struct Measurement {
     method: &'static str,
     weight: f32,
     l: usize,
+    retention_capacity: Option<usize>,
     combined_recall: f64,
     relevant_fraction: f64,
     mean_vector_distance: f64,
@@ -243,7 +358,9 @@ fn ground_truth(
                             .map(|(id, &distance)| {
                                 Neighbor::new(
                                     id as u32,
-                                    distance + weight * (365.0 - timestamps[id]) / 365.0,
+                                    distance
+                                        + weight * age_days(args.query_timestamp, timestamps[id])
+                                            / 365.0,
                                 )
                             })
                             .collect(),
@@ -275,14 +392,23 @@ fn main() -> Result<()> {
     ensure!(args.queries > 0, "queries must be positive");
     ensure!(args.k > 0 && args.k <= args.points, "invalid k");
     ensure!(args.relevance_pool > 0, "relevance pool must be positive");
+    ensure!(args.query_timestamp.is_finite(), "invalid query timestamp");
+    ensure!(!args.methods.is_empty(), "at least one method is required");
     ensure!(
-        args.l.iter().all(|&value| value >= args.k),
+        args.retention_capacity
+            .is_none_or(|value| value.get() >= args.k),
+        "retention capacity must be at least k"
+    );
+    ensure!(
+        !args.l.is_empty() && args.l.iter().all(|&value| value >= args.k),
         "L must be at least k"
     );
     ensure!(
-        args.weights
-            .iter()
-            .all(|value| value.is_finite() && *value >= 0.0),
+        !args.weights.is_empty()
+            && args
+                .weights
+                .iter()
+                .all(|value| value.is_finite() && *value >= 0.0),
         "invalid weight"
     );
 
@@ -300,7 +426,7 @@ fn main() -> Result<()> {
     let base = read_matrix(&mut reader, args.points, dimensions)?;
     let queries = read_matrix(&mut reader, args.queries, dimensions)?;
     // Assign synthetic timestamps independently of vector similarity. The fixed seed
-    // makes those timestamps repeatable; all queries ask from the same present day, 365.
+    // makes those timestamps repeatable; query time is supplied separately.
     let mut rng = StdRng::seed_from_u64(args.seed);
     let timestamps: Vec<f32> = (0..args.points)
         .map(|_| rng.random_range(0.0..365.0))
@@ -374,23 +500,13 @@ fn main() -> Result<()> {
     // Sweep the importance of freshness. Weight zero is a control: all methods should
     // target the same vector-only answers, revealing the scoring wrapper's extra cost.
     for (weight_index, &weight) in args.weights.iter().enumerate() {
-        // An item's score is vector distance plus a penalty for its fraction-of-year age.
-        // Synthetic graph entry points have no timestamp and keep their original distance.
-        let score = |id: u32, distance: f32| {
-            distance
-                + timestamps
-                    .get(id as usize)
-                    .map_or(0.0, |timestamp| weight * (365.0 - timestamp) / 365.0)
-        };
-        // This is where the new feature enters the existing graph-search pipeline.
-        // The first callback scores exploration; the second scores finished answers.
-        let strategy = Scored::new(FullPrecision, score, |id: &u32, distance| {
-            score(*id, distance)
-        });
         // Give each method the same candidate budget. Larger L usually increases both
         // exploration cost and the chance of finding the desired answers.
         for &search_l in &args.l {
-            let mut totals: [Totals; 3] = std::array::from_fn(|_| Totals::default());
+            let mut totals: Vec<Totals> = args.methods.iter().map(|_| Totals::default()).collect();
+            let retention_capacity = args
+                .retention_capacity
+                .unwrap_or(NonZeroUsize::new(search_l).context("L must be positive")?);
             let query_count = args
                 .queries
                 .checked_mul(args.repeats.get())
@@ -404,63 +520,26 @@ fn main() -> Result<()> {
                 let warmup = run < args.queries.min(10);
                 let query_index = run % args.queries;
                 let query = queries.row(query_index);
-                for offset in 0..3 {
-                    let method = (run + offset) % 3;
+                for offset in 0..args.methods.len() {
+                    let method = (run + offset) % args.methods.len();
                     let mut output = Vec::new();
-                    let mut fixed = vec![Neighbor::default(); args.k];
-                    let params = Knn::new_default(search_l)?;
-                    // Time search and any final reranking, but not loading, building, or
-                    // exact-ground-truth computation. Caller output buffers are already ready.
-                    let started = Instant::now();
-                    let stats = if method == 1 {
-                        // Post-rerank baseline: explore using vector distance alone,
-                        // then use timestamps to reorder the candidates that were found.
-                        let stats = runtime.block_on(index.search(
-                            params,
-                            &FullPrecision,
-                            &context,
-                            query,
-                            &mut output,
-                        ))?;
-                        output = output
-                            .into_iter()
-                            .map(|neighbor| {
-                                let (id, distance) = neighbor.as_tuple();
-                                Neighbor::new(id, score(id, distance))
-                            })
-                            .collect();
-                        output.sort_unstable_by(neighbor::ord::fast_distance);
-                        output.truncate(args.k);
-                        stats
-                    } else {
-                        // These paths return directly into a fixed-size answer buffer.
-                        // The scoring adapter handles its own final reranking internally.
-                        let mut buffer = BackInserter::new(&mut fixed);
-                        let stats = if method == 0 {
-                            // Vanilla baseline: no metadata scoring, either during
-                            // exploration or when choosing the final answers.
-                            runtime.block_on(index.search(
-                                params,
-                                &FullPrecision,
-                                &context,
-                                query,
-                                &mut buffer,
-                            ))?
-                        } else {
-                            // Metadata-aware search: adjusted scores reach the graph's
-                            // candidate queue, changing which connections it explores next.
-                            runtime.block_on(index.search(
-                                params,
-                                &strategy,
-                                &context,
-                                query,
-                                &mut buffer,
-                            ))?
-                        };
-                        fixed.truncate(stats.result_count as usize);
-                        output = fixed;
-                        stats
+                    let options = QueryOptions {
+                        method: args.methods[method],
+                        weight,
+                        timestamp: args.query_timestamp,
+                        l: search_l,
+                        k: args.k,
+                        retention_capacity,
                     };
+                    // Time the query, including its query-local retention allocation.
+                    let started = Instant::now();
+                    let stats = runtime.block_on(search_query(
+                        &index,
+                        query,
+                        &timestamps,
+                        options,
+                        &mut output,
+                    ))?;
                     let micros = started.elapsed().as_secs_f64() * 1_000_000.0;
                     ensure!(
                         output.len() == args.k,
@@ -486,22 +565,23 @@ fn main() -> Result<()> {
                                 <= truth[query_index].relevance_cutoff,
                         );
                         total.vector_distance += f64::from(truth[query_index].vector_distances[id]);
-                        total.age_days += f64::from(365.0 - timestamps[id]);
+                        total.age_days += f64::from(age_days(args.query_timestamp, timestamps[id]));
                     }
                 }
             }
             // Summarize quality and cost for this configuration. Recall and relevance
             // are fractions; p50 is median latency and p95 describes the slower-query tail.
-            for (method, mut total) in ["vanilla", "post_rerank", "metadata_aware"]
-                .into_iter()
-                .zip(totals)
-            {
+            for (&method, mut total) in args.methods.iter().zip(totals) {
+                let retention_capacity =
+                    (method == Method::Retention).then_some(retention_capacity.get());
+                let method = method.name();
                 total.durations_us.sort_unstable_by(f64::total_cmp);
                 let count = total.count as f64;
                 let measurement = Measurement {
                     method,
                     weight,
                     l: search_l,
+                    retention_capacity,
                     combined_recall: total.hits as f64 / count,
                     relevant_fraction: total.relevant as f64 / count,
                     mean_vector_distance: total.vector_distance / count,
@@ -537,8 +617,8 @@ fn main() -> Result<()> {
             repeats: args.repeats.get(),
             relevance_pool: args.relevance_pool.min(args.points),
             normalized_vectors: true,
-            timestamp_model:
-                "independent uniform timestamps over 365 days; query timestamp is day 365",
+            timestamp_model: "independent uniform document timestamps over days [0, 365)",
+            query_timestamp: args.query_timestamp,
             build_seconds,
             ground_truth_seconds,
             measurements,
@@ -619,5 +699,122 @@ mod tests {
         assert_eq!(truth[0].combined, [vec![0], vec![2]]);
         assert_eq!(truth[0].relevance_cutoff, 0.0);
         assert!(truth[0].vector_distances[2] > truth[0].relevance_cutoff);
+    }
+
+    #[test]
+    fn query_arguments_select_method_timestamp_weight_and_capacity() {
+        let args = Args::try_parse_from([
+            "bench",
+            "--data",
+            "unused.fbin",
+            "--methods",
+            "retention,metadata-aware",
+            "--weights",
+            "0,2",
+            "--query-timestamp",
+            "180",
+            "--retention-capacity",
+            "40",
+        ])
+        .unwrap();
+        assert_eq!(args.methods, [Method::Retention, Method::MetadataAware]);
+        assert_eq!(args.weights, [0.0, 2.0]);
+        assert_eq!(args.query_timestamp, 180.0);
+        assert_eq!(args.retention_capacity.unwrap().get(), 40);
+        assert!(
+            Args::try_parse_from(["bench", "--data", "unused.fbin", "--methods", "unknown",])
+                .is_err()
+        );
+        assert!(Args::try_parse_from([
+            "bench",
+            "--data",
+            "unused.fbin",
+            "--retention-capacity",
+            "0",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn query_policy_changes_on_the_same_index() {
+        let runtime = diskann_benchmark_core::tokio::runtime(1).unwrap();
+        runtime.block_on(async {
+            let config = graph::config::Builder::new(
+                8,
+                graph::config::MaxDegree::default_slack(),
+                32,
+                Metric::L2.into(),
+            )
+            .build()
+            .unwrap();
+            let parameters = DefaultProviderParameters {
+                max_points: 16,
+                frozen_points: diskann::utils::ONE,
+                metric: Metric::L2,
+                dim: 2,
+                prefetch_lookahead: None,
+                prefetch_cache_line_level: None,
+                max_degree: config.max_degree_u32().get(),
+            };
+            let index: MemoryIndex<f32> = new_index(config, parameters, NoDeletes).unwrap();
+            let context = DefaultContext;
+            index
+                .provider()
+                .set_start_points(std::iter::once([0.0, 1.0].as_slice()))
+                .unwrap();
+            let data = rowmajor::Owned::from_fn(16, 2, |position| {
+                let angle = position.row as f32 * 0.1;
+                if position.col == 0 {
+                    angle.cos()
+                } else {
+                    angle.sin()
+                }
+            });
+            let ids: Arc<[u32]> = (0..16).collect::<Vec<_>>().into();
+            index
+                .multi_insert::<_, rowmajor::Owned<f32>>(
+                    FullPrecision,
+                    &context,
+                    Arc::new(data),
+                    ids,
+                )
+                .await
+                .unwrap();
+            let mut timestamps = vec![0.0; 16];
+            timestamps[1] = 365.0;
+            for method in [
+                Method::Vanilla,
+                Method::PostRerank,
+                Method::MetadataAware,
+                Method::Retention,
+            ] {
+                for (weight, timestamp, expected) in
+                    [(0.0, 365.0, 0), (100.0, 365.0, 1), (100.0, 0.0, 0)]
+                {
+                    let options = QueryOptions {
+                        method,
+                        weight,
+                        timestamp,
+                        l: 32,
+                        k: 1,
+                        retention_capacity: NonZeroUsize::new(16).unwrap(),
+                    };
+                    let mut output = Vec::new();
+                    search_query(&index, &[1.0, 0.0], &timestamps, options, &mut output)
+                        .await
+                        .unwrap();
+                    let expected = if method == Method::Vanilla {
+                        0
+                    } else {
+                        expected
+                    };
+                    assert_eq!(
+                        *output[0].id(),
+                        expected,
+                        "{method:?}, {weight}, {timestamp}"
+                    );
+                }
+            }
+        });
     }
 }

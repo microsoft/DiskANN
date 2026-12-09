@@ -6,4 +6,5 @@
 //! Extensions for search.
 
 pub mod labeled;
+pub mod retained;
 pub mod scored;
