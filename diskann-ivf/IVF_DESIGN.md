@@ -138,7 +138,7 @@ Because the store takes one point per call, the partition splits the caller's ba
 | Input types per store | One | Several element types | Anything a batch yields |
 | Inputs that are not dense rows | No | No | Yes: multi-vector, sparse, or pre-encoded |
 | Up-front shape check | Partition compares rows and columns | Same as (a) | Needs a store `check` hook and a second pass over the rows |
-| Router key | `AssignBatch<E>` | `AssignBatch<E>` | `AssignBatch<B>` |
+| Router key | `Assign<E>` | `Assign<E>` | `Assign<B>` |
 
 - **(a)** needs no lifetime-parameterized associated types or higher-ranked bounds. A format's input `Element` and storage `Unit` are already independent, so "`f32` in, `f16` stored" is just another format.
 - **(b′)** makes the element a trait parameter so one store can accept several element types. For example, MinMax could encode `f16` rows as well as `f32` rows, because its `compress_into` accepts any `T: Into<f32>`. It costs one trait and `P: Insert<E>` bounds on the insert paths; the partition still checks shapes directly.
@@ -220,56 +220,73 @@ struct FlatCentroids {
     values: rowmajor::Resizable<f32>,
     row_to_id: Vec<ListId>,
     id_to_row: HashMap<ListId, usize>,
-    next_id: ListId,
+    next_id: Option<ListId>, // `None` once every ID has been issued
 }
 ```
 
-**Layout:** The first `row_to_id.len()` matrix rows are live, and `id_to_row[row_to_id[r]] == r` for every live row `r`. A flat scan reads only that prefix; lookup by ID uses the reverse map. Spare or prepared rows are not routable. The seed width is checked against the vector store's `logical_dim()` at construction; thereafter `values.ncols()` supplies the width internally. There is no separate dimension field or public router `dim()` getter.
+**Layout:** The first `row_to_id.len()` matrix rows are live, and `id_to_row[row_to_id[r]] == r` for every live row `r`. A flat scan reads only that prefix; lookup by ID uses the reverse map. Spare or prepared rows are not routable. [`FlatCentroids::new(dim)`](src/centroids/flat.rs) starts from an empty `0 × dim` table, so `values.ncols()` supplies the width internally; there is no separate dimension field or public router `dim()` getter. The index checks the seeds against the store's `logical_dim()` and requires an empty router, so a router built for another width rejects the first seed.
 
-**Growth and retirement:** Preparing an addition checks `next_id` for exhaustion, reserves space in both mappings, and fills the next unpublished matrix row, growing the matrix if needed. Publishing installs the mappings; abandoning the preparation can leave spare capacity. Publishing a prepared retirement moves the last live row into the hole, fixes its mapping, and shortens the live prefix. Physical rows can be reused; `ListId`s remain monotonic.
+**IDs:** List IDs are issued in increasing order from 0, and an ID is used up only when its addition is published: an abandoned addition offers the same ID again. A published ID is never reused. Once `u32::MAX` has been issued, additions fail with `IdsExhausted`.
 
-**Matrix growth:** Grow the table with [`Resizable::expand_rows_with`](../diskann-utils/src/views/rowmajor.rs) (#1625), not the scratch `resize`. It appends rows and preserves the column count and every existing row; its closure writes each new element, so a new centroid is written as its row is added. An invalid shape, or a panic in the closure, leaves the matrix unchanged. Because it only appends, the table never shrinks: a retired row stays in the matrix as spare capacity, and the next addition refills a spare row before growing. Start an empty table with `resize(0, dim)` so that it knows its width before any rows exist. Unlike the crate's `try_reserve` calls, growth cannot report an allocation failure; it aborts, like `Vec::push`.
+**Growth and retirement:** Preparing an addition checks the center's width, takes `next_id`, reserves one entry in each mapping, and writes the center into the first spare row, appending a zeroed row if none is left. Publishing installs the mappings and advances `next_id`; abandoning the preparation leaves at most a spare row. Preparing a retirement checks every row that publishing touches. Publishing moves the last live centroid into the hole, fixes its mapping, and shortens the live prefix. Physical rows can be reused; `ListId`s remain monotonic. The prepared change needs no `Drop` implementation, because an abandoned change has nothing to undo.
+
+**Matrix growth:** Grow the table with [`Resizable::expand_rows_with`](../diskann-utils/src/views/rowmajor.rs) (#1625), not the scratch `resize`. It appends rows and preserves the column count and every existing row; an invalid shape leaves the matrix unchanged. Because it only appends, the table never shrinks: a retired row stays in the matrix as spare capacity, and the next addition refills a spare row before growing. Unlike the crate's `try_reserve` calls, growth cannot report an allocation failure; it aborts, like `Vec::push`.
 
 ### 4. CentroidRouter
 
-- [x] Build-side centroid lifecycle and list-neighbor lookup (`CentroidRouter`), plus insertion routing for a supported input element (`AssignBatch<E>`).
+- [x] Build-side centroid lifecycle and list-neighbor lookup (`CentroidRouter`), plus two assignment operations: routing rows to their nearest live list (`Assign<E>`) and reassigning rows among lists that the caller names (`AssignAmong<E>`).
 
 ```rust,ignore
-trait PreparedCentroidChange {
+trait CentroidChange {
     fn id(&self) -> ListId;
     fn publish(self);
 }
 
 trait CentroidRouter {
-    type Prepared<'a>: PreparedCentroidChange where Self: 'a;
+    type Error: StandardError;
+    type Prepared<'a>: CentroidChange where Self: 'a;
 
     fn get(&self, id: ListId) -> Option<&[f32]>;
     fn iter_live(&self) -> impl ExactSizeIterator<Item = (ListId, &[f32])> + '_;
 
-    fn prepare_add(&mut self, center: &[f32]) -> ANNResult<Self::Prepared<'_>>;
-    fn prepare_retire(&mut self, id: ListId) -> ANNResult<Self::Prepared<'_>>;
+    fn prepare_add(&mut self, center: &[f32]) -> Result<Self::Prepared<'_>, Self::Error>;
+    fn prepare_retire(&mut self, id: ListId) -> Result<Self::Prepared<'_>, Self::Error>;
 
     fn nearest_lists(
         &self,
         anchor: ListId,
         count: usize,
         eligible: impl Fn(ListId) -> bool,
-    ) -> ANNResult<Vec<ListId>>;
+    ) -> Result<Vec<ListId>, Self::Error>;
 }
 
-trait AssignBatch<E>: CentroidRouter {
-    fn assign_batch(&self, rows: rowmajor::Ref<'_, E>) -> ANNResult<Vec<ListId>>;
+trait Assign<E>: CentroidRouter {
+    fn assign(&self, rows: rowmajor::Ref<'_, E>) -> Result<Vec<ListId>, Self::Error>;
+}
+
+trait AssignAmong<E>: CentroidRouter {
+    fn assign_among(&self, rows: rowmajor::Ref<'_, E>, lists: &[ListId]) -> Result<Vec<ListId>, Self::Error>;
 }
 ```
 
-**Lifecycle:** Preparation borrows the router and completes all fallible work without changing which IDs are live. Dropping an unpublished guard leaves the live centroids unchanged; `publish(self)` commits without allocation or failure. A future graph router must prepare its edge changes under the same contract. No caller-visible `sync` or in-place centroid `update` is needed. The index uses this guard for [pair publication](#pair-publication).
+**Errors:** As with `VectorStore`, each router chooses one concrete error type, so direct callers can match it without downcasting. [`FlatCentroidsError`](src/centroids/flat.rs) converts to `ANNError` as a whole.
 
-**Maintenance:** `nearest_lists` returns up to `count` distinct eligible live IDs, excluding the anchor itself, nearest first under L2. `FlatCentroids` computes the ranking exactly. A split uses a newly added child as the anchor and excludes the splitting parents. A merge uses the existing underfull centroid *before retirement* and excludes the merge set. The predicate filters destinations, not the anchor. An unknown or retired anchor is an error; no eligible destination is a successful empty result. This finds candidate lists; reassignment still compares each member point against those candidates.
+**Lifecycle:** Preparation borrows the router and completes all fallible work without changing which IDs are live. Dropping an unpublished change leaves the live centroids unchanged; `publish(self)` commits without allocation or failure. A future graph router must prepare its edge changes under the same contract. No caller-visible `sync` or in-place centroid `update` is needed. The index uses these changes for [pair publication](#pair-publication).
 
-**Insertion:** Only `insert_batch` needs `C: AssignBatch<P::Element>`. The assigner reads the batch's rows and returns one live `ListId` per row in input order, using L2. A nonempty batch with no live centroids is an error. On success `destinations[i]` belongs to `ids[i]`; the index passes the same rows to the partition:
+**Ranking:** Routers rank by squared L2, using `diskann_vector`'s `SquaredL2`, and compare distances with `f32::total_cmp`, so ranking never panics. Inputs are not checked for NaN or infinity. Of equally near lists, `nearest_lists` and `assign` prefer the smaller `ListId`, and `assign_among` the earlier list in the caller's slice. A fixed order keeps results independent of physical rows, which retirement reorders.
+
+**Maintenance:** `nearest_lists` returns up to `count` distinct eligible live IDs, excluding the anchor itself, nearest first. `FlatCentroids` computes the ranking exactly. A split uses a newly added child as the anchor and excludes the splitting parents. A merge uses the existing underfull centroid *before retirement* and excludes the merge set. The predicate filters destinations, not the anchor. An unknown or retired anchor is an error; no eligible destination is a successful empty result. This finds candidate lists; reassignment still compares each member point against those candidates with `AssignAmong`.
+
+**Assignment:** Routing and reassignment are separate operations because their contracts differ. `assign` routes new points to the nearest live list; a router that doesn't scan every list, such as a future graph router, may answer approximately. `assign_among` reassigns points among the lists that the caller names, each of which must be live, and is always exact; listing a point's current list first keeps it in place on a tie. Both return one `ListId` per row, in row order. An empty batch gets an empty result; rows without candidates are an error. Each operation is required only where it is used.
+
+`FlatCentroids` implements each trait once, for every `E` that `SquaredL2` can compare with an `f32` centroid: today `f32` and `f16`. The kernel converts `f16` as it goes, so rows aren't widened into scratch first, and a store whose element type the kernel doesn't support fails to compile at `insert_batch`. `assign` scans the live centroids and breaks ties by `ListId` as it compares, so it needs no sorted copy; `assign_among` looks up its lists once per call.
+
+Alternatives considered: one `Assign<E>` that took its candidates as `Among::{Live, Lists}` shared one scoring loop, but put two contracts behind one signature: approximate and exact answers, `ListId` and caller order for ties, and unknown lists, which arise only when the caller names them. A prepared candidate set, like a search accessor, adds two traits for reuse across calls that our flows don't need yet. Scoring in the store would spread centroid policy into every store.
+
+**Insertion:** Only `insert_batch` needs `C: Assign<P::Element>`; maintenance reassigns `f32` fitting coordinates and needs `C: AssignAmong<f32>`. On success `destinations[i]` belongs to `ids[i]`; the index passes the same rows to the partition:
 
 ```rust,ignore
-let destinations = self.centroids.assign_batch(rows)?;
+let destinations = self.centroids.assign(rows).into_ann_result()?;
 self.partition.insert_routed(ids, rows, &destinations)?;
 ```
 
@@ -291,7 +308,7 @@ struct SearchParams { k: usize, nprobe: usize, metric: Metric }
 impl<P: VectorStore, C: CentroidRouter> IvfIndex<P, C> {
     pub fn with_seeds(config: IvfConfig, store: P, centroids: C, seeds: rowmajor::Ref<'_, f32>) -> ANNResult<Self>;
     pub fn insert_batch(&mut self, ids: &[PointId], rows: rowmajor::Ref<'_, P::Element>) -> ANNResult<()>
-    where C: AssignBatch<P::Element>;
+    where C: Assign<P::Element>;
     pub fn delete_batch(&mut self, ids: &[PointId]) -> ANNResult<()>;
     pub fn search(&self, query: &[f32], params: SearchParams) -> ANNResult<Vec<Neighbor<PointId>>>
     where P: SearchAccessor;
@@ -307,7 +324,7 @@ The smallest unit the index publishes is **one centroid and its posting list**. 
 ```rust,ignore
 impl<P: VectorStore, C: CentroidRouter> IvfIndex<P, C> {
     fn open_pair(&mut self, center: &[f32]) -> ANNResult<ListId> {
-        let pending = self.centroids.prepare_add(center)?;
+        let pending = self.centroids.prepare_add(center).into_ann_result()?;
         let id = pending.id();
         self.partition.create_list(id)?;
         pending.publish();
@@ -315,7 +332,7 @@ impl<P: VectorStore, C: CentroidRouter> IvfIndex<P, C> {
     }
 
     fn retire_pair(&mut self, id: ListId) -> ANNResult<()> {
-        let pending = self.centroids.prepare_retire(id)?;
+        let pending = self.centroids.prepare_retire(id).into_ann_result()?;
         self.partition.retire_empty_list(id)?;
         pending.publish();
         Ok(())
@@ -346,7 +363,7 @@ src/
       plain.rs           Plain<T> for f32 and f16
       minmax.rs          MinMax encoding and fitting reads
   centroids/
-    mod.rs               CentroidRouter and AssignBatch<E>
+    mod.rs               CentroidRouter, Assign<E>, and AssignAmong<E>
     flat.rs              FlatCentroids: dense table and exact routing
   clustering/
     mod.rs               Fitting boundary: point coordinates in, child centers out
@@ -368,7 +385,7 @@ tests/
 Three boundaries keep extensions local:
 
 - **Routing is not clustering.** A future `centroids/graph.rs` implements centroid lifecycle, filtered lookup, and batch assignment as one backend. The index never synchronizes graph edges. A new fitter instead goes in `clustering/`: it works on the `f32` rows returned by `read_for_fit`, without allocating list IDs or moving points. The index decides **when** to split; the fitter decides **where** the child centers go.
-- **Encoding is not layout.** A new fixed-width encoding belongs beside `format/minmax.rs` and reuses `FlatStore`. A backend that physically packs rows by list belongs beside `store/flat/` and implements `VectorStore`. Neither changes `Partition`. A store with a new input element type needs a centroid backend that supports `AssignBatch` for that element; inputs that are not dense rows need the [input representation](#input-representation) revisited.
+- **Encoding is not layout.** A new fixed-width encoding belongs beside `format/minmax.rs` and reuses `FlatStore`. A backend that physically packs rows by list belongs beside `store/flat/` and implements `VectorStore`. Neither changes `Partition`. A store with a new input element type needs a centroid backend that supports `Assign` for that element; inputs that are not dense rows need the [input representation](#input-representation) revisited.
 - **Search is not a build requirement.** `search.rs` owns the query-only contracts, not concrete backends. Searchable stores and centroid backends supply their implementations; `index/query.rs` composes them. `Partition` owns membership, not scanning or top-k.
 
 Expose the index and caller-facing configuration through the crate root and keep backend contracts available through their domain modules. Keep posting-list internals and slot offsets private, and seal `RowFormat`. Start Phase 1 with `ids.rs`, `partition.rs`, and `store/mod.rs`, with a failure-injecting store in the partition integration tests. Add other modules and dependencies only when their first implementation lands.
