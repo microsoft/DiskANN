@@ -16,15 +16,15 @@ diskann-vector = { workspace = true }
 diskann-wide = { workspace = true }
 diskann-linalg = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
-flatbuffers = { version = "25.2.10", optional = true }
-half = { version = "2.6.0", features = ["bytemuck"] }
+flatbuffers = { version = "25.12.19", optional = true }
+half = { version = "2.7.1", features = ["bytemuck"] }
 diskann-utils = { workspace = true }
 
 # Detect L1/L2 cache sizes to size matrix-kernel tile budgets.
 [target.'cfg(any(all(target_arch = "x86", not(target_env = "sgx"), target_feature = "sse"), all(target_arch = "x86_64", not(target_env = "sgx"))))'.dependencies]
-raw-cpuid = "11.5"
+raw-cpuid = "11.6"
 [target.'cfg(target_vendor = "apple")'.dependencies]
-libc = "0.2.148"
+libc = "0.2.191"
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
 
@@ -41,7 +41,7 @@ diskann-utils = { workspace = true, features = ["testing"] }
 cfg-if = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-trybuild = "1.0.120"
+trybuild = "1.0.126"
 rand_distr = { workspace = true }
 
 [[bin]]

@@ -49,7 +49,7 @@ diskann-inmem = { workspace = true, features = ["quantization"] }
 io-uring = "0.6.4"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.148"
+libc = "0.2.191"
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 version = "0.61.2"
