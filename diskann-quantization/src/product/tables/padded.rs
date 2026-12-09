@@ -170,6 +170,60 @@ impl PaddedTable {
     pub fn dim(&self) -> usize {
         self.offsets.dim()
     }
+
+    /// Reconstruct `code` into `into` by copying the selected pivot for each chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `code.len() != self.nchunks()`, `into.len() != self.dim()`,
+    /// or any code is at least `self.ncenters()`. On error, `into` is unchanged.
+    pub fn decompress_into(&self, code: &[u8], into: &mut [f32]) -> Result<(), DecompressError> {
+        if code.len() != self.nchunks() {
+            return Err(DecompressError::InvalidCodeLength {
+                chunks: self.nchunks(),
+                code_len: code.len(),
+            });
+        }
+
+        if into.len() != self.dim() {
+            return Err(DecompressError::InvalidOutputLength {
+                dim: self.dim(),
+                output_len: into.len(),
+            });
+        }
+
+        if let Ok(ncenters) = u8::try_from(self.ncenters())
+            && let Some(max) = code.iter().max()
+            && *max >= ncenters
+        {
+            return Err(DecompressError::OutOfBounds {
+                ncenters: self.ncenters(),
+            });
+        }
+
+        for (i, (bounds, &code)) in self.offsets.as_slice().windows(2).zip(code).enumerate() {
+            let start = bounds[0];
+            let end = bounds[1];
+            let source = self
+                .pivots
+                .row(self.pivots_per_chunk * i + usize::from(code));
+            into[start..end].copy_from_slice(&source[..end - start]);
+        }
+
+        Ok(())
+    }
+}
+
+/// Errors for [`PaddedTable::decompress_into`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum DecompressError {
+    #[error("table has {chunks} chunks but codes slice has length {code_len}")]
+    InvalidCodeLength { chunks: usize, code_len: usize },
+    #[error("table has dimension {dim} but output slice has length {output_len}")]
+    InvalidOutputLength { dim: usize, output_len: usize },
+    #[error("codes must be less than the number of pivots {ncenters}")]
+    OutOfBounds { ncenters: usize },
 }
 
 /// Distance metrics used by [`PaddedTable`].
@@ -977,6 +1031,8 @@ where
 mod tests {
     use super::*;
 
+    use std::assert_matches;
+
     use diskann_utils::assert_contains;
 
     use crate::{
@@ -1246,6 +1302,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_decompress_into() {
+        for case in cases() {
+            let driver =
+                DistanceTestTable::from_chunk_dims(case.chunk_dims, case.pivots, case.start);
+            let basic = driver.basic_table();
+            let table = PaddedTable::from_basic(basic.as_view());
+            let mut output = vec![f32::NAN; table.dim()];
+            driver.drive(
+                if cfg!(miri) { 0 } else { 10 },
+                &mut driver.rng(0xc0ffee),
+                &mut |codes, expected, ctx| {
+                    output.fill(f32::NAN);
+                    table.decompress_into(codes, &mut output).unwrap();
+                    assert_eq!(output, expected, "{ctx}");
+                },
+                format_args!("decompression - {case:?}"),
+            );
+        }
+    }
+
     ////////////
     // Errors //
     ////////////
@@ -1258,6 +1335,71 @@ mod tests {
             PaddedTable::from_basic_with(basic.as_view(), RuntimeArch::Scalar(Scalar::new()));
         let vtable = table.vtable(Metric::SquaredL2);
         (table, vtable)
+    }
+
+    #[test]
+    fn test_decompress_into_errors() {
+        let (table, _) = error_table();
+        let codes = vec![0; table.nchunks()];
+        let original = vec![-1.0; table.dim()];
+        let mut output = original.clone();
+
+        for len in [0, table.nchunks() - 1, table.nchunks() + 1] {
+            let err = table
+                .decompress_into(&vec![0; len], &mut output)
+                .unwrap_err();
+            assert_matches!(
+                err,
+                DecompressError::InvalidCodeLength { chunks, code_len }
+                    if chunks == table.nchunks() && code_len == len
+            );
+            assert_contains!(
+                err.to_string(),
+                format!(
+                    "table has {} chunks but codes slice has length {len}",
+                    table.nchunks()
+                )
+            );
+            assert_eq!(output, original);
+        }
+
+        for len in [0, table.dim() - 1, table.dim() + 1] {
+            let mut output = vec![-1.0; len];
+            let err = table.decompress_into(&codes, &mut output).unwrap_err();
+            assert_matches!(
+                err,
+                DecompressError::InvalidOutputLength { dim, output_len }
+                    if dim == table.dim() && output_len == len
+            );
+            assert_contains!(
+                err.to_string(),
+                format!(
+                    "table has dimension {} but output slice has length {len}",
+                    table.dim()
+                )
+            );
+            assert_eq!(output, vec![-1.0; len]);
+        }
+
+        for index in 0..codes.len() {
+            for value in [u8::try_from(table.ncenters()).unwrap(), u8::MAX] {
+                let mut invalid = codes.clone();
+                invalid[index] = value;
+                let err = table.decompress_into(&invalid, &mut output).unwrap_err();
+                assert_matches!(
+                    err,
+                    DecompressError::OutOfBounds { ncenters } if ncenters == table.ncenters()
+                );
+                assert_contains!(
+                    err.to_string(),
+                    format!(
+                        "codes must be less than the number of pivots {}",
+                        table.ncenters()
+                    )
+                );
+                assert_eq!(output, original);
+            }
+        }
     }
 
     #[test]
