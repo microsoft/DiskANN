@@ -164,9 +164,11 @@ struct Reservoir<I> {
 
 impl<I> Reservoir<I> {
     fn new(k: usize) -> Self {
+        // A short scan may yield far fewer candidates than the requested k.
+        const MAX_INITIAL_ENTRIES: usize = 256;
         let limit = k.saturating_mul(2);
         Self {
-            entries: Vec::with_capacity(limit),
+            entries: Vec::with_capacity(limit.min(MAX_INITIAL_ENTRIES)),
             k,
             limit,
             arrival: 0,
@@ -187,6 +189,11 @@ impl<I> Collector<I> for Reservoir<I> {
         let distance = *neighbor.distance();
         if distance.is_nan() || distance > self.threshold {
             return;
+        }
+        let len = self.entries.len();
+        if len == self.entries.capacity() {
+            // Double the buffer, capping its final growth at the shrink limit.
+            self.entries.reserve_exact(len.min(self.limit - len));
         }
         self.entries.push(Entry {
             neighbor,
@@ -214,6 +221,28 @@ impl<I> Collector<I> for Reservoir<I> {
 mod tests {
     use super::*;
     use crate::neighbor::NeighborPriorityQueue;
+
+    #[test]
+    fn short_scan_with_large_k_keeps_the_reservoir_small() {
+        let mut reservoir = Reservoir::new(1_000_000);
+        let count = 300_u32;
+        for id in (0..count).rev() {
+            reservoir.insert(Neighbor::new(id, id as f32));
+        }
+        assert!(reservoir.entries.capacity() <= 2 * count as usize);
+        assert!(reservoir.finish().iter().map(|n| *n.id()).eq(0..count));
+    }
+
+    #[test]
+    fn reservoir_growth_stops_at_the_shrink_limit() {
+        let k = 1001;
+        let mut reservoir = Reservoir::new(k);
+        for id in 0..2 * k {
+            reservoir.insert(Neighbor::new(id, 1.0));
+        }
+        assert_eq!(reservoir.entries.len(), k);
+        assert_eq!(reservoir.entries.capacity(), 2 * k);
+    }
 
     fn assert_matches_queue(distances: &[f32], k: usize) {
         let mut reference = NeighborPriorityQueue::new(k);
