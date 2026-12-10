@@ -73,6 +73,7 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -121,24 +122,33 @@ jobs:
         run: nuget pack diskann-garnet.nuspec -NonInteractive
 
       - name: Verify nupkg contents
-        shell: bash
+        shell: python
         working-directory: staging
         run: |
-          echo "=== NuGet package files ==="
-          ls -lh *.nupkg
-          echo ""
-          echo "=== Package contents ==="
-          unzip -l *.nupkg
-          for native_library in \
-            runtimes/linux-x64/native/libdiskann_garnet.so \
-            runtimes/linux-arm64/native/libdiskann_garnet.so \
-            runtimes/win-x64/native/diskann_garnet.dll \
-            runtimes/win-x64/native/diskann_garnet.pdb \
-            runtimes/win-arm64/native/diskann_garnet.dll \
-            runtimes/win-arm64/native/diskann_garnet.pdb \
-            runtimes/osx-arm64/native/libdiskann_garnet.dylib; do
-            unzip -t *.nupkg "$native_library"
-          done
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          packages = list(Path('.').glob('*.nupkg'))
+          if len(packages) != 1:
+              raise SystemExit(f'Expected one .nupkg, found {len(packages)}')
+          package = packages[0]
+          required_paths = {
+              'runtimes/linux-x64/native/libdiskann_garnet.so',
+              'runtimes/linux-arm64/native/libdiskann_garnet.so',
+              'runtimes/win-x64/native/diskann_garnet.dll',
+              'runtimes/win-x64/native/diskann_garnet.pdb',
+              'runtimes/win-arm64/native/diskann_garnet.dll',
+              'runtimes/win-arm64/native/diskann_garnet.pdb',
+              'runtimes/osx-arm64/native/libdiskann_garnet.dylib',
+          }
+          with ZipFile(package) as archive:
+              missing = required_paths.difference(archive.namelist())
+              if missing:
+                  raise SystemExit(f'{package}: missing native files: {", ".join(sorted(missing))}')
+              corrupt = archive.testzip()
+              if corrupt is not None:
+                  raise SystemExit(f'{package}: corrupt ZIP entry: {corrupt}')
+          print(f'Verified native files and ZIP integrity in {package}')
 
       - name: Upload NuGet package artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -147,7 +157,17 @@ jobs:
           path: staging/*.nupkg
           if-no-files-found: error
 
+      - name: Get temporary NuGet API key
+        if: startsWith(github.ref, 'refs/tags/diskann-garnet-v')
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        id: login
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
       - name: Publish to NuGet
         if: startsWith(github.ref, 'refs/tags/diskann-garnet-v')
+        shell: pwsh
         working-directory: staging
-        run: dotnet nuget push *.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push *.nupkg --api-key "$env:NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
