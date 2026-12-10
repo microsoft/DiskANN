@@ -676,6 +676,7 @@ dependencies = [
  "diskann-vector",
  "half",
  "rand",
+ "rayon",
  "thiserror 2.0.21",
 ]
 

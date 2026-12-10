@@ -3,18 +3,22 @@
  * Licensed under the MIT license.
  */
 
-//! Build-side storage for points whose destinations have already been chosen.
+//! Stored rows, and the computations over them that list maintenance needs.
 
 mod flat;
 mod format;
 
+use std::num::NonZeroUsize;
+
 use diskann::error::StandardError;
-use diskann_utils::views::rowmajor;
 
 pub use flat::{FlatStore, FlatStoreError};
 pub use format::{LengthMismatch, Plain};
 
-use crate::{ListId, PointId};
+use crate::{
+    clustering::{Centers, KMeans},
+    ListId, PointId,
+};
 
 /// A point and the list in which the partition places it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +67,29 @@ impl Relocation {
     }
 }
 
-/// Owns stored rows. Routing, posting-list membership and search are separate concerns.
+/// The members of one list, in the partition's member order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Members<'a> {
+    list: ListId,
+    ids: &'a [PointId],
+}
+
+impl<'a> Members<'a> {
+    pub const fn new(list: ListId, ids: &'a [PointId]) -> Self {
+        Self { list, ids }
+    }
+
+    pub const fn list(&self) -> ListId {
+        self.list
+    }
+
+    pub const fn ids(&self) -> &'a [PointId] {
+        self.ids
+    }
+}
+
+/// Owns stored rows, and computes over them for list maintenance so that rows never leave the
+/// store. Routing, posting-list membership and search are separate concerns.
 ///
 /// Each mutating call changes at most one point and is all-or-nothing: on `Err`, live rows and
 /// their placements must be unchanged. The partition relies on this to publish each membership
@@ -75,8 +101,8 @@ pub trait VectorStore {
     /// Backend failure, kept concrete until a caller needs an algorithm-level error.
     type Error: StandardError;
 
-    /// Number of fitting coordinates per row, not the size of its encoded payload.
-    fn logical_dim(&self) -> usize;
+    /// Number of coordinates per row, not the size of its encoded payload.
+    fn logical_dim(&self) -> NonZeroUsize;
 
     /// Open an empty list. An ID-keyed store need not change its layout.
     fn create_list(&mut self, list: ListId) -> Result<(), Self::Error>;
@@ -96,14 +122,21 @@ pub trait VectorStore {
     /// Remove a live point from its source list in the store.
     fn remove(&mut self, point: Placement) -> Result<(), Self::Error>;
 
-    /// Gather fitting coordinates into caller scratch in placement order.
+    /// Fit `kmeans` to the rows of `members`, taken in member order.
     ///
     /// # Errors
-    /// Return an error if a point is unavailable, decoding fails, or the output shape is not
-    /// `points.len()` by [`Self::logical_dim`]. Values for encoded points may be approximate.
-    fn read_for_fit(
+    /// A member is not stored, a row cannot be decoded, or the fit fails.
+    fn fit_centers(&self, members: Members<'_>, kmeans: &KMeans) -> Result<Centers, Self::Error>;
+
+    /// The index of each member's nearest center, in member order, as [`Centers::nearest`]
+    /// chooses it. A store that keeps rows encoded may compare them approximately.
+    ///
+    /// # Errors
+    /// The centers are not [`Self::logical_dim`] wide, a member is not stored, or a row cannot
+    /// be decoded.
+    fn nearest_centers(
         &self,
-        points: &[Placement],
-        out: rowmajor::Mut<'_, f32>,
-    ) -> Result<(), Self::Error>;
+        members: Members<'_>,
+        centers: &Centers,
+    ) -> Result<Vec<usize>, Self::Error>;
 }

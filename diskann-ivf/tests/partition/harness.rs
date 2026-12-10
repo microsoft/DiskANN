@@ -5,44 +5,22 @@
 
 //! Drives a partition alongside an independent model of its expected state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    assert_matches,
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use diskann_ivf::{
+    clustering::{Centers, KMeans},
     partition::{Partition, PartitionError},
-    store::{Placement, VectorStore},
+    store::{Members, VectorStore},
     ListId, PointId,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
-use half::f16;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, SeedableRng};
 
-/// An input element that scenarios can generate and read back.
-pub(crate) trait Element: Copy + std::fmt::Debug {
-    fn sample(rng: &mut StdRng) -> Self;
-
-    /// The fitting coordinate of this element, computed without the store's conversion code.
-    fn widen(self) -> f32;
-}
-
-impl Element for f32 {
-    fn sample(rng: &mut StdRng) -> Self {
-        rng.random_range(-1.0..1.0)
-    }
-
-    fn widen(self) -> f32 {
-        self
-    }
-}
-
-impl Element for f16 {
-    fn sample(rng: &mut StdRng) -> Self {
-        f16::from_f32(rng.random_range(-1.0..1.0))
-    }
-
-    fn widen(self) -> f32 {
-        self.to_f32()
-    }
-}
+use crate::common::Element;
 
 /// The expected state of a partition and its store, kept independently of both.
 ///
@@ -258,7 +236,7 @@ where
     }
 
     fn dim(&self) -> usize {
-        self.partition.store().logical_dim()
+        self.partition.store().logical_dim().get()
     }
 
     fn sample_rows(&mut self, count: usize) -> Vec<S::Element> {
@@ -272,9 +250,9 @@ where
     ///
     /// * Each live list has exactly the expected members, in any order, and each retired list is
     ///   gone.
-    /// * Each live point is in its list, and each deleted point is in none.
-    /// * One fitting read returns every live point's inserted row, and reading a deleted point
-    ///   fails.
+    /// * Each live point is in its list, and each deleted point is in none and has no stored row.
+    /// * Each live list's rows and nearest centers match the reference; see
+    ///   [`Self::verify_rows`].
     fn verify(&self, ctx: &str) {
         let p = &self.partition;
         let r = &self.reference;
@@ -289,9 +267,15 @@ where
                 Vec::from_iter(members.iter().copied()),
                 "{ctx}: members of {list:?}"
             );
+            self.verify_rows(list, ctx);
         }
         for &list in &r.retired {
             assert_eq!(p.members(list), None, "{ctx}: {list:?} should be retired");
+            assert_matches!(
+                p.group_by_nearest(list, &self.origin()),
+                Err(PartitionError::UnknownList(unknown)) if unknown == list,
+                "{ctx}: grouping retired {list:?}"
+            );
         }
 
         for (&id, &(list, _)) in &r.points {
@@ -300,33 +284,55 @@ where
         for (&id, &list) in &r.deleted {
             assert_eq!(p.list_of(id), None, "{ctx}: {id:?} should be deleted");
             assert!(
-                self.read(&[Placement::new(id, list)]).is_err(),
+                p.store()
+                    .nearest_centers(Members::new(list, &[id]), &self.origin())
+                    .is_err(),
                 "{ctx}: {id:?} should have no stored row"
             );
         }
-
-        let placements: Vec<_> = r
-            .points
-            .iter()
-            .map(|(&id, &(list, _))| Placement::new(id, list))
-            .collect();
-        let expected: Vec<f32> = r
-            .points
-            .values()
-            .flat_map(|(_, row)| row.iter().map(|&x| x.widen()))
-            .collect();
-        let fitted = self
-            .read(&placements)
-            .unwrap_or_else(|err| panic!("{ctx}: fitting read failed: {err}"));
-        assert_eq!(fitted, expected, "{ctx}: fitting coordinates");
     }
 
-    /// The fitting coordinates of `points`, concatenated.
-    fn read(&self, points: &[Placement]) -> Result<Vec<f32>, S::Error> {
-        let dim = self.dim();
-        let mut out = vec![0.0; points.len() * dim];
-        let view = rowmajor::Mut::try_from_data(out.as_mut_slice(), points.len(), dim).unwrap();
-        self.partition.store().read_for_fit(points, view)?;
-        Ok(out)
+    /// Check a live list's stored rows through the two computations over them:
+    ///
+    /// * Fitting one center per member with no iterations returns the members' inserted rows,
+    ///   in member order.
+    /// * Grouped by those centers, each member joins the first center equal to its own row.
+    fn verify_rows(&self, list: ListId, ctx: &str) {
+        let p = &self.partition;
+        let members = p.members(list).unwrap_or_default();
+        let Some(k) = NonZeroUsize::new(members.len()) else {
+            return;
+        };
+        let rows: Vec<Vec<f32>> = members
+            .iter()
+            .map(|id| {
+                self.reference.points[id]
+                    .1
+                    .iter()
+                    .map(|&x| x.widen())
+                    .collect()
+            })
+            .collect();
+
+        let centers = p
+            .fit_centers(list, &KMeans::new(k, 0))
+            .unwrap_or_else(|err| panic!("{ctx}: fitting {list:?} failed: {err}"));
+        let fitted: Vec<Vec<f32>> = centers.rows().map(<[f32]>::to_vec).collect();
+        assert_eq!(fitted, rows, "{ctx}: rows of {list:?}");
+
+        let mut expected = vec![Vec::new(); members.len()];
+        for (&id, row) in members.iter().zip(&rows) {
+            let first = rows.iter().position(|other| other == row).unwrap();
+            expected[first].push(id);
+        }
+        let groups = p
+            .group_by_nearest(list, &centers)
+            .unwrap_or_else(|err| panic!("{ctx}: grouping {list:?} failed: {err}"));
+        assert_eq!(groups, expected, "{ctx}: groups of {list:?}");
+    }
+
+    /// One center at the origin, as wide as the stored rows.
+    fn origin(&self) -> Centers {
+        Centers::new(rowmajor::Owned::from_element(1, self.dim(), 0.0)).unwrap()
     }
 }

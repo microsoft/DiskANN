@@ -7,22 +7,23 @@
 
 mod slots;
 
-use std::collections::TryReserveError;
+use std::{collections::TryReserveError, num::NonZeroUsize};
 
 use diskann::ANNError;
-use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+use diskann_utils::views::rowmajor::{self, LayoutError, Matrix, MatrixMut};
 use thiserror::Error;
 
-use super::{format::RowFormat, Placement, Relocation, VectorStore};
-use crate::{ListId, PointId};
+use super::{format::RowFormat, Members, Placement, Relocation, VectorStore};
+use crate::{
+    clustering::{Centers, KMeans, KMeansError},
+    ListId, PointId,
+};
 use slots::Slots;
 
 /// Errors from [`FlatStore`]. A rejected call leaves the stored rows unchanged.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum FlatStoreError<E> {
-    #[error("expected {expected} rows, one per placement, but found {actual}")]
-    RowCount { expected: usize, actual: usize },
     #[error("expected {expected} columns but found {actual}")]
     Dimension { expected: usize, actual: usize },
     #[error("{0:?} is already stored")]
@@ -31,6 +32,10 @@ pub enum FlatStoreError<E> {
     UnknownPoint(PointId),
     #[error("could not reserve space for stored rows")]
     Reserve(#[from] TryReserveError),
+    #[error("the rows of a list are too large to gather")]
+    TooLarge(#[from] LayoutError),
+    #[error("could not fit centers to a list")]
+    Fit(#[from] KMeansError),
     /// The row format rejected a row.
     #[error(transparent)]
     Format(E),
@@ -52,7 +57,8 @@ where
 /// Stores each point's row, encoded by `F`, in one fixed-width slot.
 ///
 /// Slots are keyed by point ID, so list changes and moves need no work. Removing a point frees
-/// its slot for a later insert; surviving rows never shift.
+/// its slot for a later insert; surviving rows never shift. Fitting decodes a list's rows into
+/// one matrix; finding nearest centers decodes one row at a time.
 #[derive(Debug)]
 pub struct FlatStore<F: RowFormat> {
     format: F,
@@ -71,13 +77,21 @@ impl<F: RowFormat> FlatStore<F> {
             scratch: vec![F::Unit::default(); width],
         }
     }
+
+    /// Decode the stored row of `id` into `out`.
+    fn decode(&self, id: PointId, out: &mut [f32]) -> Result<(), FlatStoreError<F::Error>> {
+        let units = self.slots.get::<F::Error>(id)?;
+        self.format
+            .decode(units, out)
+            .map_err(FlatStoreError::Format)
+    }
 }
 
 impl<F: RowFormat> VectorStore for FlatStore<F> {
     type Element = F::Element;
     type Error = FlatStoreError<F::Error>;
 
-    fn logical_dim(&self) -> usize {
+    fn logical_dim(&self) -> NonZeroUsize {
         self.format.logical_dim()
     }
 
@@ -92,7 +106,7 @@ impl<F: RowFormat> VectorStore for FlatStore<F> {
     }
 
     fn insert(&mut self, point: Placement, row: &[F::Element]) -> Result<(), Self::Error> {
-        let dim = self.format.logical_dim();
+        let dim = self.format.logical_dim().get();
 
         if row.len() != dim {
             return Err(FlatStoreError::Dimension {
@@ -116,38 +130,46 @@ impl<F: RowFormat> VectorStore for FlatStore<F> {
         self.slots.remove(point.id())
     }
 
-    fn read_for_fit(
+    fn fit_centers(&self, members: Members<'_>, kmeans: &KMeans) -> Result<Centers, Self::Error> {
+        let ids = members.ids();
+        let dim = self.format.logical_dim().get();
+        let mut rows = rowmajor::Owned::try_from_element(ids.len(), dim, 0.0)?;
+        for (&id, row) in ids.iter().zip(rows.rows_mut()) {
+            self.decode(id, row)?;
+        }
+
+        Ok(kmeans.fit(rows.as_view())?)
+    }
+
+    fn nearest_centers(
         &self,
-        points: &[Placement],
-        mut out: rowmajor::Mut<'_, f32>,
-    ) -> Result<(), Self::Error> {
-        let dim = self.format.logical_dim();
-        if out.ncols() != dim {
+        members: Members<'_>,
+        centers: &Centers,
+    ) -> Result<Vec<usize>, Self::Error> {
+        let dim = self.format.logical_dim().get();
+        if centers.dim() != dim {
             return Err(FlatStoreError::Dimension {
                 expected: dim,
-                actual: out.ncols(),
-            });
-        }
-        if out.nrows() != points.len() {
-            return Err(FlatStoreError::RowCount {
-                expected: points.len(),
-                actual: out.nrows(),
+                actual: centers.dim(),
             });
         }
 
-        for (placement, coordinates) in points.iter().zip(out.rows_mut()) {
-            let units = self.slots.get::<F::Error>(placement.id())?;
-            self.format
-                .read_for_fit(units, coordinates)
-                .map_err(FlatStoreError::Format)?;
-        }
-
-        Ok(())
+        let mut row = vec![0.0; dim];
+        members
+            .ids()
+            .iter()
+            .map(|&id| {
+                self.decode(id, &mut row)?;
+                Ok(centers.nearest(&row))
+            })
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use half::f16;
 
     use super::*;
@@ -156,22 +178,25 @@ mod tests {
     type PlainError = FlatStoreError<LengthMismatch>;
 
     const LIST: ListId = ListId::new(0);
+    /// Every test row has two coordinates.
+    const DIM: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
     fn point(id: u32) -> Placement {
         Placement::new(PointId::new(id), LIST)
     }
 
-    /// The fitting coordinates of `ids`, concatenated.
+    /// The decoded rows of `ids`, concatenated. Fitting one center per row with no iterations
+    /// returns the rows themselves.
     fn read<F: RowFormat>(
         store: &FlatStore<F>,
         ids: &[u32],
     ) -> Result<Vec<f32>, FlatStoreError<F::Error>> {
-        let dim = store.logical_dim();
-        let mut out = vec![0.0; ids.len() * dim];
-        let points: Vec<Placement> = ids.iter().map(|&id| point(id)).collect();
-        let view = rowmajor::Mut::try_from_data(out.as_mut_slice(), ids.len(), dim).unwrap();
-        store.read_for_fit(&points, view)?;
-        Ok(out)
+        let ids: Vec<PointId> = ids.iter().copied().map(PointId::new).collect();
+        let Some(k) = NonZeroUsize::new(ids.len()) else {
+            return Ok(Vec::new());
+        };
+        let centers = store.fit_centers(Members::new(LIST, &ids), &KMeans::new(k, 0))?;
+        Ok(centers.rows().flatten().copied().collect())
     }
 
     /// A distinct two-coordinate row for each ID.
@@ -181,7 +206,7 @@ mod tests {
 
     #[test]
     fn live_rows_survive_removals_and_reinserts() -> Result<(), PlainError> {
-        let mut store = FlatStore::new(Plain::<f32>::new(2));
+        let mut store = FlatStore::new(Plain::<f32>::new(DIM));
         for id in [1, 2, 3] {
             store.insert(point(id), &row(id))?;
         }
@@ -205,26 +230,11 @@ mod tests {
     }
 
     #[test]
-    fn f16_rows_widen_on_fitting_reads() -> Result<(), PlainError> {
-        let mut store = FlatStore::new(Plain::<f16>::new(2));
+    fn f16_rows_widen_when_decoded() -> Result<(), PlainError> {
+        let mut store = FlatStore::new(Plain::<f16>::new(DIM));
         store.insert(point(7), &[0.5, -1.25].map(f16::from_f32))?;
         store.insert(point(8), &[3.0, 0.0].map(f16::from_f32))?;
         assert_eq!(read(&store, &[8, 7])?, [3.0, 0.0, 0.5, -1.25]);
-        Ok(())
-    }
-
-    #[test]
-    fn zero_width_rows_are_stored() -> Result<(), PlainError> {
-        let mut store = FlatStore::new(Plain::<f32>::new(0));
-        store.insert(point(1), &[])?;
-        store.insert(point(2), &[])?;
-        store.remove(point(1))?;
-        store.insert(point(3), &[])?;
-        assert!(read(&store, &[2, 3])?.is_empty());
-        assert!(matches!(
-            read(&store, &[1]),
-            Err(FlatStoreError::UnknownPoint(_))
-        ));
         Ok(())
     }
 
@@ -243,12 +253,12 @@ mod tests {
         type Unit = f32;
         type Error = NanRow;
 
-        fn logical_dim(&self) -> usize {
-            2
+        fn logical_dim(&self) -> NonZeroUsize {
+            DIM
         }
 
         fn slot_width(&self) -> usize {
-            2
+            DIM.get()
         }
 
         fn write_row(&self, row: &[f32], slot: &mut [f32]) -> Result<(), NanRow> {
@@ -260,7 +270,7 @@ mod tests {
             }
         }
 
-        fn read_for_fit(&self, slot: &[f32], out: &mut [f32]) -> Result<(), NanRow> {
+        fn decode(&self, slot: &[f32], out: &mut [f32]) -> Result<(), NanRow> {
             out.copy_from_slice(slot);
             Ok(())
         }
@@ -300,7 +310,7 @@ mod tests {
     fn invalid_calls_change_nothing() -> Result<(), FlatStoreError<LengthMismatch>> {
         use FlatStoreError::*;
 
-        let mut store = FlatStore::new(Plain::<f32>::new(2));
+        let mut store = FlatStore::new(Plain::<f32>::new(DIM));
         store.insert(point(1), &[1.0; 2])?;
         store.insert(point(2), &[2.0; 2])?;
         let before = store.slots.clone();
@@ -317,23 +327,19 @@ mod tests {
         );
         assert!(matches!(store.remove(point(9)), Err(UnknownPoint(p)) if p == point(9).id()));
 
-        let mut out = [0.0; 3];
+        let ids = [point(1).id(), point(2).id()];
+        let wide = Centers::new(rowmajor::Owned::from_element(1, 3, 0.0)).unwrap();
         assert!(matches!(
-            store.read_for_fit(&[point(1)], rowmajor::Mut::row_vector(&mut out)),
+            store.nearest_centers(Members::new(LIST, &ids), &wide),
             Err(Dimension {
                 expected: 2,
                 actual: 3
             })
         ));
+        let three = KMeans::new(NonZeroUsize::new(3).unwrap(), 1);
         assert!(matches!(
-            store.read_for_fit(
-                &[point(1), point(2)],
-                rowmajor::Mut::row_vector(&mut out[..2])
-            ),
-            Err(RowCount {
-                expected: 2,
-                actual: 1
-            })
+            store.fit_centers(Members::new(LIST, &ids), &three),
+            Err(Fit(KMeansError::TooFewRows { rows: 2, k: 3 }))
         ));
         assert!(matches!(read(&store, &[1, 9]), Err(UnknownPoint(p)) if p == point(9).id()));
 

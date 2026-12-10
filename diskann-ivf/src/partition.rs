@@ -7,12 +7,13 @@
 
 use std::collections::{hash_map::Entry, HashMap, HashSet, TryReserveError};
 
-use diskann::{error::IntoANNResult, ANNError};
+use diskann::ANNError;
 use diskann_utils::views::rowmajor::{self, Matrix};
 use thiserror::Error;
 
 use crate::{
-    store::{Placement, Relocation, VectorStore},
+    clustering::{Centers, KMeans},
+    store::{Members, Placement, Relocation, VectorStore},
     ListId, PointId,
 };
 
@@ -46,10 +47,24 @@ pub enum PartitionError {
     /// list operations report 0.
     #[error("store failed after {applied} entries took effect")]
     Store { applied: usize, source: ANNError },
+    /// The store's nearest centers do not match the list's members and the centers. This is a
+    /// bug in the store.
+    #[error("the store's nearest centers do not match the members of {0:?}")]
+    NearestMismatch(ListId),
     /// Internal bookkeeping is broken. This is a bug, not bad input. The store may already
     /// reflect the call, so discard the partition.
     #[error("partition bookkeeping is inconsistent for {0:?}")]
     Inconsistent(PointId),
+}
+
+impl PartitionError {
+    /// Wraps a store failure after the first `applied` entries of a call took effect.
+    fn store<E: Into<ANNError>>(applied: usize) -> impl FnOnce(E) -> Self {
+        move |source| Self::Store {
+            applied,
+            source: source.into(),
+        }
+    }
 }
 
 impl From<PartitionError> for ANNError {
@@ -124,8 +139,7 @@ impl<P: VectorStore> Partition<P> {
 
         self.vectors
             .create_list(list)
-            .into_ann_result()
-            .map_err(|source| PartitionError::Store { applied: 0, source })?;
+            .map_err(PartitionError::store(0))?;
 
         self.lists.insert(list, PostingList::default());
         Ok(())
@@ -149,8 +163,7 @@ impl<P: VectorStore> Partition<P> {
 
         self.vectors
             .retire_empty_list(list)
-            .into_ann_result()
-            .map_err(|source| PartitionError::Store { applied: 0, source })?;
+            .map_err(PartitionError::store(0))?;
 
         entry.remove();
         Ok(())
@@ -171,6 +184,47 @@ impl<P: VectorStore> Partition<P> {
 
     pub fn store(&self) -> &P {
         &self.vectors
+    }
+
+    /// Fit `kmeans` to the rows of `list`, taken in member order.
+    ///
+    /// # Errors
+    /// An unknown list, or a store failure, which [`PartitionError::Store`] reports with
+    /// `applied: 0`. A list with fewer members than `kmeans.k()` cannot be fitted.
+    pub fn fit_centers(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, PartitionError> {
+        self.vectors
+            .fit_centers(self.members_of(list)?, kmeans)
+            .map_err(PartitionError::store(0))
+    }
+
+    /// The members of `list`, grouped by their nearest center: group `i` holds the members
+    /// nearest center `i`, in member order. Of equally near centers, the first wins.
+    ///
+    /// # Errors
+    /// An unknown list, a store failure, which [`PartitionError::Store`] reports with
+    /// `applied: 0`, or a store answer that does not match the members and centers.
+    pub fn group_by_nearest(
+        &self,
+        list: ListId,
+        centers: &Centers,
+    ) -> Result<Vec<Vec<PointId>>, PartitionError> {
+        let members = self.members_of(list)?;
+        let nearest = self
+            .vectors
+            .nearest_centers(members, centers)
+            .map_err(PartitionError::store(0))?;
+        if nearest.len() != members.ids().len() {
+            return Err(PartitionError::NearestMismatch(list));
+        }
+
+        let mut groups = vec![Vec::new(); centers.rows().len()];
+        for (&id, center) in members.ids().iter().zip(nearest) {
+            groups
+                .get_mut(center)
+                .ok_or(PartitionError::NearestMismatch(list))?
+                .push(id);
+        }
+        Ok(groups)
     }
 
     /// Insert row `i` of `rows` as `ids[i]` into `destinations[i]`, in input order.
@@ -197,7 +251,7 @@ impl<P: VectorStore> Partition<P> {
                 rows: rows.nrows(),
             });
         }
-        let dim = self.vectors.logical_dim();
+        let dim = self.vectors.logical_dim().get();
         if rows.ncols() != dim {
             return Err(PartitionError::DimensionMismatch {
                 expected: dim,
@@ -223,8 +277,7 @@ impl<P: VectorStore> Partition<P> {
         {
             self.vectors
                 .insert(Placement::new(id, list), row)
-                .into_ann_result()
-                .map_err(|source| PartitionError::Store { applied, source })?;
+                .map_err(PartitionError::store(applied))?;
 
             let loc = self.append(id, list)?;
             self.locations.insert(id, loc);
@@ -263,8 +316,7 @@ impl<P: VectorStore> Partition<P> {
             }
             self.vectors
                 .relocate(Relocation::new(id, from, to))
-                .into_ann_result()
-                .map_err(|source| PartitionError::Store { applied, source })?;
+                .map_err(PartitionError::store(applied))?;
 
             self.unlink(id)?;
             let loc = self.append(id, to)?;
@@ -299,13 +351,18 @@ impl<P: VectorStore> Partition<P> {
             };
             self.vectors
                 .remove(Placement::new(id, list))
-                .into_ann_result()
-                .map_err(|source| PartitionError::Store { applied, source })?;
+                .map_err(PartitionError::store(applied))?;
 
             self.unlink(id)?;
             self.locations.remove(&id);
         }
         Ok(touched)
+    }
+
+    fn members_of(&self, list: ListId) -> Result<Members<'_>, PartitionError> {
+        self.members(list)
+            .map(|ids| Members::new(list, ids))
+            .ok_or(PartitionError::UnknownList(list))
     }
 
     /// Reserve for all arrivals, even if a list will also lose points in this batch.
@@ -371,6 +428,8 @@ impl<P: VectorStore> Partition<P> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::*;
     use crate::store::{FlatStore, Plain};
 
@@ -378,7 +437,7 @@ mod tests {
     fn broken_bookkeeping_is_reported_instead_of_panicking() -> Result<(), PartitionError> {
         let list = ListId::new(0);
         let id = PointId::new(42);
-        let mut p = Partition::new(FlatStore::new(Plain::<f32>::new(1)));
+        let mut p = Partition::new(FlatStore::new(Plain::<f32>::new(NonZeroUsize::MIN)));
         p.create_list(list)?;
         p.insert_routed(&[id], rowmajor::Ref::column_vector(&[1.0]), &[list])?;
 

@@ -6,7 +6,7 @@
 //! Partition scenarios, each written once over any store and run on every real store
 //! configuration.
 
-use std::assert_matches;
+use std::{assert_matches, num::NonZeroUsize};
 
 use diskann_ivf::{
     partition::PartitionError,
@@ -16,7 +16,7 @@ use diskann_ivf::{
 use half::f16;
 use rand::seq::IndexedRandom;
 
-use crate::harness::{Element, Harness};
+use crate::{common::Element, harness::Harness};
 
 /// Runs every scenario on each store configuration, so the configurations can't drift apart. Each
 /// configuration becomes a module of tests named after the scenarios.
@@ -38,10 +38,13 @@ macro_rules! stores {
     )+};
 }
 
+/// The row width of the wider configurations.
+const DIM: NonZeroUsize = NonZeroUsize::new(5).unwrap();
+
 stores! {
-    flat_f32 => FlatStore::new(Plain::<f32>::new(5)),
-    flat_f16 => FlatStore::new(Plain::<f16>::new(5)),
-    flat_f32_dim0 => FlatStore::new(Plain::<f32>::new(0)),
+    flat_f32 => FlatStore::new(Plain::<f32>::new(DIM)),
+    flat_f16 => FlatStore::new(Plain::<f16>::new(DIM)),
+    flat_f32_dim1 => FlatStore::new(Plain::<f32>::new(NonZeroUsize::MIN)),
 }
 
 /// One pass through every partition operation:

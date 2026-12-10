@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Centroids of the live lists, and assignment of rows to them.
+//! Centroids of the live lists, and routing of new rows to them.
 
 mod flat;
 
@@ -12,7 +12,7 @@ use diskann_utils::views::rowmajor;
 
 pub use flat::{FlatCentroidChange, FlatCentroids, FlatCentroidsError};
 
-use crate::ListId;
+use crate::{clustering::Centers, ListId};
 
 /// A centroid change whose fallible work is done but which is not yet visible.
 ///
@@ -28,7 +28,7 @@ pub trait CentroidChange {
 /// Owns the centroid of each live list.
 ///
 /// Lists are ranked by squared L2 distance. Of equally near lists, the smaller `ListId` ranks
-/// first, except in [`AssignAmong`], where the caller's order decides.
+/// first.
 pub trait CentroidRouter {
     /// Backend failure, kept concrete until a caller needs an algorithm-level error.
     type Error: StandardError;
@@ -43,6 +43,12 @@ pub trait CentroidRouter {
 
     /// Every live list and its centroid, in no particular order.
     fn iter_live(&self) -> impl ExactSizeIterator<Item = (ListId, &[f32])> + '_;
+
+    /// The centroids of `lists`, in order, so that a store can compare its rows with them.
+    ///
+    /// # Errors
+    /// A list is not live, or `lists` is empty.
+    fn gather(&self, lists: &[ListId]) -> Result<Centers, Self::Error>;
 
     /// Prepare a new list with centroid `center`. A published ID is never issued again.
     ///
@@ -76,18 +82,4 @@ pub trait Assign<E>: CentroidRouter {
     /// # Errors
     /// Rows of the wrong length, or rows but no live lists.
     fn assign(&self, rows: rowmajor::Ref<'_, E>) -> Result<Vec<ListId>, Self::Error>;
-}
-
-/// Assigns rows of `E` to the nearest of the lists that a caller names, to reassign points.
-pub trait AssignAmong<E>: CentroidRouter {
-    /// The nearest of `lists` to each row, in row order, computed exactly. Of equally near lists,
-    /// the earlier one wins, so listing a point's current list first keeps it in place.
-    ///
-    /// # Errors
-    /// Rows of the wrong length, a list that is not live, or rows but no lists.
-    fn assign_among(
-        &self,
-        rows: rowmajor::Ref<'_, E>,
-        lists: &[ListId],
-    ) -> Result<Vec<ListId>, Self::Error>;
 }

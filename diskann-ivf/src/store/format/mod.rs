@@ -7,6 +7,8 @@
 
 mod plain;
 
+use std::num::NonZeroUsize;
+
 use thiserror::Error;
 
 pub use plain::Plain;
@@ -16,7 +18,7 @@ pub(super) mod sealed {
     pub trait Sealed {}
 }
 
-/// Writes input rows into fixed-width slots and reads slots back as fitting coordinates.
+/// Writes input rows into fixed-width slots and decodes slots back into `f32` coordinates.
 ///
 /// The store checks each row's length and sizes every slice before calling the format, which
 /// never sees point IDs, list IDs, or free slots. The trait is sealed rather than private
@@ -31,8 +33,8 @@ pub trait RowFormat: sealed::Sealed {
     /// A low-level failure that the store wraps; it need not convert to `ANNError` itself.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Number of elements in an input row and of fitting coordinates read back.
-    fn logical_dim(&self) -> usize;
+    /// Number of elements in an input row and of coordinates decoded from a slot.
+    fn logical_dim(&self) -> NonZeroUsize;
 
     /// Number of units in each slot.
     fn slot_width(&self) -> usize;
@@ -41,7 +43,8 @@ pub trait RowFormat: sealed::Sealed {
     /// its contents are unspecified.
     fn write_row(&self, row: &[Self::Element], slot: &mut [Self::Unit]) -> Result<(), Self::Error>;
 
-    fn read_for_fit(&self, slot: &[Self::Unit], out: &mut [f32]) -> Result<(), Self::Error>;
+    /// Decode `slot` into `out`, one coordinate per element of an input row.
+    fn decode(&self, slot: &[Self::Unit], out: &mut [f32]) -> Result<(), Self::Error>;
 }
 
 /// A row, slot, or output buffer whose length does not match its format.

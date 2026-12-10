@@ -4,45 +4,69 @@
  */
 
 //! Partition tests with a store double that asserts every notification it receives and can be made
-//! to reject writes.
+//! to fail.
 
 use std::{
+    assert_matches,
     cell::Cell,
     collections::{HashMap, HashSet},
+    num::NonZeroUsize,
     rc::Rc,
 };
 
 use diskann::{ANNError, ANNResult};
 use diskann_ivf::{
+    clustering::{Centers, KMeans},
     partition::{Partition, PartitionError},
-    store::{Placement, Relocation, VectorStore},
+    store::{Members, Placement, Relocation, VectorStore},
     ListId, PointId,
 };
-use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+use diskann_utils::views::rowmajor;
 
 const A: ListId = ListId::new(5);
 const B: ListId = ListId::new(17);
 const C: ListId = ListId::new(200);
 const D: ListId = ListId::new(7);
 
-/// Mutating store calls allowed before the store rejects writes; `None` means unlimited.
-/// Shared with the test because the partition lends out its store only immutably.
-type WriteBudget = Rc<Cell<Option<usize>>>;
+/// Failures to inject, shared with the test because the partition lends out its store only
+/// immutably.
+#[derive(Debug, Default)]
+struct Faults {
+    /// Mutating calls allowed before writes fail; `None` means unlimited.
+    writes_left: Cell<Option<usize>>,
+    /// While set, computations over stored rows fail.
+    reads_fail: Cell<bool>,
+    /// While set, `nearest_centers` answers wrongly.
+    wrong_nearest: Cell<Option<WrongNearest>>,
+}
+
+/// A wrong answer from `nearest_centers`.
+#[derive(Debug, Clone, Copy)]
+enum WrongNearest {
+    /// No answer for the first member.
+    Short,
+    /// A center past the last, for every member.
+    OutOfRange,
+}
 
 /// One scalar per point. Track placements independently to catch stale or missing notifications.
 #[derive(Debug, Default)]
 struct TestStore {
     lists: HashSet<ListId>,
     rows: HashMap<PointId, (ListId, f32)>,
-    writes_left: WriteBudget,
+    faults: Rc<Faults>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 enum TestStoreError {
     #[error("test store rejected write")]
     WriteRejected,
-    #[error("wrong fitting scratch shape")]
-    FitShape,
+    #[error("test store rejected read")]
+    ReadRejected,
+    #[error("centers are not one coordinate wide")]
+    CenterWidth,
+    #[error("could not fit centers")]
+    Fit,
     #[error("test store has no row for {0:?}")]
     MissingRow(PointId),
 }
@@ -51,14 +75,31 @@ diskann::convert_error!(TestStoreError);
 
 impl TestStore {
     fn check_write(&self) -> Result<(), TestStoreError> {
-        match self.writes_left.get() {
+        let writes_left = &self.faults.writes_left;
+        match writes_left.get() {
             Some(0) => Err(TestStoreError::WriteRejected),
             Some(left) => {
-                self.writes_left.set(Some(left - 1));
+                writes_left.set(Some(left - 1));
                 Ok(())
             }
             None => Ok(()),
         }
+    }
+
+    /// The values of `members`, in member order. Each must be stored in `members.list()`.
+    fn values(&self, members: Members<'_>) -> Result<Vec<f32>, TestStoreError> {
+        if self.faults.reads_fail.get() {
+            return Err(TestStoreError::ReadRejected);
+        }
+        members
+            .ids()
+            .iter()
+            .map(|&id| {
+                let &(list, value) = self.rows.get(&id).ok_or(TestStoreError::MissingRow(id))?;
+                assert_eq!(list, members.list(), "{id:?} is stored in another list");
+                Ok(value)
+            })
+            .collect()
     }
 }
 
@@ -66,8 +107,8 @@ impl VectorStore for TestStore {
     type Element = f32;
     type Error = TestStoreError;
 
-    fn logical_dim(&self) -> usize {
-        1
+    fn logical_dim(&self) -> NonZeroUsize {
+        NonZeroUsize::MIN
     }
 
     fn create_list(&mut self, list: ListId) -> Result<(), Self::Error> {
@@ -112,21 +153,28 @@ impl VectorStore for TestStore {
         Ok(())
     }
 
-    fn read_for_fit(
+    fn fit_centers(&self, members: Members<'_>, kmeans: &KMeans) -> Result<Centers, Self::Error> {
+        let values = self.values(members)?;
+        kmeans
+            .fit(rowmajor::Ref::column_vector(&values))
+            .map_err(|_| TestStoreError::Fit)
+    }
+
+    fn nearest_centers(
         &self,
-        points: &[Placement],
-        mut out: rowmajor::Mut<'_, f32>,
-    ) -> Result<(), Self::Error> {
-        if out.nrows() != points.len() || out.ncols() != self.logical_dim() {
-            return Err(TestStoreError::FitShape);
+        members: Members<'_>,
+        centers: &Centers,
+    ) -> Result<Vec<usize>, Self::Error> {
+        if centers.dim() != 1 {
+            return Err(TestStoreError::CenterWidth);
         }
-        for (p, value) in points.iter().zip(out.as_mut_slice()) {
-            let id = p.id();
-            let &(source, stored) = self.rows.get(&id).ok_or(TestStoreError::MissingRow(id))?;
-            assert_eq!(p.list(), source);
-            *value = stored;
-        }
-        Ok(())
+        let values = self.values(members)?;
+        let nearest = values.iter().map(|&value| centers.nearest(&[value]));
+        Ok(match self.faults.wrong_nearest.get() {
+            None => nearest.collect(),
+            Some(WrongNearest::Short) => nearest.skip(1).collect(),
+            Some(WrongNearest::OutOfRange) => vec![centers.rows().len(); values.len()],
+        })
     }
 }
 
@@ -135,10 +183,31 @@ fn col(values: &[f32]) -> rowmajor::Ref<'_, f32> {
     rowmajor::Ref::column_vector(values)
 }
 
-fn populated() -> ANNResult<(Partition<TestStore>, WriteBudget)> {
-    let budget = WriteBudget::default();
+/// Centers at `values`, one coordinate each.
+fn centers(values: &[f32]) -> Centers {
+    Centers::new(rowmajor::Owned::try_from_data(values.into(), values.len(), 1).unwrap()).unwrap()
+}
+
+/// The values stored in `list`, sorted. Fitting one center per member with no iterations returns
+/// the members' rows, and the store checks that each member is stored in `list`.
+fn read(p: &Partition<TestStore>, list: ListId) -> ANNResult<Vec<f32>> {
+    let Some(k) = NonZeroUsize::new(p.members(list).map_or(0, <[_]>::len)) else {
+        return Ok(Vec::new());
+    };
+    let mut values: Vec<f32> = p
+        .fit_centers(list, &KMeans::new(k, 0))?
+        .rows()
+        .flatten()
+        .copied()
+        .collect();
+    values.sort_by(f32::total_cmp);
+    Ok(values)
+}
+
+fn populated() -> ANNResult<(Partition<TestStore>, Rc<Faults>)> {
+    let faults = Rc::<Faults>::default();
     let mut p = Partition::new(TestStore {
-        writes_left: budget.clone(),
+        faults: faults.clone(),
         ..TestStore::default()
     });
     p.create_list(A)?;
@@ -148,7 +217,7 @@ fn populated() -> ANNResult<(Partition<TestStore>, WriteBudget)> {
         col(&[1.0, 2.0, 3.0, 4.0]),
         &[A, A, A, B],
     )?;
-    Ok((p, budget))
+    Ok((p, faults))
 }
 
 /// The partition and the store agree on which lists are live and where every point lives.
@@ -177,13 +246,8 @@ fn move_then_delete_uses_current_slots() -> ANNResult<()> {
     check_membership(&p);
     assert!(p.contains(B, first) && p.contains(B, last));
     assert!(p.contains(A, stay) && p.contains(A, other));
-
-    let mut fit = [0.0; 2];
-    p.store().read_for_fit(
-        &[Placement::new(other, A), Placement::new(first, B)],
-        rowmajor::Mut::column_vector(&mut fit),
-    )?;
-    assert_eq!(fit, [4.0, 1.0]);
+    assert_eq!(read(&p, A)?, [2.0, 4.0]);
+    assert_eq!(read(&p, B)?, [1.0, 3.0]);
 
     // A stale slot after the moves would make this delete report `Inconsistent`.
     let touched = p.delete_batch(&[first, stay, first, last])?;
@@ -203,15 +267,55 @@ fn move_then_delete_uses_current_slots() -> ANNResult<()> {
 }
 
 #[test]
-fn direct_fitting_reads_return_the_store_error() -> ANNResult<()> {
+fn missing_points_are_store_errors() -> ANNResult<()> {
     let (p, _) = populated()?;
     let id = PointId::new(100);
-    let mut scratch = [0.0];
-    let result = p.store().read_for_fit(
-        &[Placement::new(id, A)],
-        rowmajor::Mut::column_vector(&mut scratch),
-    );
+    let result = p
+        .store()
+        .nearest_centers(Members::new(A, &[id]), &centers(&[0.0]));
     assert_eq!(result, Err(TestStoreError::MissingRow(id)));
+    Ok(())
+}
+
+#[test]
+fn failed_computations_keep_the_store_error_and_can_be_retried() -> ANNResult<()> {
+    let (p, faults) = populated()?;
+    let one = KMeans::new(NonZeroUsize::MIN, 0);
+    let rejected = |err: &ANNError| {
+        err.downcast_ref::<TestStoreError>() == Some(&TestStoreError::ReadRejected)
+    };
+
+    faults.reads_fail.set(true);
+    assert_matches!(
+        p.fit_centers(A, &one),
+        Err(PartitionError::Store { applied: 0, source }) if rejected(&source)
+    );
+    assert_matches!(
+        p.group_by_nearest(A, &centers(&[0.0])),
+        Err(PartitionError::Store { applied: 0, source }) if rejected(&source)
+    );
+
+    faults.reads_fail.set(false);
+    assert_eq!(p.fit_centers(A, &one)?, centers(&[1.0]));
+    let id = PointId::new;
+    assert_eq!(
+        p.group_by_nearest(A, &centers(&[0.0, 2.5]))?,
+        [vec![id(42)], vec![id(9), id(13)]]
+    );
+    Ok(())
+}
+
+#[test]
+fn nearest_centers_that_do_not_match_are_reported() -> ANNResult<()> {
+    let (p, faults) = populated()?;
+    for wrong in [WrongNearest::Short, WrongNearest::OutOfRange] {
+        faults.wrong_nearest.set(Some(wrong));
+        assert_matches!(
+            p.group_by_nearest(A, &centers(&[0.0])),
+            Err(PartitionError::NearestMismatch(A)),
+            "{wrong:?}"
+        );
+    }
     Ok(())
 }
 
@@ -281,12 +385,12 @@ fn invalid_batches_publish_nothing() -> ANNResult<()> {
 
 #[test]
 fn store_errors_do_not_publish_membership_and_can_be_retried() -> ANNResult<()> {
-    let (mut p, budget) = populated()?;
+    let (mut p, faults) = populated()?;
     let id = PointId::new(42);
     let fresh = PointId::new(77);
     p.create_list(C)?;
     let before = p.store().rows.clone();
-    budget.set(Some(0));
+    faults.writes_left.set(Some(0));
     // A same-list move does not require the store even when it would reject a write.
     p.reassign(&[(id, A)])?;
     let err: ANNError = p.reassign(&[(id, B)]).unwrap_err().into();
@@ -307,7 +411,7 @@ fn store_errors_do_not_publish_membership_and_can_be_retried() -> ANNResult<()> 
     assert_eq!(p.store().rows, before);
     check_membership(&p);
 
-    budget.set(None);
+    faults.writes_left.set(None);
     p.reassign(&[(id, B)])?;
     p.delete_batch(&[id])?;
     p.retire_empty_list(C)?;
@@ -319,12 +423,12 @@ fn store_errors_do_not_publish_membership_and_can_be_retried() -> ANNResult<()> 
 fn store_failures_keep_the_applied_prefix() -> ANNResult<()> {
     use PartitionError::Store;
 
-    let (mut p, budget) = populated()?;
+    let (mut p, faults) = populated()?;
     let [first, stay, last] = [42, 9, 13].map(PointId::new);
     let [x, y, z] = [7, 8, 11].map(PointId::new);
 
     // The second insert is rejected: `x` stays, and nothing after it is attempted.
-    budget.set(Some(1));
+    faults.writes_left.set(Some(1));
     let result = p.insert_routed(&[x, y, z], col(&[7.0, 8.0, 11.0]), &[B, B, B]);
     assert!(matches!(result, Err(Store { applied: 1, .. })));
     assert!(p.contains(B, x));
@@ -332,21 +436,21 @@ fn store_failures_keep_the_applied_prefix() -> ANNResult<()> {
     check_membership(&p);
 
     // A same-list move takes effect without a store call; the second real move is rejected.
-    budget.set(Some(1));
+    faults.writes_left.set(Some(1));
     let result = p.reassign(&[(first, A), (stay, B), (last, B)]);
     assert!(matches!(result, Err(Store { applied: 2, .. })));
     assert!(p.contains(A, first) && p.contains(B, stay) && p.contains(A, last));
     check_membership(&p);
 
     // A repeated ID counts toward `applied` without a second removal.
-    budget.set(Some(1));
+    faults.writes_left.set(Some(1));
     let result = p.delete_batch(&[x, x, first]);
     assert!(matches!(result, Err(Store { applied: 2, .. })));
     assert!(p.list_of(x).is_none() && p.contains(A, first));
     check_membership(&p);
 
     // Retrying only the unapplied suffix completes each batch.
-    budget.set(None);
+    faults.writes_left.set(None);
     p.insert_routed(&[y, z], col(&[8.0, 11.0]), &[B, B])?;
     p.reassign(&[(last, B)])?;
     p.delete_batch(&[first])?;

@@ -5,14 +5,17 @@
 
 //! Every live centroid in one dense table, searched exhaustively.
 
-use std::collections::{HashMap, TryReserveError};
+use std::{
+    collections::{HashMap, TryReserveError},
+    num::NonZeroUsize,
+};
 
-use diskann_utils::views::rowmajor::{self, ExpandRowsError, Matrix, MatrixMut};
+use diskann_utils::views::rowmajor::{self, ExpandRowsError, LayoutError, Matrix, MatrixMut};
 use diskann_vector::{distance::SquaredL2, PureDistanceFunction};
 use thiserror::Error;
 
-use super::{Assign, AssignAmong, CentroidChange, CentroidRouter};
-use crate::ListId;
+use super::{Assign, CentroidChange, CentroidRouter};
+use crate::{clustering::Centers, ListId};
 
 /// Errors from [`FlatCentroids`]. A rejected call leaves the live centroids unchanged.
 #[derive(Debug, Error)]
@@ -22,7 +25,7 @@ pub enum FlatCentroidsError {
     DimensionMismatch { expected: usize, actual: usize },
     #[error("unknown list {0:?}")]
     UnknownList(ListId),
-    #[error("no candidate lists to assign rows to")]
+    #[error("no candidate lists")]
     NoCandidates,
     #[error("every list ID has been issued")]
     IdsExhausted,
@@ -30,6 +33,8 @@ pub enum FlatCentroidsError {
     Grow(#[from] ExpandRowsError),
     #[error("could not reserve space for centroids")]
     Reserve(#[from] TryReserveError),
+    #[error("too many centroids to gather")]
+    TooLarge(#[from] LayoutError),
     /// Internal bookkeeping is broken. This is a bug, not bad input.
     #[error("centroid bookkeeping is inconsistent for {0:?}")]
     Inconsistent(ListId),
@@ -55,9 +60,9 @@ pub struct FlatCentroids {
 
 impl FlatCentroids {
     /// An empty table of `dim`-dimensional centroids.
-    pub fn new(dim: usize) -> Self {
+    pub fn new(dim: NonZeroUsize) -> Self {
         Self {
-            values: rowmajor::Owned::from_element(0, dim, 0.0).into(),
+            values: rowmajor::Owned::from_element(0, dim.get(), 0.0).into(),
             row_to_id: Vec::new(),
             id_to_row: HashMap::new(),
             next_id: Some(ListId::new(0)),
@@ -110,6 +115,14 @@ impl CentroidRouter for FlatCentroids {
 
     fn iter_live(&self) -> impl ExactSizeIterator<Item = (ListId, &[f32])> + '_ {
         self.row_to_id.iter().copied().zip(self.values.rows())
+    }
+
+    fn gather(&self, lists: &[ListId]) -> Result<Centers, Self::Error> {
+        let mut values = rowmajor::Owned::try_from_element(lists.len(), self.values.ncols(), 0.0)?;
+        for (&id, row) in lists.iter().zip(values.rows_mut()) {
+            row.copy_from_slice(self.get(id).ok_or(FlatCentroidsError::UnknownList(id))?);
+        }
+        Centers::new(values).ok_or(FlatCentroidsError::NoCandidates)
     }
 
     fn prepare_add(&mut self, center: &[f32]) -> Result<FlatCentroidChange<'_>, Self::Error> {
@@ -183,38 +196,6 @@ where
                 self.iter_live()
                     .map(|(id, centroid)| (SquaredL2::evaluate(centroid, row), id))
                     .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-                    .map(|(_, id)| id)
-                    .ok_or(FlatCentroidsError::NoCandidates)
-            })
-            .collect()
-    }
-}
-
-impl<E> AssignAmong<E> for FlatCentroids
-where
-    SquaredL2: for<'a, 'b> PureDistanceFunction<&'a [f32], &'b [E], f32>,
-{
-    fn assign_among(
-        &self,
-        rows: rowmajor::Ref<'_, E>,
-        lists: &[ListId],
-    ) -> Result<Vec<ListId>, Self::Error> {
-        self.check_dim(rows.ncols())?;
-        let candidates = lists
-            .iter()
-            .map(|&id| {
-                self.get(id)
-                    .map(|centroid| (id, centroid))
-                    .ok_or(FlatCentroidsError::UnknownList(id))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.rows()
-            .map(|row| {
-                candidates
-                    .iter()
-                    .map(|&(id, centroid)| (SquaredL2::evaluate(centroid, row), id))
-                    // Of equal minimums, `min_by` returns the first: the earlier list.
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
                     .map(|(_, id)| id)
                     .ok_or(FlatCentroidsError::NoCandidates)
             })
@@ -352,7 +333,7 @@ mod tests {
     }
 
     impl Harness {
-        fn new(dim: usize, seed: u64, ctx: &str) -> Self {
+        fn new(dim: NonZeroUsize, seed: u64, ctx: &str) -> Self {
             Self {
                 table: FlatCentroids::new(dim),
                 reference: Reference::default(),
@@ -473,30 +454,28 @@ mod tests {
             assert_eq!(got, expected, "{ctx}");
         }
 
-        /// Check `assign_among` on random rows, among a few shuffled lists with one repeated.
-        fn check_assign_among<E: Element>(&mut self)
-        where
-            SquaredL2: for<'a, 'b> PureDistanceFunction<&'a [f32], &'b [E], f32>,
-        {
-            let ctx = self.begin(format_args!("assign_among"));
-            let dim = self.dim();
-            let data: Vec<E> = sample(8 * dim, &mut self.rng);
-            let rows = rowmajor::Ref::try_from_data(data.as_slice(), 8, dim).unwrap();
-
+        /// Check `gather` on a few shuffled live lists, one of them repeated.
+        fn check_gather(&mut self) {
+            let ctx = self.begin(format_args!("gather"));
             let live: Vec<ListId> = self.reference.live.keys().copied().collect();
             let mut lists: Vec<ListId> = live.choose_multiple(&mut self.rng, 3).copied().collect();
             lists.extend(lists.first().copied());
             lists.shuffle(&mut self.rng);
 
-            let got = self
+            let centers = self
                 .table
-                .assign_among(rows, &lists)
+                .gather(&lists)
                 .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-            let expected: Vec<ListId> = rows
-                .rows()
-                .map(|row| self.reference.nearest(&lists, row))
+            let expected: Vec<&[f32]> = lists
+                .iter()
+                .map(|id| self.reference.live[id].as_slice())
                 .collect();
-            assert_eq!(got, expected, "{ctx}: lists {lists:?}");
+            assert_eq!(centers.dim(), self.dim(), "{ctx}: width");
+            assert_eq!(
+                centers.rows().collect::<Vec<_>>(),
+                expected,
+                "{ctx}: lists {lists:?}"
+            );
         }
 
         /// Check `nearest_lists` from a random anchor, with a random pair of lists ineligible.
@@ -523,7 +502,7 @@ mod tests {
 
     /// Random rounds of additions and retirements, some of them abandoned, with every read
     /// checked against the reference after each round.
-    fn matches_reference<E: Element>(dim: usize, ctx: &str)
+    fn matches_reference<E: Element>(dim: NonZeroUsize, ctx: &str)
     where
         SquaredL2: for<'a, 'b> PureDistanceFunction<&'a [f32], &'b [E], f32>,
     {
@@ -550,24 +529,19 @@ mod tests {
             }
 
             h.check_assign::<E>();
-            h.check_assign_among::<E>();
+            h.check_gather();
             h.check_nearest_lists();
         }
     }
 
     #[test]
     fn f32_rows_match_the_reference() {
-        matches_reference::<f32>(5, "f32");
+        matches_reference::<f32>(NonZeroUsize::new(5).unwrap(), "f32");
     }
 
     #[test]
     fn f16_rows_match_the_reference() {
-        matches_reference::<f16>(5, "f16");
-    }
-
-    #[test]
-    fn zero_dimensional_rows_match_the_reference() {
-        matches_reference::<f32>(0, "f32, dim 0");
+        matches_reference::<f16>(NonZeroUsize::new(5).unwrap(), "f16");
     }
 
     /// Add and publish a list with centroid `center`.
@@ -582,14 +556,13 @@ mod tests {
     fn rejected_calls_change_nothing() {
         use FlatCentroidsError::*;
 
-        let mut table = FlatCentroids::new(2);
+        let mut table = FlatCentroids::new(NonZeroUsize::new(2).unwrap());
         let rows = rowmajor::Ref::row_vector(&[1.0f32, 2.0]);
         let empty = rowmajor::Ref::<f32>::try_from_data(&[], 0, 2).unwrap();
 
         // With no live lists, rows have no candidates, but an empty batch is fine.
         assert_matches!(table.assign(rows), Err(NoCandidates));
         assert_eq!(table.assign(empty).unwrap(), []);
-        assert_eq!(table.assign_among(empty, &[]).unwrap(), []);
 
         let a = add(&mut table, &[0.0, 0.0]);
         let b = add(&mut table, &[4.0, 4.0]);
@@ -612,15 +585,8 @@ mod tests {
                 actual: 3
             })
         );
-        assert_matches!(
-            table.assign_among(wide, &[a]),
-            Err(DimensionMismatch {
-                expected: 2,
-                actual: 3
-            })
-        );
-        assert_matches!(table.assign_among(rows, &[a, b]), Err(UnknownList(id)) if id == b);
-        assert_matches!(table.assign_among(rows, &[]), Err(NoCandidates));
+        assert_matches!(table.gather(&[a, b]), Err(UnknownList(id)) if id == b);
+        assert_matches!(table.gather(&[]), Err(NoCandidates));
         assert_matches!(table.nearest_lists(b, 1, |_| true), Err(UnknownList(id)) if id == b);
         // The anchor is never its own neighbor.
         assert_eq!(table.nearest_lists(a, 1, |_| true).unwrap(), []);
@@ -638,7 +604,7 @@ mod tests {
     fn broken_bookkeeping_is_reported_instead_of_panicking() {
         use FlatCentroidsError::Inconsistent;
 
-        let mut table = FlatCentroids::new(2);
+        let mut table = FlatCentroids::new(NonZeroUsize::new(2).unwrap());
         let a = add(&mut table, &[0.0, 0.0]);
 
         // `a` maps to a row past the live prefix.
