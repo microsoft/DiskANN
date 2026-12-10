@@ -9,9 +9,8 @@ pub mod centroids;
 pub mod clustering;
 mod ids;
 mod index;
+pub mod lists;
 mod parallel;
-pub mod partition;
-pub mod store;
 
 pub use clustering::KMeans;
 pub use ids::{ListId, PointId};

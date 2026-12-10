@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-/// Caller-supplied identity of a point. It is not a storage slot or a posting-list offset.
+/// Caller-supplied identity of a point. It is not a posting-list offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct PointId(u32);

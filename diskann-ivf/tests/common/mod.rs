@@ -12,7 +12,7 @@ use rand::{rngs::StdRng, Rng};
 pub(crate) trait Element: Copy + std::fmt::Debug {
     fn sample(rng: &mut StdRng) -> Self;
 
-    /// The coordinate of this element, computed without the store's conversion code.
+    /// The coordinate of this element, computed without the row formats' conversion code.
     fn widen(self) -> f32;
 }
 

@@ -44,7 +44,8 @@ pub trait CentroidRouter {
     /// Every live list and its centroid, in no particular order.
     fn iter_live(&self) -> impl ExactSizeIterator<Item = (ListId, &[f32])> + '_;
 
-    /// The centroids of `lists`, in order, so that a store can compare its rows with them.
+    /// The centroids of `lists`, in order, so that the posting lists can compare their rows with
+    /// them.
     ///
     /// # Errors
     /// A list is not live, or `lists` is empty.

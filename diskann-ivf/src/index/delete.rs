@@ -8,17 +8,21 @@
 use diskann::{error::IntoANNResult, ANNResult};
 
 use super::{Candidates, IvfIndex};
-use crate::{centroids::CentroidRouter, store::VectorStore, ListId, Parallelism, PointId};
+use crate::{
+    centroids::CentroidRouter,
+    lists::{AssignList, Move},
+    ListId, Parallelism, PointId,
+};
 
 /// A merge planned from a list's rows: every member moves to its nearest surviving neighbor.
 struct MergePlan {
     list: ListId,
-    moves: Vec<(PointId, ListId)>,
+    moves: Vec<Move>,
 }
 
-impl<P, C> IvfIndex<P, C>
+impl<L, C> IvfIndex<L, C>
 where
-    P: VectorStore + Sync,
+    L: AssignList + Sync,
     C: CentroidRouter + Sync,
 {
     /// Delete `ids`. Then merge each list that the batch left below the merge threshold into
@@ -26,11 +30,10 @@ where
     /// chooses where the merges are planned.
     ///
     /// # Errors
-    /// Missing points change nothing; see
-    /// [`Partition::delete_batch`](crate::partition::Partition::delete_batch). Otherwise the
-    /// steps before the one that failed stay applied.
+    /// Missing points change nothing; see [`PostingLists::delete`](crate::lists::PostingLists::delete).
+    /// Otherwise the steps before the one that failed stay applied.
     pub fn delete_batch(&mut self, ids: &[PointId], parallelism: Parallelism) -> ANNResult<()> {
-        let touched = self.partition.delete_batch(ids)?;
+        let touched = self.lists.delete(ids)?;
 
         let threshold = self.config.merge().threshold.get();
         let underfull = self.select_lists(&touched, |len| len < threshold);
@@ -57,12 +60,13 @@ where
             list,
             destinations: neighbors,
         })?;
+
         Ok(Some(MergePlan { list, moves }))
     }
 
     /// Move every member to its neighbor, then retire the list.
     fn commit_merge(&mut self, plan: MergePlan) -> ANNResult<()> {
-        self.partition.reassign(&plan.moves)?;
+        self.lists.reassign(&plan.moves)?;
         self.retire_pair(plan.list)
     }
 }

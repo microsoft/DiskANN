@@ -3,29 +3,30 @@
  * Licensed under the MIT license.
  */
 
-//! A store that fails on request, to check what the index guarantees when maintenance fails.
+//! Posting lists that fail on request, to check what the index guarantees when maintenance
+//! fails.
 
 use std::{
     num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
 
-use diskann::{error::IntoANNResult, ANNError, ANNResult};
 use diskann_ivf::{
     clustering::{Centers, KMeans},
-    store::{Members, Placement, Relocation, VectorStore},
-    ListId,
+    lists::{AssignList, Fit, ListError, Move, PostingLists},
+    ListId, PointId,
 };
+use diskann_utils::views::rowmajor;
 
-/// A store call that can be made to fail.
+/// A call that can be made to fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     Fit,
-    Nearest,
-    Relocate,
+    AssignList,
+    Reassign,
 }
 
-/// The call that fails next, shared with the test because the index lends out its store only
+/// The call that fails next, shared with the test because the index lends out its lists only
 /// immutably.
 #[derive(Debug, Default)]
 pub(crate) struct Fault(Mutex<Option<Call>>);
@@ -36,11 +37,11 @@ impl Fault {
         *self.0.lock().unwrap() = Some(call);
     }
 
-    fn check(&self, call: Call) -> Result<(), Injected> {
+    fn check(&self, call: Call) -> Result<(), ListError> {
         let mut armed = self.0.lock().unwrap();
         if *armed == Some(call) {
             *armed = None;
-            return Err(Injected(call));
+            return Err(ListError::Storage(Injected(call).into()));
         }
         Ok(())
     }
@@ -52,57 +53,75 @@ pub(crate) struct Injected(pub(crate) Call);
 
 diskann::convert_error!(Injected);
 
-/// `inner`, except that the call armed in `fault` fails once.
+/// `inner`, except that the call armed in `fault` fails once, as a storage failure.
 #[derive(Debug)]
-pub(crate) struct Faulty<S> {
-    inner: S,
+pub(crate) struct Faulty<L> {
+    inner: L,
     fault: Arc<Fault>,
 }
 
-impl<S> Faulty<S> {
-    pub(crate) fn new(inner: S, fault: Arc<Fault>) -> Self {
+impl<L> Faulty<L> {
+    pub(crate) fn new(inner: L, fault: Arc<Fault>) -> Self {
         Self { inner, fault }
     }
 }
 
-impl<S: VectorStore> VectorStore for Faulty<S> {
-    type Element = S::Element;
-    type Error = ANNError;
+impl<L: PostingLists> PostingLists for Faulty<L> {
+    type Element = L::Element;
 
-    fn logical_dim(&self) -> NonZeroUsize {
-        self.inner.logical_dim()
+    fn dim(&self) -> NonZeroUsize {
+        self.inner.dim()
     }
 
-    fn create_list(&mut self, list: ListId) -> ANNResult<()> {
-        self.inner.create_list(list).into_ann_result()
+    fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
 
-    fn retire_empty_list(&mut self, list: ListId) -> ANNResult<()> {
-        self.inner.retire_empty_list(list).into_ann_result()
+    fn members(&self, list: ListId) -> Option<&[PointId]> {
+        self.inner.members(list)
     }
 
-    fn insert(&mut self, point: Placement, row: &[S::Element]) -> ANNResult<()> {
-        self.inner.insert(point, row).into_ann_result()
+    fn list_of(&self, id: PointId) -> Option<ListId> {
+        self.inner.list_of(id)
     }
 
-    fn relocate(&mut self, change: Relocation) -> ANNResult<()> {
-        self.fault.check(Call::Relocate)?;
-        self.inner.relocate(change).into_ann_result()
+    fn create_list(&mut self, list: ListId) -> Result<(), ListError> {
+        self.inner.create_list(list)
     }
 
-    fn remove(&mut self, point: Placement) -> ANNResult<()> {
-        self.inner.remove(point).into_ann_result()
+    fn retire_empty_list(&mut self, list: ListId) -> Result<(), ListError> {
+        self.inner.retire_empty_list(list)
     }
 
-    fn fit_centers(&self, members: Members<'_>, kmeans: &KMeans) -> ANNResult<Centers> {
+    fn insert(
+        &mut self,
+        ids: &[PointId],
+        rows: rowmajor::Ref<'_, L::Element>,
+        destinations: &[ListId],
+    ) -> Result<(), ListError> {
+        self.inner.insert(ids, rows, destinations)
+    }
+
+    fn reassign(&mut self, moves: &[Move]) -> Result<(), ListError> {
+        self.fault.check(Call::Reassign)?;
+        self.inner.reassign(moves)
+    }
+
+    fn delete(&mut self, ids: &[PointId]) -> Result<Vec<ListId>, ListError> {
+        self.inner.delete(ids)
+    }
+}
+
+impl<L: Fit> Fit for Faulty<L> {
+    fn fit_centers(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError> {
         self.fault.check(Call::Fit)?;
-        self.inner.fit_centers(members, kmeans).into_ann_result()
+        self.inner.fit_centers(list, kmeans)
     }
+}
 
-    fn nearest_centers(&self, members: Members<'_>, centers: &Centers) -> ANNResult<Vec<usize>> {
-        self.fault.check(Call::Nearest)?;
-        self.inner
-            .nearest_centers(members, centers)
-            .into_ann_result()
+impl<L: AssignList> AssignList for Faulty<L> {
+    fn assign_list(&self, list: ListId, centers: &Centers) -> Result<Vec<Vec<PointId>>, ListError> {
+        self.fault.check(Call::AssignList)?;
+        self.inner.assign_list(list, centers)
     }
 }

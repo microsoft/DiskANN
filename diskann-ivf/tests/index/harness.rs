@@ -14,7 +14,7 @@ use std::{
 use diskann::ANNError;
 use diskann_ivf::{
     centroids::{Assign, CentroidRouter, FlatCentroids},
-    store::VectorStore,
+    lists::{AssignList, Fit, PostingLists},
     IvfConfig, IvfIndex, KMeans, ListId, Parallelism, PointId,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
@@ -35,12 +35,12 @@ fn point_ids(ids: &[u32]) -> Vec<PointId> {
 /// exists, a list's centroid never changes, every live point is in exactly one list and keeps
 /// its inserted row, and every deleted point is in none. Each insert and delete also checks the
 /// lists that it should have split or merged.
-pub(crate) struct Harness<S: VectorStore> {
-    index: IvfIndex<S>,
+pub(crate) struct Harness<L: PostingLists> {
+    index: IvfIndex<L>,
     /// Where every batch plans its maintenance.
     parallelism: Parallelism,
     /// The inserted row of each live point.
-    points: BTreeMap<PointId, Vec<S::Element>>,
+    points: BTreeMap<PointId, Vec<L::Element>>,
     deleted: BTreeSet<PointId>,
     /// The centroid of every list that has been live.
     centroids: BTreeMap<ListId, Vec<f32>>,
@@ -52,24 +52,24 @@ pub(crate) struct Harness<S: VectorStore> {
     step: usize,
 }
 
-impl<S> Harness<S>
+impl<L> Harness<L>
 where
-    S: VectorStore + Sync,
-    S::Element: Element,
-    FlatCentroids: Assign<S::Element>,
+    L: Fit + AssignList + Sync,
+    L::Element: Element,
+    FlatCentroids: Assign<L::Element>,
 {
-    /// An index over `store` with one list per row of `seeds`, whose batches plan their
+    /// An index over `lists` with one list per row of `seeds`, whose batches plan their
     /// maintenance with `parallelism`. `ctx` names the configuration in every assertion message.
     pub(crate) fn new(
         config: IvfConfig,
         parallelism: Parallelism,
-        store: S,
+        lists: L,
         seeds: rowmajor::Ref<'_, f32>,
         seed: u64,
         ctx: &str,
     ) -> Self {
-        let centroids = FlatCentroids::new(store.logical_dim());
-        let index = IvfIndex::with_seeds(config, store, centroids, seeds)
+        let centroids = FlatCentroids::new(lists.dim());
+        let index = IvfIndex::with_seeds(config, lists, centroids, seeds)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
         let mut harness = Self {
             index,
@@ -103,7 +103,7 @@ where
 
     /// The members of `list`, or `None` if it is not live.
     pub(crate) fn members(&self, list: ListId) -> Option<BTreeSet<u32>> {
-        let members = self.index.partition().members(list)?;
+        let members = self.index.lists().members(list)?;
         Some(members.iter().map(|id| id.value()).collect())
     }
 
@@ -111,16 +111,16 @@ where
         self.index.centroids().get(list)
     }
 
-    pub(crate) fn sample_rows(&mut self, count: usize) -> Vec<S::Element> {
+    pub(crate) fn sample_rows(&mut self, count: usize) -> Vec<L::Element> {
         let len = count * self.dim();
         (0..len)
-            .map(|_| S::Element::sample(&mut self.rng))
+            .map(|_| L::Element::sample(&mut self.rng))
             .collect()
     }
 
     /// Insert row `i` of `data` as `ids[i]`. Then check that each list the batch filled to the
     /// split threshold has split.
-    pub(crate) fn insert(&mut self, ids: &[u32], data: &[S::Element]) {
+    pub(crate) fn insert(&mut self, ids: &[u32], data: &[L::Element]) {
         let ctx = self.begin(format_args!("insert {ids:?}"));
         let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
 
@@ -157,7 +157,7 @@ where
 
     /// Insert row `i` of `data` as `ids[i]`, and expect maintenance to fail. The batch stays
     /// inserted and the invariants still hold.
-    pub(crate) fn insert_failing(&mut self, ids: &[u32], data: &[S::Element]) -> ANNError {
+    pub(crate) fn insert_failing(&mut self, ids: &[u32], data: &[L::Element]) -> ANNError {
         let ctx = self.begin(format_args!("failing insert of {ids:?}"));
         let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
         let ids = point_ids(ids);
@@ -170,7 +170,7 @@ where
     }
 
     /// Attempt an insert that the index must reject, and check that it changed nothing.
-    pub(crate) fn insert_rejected(&mut self, ids: &[u32], data: &[S::Element]) {
+    pub(crate) fn insert_rejected(&mut self, ids: &[u32], data: &[L::Element]) {
         let ctx = self.begin(format_args!("rejected insert of {ids:?}"));
         let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
         let before = self.snapshot();
@@ -196,7 +196,7 @@ where
 
         let mut sizes = BTreeMap::<ListId, usize>::new();
         for &id in ids.iter().collect::<BTreeSet<_>>() {
-            let list = self.index.partition().list_of(id).unwrap();
+            let list = self.index.lists().list_of(id).unwrap();
             *sizes.entry(list).or_insert_with(|| self.len(list)) -= 1;
         }
         let merge = *self.index.config().merge();
@@ -264,7 +264,7 @@ where
             .centroids()
             .iter_live()
             .map(|(list, centroid)| {
-                let members = self.index.partition().members(list).unwrap_or_default();
+                let members = self.index.lists().members(list).unwrap_or_default();
                 (list, (centroid.to_vec(), members.iter().copied().collect()))
             })
             .collect()
@@ -276,7 +276,7 @@ where
         format!("{}, step {}: {step}", self.ctx, self.step)
     }
 
-    fn record_inserts(&mut self, ids: &[PointId], rows: rowmajor::Ref<'_, S::Element>) {
+    fn record_inserts(&mut self, ids: &[PointId], rows: rowmajor::Ref<'_, L::Element>) {
         for (&id, row) in ids.iter().zip(rows.rows()) {
             self.points.insert(id, row.to_vec());
             self.deleted.remove(&id);
@@ -291,16 +291,16 @@ where
     }
 
     fn dim(&self) -> usize {
-        self.index.partition().store().logical_dim().get()
+        self.index.lists().dim().get()
     }
 
     fn len(&self, list: ListId) -> usize {
-        self.index.partition().members(list).map_or(0, <[_]>::len)
+        self.index.lists().members(list).map_or(0, <[_]>::len)
     }
 
     /// Check the invariants listed on [`Harness`].
     fn verify(&mut self, ctx: &str) {
-        let partition = self.index.partition();
+        let lists = self.index.lists();
         let live: BTreeMap<ListId, Vec<f32>> = self
             .index
             .centroids()
@@ -310,7 +310,7 @@ where
 
         for (&list, centroid) in &live {
             assert!(
-                partition.members(list).is_some(),
+                lists.members(list).is_some(),
                 "{ctx}: {list:?} is routable but has no posting list"
             );
             let first = self
@@ -325,7 +325,7 @@ where
             .filter(|list| !live.contains_key(list))
         {
             assert_eq!(
-                partition.members(list),
+                lists.members(list),
                 None,
                 "{ctx}: retired {list:?} still has a posting list"
             );
@@ -333,24 +333,20 @@ where
 
         let mut count = 0;
         for &list in live.keys() {
-            let members = partition.members(list).unwrap_or_default();
+            let members = lists.members(list).unwrap_or_default();
             count += members.len();
             self.verify_rows(list, members, ctx);
         }
         assert_eq!(count, self.points.len(), "{ctx}: live points in lists");
         for &id in self.points.keys() {
-            let list = partition.list_of(id);
+            let list = lists.list_of(id);
             assert!(
                 list.is_some_and(|list| live.contains_key(&list)),
                 "{ctx}: {id:?} should be in a live list, not {list:?}"
             );
         }
         for &id in &self.deleted {
-            assert_eq!(
-                partition.list_of(id),
-                None,
-                "{ctx}: {id:?} should be deleted"
-            );
+            assert_eq!(lists.list_of(id), None, "{ctx}: {id:?} should be deleted");
         }
     }
 
@@ -373,7 +369,7 @@ where
 
         let centers = self
             .index
-            .partition()
+            .lists()
             .fit_centers(list, &KMeans::new(k, 0))
             .unwrap_or_else(|err| panic!("{ctx}: reading {list:?} failed: {err}"));
         let rows: Vec<Vec<f32>> = centers.rows().map(<[f32]>::to_vec).collect();

@@ -18,7 +18,7 @@ use super::{Candidates, IvfIndex};
 use crate::{
     centroids::{Assign, CentroidRouter},
     clustering::Centers,
-    store::VectorStore,
+    lists::{AssignList, Fit, Move},
     ListId, Parallelism, PointId,
 };
 
@@ -30,9 +30,9 @@ struct SplitPlan {
     members: Vec<Vec<PointId>>,
 }
 
-impl<P, C> IvfIndex<P, C>
+impl<L, C> IvfIndex<L, C>
 where
-    P: VectorStore + Sync,
+    L: Fit + AssignList + Sync,
     C: CentroidRouter + Sync,
 {
     /// Insert row `i` of `rows` as `ids[i]`, routed to its nearest list. Then split each list
@@ -40,20 +40,19 @@ where
     /// and its neighbors. `parallelism` chooses where that maintenance is planned.
     ///
     /// # Errors
-    /// An invalid batch changes nothing; see
-    /// [`Partition::insert_routed`](crate::partition::Partition::insert_routed). Otherwise the
-    /// steps before the one that failed stay applied.
+    /// An invalid batch changes nothing; see [`PostingLists::insert`](crate::lists::PostingLists::insert).
+    /// Otherwise the steps before the one that failed stay applied.
     pub fn insert_batch(
         &mut self,
         ids: &[PointId],
-        rows: rowmajor::Ref<'_, P::Element>,
+        rows: rowmajor::Ref<'_, L::Element>,
         parallelism: Parallelism,
     ) -> ANNResult<()>
     where
-        C: Assign<P::Element>,
+        C: Assign<L::Element>,
     {
         let destinations = self.centroids.assign(rows).into_ann_result()?;
-        self.partition.insert_routed(ids, rows, &destinations)?;
+        self.lists.insert(ids, rows, &destinations)?;
 
         let parents = self.select_lists(&destinations, |len| {
             len >= self.config.split().threshold.get()
@@ -78,9 +77,9 @@ where
 
     fn plan_split(&self, parent: ListId) -> ANNResult<SplitPlan> {
         let children = self
-            .partition
+            .lists
             .fit_centers(parent, &self.config.split().kmeans)?;
-        let members = self.partition.group_by_nearest(parent, &children)?;
+        let members = self.lists.assign_list(parent, &children)?;
         Ok(SplitPlan {
             parent,
             children,
@@ -94,11 +93,11 @@ where
         let mut moves = Vec::new();
         for (center, members) in plan.children.rows().zip(plan.members) {
             let child = self.open_pair(center)?;
-            moves.extend(members.into_iter().map(|id| (id, child)));
+            moves.extend(members.into_iter().map(|id| Move { id, to: child }));
             children.push(child);
         }
 
-        self.partition.reassign(&moves)?;
+        self.lists.reassign(&moves)?;
         self.retire_pair(plan.parent)?;
         Ok(children)
     }
@@ -138,7 +137,7 @@ where
             .collect();
 
         let moves = parallelism.try_map(&candidates, |candidates| self.plan_moves(candidates))?;
-        self.partition.reassign(&moves.concat())?;
+        self.lists.reassign(&moves.concat())?;
         Ok(())
     }
 }

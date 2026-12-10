@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc};
 use diskann::ANNResult;
 use diskann_ivf::{
     centroids::{CentroidChange, CentroidRouter, FlatCentroids},
-    store::{FlatStore, Plain, VectorStore},
+    lists::{AssignList, Fit, PackedLists, Plain, PostingLists},
     IvfConfig, IvfIndex, KMeans, ListId, MergeConfig, Parallelism, SeedError, SplitConfig,
 };
 use diskann_utils::views::rowmajor;
@@ -36,16 +36,16 @@ fn ids(ids: &[u32]) -> Option<BTreeSet<u32>> {
     Some(ids.iter().copied().collect())
 }
 
-/// Lists at `seeds` over the one-coordinate rows of `store`, which split in two at 4 points. The
+/// Lists at `seeds` over the one-coordinate rows of `lists`, which split in two at 4 points. The
 /// cases that use them delete nothing, so nothing merges.
-fn splitting<S>(
-    store: S,
+fn splitting<L>(
+    lists: L,
     seeds: &[f32],
     reassign_neighbors: Option<NonZeroUsize>,
     ctx: &str,
-) -> Harness<S>
+) -> Harness<L>
 where
-    S: VectorStore<Element = f32> + Sync,
+    L: Fit<Element = f32> + AssignList + Sync,
 {
     let split = SplitConfig {
         threshold: NonZeroUsize::new(4).unwrap(),
@@ -60,7 +60,7 @@ where
     Harness::new(
         config(split, merge),
         Parallelism::Sequential,
-        store,
+        lists,
         seeds,
         SEED,
         ctx,
@@ -72,8 +72,8 @@ where
 /// Without reassignment, no other point moves.
 #[test]
 fn a_split_moves_each_point_to_its_nearest_child() {
-    let store = FlatStore::new(Plain::<f32>::new(DIM));
-    let mut h = splitting(store, &[0.0, 10.0], None, "split");
+    let lists = PackedLists::new(Plain::<f32>::new(DIM));
+    let mut h = splitting(lists, &[0.0, 10.0], None, "split");
     let [parent, far, low, high] = [0, 1, 2, 3].map(ListId::new);
 
     h.insert(&[1], &[5.5]);
@@ -91,9 +91,9 @@ fn a_split_moves_each_point_to_its_nearest_child() {
 /// nearer 4 than 10, so it moves into that child.
 #[test]
 fn a_split_pulls_nearby_points_into_its_children() {
-    let store = FlatStore::new(Plain::<f32>::new(DIM));
+    let lists = PackedLists::new(Plain::<f32>::new(DIM));
     let mut h = splitting(
-        store,
+        lists,
         &[0.0, 10.0],
         Some(NonZeroUsize::new(2).unwrap()),
         "pull",
@@ -113,9 +113,9 @@ fn a_split_pulls_nearby_points_into_its_children() {
 /// list at 4, and a tie keeps it where it is.
 #[test]
 fn a_tie_keeps_a_point_in_its_list() {
-    let store = FlatStore::new(Plain::<f32>::new(DIM));
+    let lists = PackedLists::new(Plain::<f32>::new(DIM));
     let mut h = splitting(
-        store,
+        lists,
         &[0.0, 4.0],
         Some(NonZeroUsize::new(2).unwrap()),
         "tie",
@@ -138,8 +138,8 @@ fn a_tie_keeps_a_point_in_its_list() {
 #[test]
 fn a_failed_split_keeps_its_parent() {
     let fault = Arc::<Fault>::default();
-    let store = Faulty::new(FlatStore::new(Plain::<f32>::new(DIM)), fault.clone());
-    let mut h = splitting(store, &[0.0, 10.0], None, "failed split");
+    let lists = Faulty::new(PackedLists::new(Plain::<f32>::new(DIM)), fault.clone());
+    let mut h = splitting(lists, &[0.0, 10.0], None, "failed split");
     let parent = ListId::new(0);
     let opened = [2, 3].map(ListId::new);
 
@@ -148,9 +148,9 @@ fn a_failed_split_keeps_its_parent() {
     assert_eq!(err.downcast_ref(), Some(&Injected(Call::Fit)), "{err}");
     assert_eq!(h.members(parent), ids(&[1, 2, 3, 4]));
 
-    fault.arm(Call::Relocate);
+    fault.arm(Call::Reassign);
     let err = h.insert_failing(&[5], &[1.0]);
-    assert_eq!(err.downcast_ref(), Some(&Injected(Call::Relocate)), "{err}");
+    assert_eq!(err.downcast_ref(), Some(&Injected(Call::Reassign)), "{err}");
     assert_eq!(h.members(parent), ids(&[1, 2, 3, 4, 5]));
     for list in opened {
         assert_eq!(h.members(list), ids(&[]));
@@ -177,10 +177,10 @@ fn underfull_lists_merge_into_their_nearest_neighbors() {
         threshold: NonZeroUsize::new(2).unwrap(),
         neighbors: NonZeroUsize::new(2).unwrap(),
     };
-    let store = FlatStore::new(Plain::<f32>::new(DIM));
+    let lists = PackedLists::new(Plain::<f32>::new(DIM));
     let seeds = rowmajor::Ref::column_vector(&[0.0, 10.0, 20.0]);
     let config = config(split, merge);
-    let mut h = Harness::new(config, Parallelism::Sequential, store, seeds, SEED, "merge");
+    let mut h = Harness::new(config, Parallelism::Sequential, lists, seeds, SEED, "merge");
     let [low, middle, high] = [0, 1, 2].map(ListId::new);
 
     h.insert(
@@ -214,13 +214,13 @@ fn a_failed_merge_keeps_its_list() {
         neighbors: NonZeroUsize::new(2).unwrap(),
     };
     let fault = Arc::<Fault>::default();
-    let store = Faulty::new(FlatStore::new(Plain::<f32>::new(DIM)), fault.clone());
+    let lists = Faulty::new(PackedLists::new(Plain::<f32>::new(DIM)), fault.clone());
     let seeds = rowmajor::Ref::column_vector(&[0.0, 10.0, 20.0]);
     let config = config(split, merge);
     let mut h = Harness::new(
         config,
         Parallelism::Sequential,
-        store,
+        lists,
         seeds,
         SEED,
         "failed merge",
@@ -230,14 +230,18 @@ fn a_failed_merge_keeps_its_list() {
     h.insert(&[1, 2, 3, 4, 5, 6], &[-1.0, 9.0, 9.5, 10.0, 10.5, 21.0]);
     assert_eq!(h.members(middle), ids(&[2, 3, 4, 5]));
 
-    fault.arm(Call::Nearest);
+    fault.arm(Call::AssignList);
     let err = h.delete_failing(&[2]);
-    assert_eq!(err.downcast_ref(), Some(&Injected(Call::Nearest)), "{err}");
+    assert_eq!(
+        err.downcast_ref(),
+        Some(&Injected(Call::AssignList)),
+        "{err}"
+    );
     assert_eq!(h.members(middle), ids(&[3, 4, 5]));
 
-    fault.arm(Call::Relocate);
+    fault.arm(Call::Reassign);
     let err = h.delete_failing(&[3]);
-    assert_eq!(err.downcast_ref(), Some(&Injected(Call::Relocate)), "{err}");
+    assert_eq!(err.downcast_ref(), Some(&Injected(Call::Reassign)), "{err}");
     assert_eq!(h.members(middle), ids(&[4, 5]));
 
     h.delete(&[4]);
@@ -246,8 +250,8 @@ fn a_failed_merge_keeps_its_list() {
 }
 
 #[test]
-fn seeds_must_fit_the_store_and_an_empty_router() {
-    type Index = IvfIndex<FlatStore<Plain<f32>>>;
+fn seeds_must_fit_empty_lists_and_an_empty_router() {
+    type Index = IvfIndex<PackedLists<Plain<f32>>>;
 
     let split = SplitConfig {
         threshold: NonZeroUsize::new(4).unwrap(),
@@ -259,23 +263,28 @@ fn seeds_must_fit_the_store_and_an_empty_router() {
         neighbors: NonZeroUsize::MIN,
     };
     let config = config(split, merge);
-    let store = || FlatStore::new(Plain::<f32>::new(DIM));
+    let lists = || PackedLists::new(Plain::<f32>::new(DIM));
     let error = |result: ANNResult<Index>| result.unwrap_err().downcast::<SeedError>().unwrap();
     let seeds = rowmajor::Ref::column_vector(&[1.0]);
 
     let mut busy = FlatCentroids::new(DIM);
     busy.prepare_add(&[0.0]).unwrap().publish();
-    let result = Index::with_seeds(config, store(), busy, seeds);
+    let result = Index::with_seeds(config, lists(), busy, seeds);
     assert_eq!(error(result), SeedError::RouterNotEmpty);
 
+    let mut busy = lists();
+    busy.create_list(ListId::new(0)).unwrap();
+    let result = Index::with_seeds(config, busy, FlatCentroids::new(DIM), seeds);
+    assert_eq!(error(result), SeedError::ListsNotEmpty);
+
     let none = rowmajor::Ref::<f32>::try_from_data(&[], 0, 1).unwrap();
-    let result = Index::with_seeds(config, store(), FlatCentroids::new(DIM), none);
+    let result = Index::with_seeds(config, lists(), FlatCentroids::new(DIM), none);
     assert_eq!(error(result), SeedError::NoSeeds);
 
     let wide = rowmajor::Ref::row_vector(&[0.0f32, 0.0]);
     let result = Index::with_seeds(
         config,
-        store(),
+        lists(),
         FlatCentroids::new(NonZeroUsize::new(2).unwrap()),
         wide,
     );

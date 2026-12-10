@@ -7,9 +7,9 @@
 //! thresholds.
 //!
 //! Every maintenance round has the same shape. Plan each change from read-only views of the
-//! router and the partition, in parallel if the caller asks, then commit the plans one at a time.
-//! The router searches centroids, the partition and its store compute over stored rows, and
-//! the index decides what changes and in which order.
+//! router and the lists, in parallel if the caller asks, then commit the plans one at a time.
+//! The router searches centroids, the lists compute over their rows, and the index decides what
+//! changes and in which order.
 
 mod config;
 mod delete;
@@ -25,9 +25,8 @@ pub use config::{ConfigError, IvfConfig, MergeConfig, SplitConfig};
 
 use crate::{
     centroids::{CentroidChange, CentroidRouter, FlatCentroids},
-    partition::Partition,
-    store::VectorStore,
-    ListId, PointId,
+    lists::{AssignList, Move, PostingLists},
+    ListId,
 };
 
 /// Errors from [`IvfIndex::with_seeds`].
@@ -36,6 +35,8 @@ use crate::{
 pub enum SeedError {
     #[error("the centroid router already holds lists")]
     RouterNotEmpty,
+    #[error("the posting lists already hold lists")]
+    ListsNotEmpty,
     #[error("an index needs at least one seed")]
     NoSeeds,
     #[error("seeds have {actual} coordinates but stored rows have {expected}")]
@@ -49,8 +50,8 @@ diskann::convert_error!(SeedError);
 /// A centroid and its posting list are published together. Whenever a method returns,
 /// including on error, a list is routable if and only if its posting list exists.
 #[derive(Debug)]
-pub struct IvfIndex<P, C = FlatCentroids> {
-    partition: Partition<P>,
+pub struct IvfIndex<L, C = FlatCentroids> {
+    lists: L,
     centroids: C,
     config: IvfConfig,
 }
@@ -63,25 +64,28 @@ struct Candidates {
     destinations: Vec<ListId>,
 }
 
-impl<P: VectorStore, C: CentroidRouter> IvfIndex<P, C> {
+impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
     /// An index with one empty list per row of `seeds`.
     ///
     /// # Errors
-    /// `centroids` already holds lists, `seeds` is empty or not as wide as the store's rows, or
-    /// a list cannot be opened.
+    /// `lists` or `centroids` already hold lists, `seeds` is empty or not as wide as the rows of
+    /// `lists`, or a list cannot be opened.
     pub fn with_seeds(
         config: IvfConfig,
-        store: P,
+        lists: L,
         centroids: C,
         seeds: rowmajor::Ref<'_, f32>,
     ) -> ANNResult<Self> {
         if centroids.iter_live().next().is_some() {
             return Err(SeedError::RouterNotEmpty.into());
         }
+        if !lists.is_empty() {
+            return Err(SeedError::ListsNotEmpty.into());
+        }
         if seeds.nrows() == 0 {
             return Err(SeedError::NoSeeds.into());
         }
-        let expected = store.logical_dim().get();
+        let expected = lists.dim().get();
         if seeds.ncols() != expected {
             return Err(SeedError::Dimension {
                 expected,
@@ -91,7 +95,7 @@ impl<P: VectorStore, C: CentroidRouter> IvfIndex<P, C> {
         }
 
         let mut index = Self {
-            partition: Partition::new(store),
+            lists,
             centroids,
             config,
         };
@@ -101,8 +105,8 @@ impl<P: VectorStore, C: CentroidRouter> IvfIndex<P, C> {
         Ok(index)
     }
 
-    pub fn partition(&self) -> &Partition<P> {
-        &self.partition
+    pub fn lists(&self) -> &L {
+        &self.lists
     }
 
     pub fn centroids(&self) -> &C {
@@ -113,19 +117,19 @@ impl<P: VectorStore, C: CentroidRouter> IvfIndex<P, C> {
         &self.config
     }
 
-    /// Open a list with centroid `center` in the router and the partition together.
+    /// Open a list with centroid `center` in the router and the posting lists together.
     fn open_pair(&mut self, center: &[f32]) -> ANNResult<ListId> {
         let change = self.centroids.prepare_add(center).into_ann_result()?;
         let id = change.id();
-        self.partition.create_list(id)?;
+        self.lists.create_list(id)?;
         change.publish();
         Ok(id)
     }
 
-    /// Retire an empty list from the router and the partition together.
+    /// Retire an empty list from the router and the posting lists together.
     fn retire_pair(&mut self, list: ListId) -> ANNResult<()> {
         let change = self.centroids.prepare_retire(list).into_ann_result()?;
-        self.partition.retire_empty_list(list)?;
+        self.lists.retire_empty_list(list)?;
         change.publish();
         Ok(())
     }
@@ -136,7 +140,7 @@ impl<P: VectorStore, C: CentroidRouter> IvfIndex<P, C> {
             .iter()
             .copied()
             .filter(|&list| {
-                self.partition
+                self.lists
                     .members(list)
                     .is_some_and(|members| select(members.len()))
             })
@@ -144,19 +148,22 @@ impl<P: VectorStore, C: CentroidRouter> IvfIndex<P, C> {
         selected.into_iter().collect()
     }
 
-    /// Pair each member of `candidates.list` with its nearest destination.
-    fn plan_moves(&self, candidates: &Candidates) -> ANNResult<Vec<(PointId, ListId)>> {
+    /// Move each member of `candidates.list` to its nearest destination.
+    fn plan_moves(&self, candidates: &Candidates) -> ANNResult<Vec<Move>>
+    where
+        L: AssignList,
+    {
         let centers = self
             .centroids
             .gather(&candidates.destinations)
             .into_ann_result()?;
-        let groups = self.partition.group_by_nearest(candidates.list, &centers)?;
+        let groups = self.lists.assign_list(candidates.list, &centers)?;
 
         Ok(candidates
             .destinations
             .iter()
             .zip(groups)
-            .flat_map(|(&to, members)| members.into_iter().map(move |id| (id, to)))
+            .flat_map(|(&to, members)| members.into_iter().map(move |id| Move { id, to }))
             .collect())
     }
 }

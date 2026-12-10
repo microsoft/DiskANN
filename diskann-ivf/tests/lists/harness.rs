@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Drives a partition alongside an independent model of its expected state.
+//! Drives posting lists alongside an independent model of their expected state.
 
 use std::{
     assert_matches,
@@ -13,8 +13,7 @@ use std::{
 
 use diskann_ivf::{
     clustering::{Centers, KMeans},
-    partition::{Partition, PartitionError},
-    store::{Members, VectorStore},
+    lists::{AssignList, Fit, ListError, Move, PostingLists},
     ListId, PointId,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
@@ -22,7 +21,7 @@ use rand::{rngs::StdRng, SeedableRng};
 
 use crate::common::Element;
 
-/// The expected state of a partition and its store, kept independently of both.
+/// The expected state of posting lists, kept independently of them.
 ///
 /// Each method mirrors an operation's contract and panics if a scenario breaks it. Retired lists
 /// and deleted points are remembered so that checks can confirm they are gone.
@@ -33,8 +32,7 @@ struct Reference<T> {
     /// The list and inserted row of each live point.
     points: BTreeMap<PointId, (ListId, Vec<T>)>,
     retired: BTreeSet<ListId>,
-    /// Each deleted point and the list it left.
-    deleted: BTreeMap<PointId, ListId>,
+    deleted: BTreeSet<PointId>,
 }
 
 impl<T> Reference<T> {
@@ -43,7 +41,7 @@ impl<T> Reference<T> {
             lists: BTreeMap::new(),
             points: BTreeMap::new(),
             retired: BTreeSet::new(),
-            deleted: BTreeMap::new(),
+            deleted: BTreeSet::new(),
         }
     }
 
@@ -94,7 +92,7 @@ impl<T> Reference<T> {
             .remove(&id)
             .unwrap_or_else(|| panic!("{id:?} is not live"));
         self.members(list).remove(&id);
-        self.deleted.insert(id, list);
+        self.deleted.insert(id);
         list
     }
 }
@@ -103,27 +101,28 @@ fn point_ids(ids: &[u32]) -> Vec<PointId> {
     ids.iter().copied().map(PointId::new).collect()
 }
 
-/// A partition and its [`Reference`], changed together and checked after every step.
+/// Posting lists and their [`Reference`], changed together and checked after every step.
 ///
-/// Rows come from an RNG seeded by the scenario. The checks expect the store to read each row back
+/// Rows come from an RNG seeded by the scenario. The checks expect each row to read back
 /// exactly, as the plain formats do; a lossy format needs its own expectation.
-pub(crate) struct Harness<S: VectorStore> {
-    partition: Partition<S>,
-    reference: Reference<S::Element>,
+pub(crate) struct Harness<L: PostingLists> {
+    lists: L,
+    reference: Reference<L::Element>,
     rng: StdRng,
     ctx: String,
     step: usize,
 }
 
-impl<S> Harness<S>
+impl<L> Harness<L>
 where
-    S: VectorStore,
-    S::Element: Element,
+    L: Fit + AssignList,
+    L::Element: Element,
 {
-    /// Wrap an empty store. `ctx` names the configuration in every assertion message.
-    pub(crate) fn new(store: S, seed: u64, ctx: &str) -> Self {
+    /// Wrap empty lists. `ctx` names the configuration in every assertion message.
+    pub(crate) fn new(lists: L, seed: u64, ctx: &str) -> Self {
+        assert!(lists.is_empty(), "{ctx}: the lists should start empty");
         Self {
-            partition: Partition::new(store),
+            lists,
             reference: Reference::new(),
             rng: StdRng::seed_from_u64(seed),
             ctx: format!("{ctx} (seed {seed:#x})"),
@@ -133,6 +132,10 @@ where
 
     pub(crate) fn rng(&mut self) -> &mut StdRng {
         &mut self.rng
+    }
+
+    pub(crate) fn dim(&self) -> usize {
+        self.lists.dim().get()
     }
 
     pub(crate) fn live_lists(&self) -> Vec<ListId> {
@@ -150,10 +153,18 @@ where
             .collect()
     }
 
+    /// `count` rows of elements from the RNG, one after another.
+    pub(crate) fn sample_rows(&mut self, count: usize) -> Vec<L::Element> {
+        let len = count * self.dim();
+        (0..len)
+            .map(|_| L::Element::sample(&mut self.rng))
+            .collect()
+    }
+
     pub(crate) fn create_lists(&mut self, lists: &[ListId]) {
         let ctx = self.begin(format_args!("create {lists:?}"));
         for &list in lists {
-            self.partition
+            self.lists
                 .create_list(list)
                 .unwrap_or_else(|err| panic!("{ctx}: {err}"));
             self.reference.create_list(list);
@@ -163,7 +174,7 @@ where
 
     pub(crate) fn retire_list(&mut self, list: ListId) {
         let ctx = self.begin(format_args!("retire {list:?}"));
-        self.partition
+        self.lists
             .retire_empty_list(list)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
         self.reference.retire_list(list);
@@ -175,8 +186,8 @@ where
         let ctx = self.begin(format_args!("insert {ids:?} into {lists:?}"));
         let data = self.sample_rows(ids.len());
         let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
-        self.partition
-            .insert_routed(&point_ids(ids), rows, lists)
+        self.lists
+            .insert(&point_ids(ids), rows, lists)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
         for ((&id, &list), row) in ids.iter().zip(lists).zip(rows.rows()) {
             self.reference.insert(PointId::new(id), list, row.to_vec());
@@ -184,49 +195,75 @@ where
         self.verify(&ctx);
     }
 
-    /// Attempt an insert that the partition must reject. Check that it changed nothing, and return
-    /// the error.
-    pub(crate) fn insert_rejected(&mut self, ids: &[u32], lists: &[ListId]) -> PartitionError {
-        let ctx = self.begin(format_args!("rejected insert of {ids:?} into {lists:?}"));
+    /// Attempt an insert of new rows that the lists must reject, and return the error.
+    pub(crate) fn insert_rejected(&mut self, ids: &[u32], lists: &[ListId]) -> ListError {
         let data = self.sample_rows(ids.len());
-        let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
-        let Err(err) = self.partition.insert_routed(&point_ids(ids), rows, lists) else {
-            panic!("{ctx}: the partition accepted the batch");
-        };
-        self.verify(&ctx);
-        err
+        let dim = self.dim();
+        self.rejected(&format!("insert of {ids:?} into {lists:?}"), |l| {
+            let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), dim).unwrap();
+            l.insert(&point_ids(ids), rows, lists)
+        })
     }
 
     pub(crate) fn reassign(&mut self, moves: &[(u32, ListId)]) {
         let ctx = self.begin(format_args!("reassign {moves:?}"));
-        let moves: Vec<_> = moves
+        let moves: Vec<Move> = moves
             .iter()
-            .map(|&(id, list)| (PointId::new(id), list))
+            .map(|&(id, to)| Move {
+                id: PointId::new(id),
+                to,
+            })
             .collect();
-        self.partition
+        self.lists
             .reassign(&moves)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-        for &(id, to) in &moves {
+        for &Move { id, to } in &moves {
             self.reference.relocate(id, to);
         }
         self.verify(&ctx);
     }
 
-    /// Delete `ids` and check the touched lists. A repeated ID is one removal.
+    /// Delete `ids` and check the lists they left. A repeated ID is one deletion.
     pub(crate) fn delete(&mut self, ids: &[u32]) {
         let ctx = self.begin(format_args!("delete {ids:?}"));
-        let mut touched = self
-            .partition
-            .delete_batch(&point_ids(ids))
+        let mut left = self
+            .lists
+            .delete(&point_ids(ids))
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-        touched.sort_unstable();
+        left.sort_unstable();
         let distinct: BTreeSet<_> = point_ids(ids).into_iter().collect();
         let expected: BTreeSet<_> = distinct
             .into_iter()
             .map(|id| self.reference.remove(id))
             .collect();
-        assert_eq!(touched, Vec::from_iter(expected), "{ctx}: touched lists");
+        assert_eq!(left, Vec::from_iter(expected), "{ctx}: lists left");
         self.verify(&ctx);
+    }
+
+    /// Attempt a call that the lists must reject. Check that it changed nothing, not even the
+    /// order of a list's members, and return its error.
+    pub(crate) fn rejected<T>(
+        &mut self,
+        call: &str,
+        attempt: impl FnOnce(&mut L) -> Result<T, ListError>,
+    ) -> ListError {
+        let ctx = self.begin(format_args!("rejected {call}"));
+        let before = self.snapshot();
+        let Err(err) = attempt(&mut self.lists) else {
+            panic!("{ctx}: the lists accepted the call");
+        };
+        assert_eq!(
+            self.snapshot(),
+            before,
+            "{ctx}: the rejected call changed the lists"
+        );
+        self.verify(&ctx);
+        err
+    }
+
+    /// One center at the origin, as wide as the stored rows.
+    pub(crate) fn origin(&self) -> Centers {
+        Centers::new(rowmajor::Owned::from_element(1, self.dim(), 0.0)).unwrap()
     }
 
     /// Start a numbered step and return its context for assertion messages.
@@ -235,14 +272,12 @@ where
         format!("{}, step {}: {step}", self.ctx, self.step)
     }
 
-    fn dim(&self) -> usize {
-        self.partition.store().logical_dim().get()
-    }
-
-    fn sample_rows(&mut self, count: usize) -> Vec<S::Element> {
-        let len = count * self.dim();
-        (0..len)
-            .map(|_| S::Element::sample(&mut self.rng))
+    /// The members of every live list, in member order.
+    fn snapshot(&self) -> BTreeMap<ListId, Vec<PointId>> {
+        self.reference
+            .lists
+            .keys()
+            .map(|&list| (list, self.lists.members(list).unwrap_or_default().to_vec()))
             .collect()
     }
 
@@ -250,14 +285,15 @@ where
     ///
     /// * Each live list has exactly the expected members, in any order, and each retired list is
     ///   gone.
-    /// * Each live point is in its list, and each deleted point is in none and has no stored row.
+    /// * Each live point is in its list, and each deleted point is in none.
     /// * Each live list's rows and nearest centers match the reference; see
     ///   [`Self::verify_rows`].
     fn verify(&self, ctx: &str) {
-        let p = &self.partition;
+        let l = &self.lists;
         let r = &self.reference;
+        assert_eq!(l.is_empty(), r.lists.is_empty(), "{ctx}: emptiness");
         for (&list, members) in &r.lists {
-            let mut got = p
+            let mut got = l
                 .members(list)
                 .unwrap_or_else(|| panic!("{ctx}: {list:?} should be live"))
                 .to_vec();
@@ -270,25 +306,19 @@ where
             self.verify_rows(list, ctx);
         }
         for &list in &r.retired {
-            assert_eq!(p.members(list), None, "{ctx}: {list:?} should be retired");
+            assert_eq!(l.members(list), None, "{ctx}: {list:?} should be retired");
             assert_matches!(
-                p.group_by_nearest(list, &self.origin()),
-                Err(PartitionError::UnknownList(unknown)) if unknown == list,
+                l.assign_list(list, &self.origin()),
+                Err(ListError::UnknownList(unknown)) if unknown == list,
                 "{ctx}: grouping retired {list:?}"
             );
         }
 
         for (&id, &(list, _)) in &r.points {
-            assert_eq!(p.list_of(id), Some(list), "{ctx}: list of {id:?}");
+            assert_eq!(l.list_of(id), Some(list), "{ctx}: list of {id:?}");
         }
-        for (&id, &list) in &r.deleted {
-            assert_eq!(p.list_of(id), None, "{ctx}: {id:?} should be deleted");
-            assert!(
-                p.store()
-                    .nearest_centers(Members::new(list, &[id]), &self.origin())
-                    .is_err(),
-                "{ctx}: {id:?} should have no stored row"
-            );
+        for &id in &r.deleted {
+            assert_eq!(l.list_of(id), None, "{ctx}: {id:?} should be deleted");
         }
     }
 
@@ -298,9 +328,15 @@ where
     ///   in member order.
     /// * Grouped by those centers, each member joins the first center equal to its own row.
     fn verify_rows(&self, list: ListId, ctx: &str) {
-        let p = &self.partition;
-        let members = p.members(list).unwrap_or_default();
+        let l = &self.lists;
+        let members = l.members(list).unwrap_or_default();
         let Some(k) = NonZeroUsize::new(members.len()) else {
+            let groups = l.assign_list(list, &self.origin()).unwrap();
+            assert_eq!(
+                groups,
+                [Vec::<PointId>::new()],
+                "{ctx}: groups of empty {list:?}"
+            );
             return;
         };
         let rows: Vec<Vec<f32>> = members
@@ -314,7 +350,7 @@ where
             })
             .collect();
 
-        let centers = p
+        let centers = l
             .fit_centers(list, &KMeans::new(k, 0))
             .unwrap_or_else(|err| panic!("{ctx}: fitting {list:?} failed: {err}"));
         let fitted: Vec<Vec<f32>> = centers.rows().map(<[f32]>::to_vec).collect();
@@ -325,14 +361,9 @@ where
             let first = rows.iter().position(|other| other == row).unwrap();
             expected[first].push(id);
         }
-        let groups = p
-            .group_by_nearest(list, &centers)
+        let groups = l
+            .assign_list(list, &centers)
             .unwrap_or_else(|err| panic!("{ctx}: grouping {list:?} failed: {err}"));
         assert_eq!(groups, expected, "{ctx}: groups of {list:?}");
-    }
-
-    /// One center at the origin, as wide as the stored rows.
-    fn origin(&self) -> Centers {
-        Centers::new(rowmajor::Owned::from_element(1, self.dim(), 0.0)).unwrap()
     }
 }
