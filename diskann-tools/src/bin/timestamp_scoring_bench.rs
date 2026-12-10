@@ -398,8 +398,11 @@ fn ground_truth(
 // Run the complete experiment once: load data, build one index, establish reference
 // answers, measure the search methods, and optionally save a machine-readable report.
 fn main() -> Result<()> {
+    run(Args::parse())
+}
+
+fn run(args: Args) -> Result<()> {
     // Validate the requested experiment before allocating data or starting a long build.
-    let args = Args::parse();
     ensure!(
         args.points > 0 && args.points < u32::MAX as usize,
         "invalid point count"
@@ -748,6 +751,70 @@ mod tests {
             "0",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn run_reports_every_method_and_rejects_invalid_settings() {
+        let dir = std::env::temp_dir().join(format!("timestamp_bench_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join("data.fbin");
+        let output = dir.join("report.json");
+        let (rows, dimensions) = (210_u32, 8_u32);
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut bytes = [rows, dimensions]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        for _ in 0..rows * dimensions {
+            bytes.extend(rng.random_range(0.1_f32..1.0).to_le_bytes());
+        }
+        std::fs::write(&data, bytes).unwrap();
+
+        let data_arg = data.to_str().unwrap();
+        let output_arg = output.to_str().unwrap();
+        let with = |overrides: &[(&str, &str)]| {
+            let mut settings = vec![
+                ("--data", data_arg),
+                ("--points", "200"),
+                ("--queries", "5"),
+                ("--k", "5"),
+                ("--l", "20"),
+                ("--weights", "0,1"),
+                ("--repeats", "1"),
+                ("--threads", "1"),
+            ];
+            for &(flag, value) in overrides {
+                match settings.iter_mut().find(|setting| setting.0 == flag) {
+                    Some(setting) => setting.1 = value,
+                    None => settings.push((flag, value)),
+                }
+            }
+            let arguments = std::iter::once("bench")
+                .chain(settings.into_iter().flat_map(|(flag, value)| [flag, value]));
+            Args::try_parse_from(arguments).unwrap()
+        };
+
+        run(with(&[
+            ("--output", output_arg),
+            ("--retention-capacity", "30"),
+        ]))
+        .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        let measurements = report["measurements"].as_array().unwrap();
+        assert_eq!(measurements.len(), 2 * 4);
+        assert!(measurements.iter().any(|row| row["method"] == "retention"
+            && row["retention_capacity"] == 30
+            && row["combined_recall"].as_f64().unwrap() > 0.0));
+        assert_eq!(report["query_timestamp"], 365.0);
+
+        assert!(run(with(&[("--k", "300")])).is_err());
+        assert!(run(with(&[("--l", "3")])).is_err());
+        assert!(run(with(&[("--retention-capacity", "2")])).is_err());
+        assert!(run(with(&[("--weights", "inf")])).is_err());
+        assert!(run(with(&[("--query-timestamp", "NaN")])).is_err());
+        assert!(run(with(&[("--queries", "50")])).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
