@@ -19,7 +19,7 @@ futures-util = { workspace = true, default-features = false }
 half = { workspace = true, features = ["bytemuck", "num-traits"] }
 # Note: hashbrown not using workspace because diskann needs default-features = false
 # while other crates use default-features = true. Keeping version 0.16.0 consistent.
-hashbrown = { version = "0.16.0", default-features = false, features = ["default-hasher"] }
+hashbrown = { version = "0.16.1", default-features = false, features = ["default-hasher"] }
 num-traits.workspace = true
 rand.workspace = true
 rayon = { workspace = true, optional = true }
@@ -38,7 +38,7 @@ diskann-utils = { workspace = true, features = ["testing"] }
 futures-util = { workspace = true, default-features = false  }
 pin-project.workspace = true
 rand.workspace = true
-relative-path = "2.0.1"
+relative-path = "2.0.4"
 rstest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

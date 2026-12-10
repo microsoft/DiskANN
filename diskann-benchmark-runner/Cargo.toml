@@ -12,7 +12,7 @@ anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 erased-serde = { workspace = true }
 half = { workspace = true }
-indicatif = "0.18.3"
+indicatif = "0.18.6"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror.workspace = true
