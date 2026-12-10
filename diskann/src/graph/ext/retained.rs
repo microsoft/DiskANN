@@ -28,7 +28,7 @@
 //! # use diskann::{ANNResult, graph::{DiskANNIndex, ext::retained::Retained,
 //! #     glue, search::Knn}, neighbor::Neighbor, provider::DataProvider};
 //! # async fn search<DP, S>(index: &DiskANNIndex<DP>, base: S, context: &DP::Context,
-//! #     query: &[f32], timestamps: &[f32], target: Option<f32>,
+//! #     query: &[f32], timestamps: &[Option<i64>], query_time_epoch_ms: Option<i64>,
 //! #     weight: f32, use_retention: bool)
 //! #     -> ANNResult<Vec<Neighbor<u32>>>
 //! # where
@@ -38,39 +38,57 @@
 //! # {
 //! let knn = Knn::new_default(64)?;
 //! let mut output = Vec::new();
-//! if let Some(target) = target {
-//!     let score = |time: f32, distance: f32| {
-//!         let gap = (time - target).abs();
-//!         distance + weight * (1.0 - 2.0_f32.powf(-gap / 30.0))
+//! if let Some(query_time) = query_time_epoch_ms {
+//!     // Borrow one immutable metadata snapshot and one configuration for this query.
+//!     // This linear recency penalty is illustrative, not a production scoring policy.
+//!     let score = |received: Option<i64>, distance: f32| {
+//!         let age_days = received.map_or(0.0, |time| {
+//!             let elapsed_ms = (i128::from(query_time) - i128::from(time)).max(0);
+//!             (elapsed_ms as f64 / 86_400_000.0) as f32
+//!         });
+//!         distance + weight * age_days / 365.0
 //!     };
 //!     if use_retention {
 //!         let strategy = Retained::new(
 //!             base, NonZeroUsize::new(32).unwrap(),
-//!             // Missing timestamps, including synthetic entry points, are navigation-only.
+//!             // An absent ID is ineligible; an eligible ID with no timestamp is neutral.
 //!             |id: u32, distance| timestamps.get(id as usize)
-//!                 .map(|&time| score(time, distance)),
-//!             |id: &u32, distance| score(timestamps[*id as usize], distance),
+//!                 .map(|&received| score(received, distance)),
+//!             |id: &u32, distance| -> ANNResult<f32> {
+//!                 let received = timestamps.get(*id as usize).ok_or_else(||
+//!                     diskann::ANNError::message("output ID missing from metadata snapshot"))?;
+//!                 Ok(score(*received, distance))
+//!             },
 //!         );
 //!         index.search(knn, &strategy, context, query, &mut output).await?;
 //!     } else {
 //!         let navigation = |id: u32, distance| timestamps.get(id as usize)
-//!             .map_or(distance, |&time| score(time, distance));
+//!                 .map_or(distance, |&received| score(received, distance));
 //!         let strategy = diskann::graph::ext::scored::Scored::new(
 //!             base, navigation, |id: &u32, distance| navigation(*id, distance),
 //!         );
 //!         index.search(knn, &strategy, context, query, &mut output).await?;
 //!     }
 //! } else {
-//!     // Bypass the adapter for queries without a temporal preference.
+//!     // No query time means the original path, not a wall-clock fallback.
 //!     index.search(knn, &base, context, query, &mut output).await?;
 //! }
 //! # Ok(output)
 //! # }
 //! ```
+//!
+//! Use a provider's visibility-filtered document associations when building these
+//! lookups: an ineligible document must not boost a shared vector. Internal and
+//! output lookups must resolve against the same pinned snapshot. For a fallible
+//! provider, return `ANNResult<Option<f32>>` from retention and `ANNResult<f32>`
+//! from final scoring; `Err` aborts search, `Ok(None)` means navigation-only, and
+//! `Ok(Some(distance))` can express neutral scoring for an eligible missing timestamp.
 
 use std::num::NonZeroUsize;
 
 use hashbrown::HashMap;
+
+use super::scoring::IntoScore;
 
 use crate::{
     ANNError, ANNResult,
@@ -90,6 +108,10 @@ use crate::{
 /// `results` receives output IDs and distances from the inner post-processor,
 /// including full-precision reranking when supported. Both callbacks must produce
 /// finite, lower-is-better scores and use stable metadata throughout a search.
+/// Either callback may return an [`ANNResult`] of its usual output to propagate
+/// metadata lookup errors. Errors abort the search rather than excluding a candidate.
+/// Missing timestamps on eligible documents should use an explicit neutral score,
+/// not `None`, which excludes a candidate from retention.
 ///
 /// `capacity` bounds the retained pool independently of the search's L value and
 /// the caller's output size. Memory use is O(capacity). Rejected neighbors in
@@ -123,11 +145,12 @@ impl<S, N, R> Retained<S, N, R> {
     }
 }
 
-impl<'a, DP, S, T, N, R> glue::SearchStrategy<'a, DP, T> for Retained<S, N, R>
+impl<'a, DP, S, T, N, R, NS> glue::SearchStrategy<'a, DP, T> for Retained<S, N, R>
 where
     DP: DataProvider,
     S: glue::SearchStrategy<'a, DP, T>,
-    N: Fn(DP::InternalId, f32) -> Option<f32> + Send + Sync + 'a,
+    N: Fn(DP::InternalId, f32) -> NS + Send + Sync + 'a,
+    NS: IntoScore<Option<f32>>,
     R: Send + Sync,
 {
     type SearchAccessor = Accessor<'a, S::SearchAccessor, N>;
@@ -147,12 +170,14 @@ where
     }
 }
 
-impl<'a, DP, S, T, O, N, R> glue::DefaultPostProcessor<'a, DP, T, O> for Retained<S, N, R>
+impl<'a, DP, S, T, O, N, R, NS, RS> glue::DefaultPostProcessor<'a, DP, T, O> for Retained<S, N, R>
 where
     DP: DataProvider,
     S: glue::DefaultPostProcessor<'a, DP, T, O>,
-    N: Fn(DP::InternalId, f32) -> Option<f32> + Send + Sync + 'a,
-    R: Fn(&O, f32) -> f32 + Send + Sync + 'a,
+    N: Fn(DP::InternalId, f32) -> NS + Send + Sync + 'a,
+    R: Fn(&O, f32) -> RS + Send + Sync + 'a,
+    NS: IntoScore<Option<f32>>,
+    RS: IntoScore<f32>,
     T: Send,
     O: Send,
 {
@@ -201,11 +226,15 @@ impl<I: VectorId> Pool<I> {
         Ok(())
     }
 
-    fn observe<N>(&mut self, retention: &N, id: I, distance: f32) -> ANNResult<()>
+    fn observe<N, NS>(&mut self, retention: &N, id: I, distance: f32) -> ANNResult<()>
     where
-        N: Fn(I, f32) -> Option<f32>,
+        N: Fn(I, f32) -> NS,
+        NS: IntoScore<Option<f32>>,
     {
-        if let Some(score) = retention(id, distance) {
+        if let Some(score) = retention(id, distance)
+            .into_score()
+            .map_err(|error| error.context("scoring retained candidate"))?
+        {
             self.insert(id, distance, score)?;
         }
         Ok(())
@@ -242,10 +271,11 @@ impl<A: HasId, N> HasId for Accessor<'_, A, N> {
     type Id = A::Id;
 }
 
-impl<A, N> glue::SearchAccessor for Accessor<'_, A, N>
+impl<A, N, NS> glue::SearchAccessor for Accessor<'_, A, N>
 where
     A: glue::SearchAccessor,
-    N: Fn(A::Id, f32) -> Option<f32> + Sync,
+    N: Fn(A::Id, f32) -> NS + Sync,
+    NS: IntoScore<Option<f32>>,
 {
     async fn starting_points(&self) -> ANNResult<Vec<Self::Id>> {
         self.inner.starting_points().await
@@ -310,10 +340,11 @@ where
     }
 }
 
-impl<A, N> glue::FilteredAccessor for Accessor<'_, A, N>
+impl<A, N, NS> glue::FilteredAccessor for Accessor<'_, A, N>
 where
     A: glue::FilteredAccessor,
-    N: Fn(A::Id, f32) -> Option<f32> + Sync,
+    N: Fn(A::Id, f32) -> NS + Sync,
+    NS: IntoScore<Option<f32>>,
 {
     async fn start_point_distances<F>(&mut self, mut f: F) -> ANNResult<()>
     where
@@ -423,11 +454,13 @@ impl<'a, R> RetainedResults<'a, R> {
     }
 }
 
-impl<A, N, R, T, O> glue::SearchPostProcessStep<Accessor<'_, A, N>, T, O> for RetainedResults<'_, R>
+impl<A, N, R, T, O, RS> glue::SearchPostProcessStep<Accessor<'_, A, N>, T, O>
+    for RetainedResults<'_, R>
 where
     A: HasId + Send,
     N: Sync,
-    R: Fn(&O, f32) -> f32 + Sync,
+    R: Fn(&O, f32) -> RS + Sync,
+    RS: IntoScore<f32>,
     T: Send,
     O: Send,
 {
@@ -469,7 +502,9 @@ where
             .into_iter()
             .map(|neighbor| {
                 let (id, distance) = neighbor.as_tuple();
-                let score = (self.results)(&id, distance);
+                let score = (self.results)(&id, distance)
+                    .into_score()
+                    .map_err(|error| error.context("scoring retained result"))?;
                 if !score.is_finite() {
                     return Err(ANNError::message("final retention score must be finite"));
                 }
@@ -906,6 +941,229 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("finite"));
             assert!(output.is_empty());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::entry_points(true)]
+    #[case::neighbors(false)]
+    #[tokio::test]
+    async fn lookup_errors_propagate_from_unfiltered_discovery(#[case] entry_points: bool) {
+        let index = grid_index();
+        let context = test_provider::Context::new();
+        let retention = |_: u32, _: f32| -> ANNResult<Option<f32>> {
+            Err(ANNError::message("timestamp lookup failed"))
+        };
+        let strategy = Retained::new(
+            test_provider::Strategy::new(),
+            capacity(2),
+            retention,
+            |_: &u32, distance: f32| distance,
+        );
+        let mut accessor = strategy
+            .search_accessor(index.provider(), &context, &[0.0, 0.0])
+            .unwrap();
+        let result = if entry_points {
+            accessor.start_point_distances(|_, _| {}).await
+        } else {
+            let mut visited = hashbrown::HashSet::new();
+            accessor
+                .expand_beam(
+                    [15].into_iter(),
+                    glue::NotInMut::new(&mut visited),
+                    |_, _| {},
+                )
+                .await
+        };
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("timestamp lookup failed")
+        );
+        assert!(accessor.pool.original.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::entry_points(0)]
+    #[case::neighbors(1)]
+    #[case::accept_only(2)]
+    #[tokio::test]
+    async fn lookup_errors_propagate_from_filtered_discovery(#[case] path: usize) {
+        #[derive(Debug)]
+        struct Eligible;
+        impl QueryLabelProvider<u32> for Eligible {
+            fn is_match(&self, id: u32) -> bool {
+                id >= 16 || id.is_multiple_of(2)
+            }
+        }
+        let index = grid_index();
+        let context = test_provider::Context::new();
+        let filter = Eligible;
+        let strategy = Retained::new(
+            Filtered::new(test_provider::Strategy::new(), &filter),
+            capacity(2),
+            |id: u32, _: f32| -> ANNResult<Option<f32>> {
+                assert!(id >= 16 || id.is_multiple_of(2));
+                Err(ANNError::message("filtered timestamp lookup failed"))
+            },
+            |_: &u32, distance: f32| distance,
+        );
+        let mut accessor = strategy
+            .search_accessor(index.provider(), &context, &[0.0, 0.0])
+            .unwrap();
+        let mut visited = hashbrown::HashSet::new();
+        let result = match path {
+            0 => glue::FilteredAccessor::start_point_distances(&mut accessor, |_, _| {}).await,
+            1 => {
+                glue::FilteredAccessor::expand_beam_filtered(
+                    &mut accessor,
+                    [15].into_iter(),
+                    glue::NotInMut::new(&mut visited),
+                    |_, _| {},
+                )
+                .await
+            }
+            _ => {
+                glue::FilteredAccessor::expand_beam_accept_only(
+                    &mut accessor,
+                    [15].into_iter(),
+                    glue::NotInMut::new(&mut visited),
+                    |_, _| {},
+                )
+                .await
+            }
+        };
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("filtered timestamp lookup failed")
+        );
+        assert!(accessor.pool.original.is_empty());
+    }
+
+    #[tokio::test]
+    async fn final_lookup_error_does_not_publish_partial_results() {
+        let retention = |_: u32, distance: f32| Some(distance);
+        let mut accessor = Accessor {
+            inner: Backend,
+            retention: &retention,
+            pool: Pool::new(capacity(3)),
+        };
+        for (id, distance) in [(1, 1.0), (2, 4.0), (3, 0.5)] {
+            accessor.pool.insert(id, distance, distance).unwrap();
+        }
+        let results = |id: &String, distance| -> ANNResult<f32> {
+            if id == "vector-2" {
+                Err(ANNError::message("final timestamp lookup failed"))
+            } else {
+                Ok(distance)
+            }
+        };
+        let processor = glue::Pipeline::new(RetainedResults::new(&results), Rerank { fail: false });
+        let mut output = Vec::new();
+        let error = processor
+            .post_process(&mut accessor, (), std::iter::empty(), &mut output)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("final timestamp lookup failed"));
+        assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallible_callbacks_work_through_search() {
+        let index = grid_index();
+        let context = test_provider::Context::new();
+        for fail_final in [false, true] {
+            let strategy = Retained::new(
+                test_provider::Strategy::new(),
+                capacity(16),
+                |id: u32, distance| -> ANNResult<Option<f32>> { Ok((id < 16).then_some(distance)) },
+                |_: &u32, distance| -> ANNResult<f32> {
+                    if fail_final {
+                        Err(ANNError::message("query metadata unavailable"))
+                    } else {
+                        Ok(distance)
+                    }
+                },
+            );
+            let mut output = Vec::new();
+            let result = index
+                .search(
+                    Knn::new_default(32).unwrap(),
+                    &strategy,
+                    &context,
+                    [0.0, 0.0].as_slice(),
+                    &mut output,
+                )
+                .await;
+            if fail_final {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("query metadata unavailable")
+                );
+                assert!(output.is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(output[0].as_tuple(), (0, 0.0));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn query_snapshot_preserves_millisecond_precision_and_neutral_missing_times() {
+        let index = grid_index();
+        let context = test_provider::Context::new();
+        let now = 1_800_000_000_000_i64;
+        let mut timestamps = [Some(now - 1000); 16];
+        timestamps[0] = Some(now - 1);
+        timestamps[1] = Some(now);
+        let mut missing = timestamps;
+        missing[0] = None;
+        for (snapshot, query_time, expected) in [
+            (&timestamps, Some(now), 1),
+            (&timestamps, Some(now - 1), 0),
+            (&missing, Some(now), 0),
+            (&timestamps, None, 0),
+        ] {
+            let base = test_provider::Strategy::new();
+            let mut output = Vec::new();
+            let knn = Knn::new_default(32).unwrap();
+            if let Some(query_time) = query_time {
+                let score = |received: Option<i64>, distance: f32| {
+                    let age_ms = received.map_or(0, |received| {
+                        (i128::from(query_time) - i128::from(received)).max(0)
+                    });
+                    distance + 2.0 * age_ms as f32
+                };
+                let strategy = Retained::new(
+                    base,
+                    capacity(16),
+                    |id: u32, distance| -> ANNResult<Option<f32>> {
+                        Ok(snapshot.get(id as usize).map(|&time| score(time, distance)))
+                    },
+                    |id: &u32, distance| -> ANNResult<f32> {
+                        let time = snapshot
+                            .get(*id as usize)
+                            .ok_or_else(|| ANNError::message("output ID missing from snapshot"))?;
+                        Ok(score(*time, distance))
+                    },
+                );
+                index
+                    .search(knn, &strategy, &context, [0.0, 0.0].as_slice(), &mut output)
+                    .await
+                    .unwrap();
+            } else {
+                index
+                    .search(knn, &base, &context, [0.0, 0.0].as_slice(), &mut output)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(*output[0].id(), expected);
+            assert_eq!(output.len(), 16);
         }
     }
 }

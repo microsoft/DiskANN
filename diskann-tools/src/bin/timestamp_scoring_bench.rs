@@ -155,7 +155,7 @@ impl Method {
 struct QueryOptions {
     method: Method,
     weight: f32,
-    timestamp: f32,
+    timestamp: Option<f32>,
     l: usize,
     k: usize,
     retention_capacity: NonZeroUsize,
@@ -172,14 +172,29 @@ async fn search_query(
     options: QueryOptions,
     output: &mut Vec<Neighbor<u32>>,
 ) -> Result<graph::index::SearchStats> {
-    let score = |id: u32, distance: f32| {
-        distance
-            + timestamps.get(id as usize).map_or(0.0, |&timestamp| {
-                options.weight * age_days(options.timestamp, timestamp) / 365.0
-            })
-    };
     let params = Knn::new_default(options.l)?;
     let context = DefaultContext;
+    let Some(timestamp) = options.timestamp else {
+        let mut fixed = vec![Neighbor::default(); options.k];
+        let stats = index
+            .search(
+                params,
+                &FullPrecision,
+                &context,
+                vector,
+                &mut BackInserter::new(&mut fixed),
+            )
+            .await?;
+        fixed.truncate(stats.result_count as usize);
+        *output = fixed;
+        return Ok(stats);
+    };
+    let score = |id: u32, distance: f32| {
+        distance
+            + timestamps.get(id as usize).map_or(0.0, |&received| {
+                options.weight * age_days(timestamp, received) / 365.0
+            })
+    };
     if options.method == Method::PostRerank {
         let stats = index
             .search(params, &FullPrecision, &context, vector, output)
@@ -526,7 +541,7 @@ fn main() -> Result<()> {
                     let options = QueryOptions {
                         method: args.methods[method],
                         weight,
-                        timestamp: args.query_timestamp,
+                        timestamp: Some(args.query_timestamp),
                         l: search_l,
                         k: args.k,
                         retention_capacity,
@@ -794,7 +809,7 @@ mod tests {
                     let options = QueryOptions {
                         method,
                         weight,
-                        timestamp,
+                        timestamp: Some(timestamp),
                         l: 32,
                         k: 1,
                         retention_capacity: NonZeroUsize::new(16).unwrap(),
@@ -814,6 +829,52 @@ mod tests {
                         "{method:?}, {weight}, {timestamp}"
                     );
                 }
+                let mut baseline = Vec::new();
+                let baseline_stats = search_query(
+                    &index,
+                    &[1.0, 0.0],
+                    &timestamps,
+                    QueryOptions {
+                        method: Method::Vanilla,
+                        weight: 0.0,
+                        timestamp: None,
+                        l: 32,
+                        k: 1,
+                        retention_capacity: NonZeroUsize::new(1).unwrap(),
+                    },
+                    &mut baseline,
+                )
+                .await
+                .unwrap();
+                let mut output = Vec::new();
+                let stats = search_query(
+                    &index,
+                    &[1.0, 0.0],
+                    &timestamps,
+                    QueryOptions {
+                        method,
+                        weight: 100.0,
+                        timestamp: None,
+                        l: 32,
+                        k: 1,
+                        retention_capacity: NonZeroUsize::new(1).unwrap(),
+                    },
+                    &mut output,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    output
+                        .into_iter()
+                        .map(Neighbor::as_tuple)
+                        .collect::<Vec<_>>(),
+                    baseline
+                        .into_iter()
+                        .map(Neighbor::as_tuple)
+                        .collect::<Vec<_>>(),
+                );
+                assert_eq!(stats.cmps, baseline_stats.cmps);
+                assert_eq!(stats.hops, baseline_stats.hops);
             }
         });
     }

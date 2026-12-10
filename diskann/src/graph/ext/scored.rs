@@ -70,6 +70,8 @@ use std::{fmt::Debug, hash::Hash};
 
 use hashbrown::HashMap;
 
+use super::scoring::IntoScore;
+
 use crate::{
     ANNError, ANNResult,
     graph::{SearchOutputBuffer, glue},
@@ -86,6 +88,8 @@ use crate::{
 /// Both callbacks must return finite, lower-is-better scores and use consistent metadata
 /// throughout the search. Missing metadata and synthetic start points are policy choices
 /// for the callbacks.
+/// Either callback may also return [`ANNResult<f32>`] to propagate metadata lookup
+/// errors. Errors and non-finite scores abort the search before final output is written.
 ///
 /// Original navigation distances are retained per visited ID so that the inner
 /// post-processor never sees an already adjusted distance. Final scoring happens before
@@ -124,11 +128,12 @@ impl<S, N, R> Scored<S, N, R> {
 
 // This is the existing graph-search entry point. When search asks for its data-access
 // helper, wrap the normal helper rather than replacing the search algorithm.
-impl<'a, DP, S, T, N, R> glue::SearchStrategy<'a, DP, T> for Scored<S, N, R>
+impl<'a, DP, S, T, N, R, NS> glue::SearchStrategy<'a, DP, T> for Scored<S, N, R>
 where
     DP: DataProvider,
     S: glue::SearchStrategy<'a, DP, T>,
-    N: Fn(DP::InternalId, f32) -> f32 + Send + Sync + 'a,
+    N: Fn(DP::InternalId, f32) -> NS + Send + Sync + 'a,
+    NS: IntoScore<f32>,
     R: Send + Sync,
 {
     type SearchAccessor = Accessor<'a, S::SearchAccessor, N>;
@@ -152,12 +157,14 @@ where
 
 // Choose how answers are finalized. The wrapper lets the storage system do its normal
 // result preparation, then applies metadata scoring before the answer list is shortened.
-impl<'a, DP, S, T, O, N, R> glue::DefaultPostProcessor<'a, DP, T, O> for Scored<S, N, R>
+impl<'a, DP, S, T, O, N, R, NS, RS> glue::DefaultPostProcessor<'a, DP, T, O> for Scored<S, N, R>
 where
     DP: DataProvider,
     S: glue::DefaultPostProcessor<'a, DP, T, O>,
-    N: Fn(DP::InternalId, f32) -> f32 + Send + Sync + 'a,
-    R: Fn(&O, f32) -> f32 + Send + Sync + 'a,
+    N: Fn(DP::InternalId, f32) -> NS + Send + Sync + 'a,
+    R: Fn(&O, f32) -> RS + Send + Sync + 'a,
+    NS: IntoScore<f32>,
+    RS: IntoScore<f32>,
     T: Send,
     O: Send,
 {
@@ -204,21 +211,36 @@ impl<A: HasId, N> HasId for Accessor<'_, A, N> {
 
 // Preserve the original number, then calculate the number used for navigation.
 // The graph's existing candidate queue will receive the adjusted value.
-fn score<I, N>(original: &mut HashMap<I, f32>, navigation: &N, id: I, distance: f32) -> f32
+fn score<I, N, NS>(
+    original: &mut HashMap<I, f32>,
+    navigation: &N,
+    id: I,
+    distance: f32,
+) -> ANNResult<f32>
 where
     I: Copy + Eq + Hash,
-    N: Fn(I, f32) -> f32,
+    N: Fn(I, f32) -> NS,
+    NS: IntoScore<f32>,
 {
+    let score = navigation(id, distance)
+        .into_score()
+        .map_err(|error| error.context("scoring navigation candidate"))?;
+    if !distance.is_finite() || !score.is_finite() {
+        return Err(ANNError::message(
+            "metadata scoring requires finite distances and scores",
+        ));
+    }
     original.insert(id, distance);
-    navigation(id, distance)
+    Ok(score)
 }
 
 // Ordinary graph search uses this interface to obtain starting points and nearby items.
 // Only distances are changed; the backend still chooses how to retrieve the data.
-impl<A, N> glue::SearchAccessor for Accessor<'_, A, N>
+impl<A, N, NS> glue::SearchAccessor for Accessor<'_, A, N>
 where
     A: glue::SearchAccessor<Id: Copy + Eq + Hash + Send + Sync>,
-    N: Fn(A::Id, f32) -> f32 + Sync,
+    N: Fn(A::Id, f32) -> NS + Sync,
+    NS: IntoScore<f32>,
 {
     // Preserve the graph's entry points: the places where exploration begins.
     async fn starting_points(&self) -> ANNResult<Vec<Self::Id>> {
@@ -233,9 +255,21 @@ where
     {
         let original = &mut self.original;
         let navigation = self.navigation;
+        let mut error = None;
         self.inner
-            .start_point_distances(|id, distance| f(id, score(original, navigation, id, distance)))
-            .await
+            .start_point_distances(|id, distance| {
+                if error.is_none() {
+                    match score(original, navigation, id, distance) {
+                        Ok(distance) => f(id, distance),
+                        Err(err) => error = Some(err),
+                    }
+                }
+            })
+            .await?;
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     // A "beam" is a group of promising items being explored together. Ask the backend
@@ -253,11 +287,21 @@ where
     {
         let original = &mut self.original;
         let navigation = self.navigation;
+        let mut error = None;
         self.inner
             .expand_beam(ids, pred, |id, distance| {
-                on_neighbors(id, score(original, navigation, id, distance))
+                if error.is_none() {
+                    match score(original, navigation, id, distance) {
+                        Ok(distance) => on_neighbors(id, distance),
+                        Err(err) => error = Some(err),
+                    }
+                }
             })
-            .await
+            .await?;
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     // Preserve the backend's request to stop, such as cancellation or another limit.
@@ -282,10 +326,11 @@ where
 // Filter-aware search also needs to know whether each item is allowed as an answer.
 // Keep that decision separate from its score: an ineligible item can still provide
 // useful graph connections on the way to eligible items.
-impl<A, N> glue::FilteredAccessor for Accessor<'_, A, N>
+impl<A, N, NS> glue::FilteredAccessor for Accessor<'_, A, N>
 where
     A: glue::FilteredAccessor<Id: Copy + Eq + Hash + Send + Sync>,
-    N: Fn(A::Id, f32) -> f32 + Sync,
+    N: Fn(A::Id, f32) -> NS + Sync,
+    NS: IntoScore<f32>,
 {
     // Keep each entry point's accept/reject decision, but adjust its navigation score.
     async fn start_point_distances<F>(&mut self, mut f: F) -> ANNResult<()>
@@ -294,14 +339,21 @@ where
     {
         let original = &mut self.original;
         let navigation = self.navigation;
+        let mut error = None;
         self.inner
             .start_point_distances(|decision, distance| {
-                f(
-                    decision,
-                    score(original, navigation, decision.into_inner(), distance),
-                )
+                if error.is_none() {
+                    match score(original, navigation, decision.into_inner(), distance) {
+                        Ok(distance) => f(decision, distance),
+                        Err(err) => error = Some(err),
+                    }
+                }
             })
-            .await
+            .await?;
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     // This path reports both accepted and rejected neighbors. Preserve both kinds,
@@ -319,14 +371,21 @@ where
     {
         let original = &mut self.original;
         let navigation = self.navigation;
+        let mut error = None;
         self.inner
             .expand_beam_filtered(ids, pred, |decision, distance| {
-                on_neighbors(
-                    decision,
-                    score(original, navigation, decision.into_inner(), distance),
-                )
+                if error.is_none() {
+                    match score(original, navigation, decision.into_inner(), distance) {
+                        Ok(distance) => on_neighbors(decision, distance),
+                        Err(err) => error = Some(err),
+                    }
+                }
             })
-            .await
+            .await?;
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     // Multihop search uses this path when it wants only matching neighbors of a bridge.
@@ -345,14 +404,21 @@ where
     {
         let original = &mut self.original;
         let navigation = self.navigation;
+        let mut error = None;
         self.inner
             .expand_beam_accept_only(ids, pred, |accepted, distance| {
-                on_neighbors(
-                    accepted,
-                    score(original, navigation, accepted.into_inner(), distance),
-                )
+                if error.is_none() {
+                    match score(original, navigation, accepted.into_inner(), distance) {
+                        Ok(distance) => on_neighbors(accepted, distance),
+                        Err(err) => error = Some(err),
+                    }
+                }
             })
-            .await
+            .await?;
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     // Metadata scoring must not prevent the backend from stopping filtered search.
@@ -386,11 +452,12 @@ impl<'a, R> Rescore<'a, R> {
 // This final-ranking step connects the wrapped accessor back to the backend's original
 // result preparation. An unbounded temporary answer list prevents an early top-k cutoff
 // from discarding an item that metadata would have promoted into the final answers.
-impl<A, N, R, T, O> glue::SearchPostProcessStep<Accessor<'_, A, N>, T, O> for Rescore<'_, R>
+impl<A, N, R, T, O, RS> glue::SearchPostProcessStep<Accessor<'_, A, N>, T, O> for Rescore<'_, R>
 where
     A: HasId<Id: Copy + Eq + Hash + Debug + Send> + Send,
     N: Sync,
-    R: Fn(&O, f32) -> f32 + Sync,
+    R: Fn(&O, f32) -> RS + Sync,
+    RS: IntoScore<f32>,
     T: Send,
     O: Send,
 {
@@ -450,10 +517,15 @@ where
             .into_iter()
             .map(|neighbor| {
                 let (id, distance) = neighbor.as_tuple();
-                let distance = (self.results)(&id, distance);
-                Neighbor::new(id, distance)
+                let score = (self.results)(&id, distance)
+                    .into_score()
+                    .map_err(|error| error.context("scoring metadata result"))?;
+                if !score.is_finite() {
+                    return Err(ANNError::message("final metadata score must be finite"));
+                }
+                Ok(Neighbor::new(id, score))
             })
-            .collect();
+            .collect::<ANNResult<_>>()?;
         // Only now sort and fill the caller's output, which may have room for just k items.
         results.sort_unstable_by(neighbor::ord::fast_distance);
         Ok(output.extend(results))
@@ -843,5 +915,180 @@ mod tests {
         assert_eq!(stats.result_count, 1);
         assert_eq!(ids, [14]);
         assert_eq!(distances, [13.0]);
+    }
+
+    #[rstest::rstest]
+    #[case::entry_points(true)]
+    #[case::neighbors(false)]
+    #[tokio::test]
+    async fn lookup_errors_propagate_from_unfiltered_discovery(#[case] entry_points: bool) {
+        let index = grid_index();
+        let context = test_provider::Context::new();
+        let strategy = Scored::new(
+            test_provider::Strategy::new(),
+            |_: u32, _: f32| -> ANNResult<f32> {
+                Err(ANNError::message("timestamp lookup failed"))
+            },
+            |_: &u32, distance: f32| distance,
+        );
+        let mut accessor = strategy
+            .search_accessor(index.provider(), &context, &[0.0, 0.0])
+            .unwrap();
+        let result = if entry_points {
+            accessor
+                .start_point_distances(|_, _| panic!("invalid score forwarded"))
+                .await
+        } else {
+            let mut visited = hashbrown::HashSet::new();
+            accessor
+                .expand_beam(
+                    [15].into_iter(),
+                    glue::NotInMut::new(&mut visited),
+                    |_, _| panic!("invalid score forwarded"),
+                )
+                .await
+        };
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("timestamp lookup failed")
+        );
+        assert!(accessor.original.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::entry_points(0)]
+    #[case::neighbors(1)]
+    #[case::accept_only(2)]
+    #[tokio::test]
+    async fn lookup_errors_propagate_from_filtered_discovery(#[case] path: usize) {
+        let index = grid_index();
+        let context = test_provider::Context::new();
+        let filter = Even;
+        let strategy = Scored::new(
+            labeled::Filtered::new(test_provider::Strategy::new(), &filter),
+            |_: u32, _: f32| -> ANNResult<f32> {
+                Err(ANNError::message("filtered timestamp lookup failed"))
+            },
+            |_: &u32, distance: f32| distance,
+        );
+        let mut accessor = strategy
+            .search_accessor(index.provider(), &context, &[0.0, 0.0])
+            .unwrap();
+        let mut visited = hashbrown::HashSet::new();
+        let result = match path {
+            0 => {
+                glue::FilteredAccessor::start_point_distances(&mut accessor, |_, _| {
+                    panic!("invalid score forwarded")
+                })
+                .await
+            }
+            1 => {
+                glue::FilteredAccessor::expand_beam_filtered(
+                    &mut accessor,
+                    [15].into_iter(),
+                    glue::NotInMut::new(&mut visited),
+                    |_, _| panic!("invalid score forwarded"),
+                )
+                .await
+            }
+            _ => {
+                glue::FilteredAccessor::expand_beam_accept_only(
+                    &mut accessor,
+                    [15].into_iter(),
+                    glue::NotInMut::new(&mut visited),
+                    |_, _| panic!("invalid score forwarded"),
+                )
+                .await
+            }
+        };
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("filtered timestamp lookup failed")
+        );
+        assert!(accessor.original.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::callback_error(false)]
+    #[case::non_finite(true)]
+    #[tokio::test]
+    async fn invalid_final_scores_do_not_publish_partial_results(#[case] non_finite: bool) {
+        let navigation = |_: u32, distance: f32| distance;
+        let mut accessor = Accessor {
+            inner: Backend,
+            navigation: &navigation,
+            original: HashMap::from_iter([(1, 1.0), (2, 4.0)]),
+        };
+        let results = |id: &String, distance| -> ANNResult<f32> {
+            if id != "vector-2" {
+                Ok(distance)
+            } else if non_finite {
+                Ok(f32::NAN)
+            } else {
+                Err(ANNError::message("final timestamp lookup failed"))
+            }
+        };
+        let processor = glue::Pipeline::new(Rescore::new(&results), Rerank);
+        let mut output = Vec::new();
+        let error = processor
+            .post_process(
+                &mut accessor,
+                (),
+                [Neighbor::new(1, 1.0), Neighbor::new(2, 4.0)].into_iter(),
+                &mut output,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(if non_finite {
+            "finite"
+        } else {
+            "final timestamp lookup failed"
+        }));
+        assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_finite_navigation_scores_fail_before_forwarding() {
+        let mut original = HashMap::new();
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(score(&mut original, &|_: u32, _: f32| value, 0, 1.0).is_err());
+            assert!(score(&mut original, &|_: u32, _: f32| 1.0, 0, value).is_err());
+        }
+        assert!(original.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallible_callbacks_work_through_search() {
+        let index = grid_index();
+        let context = test_provider::Context::new();
+        let strategy = Scored::new(
+            test_provider::Strategy::new(),
+            |id: u32, distance| -> ANNResult<f32> {
+                Ok(if id == 15 { distance } else { distance + 100.0 })
+            },
+            |id: &u32, distance| -> ANNResult<f32> {
+                Ok(if *id == 15 {
+                    distance
+                } else {
+                    distance + 100.0
+                })
+            },
+        );
+        let mut output = Vec::new();
+        index
+            .search(
+                Knn::new_default(32).unwrap(),
+                &strategy,
+                &context,
+                [0.0, 0.0].as_slice(),
+                &mut output,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output[0].as_tuple(), (15, 18.0));
     }
 }
