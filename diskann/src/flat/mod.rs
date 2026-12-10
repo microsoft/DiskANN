@@ -23,7 +23,7 @@
 pub mod index;
 pub mod strategy;
 
-pub use index::{SearchStats, knn_search};
+pub use index::{SearchStats, knn_search, knn_search_with_collector};
 pub use strategy::DistancesUnordered;
 
 #[cfg(test)]
