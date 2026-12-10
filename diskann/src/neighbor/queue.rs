@@ -193,7 +193,7 @@ impl<I> NeighborPriorityQueue<I> {
                 self.reserve(1.max(self.capacity >> 1)); // 1.5x capacity
             }
         } else if self.size == self.capacity
-            && self.get_unchecked(self.size - 1).distance() < nbr.distance()
+            && (self.size == 0 || self.get_unchecked(self.size - 1).distance() < nbr.distance())
         {
             return;
         }
