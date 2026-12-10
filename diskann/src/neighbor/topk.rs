@@ -3,56 +3,55 @@
  * Licensed under the MIT license.
  */
 
-//! Streaming selection for flat search. Sorting is deferred until the scan ends.
+//! Streaming top-k selection for scored neighbors.
+//!
+//! ```rust
+//! use std::num::NonZeroUsize;
+//! use diskann::neighbor::{Neighbor, topk::{Collector, Reservoir}};
+//!
+//! let mut best = Reservoir::new(NonZeroUsize::new(2).unwrap());
+//! for (id, distance) in [(0, 3.0), (1, 1.0), (2, 1.0)] {
+//!     best.insert(Neighbor::new(id, distance));
+//! }
+//! assert!(best.finish().map(Neighbor::as_tuple).eq([(2, 1.0), (1, 1.0)]));
+//! ```
 
 use std::{cmp::Ordering, collections::BinaryHeap, num::NonZeroUsize};
 
-use super::DistancesUnordered;
-use crate::{ANNResult, error::ErrorExt, neighbor::Neighbor};
+use super::{Neighbor, NeighborPriorityQueue, NeighborPriorityQueueIdType, ord};
 
-#[inline]
-pub(super) async fn collect<V: DistancesUnordered>(
-    visitor: &mut V,
-    k: NonZeroUsize,
-    reservoir_min_k: usize,
-) -> ANNResult<(Vec<Neighbor<V::Id>>, u32)> {
-    // Choose outside the callback so the scan has a single, monomorphized collector.
-    if k.get() == 1 {
-        scan(visitor, Top1 { best: None }).await
-    } else if k.get() < reservoir_min_k {
-        scan(visitor, Heap::new(k.get())).await
-    } else {
-        scan(visitor, Reservoir::new(k.get())).await
+/// Keeps the best neighbors in a stream of distinct IDs. NaN distances are ignored.
+/// At equal distances (including signed zeros), later arrivals take precedence both
+/// in the output order and at the top-k boundary.
+pub trait Collector<I> {
+    /// Consider a scored neighbor for inclusion.
+    fn insert(&mut self, neighbor: Neighbor<I>);
+    /// Yield the retained neighbors in increasing distance order.
+    fn finish(self) -> impl Iterator<Item = Neighbor<I>> + Send;
+}
+
+impl<I: NeighborPriorityQueueIdType> Collector<I> for &mut NeighborPriorityQueue<I> {
+    fn insert(&mut self, neighbor: Neighbor<I>) {
+        NeighborPriorityQueue::insert(self, neighbor);
+    }
+
+    fn finish(self) -> impl Iterator<Item = Neighbor<I>> + Send {
+        self.iter()
     }
 }
 
-#[inline]
-async fn scan<V, C>(visitor: &mut V, mut collector: C) -> ANNResult<(Vec<Neighbor<V::Id>>, u32)>
-where
-    V: DistancesUnordered,
-    C: Collector<V::Id> + Send,
-{
-    let mut cmps = 0;
-    visitor
-        .distances_unordered(|id, distance| {
-            cmps += 1;
-            collector.insert(Neighbor::new(id, distance));
-        })
-        .await
-        .escalate("flat scan must complete to produce correct k-NN results")?;
-    Ok((collector.finish(), cmps))
-}
-
-trait Collector<I> {
-    fn insert(&mut self, neighbor: Neighbor<I>);
-    fn finish(self) -> Vec<Neighbor<I>>;
-}
-
-struct Top1<I> {
+/// Tracks a single best neighbor without allocating.
+pub struct Top1<I> {
     best: Option<Neighbor<I>>,
 }
 
-impl<I> Collector<I> for Top1<I> {
+impl<I> Default for Top1<I> {
+    fn default() -> Self {
+        Self { best: None }
+    }
+}
+
+impl<I: Send> Collector<I> for Top1<I> {
     #[inline]
     fn insert(&mut self, neighbor: Neighbor<I>) {
         let distance = *neighbor.distance();
@@ -68,8 +67,8 @@ impl<I> Collector<I> for Top1<I> {
         }
     }
 
-    fn finish(self) -> Vec<Neighbor<I>> {
-        self.best.into_iter().collect()
+    fn finish(self) -> impl Iterator<Item = Neighbor<I>> + Send {
+        self.best.into_iter()
     }
 }
 
@@ -92,40 +91,39 @@ impl<I> PartialOrd for Entry<I> {
 }
 impl<I> Ord for Entry<I> {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Insertion excludes NaNs. partial_cmp treats signed zeros as equal, just
-        // like NeighborPriorityQueue; total_cmp would change boundary membership.
-        self.neighbor
-            .distance()
-            .partial_cmp(other.neighbor.distance())
-            .unwrap_or(Ordering::Equal)
+        // Insertion excludes NaNs. Signed zeros tie, as in NeighborPriorityQueue.
+        ord::fast_distance(&self.neighbor, &other.neighbor)
             .then_with(|| other.arrival.cmp(&self.arrival))
     }
 }
 
-struct Heap<I> {
+/// Bounded max-heap. Its root supplies the distance cutoff once the heap is full.
+/// Replacing the root costs O(log k).
+pub struct Heap<I> {
     entries: BinaryHeap<Entry<I>>,
-    k: usize,
+    k: NonZeroUsize,
     arrival: usize,
 }
 
 impl<I> Heap<I> {
-    fn new(k: usize) -> Self {
+    /// Create an empty heap for the best `k` neighbors.
+    pub fn new(k: NonZeroUsize) -> Self {
         Self {
-            entries: BinaryHeap::with_capacity(k),
+            entries: BinaryHeap::new(),
             k,
             arrival: 0,
         }
     }
 }
 
-impl<I> Collector<I> for Heap<I> {
+impl<I: Send> Collector<I> for Heap<I> {
     #[inline]
     fn insert(&mut self, neighbor: Neighbor<I>) {
         let distance = *neighbor.distance();
         if distance.is_nan() {
             return;
         }
-        if self.entries.len() == self.k
+        if self.entries.len() == self.k.get()
             && self
                 .entries
                 .peek()
@@ -138,37 +136,40 @@ impl<I> Collector<I> for Heap<I> {
             arrival: self.arrival,
         };
         self.arrival += 1;
-        if self.entries.len() < self.k {
+        if self.entries.len() < self.k.get() {
             self.entries.push(entry);
         } else if let Some(mut worst) = self.entries.peek_mut() {
             *worst = entry;
         }
     }
 
-    fn finish(self) -> Vec<Neighbor<I>> {
+    fn finish(self) -> impl Iterator<Item = Neighbor<I>> + Send {
         self.entries
             .into_sorted_vec()
             .into_iter()
             .map(|entry| entry.neighbor)
-            .collect()
     }
 }
 
-struct Reservoir<I> {
+/// Buffers up to `2 * k` candidates in arbitrary order. When full, a linear-time
+/// partition keeps the best `k` and tightens the distance cutoff. An arrival index
+/// breaks ties at the partition boundary. Only the final survivors are sorted.
+pub struct Reservoir<I> {
     entries: Vec<Entry<I>>,
-    k: usize,
-    limit: usize,
+    k: NonZeroUsize,
+    limit: NonZeroUsize,
     arrival: usize,
     threshold: f32,
 }
 
 impl<I> Reservoir<I> {
-    fn new(k: usize) -> Self {
+    /// Grow the buffer on demand when a scan yields fewer candidates than requested.
+    pub fn new(k: NonZeroUsize) -> Self {
         // A short scan may yield far fewer candidates than the requested k.
         const MAX_INITIAL_ENTRIES: usize = 256;
-        let limit = k.saturating_mul(2);
+        let limit = k.saturating_add(k.get());
         Self {
-            entries: Vec::with_capacity(limit.min(MAX_INITIAL_ENTRIES)),
+            entries: Vec::with_capacity(limit.get().min(MAX_INITIAL_ENTRIES)),
             k,
             limit,
             arrival: 0,
@@ -177,13 +178,13 @@ impl<I> Reservoir<I> {
     }
 
     fn shrink(&mut self) {
-        let (_, pivot, _) = self.entries.select_nth_unstable(self.k - 1);
+        let (_, pivot, _) = self.entries.select_nth_unstable(self.k.get() - 1);
         self.threshold = *pivot.neighbor.distance();
-        self.entries.truncate(self.k);
+        self.entries.truncate(self.k.get());
     }
 }
 
-impl<I> Collector<I> for Reservoir<I> {
+impl<I: Send> Collector<I> for Reservoir<I> {
     #[inline]
     fn insert(&mut self, neighbor: Neighbor<I>) {
         let distance = *neighbor.distance();
@@ -193,50 +194,66 @@ impl<I> Collector<I> for Reservoir<I> {
         let len = self.entries.len();
         if len == self.entries.capacity() {
             // Double the buffer, capping its final growth at the shrink limit.
-            self.entries.reserve_exact(len.min(self.limit - len));
+            self.entries.reserve_exact(len.min(self.limit.get() - len));
         }
         self.entries.push(Entry {
             neighbor,
             arrival: self.arrival,
         });
         self.arrival += 1;
-        if self.entries.len() == self.limit {
+        if self.entries.len() == self.limit.get() {
             self.shrink();
         }
     }
 
-    fn finish(mut self) -> Vec<Neighbor<I>> {
-        if self.entries.len() > self.k {
+    fn finish(mut self) -> impl Iterator<Item = Neighbor<I>> + Send {
+        if self.entries.len() > self.k.get() {
             self.shrink();
         }
         self.entries.sort_unstable();
-        self.entries
-            .into_iter()
-            .map(|entry| entry.neighbor)
-            .collect()
+        self.entries.into_iter().map(|entry| entry.neighbor)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::neighbor::NeighborPriorityQueue;
+
+    #[test]
+    fn empty_queue_collector_accepts_an_empty_result_limit() {
+        let mut queue = NeighborPriorityQueue::new(0);
+        let mut collector = &mut queue;
+        Collector::insert(&mut collector, Neighbor::new(1, 0.0));
+        assert!(collector.finish().next().is_none());
+    }
+
+    #[test]
+    fn entry_order_uses_arrival_to_break_distance_ties() {
+        let entry = |id, distance, arrival| Entry {
+            neighbor: Neighbor::new(id, distance),
+            arrival,
+        };
+        let first = entry(1, 0.0, 0);
+        let later = entry(2, -0.0, 1);
+        assert!(first == entry(2, -0.0, 0));
+        assert!(later < first);
+    }
 
     #[test]
     fn short_scan_with_large_k_keeps_the_reservoir_small() {
-        let mut reservoir = Reservoir::new(1_000_000);
+        let mut reservoir = Reservoir::new(NonZeroUsize::MAX);
         let count = 300_u32;
         for id in (0..count).rev() {
             reservoir.insert(Neighbor::new(id, id as f32));
         }
         assert!(reservoir.entries.capacity() <= 2 * count as usize);
-        assert!(reservoir.finish().iter().map(|n| *n.id()).eq(0..count));
+        assert!(reservoir.finish().map(|n| *n.id()).eq(0..count));
     }
 
     #[test]
     fn reservoir_growth_stops_at_the_shrink_limit() {
         let k = 1001;
-        let mut reservoir = Reservoir::new(k);
+        let mut reservoir = Reservoir::new(NonZeroUsize::new(k).unwrap());
         for id in 0..2 * k {
             reservoir.insert(Neighbor::new(id, 1.0));
         }
@@ -246,9 +263,10 @@ mod tests {
 
     fn assert_matches_queue(distances: &[f32], k: usize) {
         let mut reference = NeighborPriorityQueue::new(k);
+        let k = NonZeroUsize::new(k).unwrap();
         let mut heap = Heap::new(k);
         let mut reservoir = Reservoir::new(k);
-        let mut top1 = Top1 { best: None };
+        let mut top1 = Top1::default();
         for (id, &distance) in distances.iter().enumerate() {
             let neighbor = Neighbor::new(id as u128, distance);
             reference.insert(neighbor);
@@ -259,17 +277,11 @@ mod tests {
         let bits = |n: Neighbor<u128>| (*n.id(), n.distance().to_bits());
         let expected: Vec<_> = reference.iter().map(bits).collect();
         assert_eq!(
-            top1.finish().into_iter().map(bits).collect::<Vec<_>>(),
+            top1.finish().map(bits).collect::<Vec<_>>(),
             expected.iter().take(1).copied().collect::<Vec<_>>()
         );
-        assert_eq!(
-            heap.finish().into_iter().map(bits).collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(
-            reservoir.finish().into_iter().map(bits).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(heap.finish().map(bits).collect::<Vec<_>>(), expected);
+        assert_eq!(reservoir.finish().map(bits).collect::<Vec<_>>(), expected);
     }
 
     #[test]

@@ -22,9 +22,8 @@
 //!
 pub mod index;
 pub mod strategy;
-mod topk;
 
-pub use index::{SearchOptions, SearchStats, knn_search, knn_search_with_options};
+pub use index::{SearchStats, knn_search, knn_search_with_collector};
 pub use strategy::DistancesUnordered;
 
 #[cfg(test)]
