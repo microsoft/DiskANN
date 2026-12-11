@@ -9,7 +9,7 @@
 //! discard them. It keeps a bounded, independently scored pool for post-processing.
 //! Unlike reranking a semantic shortlist, this can return a discovered neighbor
 //! that never survives in that shortlist. It does not discover additional neighbors.
-//! Choose this strategy per query instead of [`Scored`](super::scored::Scored) when
+//! Choose this strategy per query instead of [`Scored`](super::scored_traversal::Scored) when
 //! metadata should affect retention but not traversal. Both strategies accept
 //! caller-provided score callbacks; capture the query's timestamp and weight there.
 //!
@@ -25,7 +25,7 @@
 //!
 //! ```
 //! # use std::num::NonZeroUsize;
-//! # use diskann::{ANNResult, graph::{DiskANNIndex, ext::retained::Retained,
+//! # use diskann::{ANNResult, graph::{DiskANNIndex, ext::scored_retention::Retained,
 //! #     glue, search::Knn}, neighbor::Neighbor, provider::DataProvider};
 //! # async fn search<DP, S>(index: &DiskANNIndex<DP>, base: S, context: &DP::Context,
 //! #     query: &[f32], timestamps: &[Option<i64>], query_time_epoch_ms: Option<i64>,
@@ -64,7 +64,7 @@
 //!     } else {
 //!         let navigation = |id: u32, distance| timestamps.get(id as usize)
 //!                 .map_or(distance, |&received| score(received, distance));
-//!         let strategy = diskann::graph::ext::scored::Scored::new(
+//!         let strategy = diskann::graph::ext::scored_traversal::Scored::new(
 //!             base, navigation, |id: &u32, distance| navigation(*id, distance),
 //!         );
 //!         index.search(knn, &strategy, context, query, &mut output).await?;

@@ -6,6 +6,6 @@
 //! Extensions for search.
 
 pub mod labeled;
-pub mod retained;
-pub mod scored;
+pub mod scored_retention;
+pub mod scored_traversal;
 pub mod scoring;

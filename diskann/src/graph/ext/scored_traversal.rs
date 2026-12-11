@@ -34,7 +34,7 @@
 //! providers that translate IDs, use the appropriate lookup in each callback.
 //!
 //! ```
-//! # use diskann::{ANNResult, graph::{DiskANNIndex, ext::scored::Scored, glue, search::Knn},
+//! # use diskann::{ANNResult, graph::{DiskANNIndex, ext::scored_traversal::Scored, glue, search::Knn},
 //! #     neighbor::Neighbor, provider::DataProvider};
 //! # async fn search<DP, S>(index: &DiskANNIndex<DP>, base: S, context: &DP::Context,
 //! #     query: &[f32], timestamps: &[f32], query_timestamp: Option<f32>)

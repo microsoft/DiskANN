@@ -64,7 +64,7 @@ use clap::{Parser, ValueEnum};
 use diskann::{
     graph::{
         self,
-        ext::{retained::Retained, scored::Scored},
+        ext::{scored_retention::Retained, scored_traversal::Scored},
         search::Knn,
     },
     neighbor::{self, BackInserter, Neighbor},
