@@ -34,7 +34,7 @@
 //! Input is fbin (u32 rows, u32 dimensions, row-major f32 data, all little-endian).
 //! The tool L2-normalizes vectors and uses the following rows as held-out queries.
 //! Synthetic timestamps are independent of vectors and uniform over the previous year.
-//! Exact GT minimizes squared L2 + weight * max(query_timestamp - timestamp, 0) / 365.
+//! Exact GT minimizes squared L2 + weight * max(query_timestamp - timestamp, 0) / age_scale_days.
 //! Query timestamps use the same day units as document timestamps; future items have
 //! zero age. Retention capacity defaults to L and can be set with --retention-capacity.
 //! Relevance is measured separately
@@ -110,6 +110,9 @@ struct Args {
     weights: Vec<f32>,
     #[arg(long, default_value_t = 365.0)]
     query_timestamp: f32,
+    /// Age, in days, at which the linear recency penalty equals `weight`.
+    #[arg(long, default_value_t = 365.0)]
+    age_scale_days: f32,
     #[arg(
         long,
         value_enum,
@@ -156,6 +159,7 @@ struct QueryOptions {
     method: Method,
     weight: f32,
     timestamp: Option<f32>,
+    age_scale_days: f32,
     l: usize,
     k: usize,
     retention_capacity: NonZeroUsize,
@@ -192,7 +196,7 @@ async fn search_query(
     let score = |id: u32, distance: f32| {
         distance
             + timestamps.get(id as usize).map_or(0.0, |&received| {
-                options.weight * age_days(timestamp, received) / 365.0
+                options.weight * age_days(timestamp, received) / options.age_scale_days
             })
     };
     if options.method == Method::PostRerank {
@@ -255,6 +259,7 @@ struct Report {
     normalized_vectors: bool,
     timestamp_model: &'static str,
     query_timestamp: f32,
+    age_scale_days: f32,
     build_seconds: f64,
     ground_truth_seconds: f64,
     measurements: Vec<Measurement>,
@@ -375,7 +380,7 @@ fn ground_truth(
                                     id as u32,
                                     distance
                                         + weight * age_days(args.query_timestamp, timestamps[id])
-                                            / 365.0,
+                                            / args.age_scale_days,
                                 )
                             })
                             .collect(),
@@ -411,6 +416,10 @@ fn run(args: Args) -> Result<()> {
     ensure!(args.k > 0 && args.k <= args.points, "invalid k");
     ensure!(args.relevance_pool > 0, "relevance pool must be positive");
     ensure!(args.query_timestamp.is_finite(), "invalid query timestamp");
+    ensure!(
+        args.age_scale_days.is_finite() && args.age_scale_days > 0.0,
+        "age scale must be positive"
+    );
     ensure!(!args.methods.is_empty(), "at least one method is required");
     ensure!(
         args.retention_capacity
@@ -545,6 +554,7 @@ fn run(args: Args) -> Result<()> {
                         method: args.methods[method],
                         weight,
                         timestamp: Some(args.query_timestamp),
+                        age_scale_days: args.age_scale_days,
                         l: search_l,
                         k: args.k,
                         retention_capacity,
@@ -637,6 +647,7 @@ fn run(args: Args) -> Result<()> {
             normalized_vectors: true,
             timestamp_model: "independent uniform document timestamps over days [0, 365)",
             query_timestamp: args.query_timestamp,
+            age_scale_days: args.age_scale_days,
             build_seconds,
             ground_truth_seconds,
             measurements,
@@ -738,6 +749,7 @@ mod tests {
         assert_eq!(args.methods, [Method::Retention, Method::MetadataAware]);
         assert_eq!(args.weights, [0.0, 2.0]);
         assert_eq!(args.query_timestamp, 180.0);
+        assert_eq!(args.age_scale_days, 365.0);
         assert_eq!(args.retention_capacity.unwrap().get(), 40);
         assert!(
             Args::try_parse_from(["bench", "--data", "unused.fbin", "--methods", "unknown",])
@@ -814,6 +826,7 @@ mod tests {
         assert!(run(with(&[("--weights", "inf")])).is_err());
         assert!(run(with(&[("--query-timestamp", "NaN")])).is_err());
         assert!(run(with(&[("--queries", "50")])).is_err());
+        assert!(run(with(&[("--age-scale-days", "0")])).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -870,13 +883,17 @@ mod tests {
                 Method::MetadataAware,
                 Method::Retention,
             ] {
-                for (weight, timestamp, expected) in
-                    [(0.0, 365.0, 0), (100.0, 365.0, 1), (100.0, 0.0, 0)]
-                {
+                for (weight, timestamp, scale, expected) in [
+                    (0.0, 365.0, 365.0, 0),
+                    (100.0, 365.0, 365.0, 1),
+                    (100.0, 0.0, 365.0, 0),
+                    (100.0, 365.0, 1e9, 0),
+                ] {
                     let options = QueryOptions {
                         method,
                         weight,
                         timestamp: Some(timestamp),
+                        age_scale_days: scale,
                         l: 32,
                         k: 1,
                         retention_capacity: NonZeroUsize::new(16).unwrap(),
@@ -893,7 +910,7 @@ mod tests {
                     assert_eq!(
                         *output[0].id(),
                         expected,
-                        "{method:?}, {weight}, {timestamp}"
+                        "{method:?}, {weight}, {timestamp}, {scale}"
                     );
                 }
                 let mut baseline = Vec::new();
@@ -905,6 +922,7 @@ mod tests {
                         method: Method::Vanilla,
                         weight: 0.0,
                         timestamp: None,
+                        age_scale_days: 365.0,
                         l: 32,
                         k: 1,
                         retention_capacity: NonZeroUsize::new(1).unwrap(),
@@ -922,6 +940,7 @@ mod tests {
                         method,
                         weight: 100.0,
                         timestamp: None,
+                        age_scale_days: 365.0,
                         l: 32,
                         k: 1,
                         retention_capacity: NonZeroUsize::new(1).unwrap(),
