@@ -6,7 +6,7 @@
 //! Packed posting lists and their lookup by list ID.
 
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, TryReserveError},
     num::NonZeroUsize,
 };
 
@@ -63,12 +63,24 @@ impl<U: Copy> Lists<U> {
     ) -> Result<(), ListError> {
         for (id, count) in arrivals {
             let list = self.get_mut(id)?;
-            list.ids.try_reserve(count)?;
-            list.units
-                .try_reserve(count.saturating_mul(list.width.get()))?;
+            make_room(&mut list.ids, count)?;
+            make_room(&mut list.units, count.saturating_mul(list.width.get()))?;
         }
         Ok(())
     }
+}
+
+/// Make room in `v` for `count` more elements. A vector that must grow takes a quarter more room
+/// than it had, or exactly what it needs if that is more. Doubling would leave a list as much as
+/// half empty after it grows; a quarter keeps it at least four-fifths full, for a few more copies
+/// of each row.
+fn make_room<T>(v: &mut Vec<T>, count: usize) -> Result<(), TryReserveError> {
+    let needed = v.len().saturating_add(count);
+    if needed > v.capacity() {
+        let grown = needed.max(v.capacity() + v.capacity() / 4);
+        v.try_reserve_exact(grown - v.len())?;
+    }
+    Ok(())
 }
 
 /// A list's members and their encoded rows, in the same order: row `i` encodes `ids[i]`.
@@ -183,6 +195,35 @@ mod tests {
         assert_matches!(list.swap_remove(id(2), 0), Err(ListError::Inconsistent(bad)) if bad == id(2));
         assert_matches!(list.swap_remove(id(1), 1), Err(ListError::Inconsistent(bad)) if bad == id(1));
         assert_eq!(*list, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_list_grows_by_a_quarter_or_to_what_it_needs() -> Result<(), ListError> {
+        let mut lists = one_list();
+        let capacity = |lists: &Lists<u32>| {
+            lists
+                .get(LIST)
+                .map(|list| (list.ids.capacity(), list.units.capacity()))
+        };
+
+        // An empty list takes exactly what it needs.
+        lists.reserve([(LIST, 8)])?;
+        assert_eq!(capacity(&lists)?, (8, 16));
+        let list = lists.get_mut(LIST)?;
+        for i in 0..8 {
+            list.push(id(i), &[i, i]);
+        }
+
+        // A full list grows by a quarter, and room it already has needs no growth.
+        lists.reserve([(LIST, 1)])?;
+        assert_eq!(capacity(&lists)?, (10, 20));
+        lists.reserve([(LIST, 2)])?;
+        assert_eq!(capacity(&lists)?, (10, 20));
+
+        // A list that needs more than a quarter grows to exactly what it needs.
+        lists.reserve([(LIST, 5)])?;
+        assert_eq!(capacity(&lists)?, (13, 26));
         Ok(())
     }
 

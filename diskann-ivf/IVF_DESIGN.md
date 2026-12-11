@@ -141,9 +141,9 @@ This costs one row copy per insert, which is small next to routing the row again
 
 - [x] Reserve persistent growth fallibly; allocate per-call scratch normally.
 
-The lists, their members and rows, and the location map grow through `try_reserve` before the first change, so running out of memory is `ListError::Reserve` and changes nothing. Per-call scratch, such as the encoded batch, the widened `f16` rows for k-means, the row that moves copy through, and the sets that detect repeated IDs, allocates normally; a matrix too large to describe is `ListError::TooLarge`.
+Before the first change, each list's members and rows grow through `try_reserve_exact` by a quarter of their capacity, or to what the change needs if that is more, and the location map grows through `try_reserve`. Running out of memory is `ListError::Reserve` and changes nothing. Doubling, `Vec`'s own growth, can leave a list half empty after it grows; a quarter keeps it at least four-fifths full, for a few more copies of each row. Per-call scratch, such as the encoded batch, the widened `f16` rows for k-means, the row that moves copy through, and the sets that detect repeated IDs, allocates normally; a matrix too large to describe is `ListError::TooLarge`.
 
-**Rollback test cases:** A rejected encoding leaves the lists unchanged, and the rejected IDs never become visible. Plain rows cannot fail once their length is checked, so the unit tests use a failing format of their own. `List` is tested directly for rows that follow their members through removals and for a removal at the wrong offset, which it reports as `Inconsistent` rather than panicking; `Lists` is tested for an impossible reservation. A location past the end of its list is `Inconsistent` for both a delete and a move.
+**Rollback test cases:** A rejected encoding leaves the lists unchanged, and the rejected IDs never become visible. Plain rows cannot fail once their length is checked, so the unit tests use a failing format of their own. `List` is tested directly for rows that follow their members through removals and for a removal at the wrong offset, which it reports as `Inconsistent` rather than panicking; `Lists` is tested for growth by a quarter and for an impossible reservation. A location past the end of its list is `Inconsistent` for both a delete and a move.
 
 #### Row formats
 
