@@ -123,10 +123,8 @@ where
         // Load queries and groundtruth
         let queries: rowmajor::Owned<T> =
             datafiles::load_dataset(datafiles::BinFile(&input.search.queries))?;
-        let groundtruth = datafiles::load_groundtruth(
-            datafiles::BinFile(&input.search.groundtruth),
-            Some(input.search.k.get()),
-        )?;
+        let groundtruth =
+            datafiles::load_groundtruth(datafiles::BinFile(&input.search.groundtruth), None)?;
         anyhow::ensure!(
             ncols == queries.ncols(),
             "dataset dimension ({}) does not match query dimension ({})",
@@ -151,6 +149,7 @@ where
             k,
             nrows,
         );
+        let recall_k = k.get().min(groundtruth.ncols());
 
         let mut results = Vec::new();
 
@@ -171,7 +170,7 @@ where
             let aggregated = search::search_all(
                 searcher.clone(),
                 std::iter::once(run),
-                Aggregator::new(&groundtruth, k.get()),
+                Aggregator::new(&groundtruth, recall_k),
             )?;
 
             for item in aggregated {
@@ -329,7 +328,7 @@ impl search::Aggregate<SearchParameters, u32, Metrics> for Aggregator<'_> {
                 None,
                 first.ids().as_rows(),
                 self.recall_k,
-                run.parameters().k.get(),
+                self.recall_k,
                 GroundTruthMode::Fixed,
             )?,
             None => anyhow::bail!("Results must be non-empty"),

@@ -1,0 +1,216 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT license.
+
+# Flat-Search Benchmark Workflow (measurement-only PR for #1646)
+#
+# Modeled on disk-benchmarks.yml: runs in-memory flat-search on wikipedia-100K
+# across multiple k values comparing the PR branch against baseline (main) on
+# the dedicated self-hosted benchmark runner.
+
+name: Flat Search Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: 'A branch, commit SHA, or tag name to compare the current branch with'
+        required: true
+        default: 'main'
+        type: string
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  RUST_CONFIG: 'target."cfg(all())".rustflags=["-Dwarnings"]'
+  RUST_BACKTRACE: 1
+  PERF_INPUTS: diskann-benchmark/perf_test_inputs
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  flat-search-benchmark:
+    name: Flat Search Benchmark - wikipedia-100K
+    runs-on: [ self-hosted, 1ES.Pool=diskann-github, ubuntu-latest, "JobId=flat-search-benchmark-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}" ]
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout mount action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions/prepare-nvme
+          path: .ci-bootstrap
+
+      - name: Prepare NVMe workspace
+        uses: ./.ci-bootstrap/.github/actions/prepare-nvme
+
+      - name: Checkout current branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: diskann_rust
+          lfs: true
+
+      - name: Checkout baseline (${{ inputs.baseline_ref || 'main' }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref || 'main' }}
+          path: baseline
+          lfs: true
+
+      - name: Install Rust
+        run: |
+          if ! command -v rustup &>/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Show Rust toolchain
+        working-directory: diskann_rust
+        run: rustup show
+
+      - name: Download wikipedia-100K dataset
+        env:
+          ARCHIVE: wikipedia-100K.tar.gz
+          BAB_RELEASE_URL: https://github.com/harsha-simhadri/big-ann-benchmarks/releases/download/v0.4.0
+          EXTRACT_TO: diskann_rust/target/tmp
+          SHA256: 5b312d186773c549e6132483b148a22b2421140f1a8d9fcd6230c4e019405027
+        run: |
+          set -euo pipefail
+          mkdir -p "$EXTRACT_TO"
+          curl --proto '=https' --tlsv1.2 --fail --location \
+            --output "$ARCHIVE" "$BAB_RELEASE_URL/$ARCHIVE"
+          echo "$SHA256  $ARCHIVE" | sha256sum --check
+          tar xzf "$ARCHIVE" -C "$EXTRACT_TO"
+
+      - name: Show CPU info
+        run: lscpu | grep -E 'Model name|CPU\(s\)|Thread|Core|L[123] cache' || true
+
+      - name: Copy dataset and flat-search k > gt harness to baseline
+        run: |
+          mkdir -p baseline/target/tmp
+          cp -r diskann_rust/target/tmp/wikipedia_cohere baseline/target/tmp/
+          cp diskann_rust/diskann-benchmark/src/flat/search.rs baseline/diskann-benchmark/src/flat/search.rs
+
+      - name: Run baseline flat-search benchmark
+        working-directory: baseline
+        run: |
+          cargo run -p diskann-benchmark --release --config "$RUST_CONFIG" -- \
+            run --input-file ../diskann_rust/${{ env.PERF_INPUTS }}/wikipedia-100K-flat-search-k-sweep.json \
+            --output-file target/tmp/wikipedia-100K_flat_baseline.json
+
+      - name: Run current branch flat-search benchmark
+        working-directory: diskann_rust
+        run: |
+          cargo run -p diskann-benchmark --release --config "$RUST_CONFIG" -- \
+            run --input-file ${{ env.PERF_INPUTS }}/wikipedia-100K-flat-search-k-sweep.json \
+            --output-file target/tmp/wikipedia-100K_flat_target.json
+
+      - name: Summarize and validate benchmark results
+        run: |
+          python3 diskann_rust/.github/scripts/summarize_flat_search.py \
+            --label "wikipedia-100K, ubuntu-1es" \
+            --before baseline/target/tmp/wikipedia-100K_flat_baseline.json \
+            --after diskann_rust/target/tmp/wikipedia-100K_flat_target.json \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: flat-search-benchmark-results-wikipedia-100K-linux
+          path: |
+            diskann_rust/target/tmp/wikipedia-100K_flat_target.json
+            baseline/target/tmp/wikipedia-100K_flat_baseline.json
+          retention-days: 30
+
+  flat-search-benchmark-windows:
+    name: Flat Search Benchmark - wikipedia-100K (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Show CPU info
+        shell: pwsh
+        run: Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, MaxClockSpeed | Format-List
+
+      - name: Checkout current branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: diskann_rust
+          lfs: true
+
+      - name: Checkout baseline (${{ inputs.baseline_ref || 'main' }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline_ref || 'main' }}
+          path: baseline
+          lfs: true
+
+      - name: Show Rust toolchain
+        working-directory: diskann_rust
+        run: rustup show
+
+      - name: Download wikipedia-100K dataset
+        shell: pwsh
+        env:
+          ARCHIVE: wikipedia-100K.tar.gz
+          BAB_RELEASE_URL: https://github.com/harsha-simhadri/big-ann-benchmarks/releases/download/v0.4.0
+          EXTRACT_TO: diskann_rust/target/tmp
+          SHA256: 5b312d186773c549e6132483b148a22b2421140f1a8d9fcd6230c4e019405027
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:EXTRACT_TO | Out-Null
+          curl.exe --proto '=https' --tlsv1.2 --fail --location --output $env:ARCHIVE "$env:BAB_RELEASE_URL/$env:ARCHIVE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $env:ARCHIVE).Hash.ToLowerInvariant()
+          if ($actual -ne $env:SHA256) { throw "SHA-256 mismatch: expected $($env:SHA256), got $actual" }
+          tar.exe -xzf $env:ARCHIVE -C $env:EXTRACT_TO
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Copy dataset and flat-search k > gt harness to baseline
+        run: |
+          mkdir -p baseline/target/tmp
+          cp -r diskann_rust/target/tmp/wikipedia_cohere baseline/target/tmp/
+          cp diskann_rust/diskann-benchmark/src/flat/search.rs baseline/diskann-benchmark/src/flat/search.rs
+
+      - name: Run baseline flat-search benchmark
+        working-directory: baseline
+        run: |
+          cargo run -p diskann-benchmark --release --config "$RUST_CONFIG" -- \
+            run --input-file ../diskann_rust/${{ env.PERF_INPUTS }}/wikipedia-100K-flat-search-k-sweep.json \
+            --output-file target/tmp/wikipedia-100K_flat_baseline.json
+
+      - name: Run current branch flat-search benchmark
+        working-directory: diskann_rust
+        run: |
+          cargo run -p diskann-benchmark --release --config "$RUST_CONFIG" -- \
+            run --input-file ${{ env.PERF_INPUTS }}/wikipedia-100K-flat-search-k-sweep.json \
+            --output-file target/tmp/wikipedia-100K_flat_target.json
+
+      - name: Summarize and validate benchmark results
+        shell: pwsh
+        run: |
+          python diskann_rust/.github/scripts/summarize_flat_search.py `
+            --label "wikipedia-100K, windows-latest" `
+            --before baseline/target/tmp/wikipedia-100K_flat_baseline.json `
+            --after diskann_rust/target/tmp/wikipedia-100K_flat_target.json `
+            --summary-file "$env:GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: flat-search-benchmark-results-wikipedia-100K-windows
+          path: |
+            diskann_rust/target/tmp/wikipedia-100K_flat_target.json
+            baseline/target/tmp/wikipedia-100K_flat_baseline.json
+          retention-days: 30
