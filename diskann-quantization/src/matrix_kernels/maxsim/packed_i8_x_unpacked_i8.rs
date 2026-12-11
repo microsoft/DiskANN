@@ -18,7 +18,7 @@ use diskann_wide::{SIMDDotProduct, SIMDMinMax, SIMDReinterpret, SIMDVector};
 
 use crate::matrix_kernels::{
     Cache,
-    blocks::{packed, packed_x_unpacked::Params, unpacked},
+    blocks::{Params, packed, unpacked},
     bounds, driver,
     num::{DimK, Elements},
     ptr::{MutSlice, Slice},

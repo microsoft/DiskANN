@@ -5,9 +5,9 @@
 
 //! The packed f32 dot microkernel and its reduction-specific SIMD operations.
 
-use diskann_wide::{LoHi, SIMDMinMax, SIMDMulAdd, SIMDVector, SplitJoin, arch::Scalar};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use diskann_wide::{SIMDMask, SIMDPartialOrd};
+use diskann_wide::{
+    LoHi, SIMDMask, SIMDMinMax, SIMDMulAdd, SIMDPartialOrd, SIMDVector, arch::Scalar,
+};
 
 use crate::matrix_kernels::{
     blocks::{packed, unpacked},
@@ -102,14 +102,11 @@ pub(in crate::matrix_kernels) trait MaxReduce<const ELEMENTS: usize>:
 pub(in crate::matrix_kernels) trait TopKWide<const ELEMENTS: usize>:
     ExtraWide<ELEMENTS>
 {
-    fn add_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide;
-    fn mul_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide;
     fn sub(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide;
-    fn lt_mask(lhs: Self::Wide, rhs: Self::Wide) -> u64;
+    fn lt_splat_mask(lhs: Self::Wide, rhs: Self::Splat) -> u64;
     fn to_array(value: Self::Wide) -> [f32; ELEMENTS];
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn mask_bits<M>(mask: M) -> u64
 where
@@ -174,34 +171,18 @@ impl MaxReduce<8> for Scalar {
 
 impl TopKWide<8> for Scalar {
     #[inline(always)]
-    fn add_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide {
-        core::array::from_fn(|i| a[i] + b)
-    }
-
-    #[inline(always)]
-    fn mul_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide {
-        core::array::from_fn(|i| a[i] * b)
-    }
-
-    #[inline(always)]
     fn sub(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
         core::array::from_fn(|i| lhs[i] - rhs[i])
     }
 
     #[inline(always)]
-    fn lt_mask(lhs: Self::Wide, rhs: Self::Wide) -> u64 {
-        let mut mask = 0u8;
-        for (g, (l, r)) in lhs.into_iter().zip(rhs).enumerate() {
-            for (i, (a, b)) in l.to_array().into_iter().zip(r.to_array()).enumerate() {
-                mask |= u8::from(a < b) << (g * 4 + i);
-            }
-        }
-        u64::from(mask)
+    fn lt_splat_mask(lhs: Self::Wide, rhs: Self::Splat) -> u64 {
+        mask_bits(lhs[0].lt_simd(rhs)) | (mask_bits(lhs[1].lt_simd(rhs)) << 4)
     }
 
     #[inline(always)]
     fn to_array(value: Self::Wide) -> [f32; 8] {
-        SplitJoin::join(LoHi::new(value[0].to_array(), value[1].to_array()))
+        LoHi::new(value[0].to_array(), value[1].to_array()).join()
     }
 }
 
@@ -266,28 +247,18 @@ mod x86_64 {
 
     impl TopKWide<16> for V3 {
         #[inline(always)]
-        fn add_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide {
-            core::array::from_fn(|i| a[i] + b)
-        }
-
-        #[inline(always)]
-        fn mul_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide {
-            core::array::from_fn(|i| a[i] * b)
-        }
-
-        #[inline(always)]
         fn sub(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
             core::array::from_fn(|i| lhs[i] - rhs[i])
         }
 
         #[inline(always)]
-        fn lt_mask(lhs: Self::Wide, rhs: Self::Wide) -> u64 {
-            mask_bits(lhs[0].lt_simd(rhs[0])) | (mask_bits(lhs[1].lt_simd(rhs[1])) << 8)
+        fn lt_splat_mask(lhs: Self::Wide, rhs: Self::Splat) -> u64 {
+            mask_bits(lhs[0].lt_simd(rhs)) | (mask_bits(lhs[1].lt_simd(rhs)) << 8)
         }
 
         #[inline(always)]
         fn to_array(value: Self::Wide) -> [f32; 16] {
-            SplitJoin::join(LoHi::new(value[0].to_array(), value[1].to_array()))
+            LoHi::new(value[0].to_array(), value[1].to_array()).join()
         }
     }
 
@@ -393,28 +364,18 @@ mod x86_64 {
 
     impl TopKWide<32> for V4 {
         #[inline(always)]
-        fn add_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide {
-            core::array::from_fn(|i| a[i] + b)
-        }
-
-        #[inline(always)]
-        fn mul_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide {
-            core::array::from_fn(|i| a[i] * b)
-        }
-
-        #[inline(always)]
         fn sub(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
             core::array::from_fn(|i| lhs[i] - rhs[i])
         }
 
         #[inline(always)]
-        fn lt_mask(lhs: Self::Wide, rhs: Self::Wide) -> u64 {
-            mask_bits(lhs[0].lt_simd(rhs[0])) | (mask_bits(lhs[1].lt_simd(rhs[1])) << 16)
+        fn lt_splat_mask(lhs: Self::Wide, rhs: Self::Splat) -> u64 {
+            mask_bits(lhs[0].lt_simd(rhs)) | (mask_bits(lhs[1].lt_simd(rhs)) << 16)
         }
 
         #[inline(always)]
         fn to_array(value: Self::Wide) -> [f32; 32] {
-            SplitJoin::join(LoHi::new(value[0].to_array(), value[1].to_array()))
+            LoHi::new(value[0].to_array(), value[1].to_array()).join()
         }
     }
 }
@@ -481,28 +442,18 @@ mod aarch64 {
 
     impl TopKWide<8> for Neon {
         #[inline(always)]
-        fn add_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide {
-            core::array::from_fn(|i| a[i] + b)
-        }
-
-        #[inline(always)]
-        fn mul_splat(a: Self::Wide, b: Self::Splat) -> Self::Wide {
-            core::array::from_fn(|i| a[i] * b)
-        }
-
-        #[inline(always)]
         fn sub(lhs: Self::Wide, rhs: Self::Wide) -> Self::Wide {
             core::array::from_fn(|i| lhs[i] - rhs[i])
         }
 
         #[inline(always)]
-        fn lt_mask(lhs: Self::Wide, rhs: Self::Wide) -> u64 {
-            mask_bits(lhs[0].lt_simd(rhs[0])) | (mask_bits(lhs[1].lt_simd(rhs[1])) << 4)
+        fn lt_splat_mask(lhs: Self::Wide, rhs: Self::Splat) -> u64 {
+            mask_bits(lhs[0].lt_simd(rhs)) | (mask_bits(lhs[1].lt_simd(rhs)) << 4)
         }
 
         #[inline(always)]
         fn to_array(value: Self::Wide) -> [f32; 8] {
-            SplitJoin::join(LoHi::new(value[0].to_array(), value[1].to_array()))
+            LoHi::new(value[0].to_array(), value[1].to_array()).join()
         }
     }
 }

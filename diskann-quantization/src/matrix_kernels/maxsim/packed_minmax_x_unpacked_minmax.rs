@@ -27,7 +27,7 @@ use crate::{
     bits::{Representation, Unsigned},
     matrix_kernels::{
         Cache,
-        blocks::{packed, packed_x_unpacked::Params, unpacked},
+        blocks::{Params, packed, unpacked},
         bounds, driver,
         num::{Bytes, DimK, Elements},
         ptr::Slice,

@@ -20,11 +20,7 @@ use diskann_wide::arch::{Architecture, Scalar};
 
 use crate::matrix_kernels::{
     Cache,
-    blocks::{
-        packed,
-        packed_x_unpacked::{Params, visit_a_panels_with_b_subviews},
-        unpacked,
-    },
+    blocks::{Params, packed, unpacked},
     bounds, driver,
     microkernel::packed_x_unpacked::{MaxReduce, dot_tile},
     num::DimK,
@@ -148,70 +144,81 @@ where
 
                 let mut c = MutSlice::new(self.c);
 
-                let panel_kernel = |a_panel: packed::Panel<'_, f32, MR>,
-                                    b_panels: unpacked::View<'_, f32>,
-                                    a_block: packed::PanelIndex,
-                                    _: unpacked::BandIndex| {
-                    let a_block = a_block.value();
-                    // If we are in the very last block and we need to sub-fill, do that.
-                    // Otherwise, reference the output in place.
-                    let handling_tail = a_block == last_a_block && remainder != 0;
+                let on_a_panels =
+                    |a_panels: packed::View<'_, f32, MR>, a_block_base: packed::PanelIndex| {
+                        let on_b_panels =
+                            |b_panels: unpacked::View<'_, f32>, _: unpacked::BandIndex| {
+                                let panel_kernel = |a_panel: packed::Panel<'_, f32, MR>,
+                                                    a_block_offset: packed::PanelIndex| {
+                                    let a_block = (a_block_base + a_block_offset).value();
+                                    // If we are in the very last block and we need to sub-fill, do
+                                    // that. Otherwise, reference the output in place.
+                                    let handling_tail = a_block == last_a_block && remainder != 0;
 
-                    let bound =
-                        bounds::Bound::from_fn(|| if handling_tail { remainder } else { MR });
+                                    let bound = bounds::Bound::from_fn(|| {
+                                        if handling_tail { remainder } else { MR }
+                                    });
 
-                    // SAFETY: By class invariant,
-                    //
-                    // `MR * (self.a.blocks() - 1) < c.len() <= MR * self.a.blocks()`.
-                    //
-                    // From the visitor, `a_block <= self.a.blocks()`.
-                    let mut region = unsafe { c.subslice(MR * a_block, bound) };
-                    let c = if handling_tail {
-                        util::LoadStore::<f32, MR>::load(
-                            self.arch,
-                            // SAFETY: `region` as length exactly `remainder`.
-                            unsafe { region.as_std_slice(remainder) },
-                        )
-                    } else {
-                        // SAFETY: `region` has length exactly `MR`.
-                        unsafe { *region.as_array::<MR>() }
+                                    // SAFETY: By class invariant,
+                                    //
+                                    // `MR * (self.a.blocks() - 1) < c.len() <= MR * self.a.blocks()`.
+                                    //
+                                    // From the visitor, `a_block <= self.a.blocks()`.
+                                    let mut region = unsafe { c.subslice(MR * a_block, bound) };
+                                    let c = if handling_tail {
+                                        util::LoadStore::<f32, MR>::load(
+                                            self.arch,
+                                            // SAFETY: `region` has length exactly `remainder`.
+                                            unsafe { region.as_std_slice(remainder) },
+                                        )
+                                    } else {
+                                        // SAFETY: `region` has length exactly `MR`.
+                                        unsafe { *region.as_array::<MR>() }
+                                    };
+
+                                    // run the kernel
+                                    //
+                                    // SAFETY: By class invariant, `a_panel.k()` and `b_panels.k()`
+                                    // are both equal to `self.k`.
+                                    let mut kernel = unsafe {
+                                        PanelKernel::new(self.arch, a_panel, b_panels, c, self.k)
+                                    };
+
+                                    driver::PanelKernel::panel_kernel(&mut kernel);
+
+                                    let c_final = kernel.take();
+
+                                    // Put back `C`.
+                                    if handling_tail {
+                                        util::LoadStore::<f32, MR>::store(
+                                            self.arch,
+                                            c_final,
+                                            // SAFETY: `region` has length exactly `remainder`.
+                                            unsafe { region.as_std_mut_slice(remainder) },
+                                        );
+                                    } else {
+                                        // SAFETY: `region` has length exactly `MR`.
+                                        unsafe { *region.as_array::<MR>() = c_final };
+                                    }
+                                };
+
+                                // SAFETY: By class invariant, `a_panels.k() == self.k`.
+                                unsafe {
+                                    a_panels.visit_panels(self.k, panel_kernel);
+                                }
+                            };
+
+                        // SAFETY: By class invariant, `self.b.k() == self.k`.
+                        unsafe {
+                            self.b
+                                .visit_sub_views(self.params.b_cols_in_l1, self.k, on_b_panels);
+                        }
                     };
 
-                    // run the kernel
-                    //
-                    // SAFETY: By class invariant, `a_panel.k()` and `b_panels.k()`
-                    // are both equal to `self.k`.
-                    let mut kernel =
-                        unsafe { PanelKernel::new(self.arch, a_panel, b_panels, c, self.k) };
-
-                    driver::PanelKernel::panel_kernel(&mut kernel);
-
-                    let c_final = kernel.take();
-
-                    // Put back `C`.
-                    if handling_tail {
-                        util::LoadStore::<f32, MR>::store(
-                            self.arch,
-                            c_final,
-                            // SAFETY: `region` has length exactly `remainder`.
-                            unsafe { region.as_std_mut_slice(remainder) },
-                        );
-                    } else {
-                        // SAFETY: `region` has length exactly `MR`.
-                        unsafe { *region.as_array::<MR>() = c_final };
-                    }
-                };
-
-                // SAFETY: By class invariant, both views have dimension `self.k`.
+                // SAFETY: By class invariant, `self.a.k() == self.k`.
                 unsafe {
-                    visit_a_panels_with_b_subviews(
-                        self.a,
-                        self.b,
-                        self.params.a_panels_in_l2,
-                        self.params.b_cols_in_l1,
-                        self.k,
-                        panel_kernel,
-                    )
+                    self.a
+                        .visit_sub_views(self.params.a_panels_in_l2, self.k, on_a_panels)
                 };
             },
         );

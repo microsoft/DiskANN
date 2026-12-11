@@ -13,7 +13,7 @@ use half::f16;
 
 use crate::matrix_kernels::{
     Cache,
-    blocks::{packed, packed_x_unpacked::Params, unpacked},
+    blocks::{Params, packed, unpacked},
     bounds, driver,
     num::DimK,
     ptr::{MutSlice, Slice},
