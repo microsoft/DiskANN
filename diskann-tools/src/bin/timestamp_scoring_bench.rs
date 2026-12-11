@@ -104,7 +104,7 @@ struct Args {
     #[arg(long, default_value_t = 365.0)]
     query_timestamp: f32,
     /// Age, in days, over which the recency bonus halves.
-    #[arg(long, default_value_t = 90.0)]
+    #[arg(long, default_value_t = 30.0)]
     half_life_days: f32,
     #[arg(
         long,
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(args.methods, [Method::Retention, Method::MetadataAware]);
         assert_eq!(args.weights, [0.0, 2.0]);
         assert_eq!(args.query_timestamp, 180.0);
-        assert_eq!(args.half_life_days, 90.0);
+        assert_eq!(args.half_life_days, 30.0);
         assert_eq!(args.retention_capacity.unwrap().get(), 40);
         assert!(
             Args::try_parse_from(["bench", "--data", "unused.fbin", "--methods", "unknown",])
