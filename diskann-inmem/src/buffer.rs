@@ -25,27 +25,24 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
-    /// Construct a new [`Buffer`] capable of holding `entries` with each entry occupying
-    /// exactly `bytes_per_entry`. Subsequent entries are separated by exactly
-    /// `bytes_per_entry` bytes. The base point will be aligned to at least `align`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the number of bytes `bytes_per_entry * entries` rounded up to
-    /// the next multiple of `align` exceeds `isize::MAX`.
-    pub(crate) fn new(
+    /// Rows have exactly `bytes_per_entry` bytes between their starting addresses;
+    /// `align` applies to the base allocation. Returns an error if the total size,
+    /// rounded up to `align`, exceeds `isize::MAX`.
+    pub(crate) fn checked_layout(
         entries: usize,
         bytes_per_entry: Bytes,
         align: Align,
-    ) -> Result<Self, BufferError> {
+    ) -> Result<Layout, BufferError> {
         // If we overflow `usize::MAX`, we will definitely overflow `isize::MAX`.
         let bytes = bytes_per_entry.checked_mul(entries).ok_or(BufferError)?;
 
         // Since `align` is constrained to be a power of two, the only way this fails is
         // if we overflow `isize::MAX`.
-        let layout = std::alloc::Layout::from_size_align(bytes.value(), align.value())
-            .map_err(|_: std::alloc::LayoutError| BufferError)?;
+        Layout::from_size_align(bytes.value(), align.value()).map_err(|_| BufferError)
+    }
 
+    pub(crate) fn new(entries: usize, stride: Bytes, align: Align) -> Result<Self, BufferError> {
+        let layout = Self::checked_layout(entries, stride, align)?;
         let ptr = if layout.size() == 0 {
             std::ptr::dangling_mut()
         } else {
@@ -60,7 +57,7 @@ impl Buffer {
 
         Ok(Self {
             ptr,
-            stride: bytes_per_entry,
+            stride,
             entries,
             layout,
         })

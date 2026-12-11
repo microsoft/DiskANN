@@ -24,8 +24,27 @@
 //!
 //! * Failed insert rollback: again, this needs some upstream changes to full support.
 //!
-//! * Lack of save/load support: The index is currently ephemeral, but there are plans to
-//!   address this gap.
+//! * Quantization + reranking: The current version of this index targets just a single
+//!   data-store and is planned to be addressed in the near future.
+//!
+//! # Persistence
+//!
+//! Full-precision providers with [`repr::FullPrecision`] elements support saving through
+//! [`diskann_record::save::Save`] and loading through [`Loader`] configured with
+//! [`repr::full::Loader`]. External IDs use [`diskann_record::save::Saveable`] and
+//! [`diskann_record::load::Loadable`].
+//! Saving "freezes" the world, then holds writer exclusion until the snapshot is complete.
+//! New writer accessors and retirements fail while writers are excluded; searches may continue.
+//! See "Deadlock Potential" in the source docs for `crate::epoch::Registry::try_exclude_writers`.
+//!
+//! NOTE: Slots can still be acquired and insertions published while writers are blocked.
+//! Callers must prevent concurrent insertions to obtain a consistent snapshot.
+//!
+//! Saving does not require consolidation after deletion. The snapshot drops edges to
+//! deleted nodes without changing the live graph or adding replacement edges. 
+
+pub(crate) mod persist;
+pub use persist::Loader;
 
 use std::hash::Hash;
 
@@ -70,18 +89,25 @@ where
     M: Id,
 {
     // Data representation and storage.
-    representation: R,
+    pub(crate) representation: R,
     // ID translation.
-    mapping: IdMap<M>,
+    pub(crate) mapping: IdMap<M>,
     // `Counters` is only non-trivial under the `integration-test` feature flag. Otherwise,
     // all counter related operations are no-ops.
-    counters: Counters,
+    pub(crate) counters: Counters,
 }
 
 impl<R, M> Provider<R, M>
 where
     M: Id,
 {
+    /// Return the underlying representation.
+    ///
+    /// Use provider operations for insertions and deletions to keep its ID map consistent.
+    pub fn representation(&self) -> &R {
+        &self.representation
+    }
+
     /// A local set of counters that update the provider-wide counters in bulk.
     fn local_counters(&self) -> LocalCounters<'_> {
         self.counters.local()

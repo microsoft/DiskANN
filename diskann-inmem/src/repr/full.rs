@@ -35,9 +35,15 @@ mod internal_docs {
     //! Feel free to experiment and create optimized implementations for workloads that need it.
 }
 
-use std::{fmt::Debug, marker::PhantomData, num::NonZeroUsize};
+use std::{
+    fmt::Debug,
+    io::{Read, Write},
+    marker::PhantomData,
+    num::NonZeroUsize,
+};
 
-use diskann::{ANNError, ANNResult, utils::IntoUsize};
+use diskann::{ANNError, ANNResult, graph::AdjacencyList, utils::IntoUsize};
+use diskann_record::{Version, load, save};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::{
     UnalignedSlice,
@@ -59,6 +65,10 @@ use crate::{
     epoch,
     num::{Bytes, Capacity, IdLimit, MaxDegree, Range},
     prefetch::{self, Prefetch},
+    provider::{
+        self, Id, Provider,
+        persist::{self, GraphReader, PointLayout, Snapshot, WithLayout},
+    },
     repr::{self, internal::Calf},
     store::{
         self, Store,
@@ -404,6 +414,10 @@ where
         self.bytes().value() / std::mem::size_of::<T>()
     }
 
+    pub(crate) fn frozen_ids(&self) -> Range {
+        self.start_point_ids
+    }
+
     /// Return the number of payload bytes in each stored vector.
     pub fn bytes(&self) -> Bytes {
         self.store.slots().bytes()
@@ -446,6 +460,11 @@ where
         self.store
             .write_guard(|packed, guard| packed.reader(guard.into_read_guard()))
     }
+
+    /// Block new writers and wait for active writers to finish.
+    pub(crate) fn try_exclude_writers(&self) -> Option<epoch::WriterExclusionGuard<'_>> {
+        self.store.try_exclude_writers()
+    }
 }
 
 impl<T> Full<T>
@@ -470,6 +489,208 @@ where
 repr::internal::macros::representation!(
     { T } Full<T> where T: FullPrecision
 );
+
+//-------------//
+// Persistence //
+//-------------//
+
+const VERSION: Version = Version::new(0, 1);
+
+impl<T: FullPrecision> Full<T> {
+    fn snapshot(&self) -> save::Result<Snapshot<'_, Self>> {
+        Snapshot::new(self, self.frozen_ids(), self.try_exclude_writers())
+    }
+}
+
+impl<T: FullPrecision, I: Id + save::Saveable> save::Save for Provider<Full<T>, I> {
+    const VERSION: Version = persist::VERSION;
+
+    /// Saves without requiring consolidation. Edges to deleted nodes are omitted.
+    fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
+        self.save_snapshot(&self.representation.snapshot()?, context)
+    }
+}
+
+impl<'a, T: FullPrecision, I: Id + load::Loadable<'a>> load::Loadable<'a> for Provider<Full<T>, I> {
+    fn load(context: load::Context<'a>) -> load::Result<Self> {
+        load::Loader::load(provider::Loader::<Loader<T>, I>::default(), context)
+    }
+}
+
+impl<T: FullPrecision> save::Save for Snapshot<'_, Full<T>> {
+    const VERSION: Version = Version::new(0, 1);
+
+    fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
+        let full = self.representation;
+        let compaction = &self.compaction;
+        let reader = full.reader(None).map_err(save::Error::new)?;
+        let mut vectors = context.write(Some("vectors"))?;
+        let mut graph = context.write(Some("graph"))?;
+        let mut neighbors = AdjacencyList::new();
+        for (old, _) in compaction.retained_ids() {
+            let data = reader
+                .read(old)
+                .ok_or_else(|| save::Error::message("saved slot is not readable"))?;
+            vectors.write_all(data)?;
+            full.store
+                .neighbors()
+                .get(old, &mut neighbors)
+                .map_err(save::Error::new)?;
+            compaction.write_graph_row(old, &neighbors, &mut graph)?;
+        }
+
+        let mut record = save::Record::empty();
+        record.insert("dim", full.dim())?;
+        record.insert("max_degree", full.store.neighbors().max_degree_u32())?;
+        record.insert("metric", full.metric.as_str())?;
+        record.insert("vectors", vectors.finish()?)?;
+        record.insert("graph", graph.finish()?)?;
+        Ok(record)
+    }
+}
+
+impl<T: FullPrecision> save::Save for Full<T> {
+    const VERSION: Version = VERSION;
+
+    /// Callers must prevent concurrent insertions and must not hold a writer/prune
+    /// accessor on the saving thread, which would deadlock writer exclusion.
+    ///
+    /// Edges to deleted nodes are omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writers cannot be excluded or the snapshot is inconsistent.
+    fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
+        let representation = &self.snapshot()?;
+        let layout = representation.layout();
+        Ok(diskann_record::save_fields!(context, [layout, representation]).into_owned())
+    }
+}
+
+/// Runtime settings for loading [`Full<T>`], alone or as part of a provider.
+///
+/// Use with [`provider::Loader`]. Capacity defaults to the saved live-node count.
+/// The caller's `T` determines the saved vector element type.
+#[derive(Debug)]
+pub struct Loader<T = f32> {
+    capacity: Option<Capacity>,
+    store: store::Config,
+    _type: PhantomData<fn() -> T>,
+}
+
+impl<T> Default for Loader<T> {
+    fn default() -> Self {
+        Self {
+            capacity: None,
+            store: store::Config::default(),
+            _type: PhantomData,
+        }
+    }
+}
+
+impl<T> Loader<T> {
+    /// Use the saved live-node count as the writable capacity and default store settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override writable capacity, which must be at least the saved live-node count.
+    pub fn capacity(mut self, capacity: Capacity) -> Self {
+        self.capacity = Some(capacity);
+        self
+    }
+
+    /// Override the store's concurrency settings.
+    pub fn store(mut self, config: store::Config) -> Self {
+        self.store = config;
+        self
+    }
+
+    fn load_object(self, object: load::Object<'_>) -> load::Result<Full<T>>
+    where
+        T: FullPrecision,
+    {
+        let layout: PointLayout = object.field("layout")?;
+        object.field_with("representation", layout.with_loader(self))
+    }
+}
+
+impl<'a, T: FullPrecision> load::Loader<'a> for WithLayout<'_, Loader<T>> {
+    type Value = Full<T>;
+
+    fn load(self, context: load::Context<'a>) -> load::Result<Self::Value> {
+        let object =
+            persist::versioned_object(context, <Snapshot<'_, Full<T>> as save::Save>::VERSION)?;
+        let points = self.layout;
+        let (capacity, id_limit) = points.allocation(self.loader.capacity)?;
+        diskann_record::load_fields!(object, [dim: usize, max_degree: u32, metric: &str]);
+        let metric = metric.parse().map_err(load::Error::new)?;
+        let bytes = dim
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| load::Error::message("vector dimension overflows usize"))?;
+        let vector_bytes = u64::from(points.saved_count)
+            .checked_mul(u64::try_from(bytes).map_err(load::Error::new)?)
+            .ok_or_else(|| load::Error::message("vector artifact size overflows u64"))?;
+        let mut vectors = object.read_field_exact("vectors", vector_bytes)?;
+        let mut graph =
+            GraphReader::new(object.read_field("graph")?, points.saved_count, max_degree)?;
+
+        let store =
+            Store::new_for_restore(id_limit, max_degree, self.loader.store, Bytes::new(bytes))
+                .map_err(load::Error::new)?;
+        for id in 0..points.saved_count {
+            let mut slot = store
+                .acquire()
+                .ok_or_else(|| load::Error::message("could not acquire a restored slot"))?;
+            if slot.slot() != id {
+                return Err(load::Error::message(format!(
+                    "expected to restore slot {id}, acquired slot {}",
+                    slot.slot()
+                )));
+            }
+            vectors.read_exact(slot.data().as_mut_slice())?;
+            store
+                .neighbors()
+                .set(id, graph.read_row()?)
+                .map_err(load::Error::new)?;
+            if points.frozen_ids.iter().contains(&id) {
+                slot.freeze();
+            } else {
+                slot.publish();
+            }
+        }
+        graph.finish()?;
+        Ok(Full {
+            store,
+            start_point_ids: points.frozen_ids,
+            capacity,
+            metric,
+            lookahead: Some(DEFAULT_LOOKAHEAD),
+            _type: PhantomData,
+        })
+    }
+}
+
+impl<'a, T: FullPrecision> load::Loader<'a> for Loader<T> {
+    type Value = Full<T>;
+
+    fn load(self, context: load::Context<'a>) -> load::Result<Self::Value> {
+        let object = persist::versioned_object(context, VERSION)?;
+        self.load_object(object)
+    }
+}
+
+impl<'a, T: FullPrecision> load::Load<'a> for Full<T> {
+    const VERSION: Version = VERSION;
+
+    fn load(object: load::Object<'a>) -> load::Result<Self> {
+        Loader::<T>::default().load_object(object)
+    }
+
+    fn load_legacy(_: load::Object<'a>) -> load::Result<Self> {
+        Err(load::error::Kind::UnknownVersion.into())
+    }
+}
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Full`].

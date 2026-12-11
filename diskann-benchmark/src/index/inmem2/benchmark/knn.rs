@@ -527,6 +527,13 @@ impl Search<f32> for diskann::graph::DiskANNIndex<di::Provider<di::repr::Quantiz
 #[serde(deny_unknown_fields)]
 pub(in crate::index::inmem2) struct Stats(Vec<RunStats>);
 
+#[cfg(test)]
+impl Stats {
+    pub(in crate::index::inmem2) fn average_recalls(&self) -> impl Iterator<Item = f64> + '_ {
+        self.0.iter().map(|run| run.recall.average)
+    }
+}
+
 impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         format_stats_table(f, &self.0)

@@ -23,10 +23,14 @@
 //!
 //! # Entry Points
 //!
+//! - [`save::save_to_memory`] and [`load::load_from_memory`]: Round-trip a value through
+//!   an owned in-memory context without serialization or the `disk` feature.
 //! - `save::save_to_disk` (requires the `disk` feature): Save a value to a directory
 //!   plus a manifest path.
 //! - `load::load_from_disk` (requires the `disk` feature): Reload a value from a
 //!   manifest and its artifact directory.
+//! - [`load::load_from_memory_with`]: Load in memory with caller-supplied settings or
+//!   resources. Use `load::load_from_disk_with` for the equivalent disk operation.
 //!
 //! # Defining Save / Load
 //!
@@ -34,6 +38,10 @@
 //! wants to persist. For plain structs, the [`save_fields!`] and [`load_fields!`] macros
 //! handle the field-by-field plumbing. See [`save`] and [`load`] for the relevant traits
 //! and helpers.
+//!
+//! Implement [`load::Loader`] when loading requires runtime settings or resources.
+//! Use [`load::Context::load_with`] or [`load::Object::field_with`] for nested values,
+//! and `load::load_from_disk_with` (requires the `disk` feature) for disk loading.
 //!
 //! ## Example
 //!
@@ -295,34 +303,26 @@ mod tests {
     impl save::Save for Metric {
         const VERSION: Version = Version::new(0, 0);
         fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
-            let mut record = save::Record::empty();
             match self {
-                Self::L2 => {
-                    record.insert("L2", save::Value::Null)?;
-                }
-                Self::Cosine => {
-                    record.insert("Cosine", save::Value::Null)?;
-                }
+                Self::L2 => save::Record::variant("L2", ()),
+                Self::Cosine => save::Record::variant("Cosine", ()),
                 Self::Weighted { weights } => {
                     let payload = save_fields!(context, [weights]).into_value(Self::VERSION);
-                    record.insert("Weighted", payload)?;
+                    save::Record::variant("Weighted", payload)
                 }
             }
-            Ok(record)
         }
     }
 
     impl load::Load<'_> for Metric {
         const VERSION: Version = Version::new(0, 0);
         fn load(object: load::Object<'_>) -> load::Result<Self> {
-            match object.single_key()? {
-                "L2" => Ok(Self::L2),
-                "Cosine" => Ok(Self::Cosine),
+            let (tag, payload) = object.variant()?;
+            match tag {
+                "L2" => payload.load().map(|()| Self::L2),
+                "Cosine" => payload.load().map(|()| Self::Cosine),
                 "Weighted" => {
-                    let inner = object
-                        .child("Weighted")?
-                        .as_object()
-                        .ok_or(load::error::Kind::TypeMismatch)?;
+                    let inner = payload.as_object().ok_or(load::error::Kind::TypeMismatch)?;
                     load_fields!(inner, [weights: Vec<f32>]);
                     Ok(Self::Weighted { weights })
                 }
@@ -542,6 +542,9 @@ mod tests {
             &metadata,
         )?;
         let restored: Upgraded = load::load_from_disk(&metadata, dir)?;
+        let with_loader =
+            load::load_from_disk_with(&metadata, dir, std::marker::PhantomData::<Upgraded>)?;
+        assert_eq!(restored, with_loader);
 
         assert_eq!(
             restored,

@@ -18,11 +18,11 @@
 //! [`Reader`] implements [`std::io::Read`] and [`std::io::Seek`] over a side-car
 //! artifact, regardless of the provider's backing store.
 
-use std::io::BufReader;
+use std::io::{BufReader, Seek, SeekFrom};
 
 use crate::{
     Number, Version,
-    load::{Loadable, Result, error},
+    load::{Loadable, Loader, Result, error},
     save,
 };
 
@@ -34,9 +34,9 @@ use crate::{
 /// the `disk` feature) and an in-memory context. Alternative implementations (e.g. a
 /// virtual filesystem) can be supplied for testing.
 ///
-/// The generic [`load`](super::load) entry point is parameterized over this trait, and
-/// [`Context`] / [`Object`] / `Array` borrow it as an object-safe `&dyn LoadContext`
-/// so the load tree is agnostic to the concrete context type.
+/// The [`load`](super::load) entry point and [`Context`] / [`Object`] / `Array`
+/// borrow this as an object-safe `&dyn LoadContext`, keeping the load tree independent
+/// of the concrete backend type.
 pub(crate) trait LoadContext {
     /// The root value of the manifest.
     ///
@@ -158,6 +158,17 @@ impl<'a> Context<'a> {
         T::load(self.clone())
     }
 
+    /// Deserialize this value using caller-supplied settings or resources.
+    ///
+    /// The result may borrow from this context for `'a`; errors from the
+    /// loader are propagated unchanged.
+    pub fn load_with<L>(&self, loader: L) -> Result<L::Value>
+    where
+        L: Loader<'a>,
+    {
+        loader.load(self.clone())
+    }
+
     /// Returns `Some(Object)` if the value is a versioned object, else `None`.
     pub fn as_object(&self) -> Option<Object<'a>> {
         match self.value {
@@ -273,6 +284,13 @@ impl<'a> Object<'a> {
         Ok(first)
     }
 
+    /// Read the tag and payload of a single-key enum record. Returns the same
+    /// shape errors as [`Self::single_key`].
+    pub fn variant(&self) -> Result<(&str, Context<'a>)> {
+        let tag = self.single_key()?;
+        Ok((tag, self.child(tag)?))
+    }
+
     /// Descend into the raw [`Context`] for `key`, without imposing a type.
     /// Useful for enum variants whose payload is itself an [`Object`], an array,
     /// or any other [`save::Value`]. Returns [`error::Kind::MissingField`] when
@@ -297,10 +315,20 @@ impl<'a> Object<'a> {
     where
         T: Loadable<'a>,
     {
-        match self.record.get(key) {
-            Some(value) => T::load(Context::new(self.context(), value)),
-            None => Err((error::Kind::MissingField).into()),
-        }
+        self.child(key)?.load()
+    }
+
+    /// Deserialize the field under `key` using caller-supplied settings or resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::Kind::MissingField`] if the key is absent; errors from the
+    /// loader are propagated unchanged.
+    pub fn field_with<L>(&self, key: &str, loader: L) -> Result<L::Value>
+    where
+        L: Loader<'a>,
+    {
+        self.child(key)?.load_with(loader)
     }
 
     /// Open the side-car artifact identified by `handle` for reading.
@@ -311,6 +339,36 @@ impl<'a> Object<'a> {
     /// manifest or if the handle attempts to escape the manifest directory.
     pub fn read(&self, handle: &save::Handle) -> Result<Reader<'_>> {
         self.inner.read(handle.as_str())
+    }
+
+    /// Open the artifact referenced by the handle stored under `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`error::Kind::MissingField`] for an absent field and [`error::Kind::TypeMismatch`]
+    /// for a non-handle value. Errors from [`Self::read`] are propagated unchanged.
+    pub fn read_field(&self, key: &str) -> Result<Reader<'_>> {
+        let field = self.child(key)?;
+        self.read(field.as_handle().ok_or(error::Kind::TypeMismatch)?)
+    }
+
+    /// Open a field's artifact only if its total length is `expected_bytes`.
+    /// On success, the reader is positioned at byte zero; no payload is read.
+    ///
+    /// # Errors
+    ///
+    /// In addition to [`Self::read_field`] errors, a length mismatch or a failed seek
+    /// (including rewind) is a critical error.
+    pub fn read_field_exact(&self, key: &str, expected_bytes: u64) -> Result<Reader<'_>> {
+        let mut reader = self.read_field(key)?;
+        let actual = reader.seek(SeekFrom::End(0))?;
+        if actual != expected_bytes {
+            return Err(error::Error::message(format!(
+                "{key} artifact has {actual} bytes, expected {expected_bytes}"
+            )));
+        }
+        reader.rewind()?;
+        Ok(reader)
     }
 
     fn context(&self) -> &'a dyn LoadContext {
@@ -382,11 +440,54 @@ impl ExactSizeIterator for Iter<'_> {}
 
 #[cfg(test)]
 mod tests {
+    use std::marker::PhantomData;
+
     use super::*;
+
+    #[test]
+    fn tuple_round_trips_and_rejects_wrong_lengths() {
+        let value = (u64::MAX, "external-id".to_owned());
+        let memory = save::save_to_memory(&value).unwrap();
+        let restored: (u64, String) = crate::load::load_from_memory(&memory).unwrap();
+        assert_eq!(restored, value);
+
+        for values in [vec![], vec![1u32], vec![1, 2, 3]] {
+            let memory = save::save_to_memory(&values).unwrap();
+            let error = crate::load::load_from_memory::<(u32, u32)>(&memory).unwrap_err();
+            assert!(error.is_recoverable());
+            assert!(
+                error
+                    .to_string()
+                    .contains(error::Kind::TypeMismatch.as_str())
+            );
+        }
+    }
 
     /// Minimal [`LoadContext`] used to anchor a [`Context`] in tests; the `Object`
     /// methods under test never touch the context's `value` / `read` operations.
     struct TestContext;
+
+    #[test]
+    fn variant_requires_one_tag_and_a_typed_payload() {
+        assert!(save::Record::variant("$reserved", ()).is_err());
+        let version = Version::new(0, 1);
+        let mut multiple = save::Record::variant("All", ()).unwrap();
+        multiple.insert("None", ()).unwrap();
+        for record in [save::Record::empty(), multiple] {
+            let value = record.into_value(version);
+            let object = Context::new(&TestContext, &value).as_object().unwrap();
+            assert!(object.variant().err().unwrap().is_recoverable());
+        }
+
+        let value = save::Record::variant("Max", 3u32)
+            .unwrap()
+            .into_value(version);
+        let object = Context::new(&TestContext, &value).as_object().unwrap();
+        let (tag, payload) = object.variant().unwrap();
+        assert_eq!(tag, "Max");
+        assert_eq!(payload.load::<u32>().unwrap(), 3);
+        assert!(payload.load::<()>().unwrap_err().is_recoverable());
+    }
 
     impl LoadContext for TestContext {
         fn value(&self) -> Result<&save::Value<'_>> {
@@ -396,6 +497,123 @@ mod tests {
         fn read(&self, _key: &str) -> Result<Reader<'_>> {
             unimplemented!("not exercised by Object accessor tests")
         }
+    }
+
+    // Test: A loader that appends loaded strings to a vector.
+    struct Append<'r>(&'r mut Vec<String>);
+
+    impl Loader<'_> for Append<'_> {
+        type Value = ();
+
+        fn load(self, context: Context<'_>) -> Result<Self::Value> {
+            self.0.push(context.load()?);
+            Ok(())
+        }
+    }
+
+    struct Fail(error::Error);
+
+    impl Loader<'_> for Fail {
+        type Value = ();
+
+        fn load(self, _: Context<'_>) -> Result<Self::Value> {
+            Err(self.0)
+        }
+    }
+
+    #[test]
+    fn loaders_fill_existing_values_from_context_and_fields() {
+        let mut record = save::Record::empty();
+        record
+            .insert("name", save::Value::String("example".into()))
+            .unwrap();
+        let value = record.into_value(Version::new(1, 0));
+        let inner = TestContext;
+        let object = Context::new(&inner, &value).as_object().unwrap();
+        let mut names = Vec::new();
+
+        object.field_with("name", Append(&mut names)).unwrap();
+        let child = object.child("name").unwrap();
+        child.load_with(Append(&mut names)).unwrap();
+        let name: &str = child.load_with(PhantomData).unwrap();
+        assert_eq!(name, "example");
+        assert_eq!(names, ["example", "example"]);
+
+        let err = object
+            .field_with("missing", Append(&mut names))
+            .unwrap_err();
+        let kind = std::error::Error::source(&err)
+            .unwrap()
+            .downcast_ref::<error::Kind>();
+        assert!(matches!(kind, Some(error::Kind::MissingField)));
+        assert!(err.is_recoverable());
+        assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn loader_errors_are_propagated_unchanged() {
+        let mut record = save::Record::empty();
+        record.insert("field", save::Value::Null).unwrap();
+        let value = record.into_value(Version::new(1, 0));
+        let inner = TestContext;
+        let context = Context::new(&inner, &value);
+        let object = context.as_object().unwrap();
+
+        for kind in [error::Kind::TypeMismatch, error::Kind::MissingFile] {
+            let errors = [
+                context.load_with(Fail(kind.into())).unwrap_err(),
+                object.field_with("field", Fail(kind.into())).unwrap_err(),
+            ];
+            for err in errors {
+                let actual = std::error::Error::source(&err)
+                    .unwrap()
+                    .downcast_ref::<error::Kind>()
+                    .unwrap();
+                assert_eq!(actual.as_str(), kind.as_str());
+                assert_eq!(err.is_recoverable(), kind.is_recoverable());
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_loading_uses_default_loader() {
+        struct Text(String);
+
+        #[derive(Default)]
+        struct TextLoader {
+            prefix: String,
+        }
+
+        impl Loader<'_> for TextLoader {
+            type Value = Text;
+
+            fn load(mut self, context: Context<'_>) -> Result<Self::Value> {
+                self.prefix.push_str(context.load::<&str>()?);
+                Ok(Text(self.prefix))
+            }
+        }
+
+        impl Loadable<'_> for Text {
+            fn load(context: Context<'_>) -> Result<Self> {
+                Loader::load(TextLoader::default(), context)
+            }
+        }
+
+        let value = save::Value::String("example".into());
+        let inner = TestContext;
+        let context = Context::new(&inner, &value);
+
+        let ordinary: Text = context.load().unwrap();
+        let adapted = context.load_with(PhantomData::<Text>).unwrap();
+        let custom = context
+            .load_with(TextLoader {
+                prefix: "custom ".to_owned(),
+            })
+            .unwrap();
+
+        assert_eq!(ordinary.0, "example");
+        assert_eq!(adapted.0, ordinary.0);
+        assert_eq!(custom.0, "custom example");
     }
 
     #[test]
