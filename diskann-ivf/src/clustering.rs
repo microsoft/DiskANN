@@ -9,7 +9,6 @@ use std::num::NonZeroUsize;
 
 use diskann_quantization::algorithms::kmeans::lloyds::{lloyds, LloydsError};
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
-use diskann_vector::{distance::SquaredL2, PureDistanceFunction};
 use thiserror::Error;
 
 /// One or more `f32` centers of equal width: the children fitted for a split, or the centroids
@@ -36,23 +35,9 @@ impl Centers {
         self.values.rows()
     }
 
-    /// The index of the center nearest `row` by squared L2. Of equally near centers, the first
-    /// wins.
-    pub fn nearest<T>(&self, row: &[T]) -> usize
-    where
-        SquaredL2: for<'a, 'b> PureDistanceFunction<&'a [f32], &'b [T], f32>,
-    {
-        self.rows()
-            .enumerate()
-            .fold((0, f32::INFINITY), |best, (i, center)| {
-                let distance: f32 = SquaredL2::evaluate(center, row);
-                if distance < best.1 {
-                    (i, distance)
-                } else {
-                    best
-                }
-            })
-            .0
+    /// The centers as one matrix: row `i` is center `i`.
+    pub fn as_matrix(&self) -> rowmajor::Ref<'_, f32> {
+        self.values.as_view()
     }
 }
 
@@ -114,8 +99,6 @@ impl KMeans {
 mod tests {
     use std::assert_matches;
 
-    use rand::{rngs::StdRng, Rng, SeedableRng};
-
     use super::*;
 
     fn kmeans(k: usize, iterations: usize) -> KMeans {
@@ -124,44 +107,6 @@ mod tests {
 
     fn values(centers: &Centers) -> Vec<f32> {
         centers.rows().flatten().copied().collect()
-    }
-
-    /// Small-integer coordinates make every distance exact and ties common.
-    #[test]
-    fn nearest_is_the_first_of_the_closest_centers() {
-        let seed = 0x6a09_e667_f3bc_c908;
-        let mut rng = StdRng::seed_from_u64(seed);
-        let mut sample = |len: usize| -> Vec<f32> {
-            (0..len)
-                .map(|_| f32::from(rng.random_range(-3i8..=3)))
-                .collect()
-        };
-        for dim in [0, 1, 4] {
-            for count in [1, 2, 5] {
-                let ctx = format!("seed {seed:#x}, dim {dim}, {count} centers");
-                let data = sample(count * dim);
-                let centers = rowmajor::Owned::try_from_data(data.into(), count, dim).unwrap();
-                let centers = Centers::new(centers).unwrap();
-                for _ in 0..20 {
-                    let row = sample(dim);
-                    let distances: Vec<f32> = centers
-                        .rows()
-                        .map(|center| {
-                            std::iter::zip(center, &row)
-                                .map(|(c, x)| (c - x).powi(2))
-                                .sum()
-                        })
-                        .collect();
-                    let min = distances.iter().copied().fold(f32::INFINITY, f32::min);
-                    let expected = distances.iter().position(|&d| d == min).unwrap();
-                    assert_eq!(
-                        centers.nearest(&row),
-                        expected,
-                        "{ctx}: row {row:?}, distances {distances:?}"
-                    );
-                }
-            }
-        }
     }
 
     #[test]

@@ -129,6 +129,7 @@ impl<F: RowFormat> PostingLists for PackedLists<F> {
         let width = self.format.encoded_width().get();
         let mut encoded =
             rowmajor::Owned::try_from_element(rows.nrows(), width, F::Unit::default())?;
+
         for (row, out) in rows.rows().zip(encoded.rows_mut()) {
             self.format
                 .write_row(row, out)

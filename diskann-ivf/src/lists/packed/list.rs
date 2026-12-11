@@ -21,7 +21,7 @@ pub(super) struct Lists<U> {
     lists: HashMap<ListId, List<U>>,
 }
 
-impl<U> Lists<U> {
+impl<U: Copy> Lists<U> {
     pub(super) fn is_empty(&self) -> bool {
         self.lists.is_empty()
     }
@@ -40,12 +40,7 @@ impl<U> Lists<U> {
             return Err(ListError::ListAlreadyExists(id));
         }
         self.lists.try_reserve(1)?;
-        let list = List {
-            ids: Vec::new(),
-            units: Vec::new(),
-            width,
-        };
-        self.lists.insert(id, list);
+        self.lists.insert(id, List::new(width));
         Ok(())
     }
 
@@ -84,6 +79,14 @@ pub(super) struct List<U> {
 }
 
 impl<U: Copy> List<U> {
+    pub(super) fn new(width: NonZeroUsize) -> Self {
+        Self {
+            ids: Vec::new(),
+            units: Vec::new(),
+            width,
+        }
+    }
+
     pub(super) fn ids(&self) -> &[PointId] {
         &self.ids
     }

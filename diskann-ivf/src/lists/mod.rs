@@ -98,7 +98,9 @@ pub trait Fit: PostingLists {
 /// Assigns the stored members of a list to candidate centers without moving the points.
 pub trait AssignList: PostingLists {
     /// Return one group per center, including empty groups. Each member appears in the group
-    /// of its nearest center, in [`PostingLists::members`] order. The first center wins ties.
+    /// of its nearest center by squared L2, in [`PostingLists::members`] order. Of centers at the
+    /// same computed distance, the first wins. Computed distances may round differently from a
+    /// direct squared-L2 computation, for example when one matrix product computes them all.
     ///
     /// # Errors
     /// The list is not live, its rows cannot be read, or the centers are not [`PostingLists::dim`]
