@@ -25,7 +25,10 @@
 //! The SIMD loops run inside `run2` or `run3` of architecture `A`, which compiles
 //! them with the target features of `A`.
 
-use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+use diskann_utils::{
+    slice::insert_sorted,
+    views::rowmajor::{self, Matrix, MatrixMut},
+};
 use diskann_wide::{SIMDPartialOrd, SIMDVector};
 
 use super::simd::{LANES, Simd};
@@ -254,7 +257,7 @@ fn offer_pairs<A, Nearest>(
                     let candidate = Candidate::new(source as u32, group_distances[lane]);
                     let target = first + lane;
                     kth_distances[target] =
-                        insert_sorted(neighborhoods[target].as_mut(), candidate);
+                        insert_candidate(neighborhoods[target].as_mut(), candidate);
                 }
             }
             // The tail has fewer than `LANES` pairs. Offer each pair to both points
@@ -264,12 +267,12 @@ fn offer_pairs<A, Nearest>(
                 let target = first + offset;
                 if distance < kth_distance {
                     let candidate = Candidate::new(target as u32, distance);
-                    kth_distance = insert_sorted(neighborhoods[source].as_mut(), candidate);
+                    kth_distance = insert_candidate(neighborhoods[source].as_mut(), candidate);
                 }
                 if distance < kth_distances[target] {
                     let candidate = Candidate::new(source as u32, distance);
                     kth_distances[target] =
-                        insert_sorted(neighborhoods[target].as_mut(), candidate);
+                        insert_candidate(neighborhoods[target].as_mut(), candidate);
                 }
             }
             kth_distances[source] = kth_distance;
@@ -278,6 +281,12 @@ fn offer_pairs<A, Nearest>(
         neighborhoods,
         kth_distances,
     );
+}
+
+#[inline(always)]
+fn insert_candidate(nearest: &mut [Candidate], candidate: Candidate) -> f32 {
+    insert_sorted(nearest, candidate, |a, b| a.distance < b.distance);
+    nearest.last().map_or(f32::INFINITY, |c| c.distance)
 }
 
 /// Offer the candidates of one group to a nearest set, and return the new k-th
@@ -307,7 +316,7 @@ fn offer_group<A: Simd>(
         // An earlier insertion in this group can lower the k-th distance.
         if distances[lane] < kth_distance {
             let candidate = Candidate::new((first_candidate + lane) as u32, distances[lane]);
-            kth_distance = insert_sorted(nearest, candidate);
+            kth_distance = insert_candidate(nearest, candidate);
         }
     }
     kth_distance
@@ -327,7 +336,7 @@ fn offer_each(
     for (offset, &distance) in distances.iter().enumerate() {
         if distance < kth_distance {
             let candidate = Candidate::new((first_candidate + offset) as u32, distance);
-            kth_distance = insert_sorted(nearest, candidate);
+            kth_distance = insert_candidate(nearest, candidate);
         }
     }
     kth_distance
@@ -346,23 +355,6 @@ fn load_group<A: Simd>(arch: A, group: &[f32; LANES]) -> A::Vector {
     // SAFETY: the assertion above proves that the load reads exactly the
     // `group.len()` readable values of `group`.
     unsafe { A::Vector::load_simd(arch, group.as_ptr()) }
-}
-
-/// Insert a candidate into a nearest set in nearest-first order, and return the
-/// new k-th distance.
-///
-/// The set must not be empty, and the candidate must be nearer than the k-th
-/// distance. A candidate goes after existing candidates with an equal distance.
-#[inline(always)]
-fn insert_sorted(nearest: &mut [Candidate], candidate: Candidate) -> f32 {
-    let last = nearest.len() - 1;
-    let mut slot = last;
-    while slot > 0 && candidate.distance < nearest[slot - 1].distance {
-        nearest[slot] = nearest[slot - 1];
-        slot -= 1;
-    }
-    nearest[slot] = candidate;
-    nearest[last].distance
 }
 
 #[cfg(test)]
