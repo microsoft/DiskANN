@@ -34,27 +34,20 @@
 //! Input is fbin (u32 rows, u32 dimensions, row-major f32 data, all little-endian).
 //! The tool L2-normalizes vectors and uses the following rows as held-out queries.
 //! Synthetic timestamps are independent of vectors and uniform over the previous year.
-//! Exact GT minimizes squared L2 + weight * max(query_timestamp - timestamp, 0) / age_scale_days.
+//! Exact GT minimizes squared L2 - weight * 0.5^(age_days / half_life_days), where
+//! age_days = max(query_timestamp - timestamp, 0): a recency bonus that halves every
+//! half-life. A document without a timestamp receives no bonus.
 //! Query timestamps use the same day units as document timestamps; future items have
 //! zero age. Retention capacity defaults to L and can be set with --retention-capacity.
 //! Relevance is measured separately
 //! against each query's vector-only top `relevance_pool`, including ties at the boundary.
 //!
-//! # Reference Run
+//! # Interpreting Results
 //!
-//! On 100k SIFT vectors, 100 held-out queries, k=10, seed=42, three repeats, and L=20:
-//!
-//! | Weight | Method | Combined recall | Relevant fraction | Mean age (days) | Median us |
-//! |--------|--------|-----------------|-------------------|-----------------|-----------|
-//! | 0.25 | Post-rerank | 0.514 | 1.000 | 97.1 | 47.8 |
-//! | 0.25 | Metadata-aware | 0.790 | 1.000 | 41.2 | 112.9 |
-//!
-//! Both methods stayed within the exact vector top 1,000. The metadata-aware results
-//! had mean squared L2 0.2454 versus 0.2246 for post-rerank. Increasing ordinary search
-//! to L=100 plus post-reranking achieved recall 0.971, mean age 40.3 days, and median
-//! 184.9 us; overfetching is a strong alternative and should not be omitted.
 //! These are synthetic recency preferences and local timings, not production relevance
-//! judgments or a claim of universal improvement. The JSON report retains all runs.
+//! judgments or a claim of universal improvement. Compare against ordinary search with a
+//! larger L plus post-reranking; overfetching is a strong alternative. The JSON report
+//! retains every run along with the scoring settings used.
 
 use std::{
     fs::File,
@@ -110,9 +103,9 @@ struct Args {
     weights: Vec<f32>,
     #[arg(long, default_value_t = 365.0)]
     query_timestamp: f32,
-    /// Age, in days, at which the linear recency penalty equals `weight`.
-    #[arg(long, default_value_t = 365.0)]
-    age_scale_days: f32,
+    /// Age, in days, over which the recency bonus halves.
+    #[arg(long, default_value_t = 90.0)]
+    half_life_days: f32,
     #[arg(
         long,
         value_enum,
@@ -159,7 +152,7 @@ struct QueryOptions {
     method: Method,
     weight: f32,
     timestamp: Option<f32>,
-    age_scale_days: f32,
+    half_life_days: f32,
     l: usize,
     k: usize,
     retention_capacity: NonZeroUsize,
@@ -167,6 +160,22 @@ struct QueryOptions {
 
 fn age_days(query_timestamp: f32, timestamp: f32) -> f32 {
     (query_timestamp - timestamp).max(0.0)
+}
+
+/// The one scoring rule shared by every method and the exact reference answers:
+/// `distance - weight * 0.5^(age / half_life)`. A smaller score is better, a document
+/// without a timestamp gets no recency bonus, and future documents count as age zero.
+fn score_document(
+    distance: f32,
+    weight: f32,
+    query_timestamp: f32,
+    timestamp: Option<f32>,
+    half_life_days: f32,
+) -> f32 {
+    let bonus = timestamp.map_or(0.0, |timestamp| {
+        weight * 0.5_f32.powf(age_days(query_timestamp, timestamp) / half_life_days)
+    });
+    distance - bonus
 }
 
 async fn search_query(
@@ -194,10 +203,13 @@ async fn search_query(
         return Ok(stats);
     };
     let score = |id: u32, distance: f32| {
-        distance
-            + timestamps.get(id as usize).map_or(0.0, |&received| {
-                options.weight * age_days(timestamp, received) / options.age_scale_days
-            })
+        score_document(
+            distance,
+            options.weight,
+            timestamp,
+            timestamps.get(id as usize).copied(),
+            options.half_life_days,
+        )
     };
     if options.method == Method::PostRerank {
         let stats = index
@@ -259,7 +271,7 @@ struct Report {
     normalized_vectors: bool,
     timestamp_model: &'static str,
     query_timestamp: f32,
-    age_scale_days: f32,
+    half_life_days: f32,
     build_seconds: f64,
     ground_truth_seconds: f64,
     measurements: Vec<Measurement>,
@@ -378,9 +390,13 @@ fn ground_truth(
                             .map(|(id, &distance)| {
                                 Neighbor::new(
                                     id as u32,
-                                    distance
-                                        + weight * age_days(args.query_timestamp, timestamps[id])
-                                            / args.age_scale_days,
+                                    score_document(
+                                        distance,
+                                        weight,
+                                        args.query_timestamp,
+                                        Some(timestamps[id]),
+                                        args.half_life_days,
+                                    ),
                                 )
                             })
                             .collect(),
@@ -417,8 +433,8 @@ fn run(args: Args) -> Result<()> {
     ensure!(args.relevance_pool > 0, "relevance pool must be positive");
     ensure!(args.query_timestamp.is_finite(), "invalid query timestamp");
     ensure!(
-        args.age_scale_days.is_finite() && args.age_scale_days > 0.0,
-        "age scale must be positive"
+        args.half_life_days.is_finite() && args.half_life_days > 0.0,
+        "half-life must be positive"
     );
     ensure!(!args.methods.is_empty(), "at least one method is required");
     ensure!(
@@ -554,7 +570,7 @@ fn run(args: Args) -> Result<()> {
                         method: args.methods[method],
                         weight,
                         timestamp: Some(args.query_timestamp),
-                        age_scale_days: args.age_scale_days,
+                        half_life_days: args.half_life_days,
                         l: search_l,
                         k: args.k,
                         retention_capacity,
@@ -647,7 +663,7 @@ fn run(args: Args) -> Result<()> {
             normalized_vectors: true,
             timestamp_model: "independent uniform document timestamps over days [0, 365)",
             query_timestamp: args.query_timestamp,
-            age_scale_days: args.age_scale_days,
+            half_life_days: args.half_life_days,
             build_seconds,
             ground_truth_seconds,
             measurements,
@@ -731,6 +747,16 @@ mod tests {
     }
 
     #[test]
+    fn score_halves_the_recency_bonus_every_half_life() {
+        // Age 0 earns the full bonus; one half-life earns half; no timestamp earns none.
+        assert_eq!(score_document(1.0, 0.5, 100.0, Some(100.0), 30.0), 0.5);
+        assert_eq!(score_document(1.0, 0.5, 100.0, Some(70.0), 30.0), 0.75);
+        assert_eq!(score_document(1.0, 0.5, 100.0, Some(40.0), 30.0), 0.875);
+        assert_eq!(score_document(1.0, 0.5, 100.0, Some(150.0), 30.0), 0.5);
+        assert_eq!(score_document(1.0, 0.5, 100.0, None, 30.0), 1.0);
+    }
+
+    #[test]
     fn query_arguments_select_method_timestamp_weight_and_capacity() {
         let args = Args::try_parse_from([
             "bench",
@@ -749,7 +775,7 @@ mod tests {
         assert_eq!(args.methods, [Method::Retention, Method::MetadataAware]);
         assert_eq!(args.weights, [0.0, 2.0]);
         assert_eq!(args.query_timestamp, 180.0);
-        assert_eq!(args.age_scale_days, 365.0);
+        assert_eq!(args.half_life_days, 90.0);
         assert_eq!(args.retention_capacity.unwrap().get(), 40);
         assert!(
             Args::try_parse_from(["bench", "--data", "unused.fbin", "--methods", "unknown",])
@@ -826,7 +852,7 @@ mod tests {
         assert!(run(with(&[("--weights", "inf")])).is_err());
         assert!(run(with(&[("--query-timestamp", "NaN")])).is_err());
         assert!(run(with(&[("--queries", "50")])).is_err());
-        assert!(run(with(&[("--age-scale-days", "0")])).is_err());
+        assert!(run(with(&[("--half-life-days", "0")])).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -883,7 +909,7 @@ mod tests {
                 Method::MetadataAware,
                 Method::Retention,
             ] {
-                for (weight, timestamp, scale, expected) in [
+                for (weight, timestamp, half_life, expected) in [
                     (0.0, 365.0, 365.0, 0),
                     (100.0, 365.0, 365.0, 1),
                     (100.0, 0.0, 365.0, 0),
@@ -893,7 +919,7 @@ mod tests {
                         method,
                         weight,
                         timestamp: Some(timestamp),
-                        age_scale_days: scale,
+                        half_life_days: half_life,
                         l: 32,
                         k: 1,
                         retention_capacity: NonZeroUsize::new(16).unwrap(),
@@ -910,7 +936,7 @@ mod tests {
                     assert_eq!(
                         *output[0].id(),
                         expected,
-                        "{method:?}, {weight}, {timestamp}, {scale}"
+                        "{method:?}, {weight}, {timestamp}, {half_life}"
                     );
                 }
                 let mut baseline = Vec::new();
@@ -922,7 +948,7 @@ mod tests {
                         method: Method::Vanilla,
                         weight: 0.0,
                         timestamp: None,
-                        age_scale_days: 365.0,
+                        half_life_days: 90.0,
                         l: 32,
                         k: 1,
                         retention_capacity: NonZeroUsize::new(1).unwrap(),
@@ -940,7 +966,7 @@ mod tests {
                         method,
                         weight: 100.0,
                         timestamp: None,
-                        age_scale_days: 365.0,
+                        half_life_days: 90.0,
                         l: 32,
                         k: 1,
                         retention_capacity: NonZeroUsize::new(1).unwrap(),
