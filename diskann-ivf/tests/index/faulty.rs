@@ -13,7 +13,7 @@ use std::{
 
 use diskann_ivf::{
     clustering::{Centers, KMeans},
-    lists::{AssignList, Fit, ListError, MovesTo, PostingLists, RoutedInsert},
+    lists::{AssignList, Fit, ListError, Moves, PostingLists, RoutedInsert},
     ListId, PointId,
 };
 
@@ -92,13 +92,13 @@ impl<L: PostingLists> PostingLists for Faulty<L> {
         self.inner.retire_empty_list(list)
     }
 
-    fn insert(&mut self, batch: RoutedInsert<'_, L::Element>) -> Result<Vec<ListId>, ListError> {
+    fn insert(&mut self, batch: &RoutedInsert<'_, L::Element>) -> Result<(), ListError> {
         self.inner.insert(batch)
     }
 
-    fn reassign(&mut self, groups: &[MovesTo]) -> Result<(), ListError> {
+    fn reassign(&mut self, moves: &Moves) -> Result<(), ListError> {
         self.fault.check(Call::Reassign)?;
-        self.inner.reassign(groups)
+        self.inner.reassign(moves)
     }
 
     fn delete(&mut self, ids: &[PointId]) -> Result<Vec<ListId>, ListError> {

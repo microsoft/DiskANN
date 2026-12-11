@@ -18,7 +18,7 @@ use super::{Candidates, IvfIndex};
 use crate::{
     centroids::{Assign, CentroidRouter},
     clustering::Centers,
-    lists::{AssignList, Fit, MovesTo, RoutedInsert},
+    lists::{AssignList, Fit, Moves, MovesTo, RoutedInsert},
     ListId, Parallelism, PointId,
 };
 
@@ -53,9 +53,10 @@ where
     {
         let destinations = self.centroids.assign(rows).into_ann_result()?;
         let batch = RoutedInsert::try_new(ids, rows, &destinations)?;
-        let touched = self.lists.insert(batch)?;
+        self.lists.insert(&batch)?;
 
         let threshold = self.config.split().threshold.get();
+        let touched = batch.arrivals().map(|(list, _)| list);
         let parents = self.select_lists(touched, |len| len >= threshold);
         let children = self.split(&parents, parallelism)?;
         match self.config.split().reassign_neighbors {
@@ -97,7 +98,7 @@ where
             children.push(child);
         }
 
-        self.lists.reassign(&moves)?;
+        self.lists.reassign(&Moves::try_new(moves)?)?;
         self.retire_pair(plan.parent)?;
         Ok(children)
     }
@@ -137,7 +138,7 @@ where
             .collect();
 
         let plans = parallelism.try_map(&candidates, |candidates| self.plan_moves(candidates))?;
-        let moves: Vec<_> = plans.into_iter().flatten().collect();
+        let moves = Moves::try_new(plans.into_iter().flatten().collect())?;
         self.lists.reassign(&moves)?;
         Ok(())
     }

@@ -6,7 +6,7 @@
 //! Packed posting lists and their lookup by list ID.
 
 use std::{
-    collections::{hash_map::Entry, BTreeMap, HashMap},
+    collections::{hash_map::Entry, HashMap},
     num::NonZeroUsize,
 };
 
@@ -57,8 +57,11 @@ impl<U: Copy> Lists<U> {
     }
 
     /// Make room for each list's arrivals, so that pushing them does not allocate.
-    pub(super) fn reserve(&mut self, arrivals: &BTreeMap<ListId, usize>) -> Result<(), ListError> {
-        for (&id, &count) in arrivals {
+    pub(super) fn reserve(
+        &mut self,
+        arrivals: impl IntoIterator<Item = (ListId, usize)>,
+    ) -> Result<(), ListError> {
+        for (id, count) in arrivals {
             let list = self.get_mut(id)?;
             list.ids.try_reserve(count)?;
             list.units
@@ -186,11 +189,10 @@ mod tests {
     #[test]
     fn an_impossible_reservation_is_an_error() {
         let mut lists = one_list();
-        let arrivals = |count| BTreeMap::from([(LIST, count)]);
         assert_matches!(
-            lists.reserve(&arrivals(usize::MAX / 2)),
+            lists.reserve([(LIST, usize::MAX / 2)]),
             Err(ListError::Reserve(_))
         );
-        assert!(lists.reserve(&arrivals(4)).is_ok());
+        assert!(lists.reserve([(LIST, 4)]).is_ok());
     }
 }

@@ -13,7 +13,7 @@ use std::{
 
 use diskann_ivf::{
     clustering::{Centers, KMeans},
-    lists::{AssignList, Fit, ListError, MovesTo, PostingLists, RoutedInsert},
+    lists::{AssignList, Fit, ListError, Moves, MovesTo, PostingLists, RoutedInsert},
     ListId, PointId,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
@@ -195,12 +195,9 @@ where
         let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
         let ids = point_ids(ids);
         let batch = RoutedInsert::try_new(&ids, rows, lists).unwrap();
-        let entered = self
-            .lists
-            .insert(batch)
+        self.lists
+            .insert(&batch)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-        let expected: BTreeSet<_> = lists.iter().copied().collect();
-        assert_eq!(entered, Vec::from_iter(expected), "{ctx}: lists entered");
         for ((&id, &list), row) in ids.iter().zip(lists).zip(rows.rows()) {
             self.reference.insert(id, list, row.to_vec());
         }
@@ -213,19 +210,18 @@ where
         let dim = self.dim();
         self.rejected(&format!("insert of {ids:?} into {lists:?}"), |l| {
             let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), dim).unwrap();
-            l.insert(RoutedInsert::try_new(&point_ids(ids), rows, lists)?)
+            l.insert(&RoutedInsert::try_new(&point_ids(ids), rows, lists)?)
         })
     }
 
-    pub(crate) fn reassign(&mut self, groups: &[MovesTo]) {
+    pub(crate) fn reassign(&mut self, groups: Vec<MovesTo>) {
         let ctx = self.begin(format_args!("reassign {groups:?}"));
+        let moves = Moves::try_new(groups).unwrap_or_else(|err| panic!("{ctx}: {err}"));
         self.lists
-            .reassign(groups)
+            .reassign(&moves)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-        for group in groups {
-            for &id in &group.points {
-                self.reference.relocate(id, group.to);
-            }
+        for (id, to) in moves.routes() {
+            self.reference.relocate(id, to);
         }
         self.verify(&ctx);
     }

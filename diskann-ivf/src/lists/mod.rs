@@ -16,7 +16,7 @@ use diskann::ANNError;
 use diskann_utils::views::rowmajor::LayoutError;
 use thiserror::Error;
 
-pub use batch::{MovesTo, RoutedInsert};
+pub use batch::{Moves, MovesTo, RoutedInsert};
 pub use format::{LengthMismatch, Plain};
 pub use packed::PackedLists;
 
@@ -63,20 +63,19 @@ pub trait PostingLists {
     /// The list is not live, or it holds points.
     fn retire_empty_list(&mut self, list: ListId) -> Result<(), ListError>;
 
-    /// Insert the routed points and return the distinct lists they entered, in `ListId` order.
+    /// Insert the batch's points.
     ///
     /// # Errors
-    /// The rows are not [`Self::dim`] wide, an ID repeats or is already live, a destination is
-    /// not live, or the storage rejects a row.
-    fn insert(&mut self, batch: RoutedInsert<'_, Self::Element>) -> Result<Vec<ListId>, ListError>;
+    /// The rows are not [`Self::dim`] wide, an ID is already live, a destination is not live,
+    /// or the storage rejects a row.
+    fn insert(&mut self, batch: &RoutedInsert<'_, Self::Element>) -> Result<(), ListError>;
 
-    /// Apply all groups as one batch, in group and point order. Groups may share a destination.
-    /// An empty group needs no live destination. A point already at its destination stays.
+    /// Apply the moves in group and point order. Groups may share a destination. An empty group
+    /// needs no live destination. A point already at its destination stays.
     ///
     /// # Errors
-    /// A point repeats anywhere in the batch, a point is not live, or a point's destination
-    /// is not live.
-    fn reassign(&mut self, groups: &[MovesTo]) -> Result<(), ListError>;
+    /// A point is not live, or a point's destination is not live.
+    fn reassign(&mut self, moves: &Moves) -> Result<(), ListError>;
 
     /// Delete a set of live points and return the distinct lists they left, in `ListId` order.
     /// A repeated ID is deleted once.

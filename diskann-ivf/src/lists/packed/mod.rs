@@ -9,13 +9,13 @@ mod list;
 mod plain;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     num::NonZeroUsize,
 };
 
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 
-use super::{format::RowFormat, ListError, MovesTo, PostingLists, RoutedInsert};
+use super::{format::RowFormat, ListError, Moves, PostingLists, RoutedInsert};
 use crate::{ListId, PointId};
 use list::{List, Lists};
 
@@ -102,7 +102,7 @@ impl<F: RowFormat> PostingLists for PackedLists<F> {
         self.lists.remove_empty(list)
     }
 
-    fn insert(&mut self, batch: RoutedInsert<'_, F::Element>) -> Result<Vec<ListId>, ListError> {
+    fn insert(&mut self, batch: &RoutedInsert<'_, F::Element>) -> Result<(), ListError> {
         let rows = batch.rows();
         let dim = self.dim().get();
         if rows.ncols() != dim {
@@ -111,18 +111,13 @@ impl<F: RowFormat> PostingLists for PackedLists<F> {
                 actual: rows.ncols(),
             });
         }
-        let mut seen = HashSet::with_capacity(rows.nrows());
-        let mut arrivals = BTreeMap::new();
-        for (id, to) in batch.routes() {
-            if self.locations.contains_key(&id) {
-                return Err(ListError::PointAlreadyPresent(id));
-            }
-            if !seen.insert(id) {
-                return Err(ListError::RepeatedPoint(id));
-            }
-            *arrivals.entry(to).or_default() += 1;
+        if let Some((id, _)) = batch
+            .routes()
+            .find(|(id, _)| self.locations.contains_key(id))
+        {
+            return Err(ListError::PointAlreadyPresent(id));
         }
-        self.lists.reserve(&arrivals)?;
+        self.lists.reserve(batch.arrivals())?;
         self.locations.try_reserve(rows.nrows())?;
 
         // Encode every row before the first change, so a row the format rejects changes nothing.
@@ -139,38 +134,29 @@ impl<F: RowFormat> PostingLists for PackedLists<F> {
         for ((id, list), row) in batch.routes().zip(encoded.rows()) {
             self.attach(id, list, row)?;
         }
-        Ok(arrivals.into_keys().collect())
+        Ok(())
     }
 
-    fn reassign(&mut self, groups: &[MovesTo]) -> Result<(), ListError> {
-        let mut seen = HashSet::new();
-        let mut arrivals = BTreeMap::new();
-        for group in groups {
-            for &id in &group.points {
-                if !seen.insert(id) {
-                    return Err(ListError::RepeatedPoint(id));
-                }
-                let at = self.locations.get(&id).ok_or(ListError::UnknownPoint(id))?;
-                if at.list != group.to {
-                    *arrivals.entry(group.to).or_default() += 1;
-                }
-            }
+    fn reassign(&mut self, moves: &Moves) -> Result<(), ListError> {
+        if let Some((id, _)) = moves
+            .routes()
+            .find(|(id, _)| !self.locations.contains_key(id))
+        {
+            return Err(ListError::UnknownPoint(id));
         }
-        self.lists.reserve(&arrivals)?;
+        self.lists.reserve(moves.arrivals())?;
 
         // Each move copies its encoded row, unchanged, through this buffer.
         let mut row = vec![F::Unit::default(); self.format.encoded_width().get()];
-        for group in groups {
-            for &id in &group.points {
-                // An earlier move may have changed the point's offset, so look it up now.
-                let from = *self.locations.get(&id).ok_or(ListError::UnknownPoint(id))?;
-                if from.list != group.to {
-                    let source = self.lists.get(from.list)?.as_matrix()?;
-                    let stored = source.get_row(from.offset);
-                    row.copy_from_slice(stored.ok_or(ListError::Inconsistent(id))?);
-                    self.detach(id, from)?;
-                    self.attach(id, group.to, &row)?;
-                }
+        for (id, to) in moves.routes() {
+            // An earlier move may have changed the point's offset, so look it up now.
+            let from = *self.locations.get(&id).ok_or(ListError::UnknownPoint(id))?;
+            if from.list != to {
+                let source = self.lists.get(from.list)?.as_matrix()?;
+                let stored = source.get_row(from.offset);
+                row.copy_from_slice(stored.ok_or(ListError::Inconsistent(id))?);
+                self.detach(id, from)?;
+                self.attach(id, to, &row)?;
             }
         }
         Ok(())
@@ -199,7 +185,7 @@ mod tests {
     use diskann::ANNError;
 
     use super::*;
-    use crate::lists::format::sealed::Sealed;
+    use crate::lists::{format::sealed::Sealed, MovesTo};
 
     const LIST: ListId = ListId::new(5);
     const OTHER: ListId = ListId::new(7);
@@ -247,11 +233,11 @@ mod tests {
         points: &[u32],
         values: &[f32],
         destinations: &[ListId],
-    ) -> Result<Vec<ListId>, ListError> {
+    ) -> Result<(), ListError> {
         let points = ids(points);
         let batch =
             RoutedInsert::try_new(&points, rowmajor::Ref::column_vector(values), destinations)?;
-        lists.insert(batch)
+        lists.insert(&batch)
     }
 
     #[test]
@@ -285,7 +271,7 @@ mod tests {
             &[LIST; 4],
         )?;
         insert_column(&mut lists, &[20, 21], &[5.0, 6.0], &[OTHER; 2])?;
-        lists.reassign(&[
+        lists.reassign(&Moves::try_new(vec![
             MovesTo {
                 to: OTHER,
                 points: ids(&[10, 13]),
@@ -298,7 +284,7 @@ mod tests {
                 to: OTHER,
                 points: ids(&[11]),
             },
-        ])?;
+        ])?)?;
         // 13 first fills 10's slot in LIST, then fills 20's slot in OTHER.
         assert_eq!(
             lists.members(OTHER),
@@ -332,10 +318,10 @@ mod tests {
         };
 
         assert_matches!(corrupted()?.delete(&[id]), Err(ListError::Inconsistent(bad)) if bad == id);
-        let moves = [MovesTo {
+        let moves = Moves::try_new(vec![MovesTo {
             to: OTHER,
             points: vec![id],
-        }];
+        }])?;
         assert_matches!(corrupted()?.reassign(&moves), Err(ListError::Inconsistent(bad)) if bad == id);
         Ok(())
     }

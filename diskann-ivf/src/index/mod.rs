@@ -132,21 +132,25 @@ impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
         Ok(())
     }
 
-    /// Filter the sorted, distinct lists returned by a batch without reordering them.
+    /// The lists among `lists` whose size passes `select`, in the given order.
     fn select_lists(
         &self,
-        mut touched: Vec<ListId>,
+        lists: impl IntoIterator<Item = ListId>,
         select: impl Fn(usize) -> bool,
     ) -> Vec<ListId> {
-        touched.retain(|&list| {
-            self.lists
-                .members(list)
-                .is_some_and(|members| select(members.len()))
-        });
-        touched
+        lists
+            .into_iter()
+            .filter(|&list| {
+                self.lists
+                    .members(list)
+                    .is_some_and(|members| select(members.len()))
+            })
+            .collect()
     }
 
     /// Group the members of `candidates.list` by their nearest destination without moving them.
+    /// Members nearest the list itself stay, so they get no group; every planned point moves,
+    /// and the lists reserve room only for points that arrive.
     fn plan_moves(&self, candidates: &Candidates) -> ANNResult<Vec<MovesTo>>
     where
         L: AssignList,
@@ -161,7 +165,54 @@ impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
             .destinations
             .iter()
             .zip(groups)
+            .filter(|&(&to, _)| to != candidates.list)
             .map(|(&to, points)| MovesTo { to, points })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use super::*;
+    use crate::{
+        clustering::KMeans,
+        lists::{PackedLists, Plain},
+        Parallelism, PointId,
+    };
+
+    /// Points nearest their own list stay without a move, so no planned group targets it.
+    #[test]
+    fn planned_moves_leave_out_the_list_itself() -> ANNResult<()> {
+        let one = NonZeroUsize::MIN;
+        let split = SplitConfig {
+            threshold: NonZeroUsize::new(8).unwrap(),
+            kmeans: KMeans::new(NonZeroUsize::new(2).unwrap(), 1),
+            reassign_neighbors: None,
+        };
+        let merge = MergeConfig {
+            threshold: one,
+            neighbors: one,
+        };
+        let mut index = IvfIndex::with_seeds(
+            IvfConfig::new(split, merge)?,
+            PackedLists::new(Plain::<f32>::new(one)),
+            FlatCentroids::new(one),
+            rowmajor::Ref::column_vector(&[0.0, 10.0]),
+        )?;
+        let ids = [1, 2].map(PointId::new);
+        let rows = rowmajor::Ref::column_vector(&[1.0, 2.0]);
+        index.insert_batch(&ids, rows, Parallelism::Sequential)?;
+
+        let [own, other] = [0, 1].map(ListId::new);
+        let candidates = Candidates {
+            list: own,
+            destinations: vec![own, other],
+        };
+        let groups = index.plan_moves(&candidates)?;
+        let planned: Vec<_> = groups.iter().map(|g| (g.to, g.points.len())).collect();
+        assert_eq!(planned, [(other, 0)]);
+        Ok(())
     }
 }

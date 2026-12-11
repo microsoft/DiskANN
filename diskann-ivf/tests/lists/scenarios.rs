@@ -11,7 +11,7 @@ use std::{assert_matches, num::NonZeroUsize};
 use diskann::ANNError;
 use diskann_ivf::{
     clustering::{Centers, KMeans, KMeansError},
-    lists::{AssignList, Fit, ListError, PackedLists, Plain, RoutedInsert},
+    lists::{AssignList, Fit, ListError, Moves, PackedLists, Plain, RoutedInsert},
     ListId, PointId,
 };
 use diskann_utils::views::rowmajor;
@@ -77,7 +77,7 @@ where
     let mut h = Harness::new(lists, 0x3c4f_9d2e_a7b1_6085, ctx);
     h.create_lists(&[A, B, C]);
     h.insert(&[5, 6, 1, 2, 3, 4], &[B, B, A, A, A, A]);
-    h.reassign(&[
+    h.reassign(vec![
         moves_to(C, &[1, 4]),
         moves_to(A, &[3, 5]),
         moves_to(C, &[2]),
@@ -129,7 +129,7 @@ where
             .chunks(2)
             .map(|ids| moves_to(pick(&lists, h.rng()), ids))
             .collect();
-        h.reassign(&moves);
+        h.reassign(moves);
 
         let mut ids: Vec<u32> = h
             .live_points()
@@ -146,7 +146,7 @@ where
             .chunks(2)
             .map(|ids| moves_to(pick(&others, h.rng()), ids))
             .collect();
-        h.reassign(&moves);
+        h.reassign(moves);
         h.retire_list(victim);
         h.create_lists(&[ListId::new(LISTS + round)]);
     }
@@ -170,7 +170,7 @@ where
     let wide = rowmajor::Ref::try_from_data(&data[..dim + 1], 1, dim + 1).unwrap();
 
     let err = h.rejected("insert of a wide row", |l| {
-        l.insert(RoutedInsert::try_new(&[fresh], wide, &[A])?)
+        l.insert(&RoutedInsert::try_new(&[fresh], wide, &[A])?)
     });
     assert_matches!(err, DimensionMismatch { expected, actual } if expected == dim && actual == dim + 1);
     let err = h.insert_rejected(&[100, 100], &[A, B]);
@@ -181,15 +181,21 @@ where
     assert_matches!(err, UnknownList(C));
 
     let err = h.rejected("move of an unknown ID", |l| {
-        l.reassign(&[moves_to(B, &[1, 100])])
+        l.reassign(&Moves::try_new(vec![moves_to(B, &[1, 100])])?)
     });
     assert_matches!(err, UnknownPoint(id) if id == fresh);
     let err = h.rejected("a no-op repeated in a later group", |l| {
-        l.reassign(&[moves_to(A, &[1, 2]), moves_to(B, &[3, 1])])
+        l.reassign(&Moves::try_new(vec![
+            moves_to(A, &[1, 2]),
+            moves_to(B, &[3, 1]),
+        ])?)
     });
     assert_matches!(err, RepeatedPoint(id) if id == live);
     let err = h.rejected("unknown destination in the last group", |l| {
-        l.reassign(&[moves_to(B, &[1, 2]), moves_to(C, &[3])])
+        l.reassign(&Moves::try_new(vec![
+            moves_to(B, &[1, 2]),
+            moves_to(C, &[3]),
+        ])?)
     });
     assert_matches!(err, UnknownList(C));
     let err = h.rejected("delete of an unknown ID", |l| l.delete(&[live, fresh]));
@@ -222,8 +228,8 @@ where
     assert_matches!(err, UnknownList(C));
 
     h.insert(&[], &[]);
-    h.reassign(&[]);
-    h.reassign(&[moves_to(C, &[])]);
+    h.reassign(vec![]);
+    h.reassign(vec![moves_to(C, &[])]);
     h.delete(&[]);
 }
 
