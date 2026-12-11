@@ -62,9 +62,8 @@ trait PostingLists {
     fn create_list(&mut self, list: ListId) -> Result<(), ListError>;
     fn retire_empty_list(&mut self, list: ListId) -> Result<(), ListError>;
 
-    fn insert(&mut self, ids: &[PointId], rows: rowmajor::Ref<'_, Self::Element>,
-              destinations: &[ListId]) -> Result<(), ListError>;
-    fn reassign(&mut self, moves: &[Move]) -> Result<(), ListError>;
+    fn insert(&mut self, batch: RoutedInsert<'_, Self::Element>) -> Result<Vec<ListId>, ListError>;
+    fn reassign(&mut self, groups: &[MovesTo]) -> Result<(), ListError>;
     fn delete(&mut self, ids: &[PointId]) -> Result<Vec<ListId>, ListError>;
 }
 
@@ -77,14 +76,15 @@ trait AssignList: PostingLists {
         -> Result<Vec<Vec<PointId>>, ListError>;
 }
 
-struct Move { pub id: PointId, pub to: ListId }
+struct MovesTo { pub to: ListId, pub points: Vec<PointId> }
 ```
 
 - **All or nothing:** A call that returns an error changes nothing, so a caller never has to ask which part of a batch was applied. The exception is `ListError::Inconsistent`, which reports broken bookkeeping: a bug, not bad input. Discard the lists after one.
 - **Errors:** Every implementation reports the same [`ListError`](src/lists/mod.rs), so callers match validation failures by variant without downcasting, and the index propagates them with a bare `?`. An implementation's own failure, such as a row format rejecting a row, travels in `ListError::Storage` as an `ANNError`; converting a `ListError` to `ANNError` forwards it unchanged.
 - **Growth:** A call that adds points or lists reserves room for them before its first change, and reports a failure to reserve as `ListError::Reserve` rather than aborting.
 - **List lifecycle:** The index supplies list IDs; the lists never issue or recycle them. `members` distinguishes an empty live list (`Some(&[])`) from an unknown or retired list (`None`). Retirement rejects a nonempty list. `with_seeds` uses `is_empty` to require lists that hold nothing.
-- **Batch operations:** `insert` takes one row and destination per ID; an ID that repeats or is already live is an error. `reassign` takes one `Move` per point: a repeated point is an error, and a move to the point's own list does nothing. A delete batch is a set: repeating a present ID in one call deletes it once; deleting it in a later call is an error. On success, `delete` returns the distinct lists that the batch touched, in no particular order, so the index can check them for underflow.
+- **Insert and delete:** `RoutedInsert::try_new` borrows the inputs and checks that there is one row and one destination per ID, without allocating. The lists still check the row width, that IDs are new and distinct, and that destinations are live. Delete treats its IDs as a set: repeating a live ID deletes it once; an unknown ID rejects the batch. Both operations return the distinct lists touched, sorted by `ListId`, so the index only filters by size.
+- **Reassign:** Pass assignment's point groups through with their destination IDs. The whole batch applies in group and point order; several groups may share a destination. An empty group is ignored, even if its destination is not live. A point already at its destination stays but still counts for duplicate detection across the batch.
 - **Member order:** Member order is unspecified and may change with any mutation, so callers plan moves by point ID. The computations take a list's rows in the order that `members` lists them.
 - **Computations over stored rows:** Rows never leave the lists. `fit_centers` fits k-means in member order. `assign_list` returns one group per supplied center, including empty groups. Members stay in member order within each group; the first center wins a tie. The index pairs groups with destination IDs by position; assignment itself moves nothing. A format can implement either computation without choosing the other's representation or algorithm.
 
@@ -97,8 +97,12 @@ Alternatives considered: a `Partition<P: VectorStore>` owned membership and forw
 ```rust,ignore
 struct PackedLists<F: RowFormat> {
     format: F,
-    lists: HashMap<ListId, List<F::Unit>>,
+    lists: Lists<F::Unit>,
     locations: HashMap<PointId, Location>,
+}
+
+struct Lists<U> {
+    lists: HashMap<ListId, List<U>>,
 }
 
 struct List<U> {
@@ -110,15 +114,15 @@ struct List<U> {
 struct Location { list: ListId, offset: usize }
 ```
 
-**Layout invariant:** Every live point has one `Location`, and its list's `ids[offset]` is that point. Insert appends. Removal moves the list's last member, its ID and its row, into the gap, and that member inherits the removed point's offset. This gives expected amortized O(1) insert, membership check, and removal without a per-list hash set. Offsets are private.
+**Layout invariant:** Every live point has one `Location`, and its list's `ids[offset]` is that point. `Lists` owns lookup, creation, retirement, and reservation by list ID. `PackedLists` keeps each point's location in sync with its row through two operations: `attach` appends a row and records its location, and `detach` swap-removes a row and repairs the offset of the member that fills the gap. Insert appends. Removal moves the list's last member, its ID and its row, into the gap, and that member inherits the removed point's offset. This gives expected amortized O(1) insert, membership check, and removal without a per-list hash set. Offsets are private.
 
 **Move example:** Move `42` from `A = [42, 9]` to an empty `B`. Point `9` and its row now occupy `(A, 0)`, and `42` and its row occupy `(B, 0)`, so a later delete of `42` finds `B` directly. A move copies the encoded row as it is; it never decodes or re-encodes it, so a point's score does not change when it moves.
 
 **Operations:** Each call checks everything that can fail, encodes new rows, and reserves room for every change before its first change, so committing neither fails nor allocates.
 
-1. **Insert:** Check the batch's shape, that each ID is new and appears once, and that each destination is live. Reserve room in each destination and in the location map, then encode the whole batch into scratch. Only then append each encoded row to its list and record its location. A row that the format rejects changes nothing.
-2. **Reassign:** Check that each point is live and appears once and that each destination is live, and reserve room in the destinations that gain points. Each move then copies the point's encoded row to the end of its new list, removes it from its old one, and overwrites the point's location in place, because removing and reinserting a map entry could allocate.
-3. **Delete:** Check that every ID is live, then remove each point with its row and forget its location.
+1. **Insert:** Validate row width and IDs and count arrivals by destination. Reserve room in each live destination and in the location map, then encode the whole batch into scratch. Only then append each encoded row and record its location. A row that the format rejects changes nothing.
+2. **Reassign:** Validate all points and reserve the total arrivals per destination across groups, excluding same-list moves. Each move then looks up the point's current offset, since an earlier move may have changed it, copies its encoded row into a one-row buffer, detaches it, and attaches it to the destination, overwriting its location in place. The buffer costs one extra row copy per move and lets a move reuse insert's `attach` and delete's `detach`. Appending straight from the source list avoids that copy but needs both lists borrowed at once and a separate transfer path.
+3. **Delete:** Validate every ID and record its source list. Then forget each location and detach its row. A repeated ID no longer has a location and needs no second removal.
 
 **Computations:** The [plain implementations](src/lists/packed/plain.rs) borrow the packed units as a matrix with one row per member. `Plain<f32>` passes that matrix directly to k-means; `Plain<f16>` widens it once because k-means takes `f32`. Assignment is shared across plain types whose native rows `SquaredL2` can compare with `f32` centers, without decoding into scratch. A quantized format can instead decode for fitting and score its codes directly for assignment.
 
@@ -132,9 +136,9 @@ This costs one row copy per insert, which is small next to routing the row again
 
 - [x] Reserve persistent growth fallibly; allocate per-call scratch normally.
 
-The lists, their members and rows, and the location map grow through `try_reserve` before the first change, so running out of memory is `ListError::Reserve` and changes nothing. Per-call scratch, such as the encoded batch, the widened `f16` rows for k-means, and the sets that detect repeated IDs, allocates normally; a matrix too large to describe is `ListError::TooLarge`.
+The lists, their members and rows, and the location map grow through `try_reserve` before the first change, so running out of memory is `ListError::Reserve` and changes nothing. Per-call scratch, such as the encoded batch, the widened `f16` rows for k-means, the row that moves copy through, and the sets that detect repeated IDs, allocates normally; a matrix too large to describe is `ListError::TooLarge`.
 
-**Rollback test cases:** A rejected encoding leaves the lists unchanged, and the rejected IDs never become visible. Plain rows cannot fail once their length is checked, so the unit tests use a failing format of their own. `List` is tested directly for rows that follow their members through removals, for an impossible reservation, and for calls with broken bookkeeping, which it reports as `Inconsistent` rather than panicking.
+**Rollback test cases:** A rejected encoding leaves the lists unchanged, and the rejected IDs never become visible. Plain rows cannot fail once their length is checked, so the unit tests use a failing format of their own. `List` is tested directly for rows that follow their members through removals and for a removal at the wrong offset, which it reports as `Inconsistent` rather than panicking; `Lists` is tested for an impossible reservation. A location past the end of its list is `Inconsistent` for both a delete and a move.
 
 #### Row formats
 
@@ -164,15 +168,15 @@ The two plain formats share one checked slice copy. A wrong input or destination
 
 - [x] Each implementation declares one input element type, and a batch's rows arrive as `rowmajor::Ref<'_, Self::Element>`. Revisit when adding quantized formats such as MinMax.
 
-The lists take a whole batch per call and check its shape before changing anything. Three options were compared:
+The lists take a whole batch per call. Three input representations were compared:
 
 | | (a) `type Element` (chosen) | (b′) `Insert<E>` | (b) `Insert<B>` + `Batch` |
 | --- | --- | --- | --- |
-| Lists input | `insert(ids, rowmajor::Ref<'_, Self::Element>, destinations)` | One `Insert<E>` impl per accepted element; `insert(ids, rowmajor::Ref<'_, E>, destinations)` | One `Insert<B>` impl per accepted batch type; `insert(ids, B, destinations)` |
+| Lists input | `insert(RoutedInsert<'_, Self::Element>)` | One `Insert<E>` impl per accepted element; `insert(RoutedInsert<'_, E>)` | One `Insert<B>` impl per accepted batch type; `insert(ids, B, destinations)` |
 | Caller's batch | `rowmajor::Ref<'_, L::Element>` | `rowmajor::Ref<'_, E>` | Any `B: Batch` that the lists accept |
 | Input types per implementation | One | Several element types | Anything a batch yields |
 | Inputs that are not dense rows | No | No | Yes: multi-vector, sparse, or pre-encoded |
-| Up-front shape check | Lists compare rows and columns | Same as (a) | Needs a shape hook on `Batch` |
+| Up-front shape check | `RoutedInsert` checks counts; lists check width | Same as (a) | Needs a shape hook on `Batch` |
 | Router key | `Assign<E>` | `Assign<E>` | `Assign<B>` |
 
 - **(a)** needs no lifetime-parameterized associated types or higher-ranked bounds. A format's input `Element` and storage `Unit` are already independent, so "`f32` in, `f16` stored" is just another format.
@@ -254,7 +258,8 @@ trait Assign<E>: CentroidRouter {
 
 ```rust,ignore
 let destinations = self.centroids.assign(rows).into_ann_result()?;
-self.lists.insert(ids, rows, &destinations)?;
+let batch = RoutedInsert::try_new(ids, rows, &destinations)?;
+let touched = self.lists.insert(batch)?;
 ```
 
 `FlatCentroids` implements `Assign<E>` once, for every `E` that `SquaredL2` can compare with an `f32` centroid: today `f32` and `f16`. The kernel converts `f16` as it goes, so rows aren't widened into scratch first, and lists whose element type the kernel doesn't support fail to compile at `insert_batch`. `assign` scans the live centroids and breaks ties by `ListId` as it compares, so it needs no sorted copy.
@@ -341,7 +346,7 @@ impl<L: AssignList + Sync, C: CentroidRouter + Sync> IvfIndex<L, C> {
 
 **Rounds:** Each maintenance round plans its changes from `&self`, in parallel under `Parallelism::Rayon`, then commits the plans in `ListId` order from `&mut self`. The router searches centroids, the posting lists compute over their rows, and the index decides what changes:
 
-1. **Split:** After routing and inserting a batch, each touched list with at least `split.threshold` members is a parent. Planning fits the parent's children and groups its members by nearest child. Committing opens a pair per child, moves each group to its child, and retires the parent.
+1. **Split:** After routing and inserting a batch, each touched list with at least `split.threshold` members is a parent. Planning fits the parent's children and groups its members by nearest child. Committing opens every child, including those with no members, binds the groups to those new IDs, and makes one `reassign` call before retiring the parent.
 2. **Reassign:** Unless `split.reassign_neighbors` is `None`, each new child chooses that many nearest lists, and each child and each list it chose are linked in both directions. Each linked list's members are compared with its own centroid first, then its links in `ListId` order: a child's members may move to the lists it chose, and a chosen list's members to the children that chose it. Listing a list first keeps a member in place on a tie. All moves commit as one `reassign`.
 3. **Merge:** After a delete batch, each touched list with fewer than `merge.threshold` members finds its `merge.neighbors` nearest lists outside that set. Its members move to their nearest neighbor, and it retires. A list with no eligible neighbor stays.
 
@@ -391,10 +396,11 @@ src/
   ids.rs                 PointId and ListId
   parallel.rs            Parallelism, and the ordered map that plans maintenance
   lists/
-    mod.rs               PostingLists, Fit, AssignList, Move, and ListError
+    mod.rs               PostingLists, Fit, AssignList, and ListError
+    batch.rs             Checked borrowed inserts and moves grouped by destination
     packed/
-      mod.rs             PackedLists: checks, reservations, locations, and batch mutations
-      list.rs            List: one list's members and their encoded rows, in the same order
+      mod.rs             PackedLists: batch validation, and attach and detach with point locations
+      list.rs            Lists: lookup and lifecycle by ID; List: members and their packed rows
       plain.rs           Fit and AssignList for plain f32 and f16 rows
     format/
       mod.rs             Sealed RowFormat contract
@@ -440,7 +446,7 @@ Expose the index and caller-facing configuration through the crate root and keep
 - Use [typed IDs and sizes](../diskann-inmem/src/num.rs) to distinguish caller identities, list identities, and physical offsets. The first implementation uses distinct `u32` newtypes for point and list IDs; offsets stay private.
 - Use `NonZeroUsize` for every size that must be positive: row dimensions and widths (`Plain::new`, `RowFormat::logical_dim` and `encoded_width`, `PostingLists::dim`, `FlatCentroids::new`), `KMeans::k`, the split threshold, and the merge threshold and neighbor count. Where turning a feature off is a real choice, make it explicit with `Option<NonZeroUsize>`: `split.reassign_neighbors` is `None` for no reassignment. Keep `usize` where zero is an ordinary value: Lloyd's `iterations` (keep the seeds) and the `count` of `nearest_lists` (no neighbors). Internal counts and offsets, and the sizes that errors report, stay `usize`.
 - Follow the [in-memory provider's publication order](../diskann-inmem/src/provider/mod.rs): validate and reserve, do the fallible work, such as encoding rows, then publish without another fallible step. Borrow state rather than exposing mutable maps or adding locks where `&mut self` already excludes readers.
-- Give a component's expected validation failures concrete types, as in the [in-memory ID map](../diskann-inmem/src/ids.rs). Convert to [`ANNError`](../diskann/src/error/ann_error.rs) at algorithm boundaries with caller tracking; preserve the original cause of storage failures. Report a broken private invariant as a distinct error rather than panicking.
+- Give a component's expected validation failures concrete types, as in the [in-memory ID map](../diskann-inmem/src/ids.rs). Convert to [`ANNError`](../diskann/src/error/ann_error.rs) at algorithm boundaries with caller tracking; preserve the original cause of storage failures. Report bookkeeping that disagrees across structures, such as a point's location and its list's members, as a distinct error rather than panicking. A precondition that the caller guarantees by construction, such as the width of a row it encoded, is a debug assertion.
 - Keep error plumbing minimal: propagate with `?` and add no context. Let `#[from]` and `convert_error!` do conversions; convert an associated `Error` type with one `into_ann_result()`, as `diskann`'s graph index does. The posting lists share one error type, so the index propagates their errors with a bare `?`, and the lists wrap a format failure with one `map_err(ListError::storage)`.
 - If an agreed contract cannot support an operation, stop at the failing case, identify the contract and the change it needs, and review it before proceeding. Do not add a fallback or a mutable accessor just to get past it.
 

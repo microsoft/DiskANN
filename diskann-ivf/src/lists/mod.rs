@@ -6,15 +6,17 @@
 //! Posting lists: which list holds each point, the point's stored row, and the computations
 //! over a list's rows that list maintenance needs.
 
+mod batch;
 mod format;
 mod packed;
 
 use std::{collections::TryReserveError, num::NonZeroUsize};
 
 use diskann::ANNError;
-use diskann_utils::views::rowmajor::{self, LayoutError};
+use diskann_utils::views::rowmajor::LayoutError;
 use thiserror::Error;
 
+pub use batch::{MovesTo, RoutedInsert};
 pub use format::{LengthMismatch, Plain};
 pub use packed::PackedLists;
 
@@ -61,26 +63,23 @@ pub trait PostingLists {
     /// The list is not live, or it holds points.
     fn retire_empty_list(&mut self, list: ListId) -> Result<(), ListError>;
 
-    /// Insert row `i` of `rows` as `ids[i]` into `destinations[i]`.
+    /// Insert the routed points and return the distinct lists they entered, in `ListId` order.
     ///
     /// # Errors
-    /// The inputs differ in length, the rows are not [`Self::dim`] wide, an ID repeats or is
-    /// already live, a destination is not live, or the storage rejects a row.
-    fn insert(
-        &mut self,
-        ids: &[PointId],
-        rows: rowmajor::Ref<'_, Self::Element>,
-        destinations: &[ListId],
-    ) -> Result<(), ListError>;
+    /// The rows are not [`Self::dim`] wide, an ID repeats or is already live, a destination is
+    /// not live, or the storage rejects a row.
+    fn insert(&mut self, batch: RoutedInsert<'_, Self::Element>) -> Result<Vec<ListId>, ListError>;
 
-    /// Move each point to its list. A point that is already there stays.
+    /// Apply all groups as one batch, in group and point order. Groups may share a destination.
+    /// An empty group needs no live destination. A point already at its destination stays.
     ///
     /// # Errors
-    /// A point repeats or is not live, or a list is not live.
-    fn reassign(&mut self, moves: &[Move]) -> Result<(), ListError>;
+    /// A point repeats anywhere in the batch, a point is not live, or a point's destination
+    /// is not live.
+    fn reassign(&mut self, groups: &[MovesTo]) -> Result<(), ListError>;
 
-    /// Delete a set of live points, and return the distinct lists that they left, in no
-    /// particular order. A repeated ID is deleted once.
+    /// Delete a set of live points and return the distinct lists they left, in `ListId` order.
+    /// A repeated ID is deleted once.
     ///
     /// # Errors
     /// An ID is not live, including one that an earlier call deleted.
@@ -105,13 +104,6 @@ pub trait AssignList: PostingLists {
     /// The list is not live, its rows cannot be read, or the centers are not [`PostingLists::dim`]
     /// wide.
     fn assign_list(&self, list: ListId, centers: &Centers) -> Result<Vec<Vec<PointId>>, ListError>;
-}
-
-/// A point, and the list it moves to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Move {
-    pub id: PointId,
-    pub to: ListId,
 }
 
 /// Errors from posting-list storage, fitting, and assignment. [`Self::Storage`] carries an

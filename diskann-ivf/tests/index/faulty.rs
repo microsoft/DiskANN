@@ -13,10 +13,9 @@ use std::{
 
 use diskann_ivf::{
     clustering::{Centers, KMeans},
-    lists::{AssignList, Fit, ListError, Move, PostingLists},
+    lists::{AssignList, Fit, ListError, MovesTo, PostingLists, RoutedInsert},
     ListId, PointId,
 };
-use diskann_utils::views::rowmajor;
 
 /// A call that can be made to fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,18 +92,13 @@ impl<L: PostingLists> PostingLists for Faulty<L> {
         self.inner.retire_empty_list(list)
     }
 
-    fn insert(
-        &mut self,
-        ids: &[PointId],
-        rows: rowmajor::Ref<'_, L::Element>,
-        destinations: &[ListId],
-    ) -> Result<(), ListError> {
-        self.inner.insert(ids, rows, destinations)
+    fn insert(&mut self, batch: RoutedInsert<'_, L::Element>) -> Result<Vec<ListId>, ListError> {
+        self.inner.insert(batch)
     }
 
-    fn reassign(&mut self, moves: &[Move]) -> Result<(), ListError> {
+    fn reassign(&mut self, groups: &[MovesTo]) -> Result<(), ListError> {
         self.fault.check(Call::Reassign)?;
-        self.inner.reassign(moves)
+        self.inner.reassign(groups)
     }
 
     fn delete(&mut self, ids: &[PointId]) -> Result<Vec<ListId>, ListError> {

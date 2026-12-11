@@ -15,8 +15,6 @@ mod config;
 mod delete;
 mod insert;
 
-use std::collections::BTreeSet;
-
 use diskann::{error::IntoANNResult, ANNResult};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use thiserror::Error;
@@ -25,7 +23,7 @@ pub use config::{ConfigError, IvfConfig, MergeConfig, SplitConfig};
 
 use crate::{
     centroids::{CentroidChange, CentroidRouter, FlatCentroids},
-    lists::{AssignList, Move, PostingLists},
+    lists::{AssignList, MovesTo, PostingLists},
     ListId,
 };
 
@@ -134,22 +132,22 @@ impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
         Ok(())
     }
 
-    /// The distinct lists among `lists` whose size passes `select`, in `ListId` order.
-    fn select_lists(&self, lists: &[ListId], select: impl Fn(usize) -> bool) -> Vec<ListId> {
-        let selected: BTreeSet<ListId> = lists
-            .iter()
-            .copied()
-            .filter(|&list| {
-                self.lists
-                    .members(list)
-                    .is_some_and(|members| select(members.len()))
-            })
-            .collect();
-        selected.into_iter().collect()
+    /// Filter the sorted, distinct lists returned by a batch without reordering them.
+    fn select_lists(
+        &self,
+        mut touched: Vec<ListId>,
+        select: impl Fn(usize) -> bool,
+    ) -> Vec<ListId> {
+        touched.retain(|&list| {
+            self.lists
+                .members(list)
+                .is_some_and(|members| select(members.len()))
+        });
+        touched
     }
 
-    /// Move each member of `candidates.list` to its nearest destination.
-    fn plan_moves(&self, candidates: &Candidates) -> ANNResult<Vec<Move>>
+    /// Group the members of `candidates.list` by their nearest destination without moving them.
+    fn plan_moves(&self, candidates: &Candidates) -> ANNResult<Vec<MovesTo>>
     where
         L: AssignList,
     {
@@ -163,7 +161,7 @@ impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
             .destinations
             .iter()
             .zip(groups)
-            .flat_map(|(&to, members)| members.into_iter().map(move |id| Move { id, to }))
+            .map(|(&to, points)| MovesTo { to, points })
             .collect())
     }
 }

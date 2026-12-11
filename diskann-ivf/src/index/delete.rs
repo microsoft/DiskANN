@@ -10,14 +10,14 @@ use diskann::{error::IntoANNResult, ANNResult};
 use super::{Candidates, IvfIndex};
 use crate::{
     centroids::CentroidRouter,
-    lists::{AssignList, Move},
+    lists::{AssignList, MovesTo},
     ListId, Parallelism, PointId,
 };
 
 /// A merge planned from a list's rows: every member moves to its nearest surviving neighbor.
 struct MergePlan {
     list: ListId,
-    moves: Vec<Move>,
+    moves: Vec<MovesTo>,
 }
 
 impl<L, C> IvfIndex<L, C>
@@ -36,12 +36,13 @@ where
         let touched = self.lists.delete(ids)?;
 
         let threshold = self.config.merge().threshold.get();
-        let underfull = self.select_lists(&touched, |len| len < threshold);
+        let underfull = self.select_lists(touched, |len| len < threshold);
         let plans = parallelism.try_map(&underfull, |&list| self.plan_merge(list, &underfull))?;
 
         for plan in plans.into_iter().flatten() {
             self.commit_merge(plan)?;
         }
+
         Ok(())
     }
 

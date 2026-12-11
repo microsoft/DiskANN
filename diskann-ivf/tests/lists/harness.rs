@@ -13,7 +13,7 @@ use std::{
 
 use diskann_ivf::{
     clustering::{Centers, KMeans},
-    lists::{AssignList, Fit, ListError, Move, PostingLists},
+    lists::{AssignList, Fit, ListError, MovesTo, PostingLists, RoutedInsert},
     ListId, PointId,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
@@ -101,6 +101,13 @@ fn point_ids(ids: &[u32]) -> Vec<PointId> {
     ids.iter().copied().map(PointId::new).collect()
 }
 
+pub(crate) fn moves_to(to: ListId, ids: &[u32]) -> MovesTo {
+    MovesTo {
+        to,
+        points: point_ids(ids),
+    }
+}
+
 /// Posting lists and their [`Reference`], changed together and checked after every step.
 ///
 /// Rows come from an RNG seeded by the scenario. The checks expect each row to read back
@@ -186,11 +193,16 @@ where
         let ctx = self.begin(format_args!("insert {ids:?} into {lists:?}"));
         let data = self.sample_rows(ids.len());
         let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
-        self.lists
-            .insert(&point_ids(ids), rows, lists)
+        let ids = point_ids(ids);
+        let batch = RoutedInsert::try_new(&ids, rows, lists).unwrap();
+        let entered = self
+            .lists
+            .insert(batch)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
+        let expected: BTreeSet<_> = lists.iter().copied().collect();
+        assert_eq!(entered, Vec::from_iter(expected), "{ctx}: lists entered");
         for ((&id, &list), row) in ids.iter().zip(lists).zip(rows.rows()) {
-            self.reference.insert(PointId::new(id), list, row.to_vec());
+            self.reference.insert(id, list, row.to_vec());
         }
         self.verify(&ctx);
     }
@@ -201,24 +213,19 @@ where
         let dim = self.dim();
         self.rejected(&format!("insert of {ids:?} into {lists:?}"), |l| {
             let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), dim).unwrap();
-            l.insert(&point_ids(ids), rows, lists)
+            l.insert(RoutedInsert::try_new(&point_ids(ids), rows, lists)?)
         })
     }
 
-    pub(crate) fn reassign(&mut self, moves: &[(u32, ListId)]) {
-        let ctx = self.begin(format_args!("reassign {moves:?}"));
-        let moves: Vec<Move> = moves
-            .iter()
-            .map(|&(id, to)| Move {
-                id: PointId::new(id),
-                to,
-            })
-            .collect();
+    pub(crate) fn reassign(&mut self, groups: &[MovesTo]) {
+        let ctx = self.begin(format_args!("reassign {groups:?}"));
         self.lists
-            .reassign(&moves)
+            .reassign(groups)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-        for &Move { id, to } in &moves {
-            self.reference.relocate(id, to);
+        for group in groups {
+            for &id in &group.points {
+                self.reference.relocate(id, group.to);
+            }
         }
         self.verify(&ctx);
     }
@@ -226,12 +233,12 @@ where
     /// Delete `ids` and check the lists they left. A repeated ID is one deletion.
     pub(crate) fn delete(&mut self, ids: &[u32]) {
         let ctx = self.begin(format_args!("delete {ids:?}"));
-        let mut left = self
+        let ids = point_ids(ids);
+        let left = self
             .lists
-            .delete(&point_ids(ids))
+            .delete(&ids)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-        left.sort_unstable();
-        let distinct: BTreeSet<_> = point_ids(ids).into_iter().collect();
+        let distinct: BTreeSet<_> = ids.into_iter().collect();
         let expected: BTreeSet<_> = distinct
             .into_iter()
             .map(|id| self.reference.remove(id))

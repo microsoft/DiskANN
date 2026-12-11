@@ -3,13 +3,75 @@
  * Licensed under the MIT license.
  */
 
-//! One posting list: its members, and their encoded rows in the same order.
+//! Packed posting lists and their lookup by list ID.
 
-use std::{collections::TryReserveError, num::NonZeroUsize};
+use std::{
+    collections::{hash_map::Entry, BTreeMap, HashMap},
+    num::NonZeroUsize,
+};
 
 use diskann_utils::views::rowmajor;
 
-use crate::{lists::ListError, PointId};
+use crate::{lists::ListError, ListId, PointId};
+
+/// The live lists, keyed by list ID. Point locations are kept by the caller.
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone, PartialEq))]
+pub(super) struct Lists<U> {
+    lists: HashMap<ListId, List<U>>,
+}
+
+impl<U> Lists<U> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
+
+    pub(super) fn get(&self, id: ListId) -> Result<&List<U>, ListError> {
+        self.lists.get(&id).ok_or(ListError::UnknownList(id))
+    }
+
+    pub(super) fn get_mut(&mut self, id: ListId) -> Result<&mut List<U>, ListError> {
+        self.lists.get_mut(&id).ok_or(ListError::UnknownList(id))
+    }
+
+    /// Open an empty list of rows that are `width` units wide.
+    pub(super) fn insert(&mut self, id: ListId, width: NonZeroUsize) -> Result<(), ListError> {
+        if self.lists.contains_key(&id) {
+            return Err(ListError::ListAlreadyExists(id));
+        }
+        self.lists.try_reserve(1)?;
+        let list = List {
+            ids: Vec::new(),
+            units: Vec::new(),
+            width,
+        };
+        self.lists.insert(id, list);
+        Ok(())
+    }
+
+    pub(super) fn remove_empty(&mut self, id: ListId) -> Result<(), ListError> {
+        let Entry::Occupied(entry) = self.lists.entry(id) else {
+            return Err(ListError::UnknownList(id));
+        };
+        let members = entry.get().ids.len();
+        if members != 0 {
+            return Err(ListError::ListNotEmpty { list: id, members });
+        }
+        entry.remove();
+        Ok(())
+    }
+
+    /// Make room for each list's arrivals, so that pushing them does not allocate.
+    pub(super) fn reserve(&mut self, arrivals: &BTreeMap<ListId, usize>) -> Result<(), ListError> {
+        for (&id, &count) in arrivals {
+            let list = self.get_mut(id)?;
+            list.ids.try_reserve(count)?;
+            list.units
+                .try_reserve(count.saturating_mul(list.width.get()))?;
+        }
+        Ok(())
+    }
+}
 
 /// A list's members and their encoded rows, in the same order: row `i` encodes `ids[i]`.
 #[derive(Debug)]
@@ -22,15 +84,6 @@ pub(super) struct List<U> {
 }
 
 impl<U: Copy> List<U> {
-    /// An empty list of rows that are `width` units wide.
-    pub(super) fn new(width: NonZeroUsize) -> Self {
-        Self {
-            ids: Vec::new(),
-            units: Vec::new(),
-            width,
-        }
-    }
-
     pub(super) fn ids(&self) -> &[PointId] {
         &self.ids
     }
@@ -41,32 +94,16 @@ impl<U: Copy> List<U> {
             .map_err(|err| ListError::storage(err.as_static()))
     }
 
-    pub(super) fn row(&self, offset: usize) -> Option<&[U]> {
-        self.units.chunks_exact(self.width.get()).nth(offset)
-    }
-
-    /// Make room for `count` more members, so that pushing them does not allocate.
-    pub(super) fn try_reserve(&mut self, count: usize) -> Result<(), TryReserveError> {
-        self.ids.try_reserve(count)?;
-        self.units
-            .try_reserve(count.saturating_mul(self.width.get()))
-    }
-
-    /// Append `id` with its encoded `row`, and return its offset.
-    ///
-    /// # Errors
-    /// `row` is not one row wide, which breaks the caller's bookkeeping.
-    pub(super) fn push(&mut self, id: PointId, row: &[U]) -> Result<usize, ListError> {
-        if row.len() != self.width.get() {
-            return Err(ListError::Inconsistent(id));
-        }
+    /// Append `id` with its encoded `row`, which the caller sizes, and return its offset.
+    pub(super) fn push(&mut self, id: PointId, row: &[U]) -> usize {
+        debug_assert_eq!(row.len(), self.width.get());
         self.ids.push(id);
         self.units.extend_from_slice(row);
-        Ok(self.ids.len() - 1)
+        self.ids.len() - 1
     }
 
-    /// Remove `id` from `offset` by moving the last member and its row into its place, and
-    /// return the member that moved, if any.
+    /// Remove `id` from `offset` by moving the last member and its row into the gap, and
+    /// return that member, if any.
     ///
     /// # Errors
     /// `id` is not at `offset`, which breaks the caller's bookkeeping.
@@ -79,11 +116,10 @@ impl<U: Copy> List<U> {
             return Err(ListError::Inconsistent(id));
         }
         let width = self.width.get();
-        let last = self.ids.len() - 1;
         self.ids.swap_remove(offset);
-        self.units
-            .copy_within(last * width..(last + 1) * width, offset * width);
-        self.units.truncate(last * width);
+        let end = self.ids.len() * width;
+        self.units.copy_within(end.., offset * width);
+        self.units.truncate(end);
         Ok(self.ids.get(offset).copied())
     }
 }
@@ -96,16 +132,26 @@ mod tests {
 
     use super::*;
 
+    const LIST: ListId = ListId::new(1);
+
     fn id(value: u32) -> PointId {
         PointId::new(value)
     }
 
+    /// One empty list, `LIST`, of rows that hold two units.
+    fn one_list() -> Lists<u32> {
+        let mut lists = Lists::default();
+        lists.insert(LIST, NonZeroUsize::new(2).unwrap()).unwrap();
+        lists
+    }
+
     #[test]
     fn rows_stay_with_their_members() -> Result<(), ListError> {
-        let mut list = List::new(NonZeroUsize::new(2).unwrap());
-        assert_eq!(list.push(id(1), &[10, 11])?, 0);
-        assert_eq!(list.push(id(2), &[20, 21])?, 1);
-        assert_eq!(list.push(id(3), &[30, 31])?, 2);
+        let mut lists = one_list();
+        let list = lists.get_mut(LIST)?;
+        assert_eq!(list.push(id(1), &[10, 11]), 0);
+        assert_eq!(list.push(id(2), &[20, 21]), 1);
+        assert_eq!(list.push(id(3), &[30, 31]), 2);
 
         // The last member and its row take the place of a removed member.
         assert_eq!(list.swap_remove(id(1), 0)?, Some(id(3)));
@@ -113,7 +159,6 @@ mod tests {
         let rows = list.as_matrix()?;
         assert_eq!(rows.as_slice().as_ptr(), list.units.as_ptr());
         assert_eq!(rows.rows().collect::<Vec<_>>(), [[30, 31], [20, 21]]);
-        assert_eq!(list.row(1), Some([20, 21].as_slice()));
 
         // Removing the last member moves nothing.
         assert_eq!(list.swap_remove(id(2), 1)?, None);
@@ -123,21 +168,26 @@ mod tests {
     }
 
     #[test]
-    fn broken_bookkeeping_is_reported_instead_of_panicking() {
-        let mut list = List::new(NonZeroUsize::MIN);
-        list.push(id(1), &[10]).unwrap();
+    fn broken_bookkeeping_is_reported_instead_of_panicking() -> Result<(), ListError> {
+        let mut lists = one_list();
+        let list = lists.get_mut(LIST)?;
+        list.push(id(1), &[10, 11]);
         let before = list.clone();
 
         assert_matches!(list.swap_remove(id(2), 0), Err(ListError::Inconsistent(bad)) if bad == id(2));
         assert_matches!(list.swap_remove(id(1), 1), Err(ListError::Inconsistent(bad)) if bad == id(1));
-        assert_matches!(list.push(id(3), &[30, 31]), Err(ListError::Inconsistent(bad)) if bad == id(3));
-        assert_eq!(list, before);
+        assert_eq!(*list, before);
+        Ok(())
     }
 
     #[test]
     fn an_impossible_reservation_is_an_error() {
-        let mut list = List::<u32>::new(NonZeroUsize::new(2).unwrap());
-        assert!(list.try_reserve(usize::MAX / 2).is_err());
-        assert!(list.try_reserve(4).is_ok());
+        let mut lists = one_list();
+        let arrivals = |count| BTreeMap::from([(LIST, count)]);
+        assert_matches!(
+            lists.reserve(&arrivals(usize::MAX / 2)),
+            Err(ListError::Reserve(_))
+        );
+        assert!(lists.reserve(&arrivals(4)).is_ok());
     }
 }

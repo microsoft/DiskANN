@@ -18,7 +18,7 @@ use super::{Candidates, IvfIndex};
 use crate::{
     centroids::{Assign, CentroidRouter},
     clustering::Centers,
-    lists::{AssignList, Fit, Move},
+    lists::{AssignList, Fit, MovesTo, RoutedInsert},
     ListId, Parallelism, PointId,
 };
 
@@ -52,11 +52,11 @@ where
         C: Assign<L::Element>,
     {
         let destinations = self.centroids.assign(rows).into_ann_result()?;
-        self.lists.insert(ids, rows, &destinations)?;
+        let batch = RoutedInsert::try_new(ids, rows, &destinations)?;
+        let touched = self.lists.insert(batch)?;
 
-        let parents = self.select_lists(&destinations, |len| {
-            len >= self.config.split().threshold.get()
-        });
+        let threshold = self.config.split().threshold.get();
+        let parents = self.select_lists(touched, |len| len >= threshold);
         let children = self.split(&parents, parallelism)?;
         match self.config.split().reassign_neighbors {
             Some(neighbors) => self.reassign_around(&children, neighbors, parallelism),
@@ -91,9 +91,9 @@ where
     fn commit_split(&mut self, plan: SplitPlan) -> ANNResult<Vec<ListId>> {
         let mut children = Vec::new();
         let mut moves = Vec::new();
-        for (center, members) in plan.children.rows().zip(plan.members) {
+        for (center, points) in plan.children.rows().zip(plan.members) {
             let child = self.open_pair(center)?;
-            moves.extend(members.into_iter().map(|id| Move { id, to: child }));
+            moves.push(MovesTo { to: child, points });
             children.push(child);
         }
 
@@ -136,8 +136,9 @@ where
             })
             .collect();
 
-        let moves = parallelism.try_map(&candidates, |candidates| self.plan_moves(candidates))?;
-        self.lists.reassign(&moves.concat())?;
+        let plans = parallelism.try_map(&candidates, |candidates| self.plan_moves(candidates))?;
+        let moves: Vec<_> = plans.into_iter().flatten().collect();
+        self.lists.reassign(&moves)?;
         Ok(())
     }
 }
