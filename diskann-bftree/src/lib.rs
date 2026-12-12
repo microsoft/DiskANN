@@ -6,7 +6,7 @@
 //! BfTree-based data provider for DiskANN async indexes.
 //!
 //! This crate provides a [`BfTree`](bf_tree::BfTree)-backed implementation of the DiskANN
-//! [`DataProvider`](diskann::provider::DataProvider) trait, enabling indexes that can
+//! [`DataProvider`](diskann::graph::compat::DataProvider) trait, enabling indexes that can
 //! transparently spill to disk for datasets larger than available memory.
 
 pub mod id;
@@ -119,7 +119,7 @@ pub(crate) fn validate_record_size(
     Ok(())
 }
 
-/// Metrics recorded by [`DefaultContext`](diskann::provider::DefaultContext).
+/// Metrics recorded by [`DefaultContext`](diskann::graph::compat::DefaultContext).
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 pub struct ContextMetrics {

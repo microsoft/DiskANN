@@ -12,7 +12,7 @@ mod packed;
 
 use std::{collections::TryReserveError, num::NonZeroUsize};
 
-use diskann::{provider::HasId, utils::VectorId, ANNError};
+use diskann::{utils::VectorId, ANNError, HasId};
 use diskann_utils::views::rowmajor::LayoutError;
 use thiserror::Error;
 

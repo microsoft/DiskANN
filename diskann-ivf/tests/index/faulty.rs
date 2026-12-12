@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use diskann::provider::HasId;
+use diskann::HasId;
 use diskann_ivf::{
     clustering::{Centers, KMeans},
     lists::{AssignList, Fit, ListError, Moves, Postings, RoutedBatch},

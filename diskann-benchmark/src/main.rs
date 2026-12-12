@@ -240,6 +240,16 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "disk-index")]
+    fn prefix_output_directory(raw: &mut Value, root: &std::path::Path) {
+        let directory = match raw.get("output_directory") {
+            None | Some(Value::Null) => root.to_path_buf(),
+            Some(Value::String(directory)) => root.join(directory),
+            Some(value) => panic!("Expected a String or null for output_directory - got {value}"),
+        };
+        raw["output_directory"] = directory.to_str().unwrap().into();
+    }
+
     // Retrieve the number of jobs in the raw input JSON.
     //
     // The format is
@@ -789,6 +799,10 @@ mod tests {
         prefix_search_directories(&mut raw, &root_directory());
 
         let tempdir = tempfile::tempdir().unwrap();
+
+        prefix_output_directory(&mut raw, tempdir.path());
+
+        std::fs::create_dir_all(raw["output_directory"].as_str().unwrap()).unwrap();
         let input_path = tempdir.path().join("disk-index-filter.json");
         save_to_file(&input_path, &raw);
         let output_path = tempdir.path().join("output.json");

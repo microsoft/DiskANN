@@ -5,22 +5,19 @@
 
 use dashmap::DashMap;
 use diskann::{
-    ANNError, ANNResult, default_post_processor,
+    ANNError, ANNResult, HasId, default_post_processor,
     graph::{
         AdjacencyList, SearchOutputBuffer,
+        adjacencylist::Empty,
+        compat::ElementStatus,
         config::defaults::MAX_OCCLUSION_SIZE,
         glue::{
-            self, Accept, Decision, DefaultPostProcessor, FilteredAccessor, InplaceDeleteStrategy,
-            InsertStrategy, PruneStrategy, SearchAccessor, SearchPostProcess,
-            SearchPostProcessStep, SearchStrategy,
+            self, Accept, Decision, DefaultPostProcessor, FilteredAccessor, NeighborAccessor,
+            NeighborAccessorMut, SearchAccessor, SearchPostProcess, SearchPostProcessStep,
         },
         workingset::{self, map::Entry},
     },
     neighbor::Neighbor,
-    provider::{
-        DataProvider, Delete, ElementStatus, Guard, HasId, NeighborAccessor, NeighborAccessorMut,
-        SetElement,
-    },
     utils::VectorRepr,
 };
 use diskann_quantization::{
@@ -37,6 +34,7 @@ use diskann_vector::{
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::{
     any::TypeId,
+    borrow::BorrowMut,
     collections::HashSet,
     future,
     hash::BuildHasher,
@@ -217,6 +215,16 @@ pub(crate) struct InsertGuard {
     _backfill: Option<BackfillGuard>,
 }
 
+impl InsertGuard {
+    pub(crate) fn complete(mut self) {
+        self.completed = true;
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.internal_id
+    }
+}
+
 impl std::fmt::Debug for InsertGuard {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -224,18 +232,6 @@ impl std::fmt::Debug for InsertGuard {
             .field("internal_id", &self.internal_id)
             .field("completed", &self.completed)
             .finish_non_exhaustive()
-    }
-}
-
-impl Guard for InsertGuard {
-    type Id = u32;
-
-    async fn complete(mut self) {
-        self.completed = true;
-    }
-
-    fn id(&self) -> u32 {
-        self.internal_id
     }
 }
 
@@ -292,6 +288,56 @@ impl Drop for InsertGuard {
     }
 }
 
+/// `diskann-garnet` has a limited number of actual suspension points
+/// (e.g. [`GarnetProvider::reserve_external_id`]). While these still exist, an actual
+/// runtime is needed to support resumption.
+///
+/// Always creating a new owned runtime runs afoul of `tokio::test` since runtimes cannot
+/// be dropped in asynchronous contexts. While these suspension points still exist, we need
+/// a way to either use an owned runtime or a handle to the current, scoped runtime.
+///
+/// This enum provides that functionality. In release builds, the single variant enum has
+/// no overhead relative to the contained item. However in test builds, we have the
+/// capability of using the current runtime instead.
+#[derive(Debug)]
+pub(crate) enum Runtime {
+    Owned(tokio::runtime::Runtime),
+    #[cfg(test)]
+    Handle(tokio::runtime::Handle),
+}
+
+impl Runtime {
+    /// Construct a new [`Runtime`] using [`tokio::runtime::Builder::new_current_thread`].
+    pub(crate) fn new_current_thread() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        Self::Owned(runtime)
+    }
+
+    /// Construct a new [`Runtime`] using a handle to the current [`tokio::runtime::Runtime`].
+    ///
+    /// See: [`tokio::runtime::Handle::current`].
+    #[cfg(test)]
+    fn in_current_runtime() -> Self {
+        Self::Handle(tokio::runtime::Handle::current())
+    }
+
+    /// Run the future to completion, blocking the current thread.
+    ///
+    /// See: [`tokio::runtime::Runtime::block_on`].
+    fn block_on<F>(&self, fut: F) -> F::Output
+    where
+        F: core::future::Future,
+    {
+        match self {
+            Self::Owned(runtime) => runtime.block_on(fut),
+            #[cfg(test)]
+            Self::Handle(handle) => handle.block_on(fut),
+        }
+    }
+}
+
 /// The Garnet DataProvider implementation.
 pub(crate) struct GarnetProvider<T: VectorRepr> {
     /// Dimension of the full precision vectors
@@ -305,6 +351,8 @@ pub(crate) struct GarnetProvider<T: VectorRepr> {
     max_degree: usize,
     /// The internal ID the start point will use
     start_point_id: u32,
+    /// The graph configuration.
+    graph_config: diskann::graph::Config,
     /// Garnet storage engine callbacks
     callbacks: Callbacks,
     pending_external_ids: DashMap<u64, watch::Sender<()>, foldhash::fast::RandomState>,
@@ -345,18 +393,26 @@ pub(crate) struct GarnetProvider<T: VectorRepr> {
     start_point_quant_cache: DashMap<u32, Poly<[u8], AlignToEight>, foldhash::fast::RandomState>,
     /// Free space map to track internal IDs
     fsm: Arc<FreeSpaceMap>,
+    /// Runtime used to execute futures.
+    runtime: Runtime,
     _phantom: PhantomData<T>,
 }
 
 impl<T: VectorRepr> GarnetProvider<T> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "too many arguments was the result of a refactor that needs future consolidation"
+    )]
     pub(crate) fn new(
         dim: usize,
         quant_type: VectorQuantType,
         metric_type: Metric,
         max_degree: usize,
         start_point_id: u32,
+        graph_config: diskann::graph::Config,
         callbacks: Callbacks,
         context: &Context,
+        runtime: Runtime,
     ) -> Result<Self, GarnetProviderError> {
         let parallelism = std::thread::available_parallelism().unwrap().get() * 2;
         let id_buffer_pool =
@@ -581,6 +637,7 @@ impl<T: VectorRepr> GarnetProvider<T> {
             metric_type,
             max_degree,
             start_point_id,
+            graph_config,
             callbacks,
             pending_external_ids: DashMap::with_hasher(foldhash::fast::RandomState::default()),
             quantizer,
@@ -605,9 +662,17 @@ impl<T: VectorRepr> GarnetProvider<T> {
             start_point_cache,
             start_point_quant_cache,
             neighbor_cache,
+            runtime,
             fsm: Arc::new(fsm),
             _phantom: PhantomData,
         })
+    }
+
+    pub(crate) fn run<F>(&self, fut: F) -> F::Output
+    where
+        F: core::future::Future,
+    {
+        self.runtime.block_on(fut)
     }
 
     pub(crate) async fn reserve_external_id(
@@ -837,6 +902,10 @@ impl<T: VectorRepr> GarnetProvider<T> {
 
     pub(crate) fn max_degree(&self) -> usize {
         self.max_degree
+    }
+
+    pub(crate) fn graph_config(&self) -> &diskann::graph::Config {
+        &self.graph_config
     }
 
     /// Train the quantizer.
@@ -1126,7 +1195,7 @@ impl<T: VectorRepr> GarnetProvider<T> {
         let v = self.get_full_vector(context, iid)?;
         let mut neighbors = AdjacencyList::with_capacity(self.max_degree + 1);
 
-        if !self.get_neighbors(context, iid, &mut neighbors) {
+        if !self.get_neighbors(context, iid, neighbors.as_empty()) {
             return Err(GarnetProviderError::Garnet(GarnetError::Read).into());
         }
 
@@ -1639,12 +1708,8 @@ impl<T: VectorRepr> GarnetProvider<T> {
         Ok(v)
     }
 
-    fn get_neighbors(
-        &self,
-        context: &Context,
-        iid: u32,
-        neighbors: &mut AdjacencyList<u32>,
-    ) -> bool {
+    fn get_neighbors(&self, context: &Context, iid: u32, neighbors: Empty<'_, u32>) -> bool {
+        let neighbors = neighbors.take();
         let mut guard = neighbors.resize(self.max_degree + 1);
 
         if iid == self.start_point_id
@@ -1767,26 +1832,12 @@ impl<T: VectorRepr> GarnetProvider<T> {
         }
     }
 
-    /// Provides an estimate of quantizer state size.
-    /// This is allowed to be wrong, but should ideally be an overestimate.
-    #[cfg(test)]
-    fn quant_state_size(&self) -> usize {
-        self.dim * 6 + 128
-    }
-}
-
-impl<T: VectorRepr> DataProvider for GarnetProvider<T> {
-    type Context = Context;
-    type InternalId = u32;
-    type ExternalId = GarnetId;
-    type Error = GarnetProviderError;
-    type Guard = InsertGuard;
-
-    fn to_internal_id(
+    /// Convert the external `gid` into an internal one.
+    pub(crate) fn to_internal_id(
         &self,
         context: &Context,
         gid: &GarnetId,
-    ) -> Result<Self::InternalId, Self::Error> {
+    ) -> Result<u32, GarnetProviderError> {
         let mut id = 0u32;
         if !self.callbacks.read_single_eid(
             &context.term(Term::IntMap),
@@ -1797,17 +1848,22 @@ impl<T: VectorRepr> DataProvider for GarnetProvider<T> {
         }
         Ok(id)
     }
+
+    /// Provides an estimate of quantizer state size.
+    /// This is allowed to be wrong, but should ideally be an overestimate.
+    #[cfg(test)]
+    fn quant_state_size(&self) -> usize {
+        self.dim * 6 + 128
+    }
 }
 
-impl<T: VectorRepr> SetElement<(&[T], &[u8])> for GarnetProvider<T> {
-    type SetError = GarnetProviderError;
-
-    async fn set_element(
+impl<T: VectorRepr> GarnetProvider<T> {
+    pub(crate) fn set_element(
         &self,
-        context: &Self::Context,
-        id: &Self::ExternalId,
+        context: &Context,
+        id: &GarnetId,
         element: (&[T], &[u8]),
-    ) -> Result<Self::Guard, Self::SetError> {
+    ) -> Result<InsertGuard, GarnetProviderError> {
         let (internal_id, is_update) = match self.to_internal_id(context, id) {
             Ok(existing_id) => {
                 context.set_insert_is_update();
@@ -1865,7 +1921,7 @@ impl<T: VectorRepr> SetElement<(&[T], &[u8])> for GarnetProvider<T> {
         }
 
         let mut error_term = Term::Vector;
-        let mut insert = || -> Result<(), Self::SetError> {
+        let mut insert = || -> Result<(), GarnetProviderError> {
             self.callbacks
                 .write_iid(&context.term(Term::Vector), internal_id.id(), element.0)
                 .then_some(())
@@ -1928,16 +1984,13 @@ impl<T: VectorRepr> SetElement<(&[T], &[u8])> for GarnetProvider<T> {
     }
 }
 
-impl<T: VectorRepr> Delete for GarnetProvider<T> {
-    fn delete(
+impl<T: VectorRepr> GarnetProvider<T> {
+    pub(crate) fn delete(
         &self,
         context: &Context,
         gid: &GarnetId,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        let id = match self.to_internal_id(context, gid) {
-            Ok(id) => id,
-            Err(e) => return future::ready(Err(e)),
-        };
+    ) -> Result<(), GarnetProviderError> {
+        let id = self.to_internal_id(context, gid)?;
 
         // Delete mappings, so vector will no longer be returned.
         let mut ok = true;
@@ -1963,65 +2016,41 @@ impl<T: VectorRepr> Delete for GarnetProvider<T> {
             .delete_iid(&context.term(Term::Quantized), id);
 
         // Mark the ID free in the FSM.
-        if let Err(e) = self.fsm.mark_free(context, id) {
-            return future::ready(Err(e.into()));
-        };
+        self.fsm.mark_free(context, id)?;
 
         if !ok {
-            return future::ready(Err(GarnetError::Delete.into()));
+            Err(GarnetError::Delete.into())
+        } else {
+            Ok(())
         }
-
-        future::ready(Ok(()))
-    }
-
-    fn release(
-        &self,
-        _context: &Self::Context,
-        _id: Self::InternalId,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        // This is a no-op since DiskANN never calls this anyway.
-        future::ready(Ok(()))
     }
 
     fn status_by_internal_id(
         &self,
-        context: &Self::Context,
-        id: Self::InternalId,
-    ) -> impl Future<Output = Result<diskann::provider::ElementStatus, Self::Error>> + Send {
+        context: &Context,
+        id: u32,
+    ) -> Result<ElementStatus, GarnetProviderError> {
         if id == self.start_point_id {
-            return future::ready(if self.start_points_exist() {
+            return if self.start_points_exist() {
                 Ok(ElementStatus::Valid)
             } else {
                 Err(GarnetProviderError::StartPoint)
-            });
+            };
         }
-        let status = match self.fsm.is_free(context, id) {
-            Ok(true) => ElementStatus::Deleted,
-            Ok(false) => ElementStatus::Valid,
-            Err(e) => return future::ready(Err(e.into())),
+        let status = if self.fsm.is_free(context, id)? {
+            ElementStatus::Deleted
+        } else {
+            ElementStatus::Valid
         };
 
-        future::ready(Ok(status))
-    }
-
-    async fn status_by_external_id(
-        &self,
-        context: &Self::Context,
-        gid: &Self::ExternalId,
-    ) -> Result<diskann::provider::ElementStatus, Self::Error> {
-        let id = self.to_internal_id(context, gid)?;
-        self.status_by_internal_id(context, id).await
+        Ok(status)
     }
 }
-
-/// Dynamic accessor that seamlessly transitions from full precision vector based operation to
-/// quantized-only operation.
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct DynamicQuantization;
 
 pub(crate) struct DynamicAccessor<'a, T: VectorRepr> {
     provider: &'a GarnetProvider<T>,
     context: &'a Context,
+    query: &'a [T],
     /// Whether this accessor should use quantized vectors
     quantized: bool,
     computer: GarnetQueryComputer,
@@ -2065,6 +2094,7 @@ impl<'a, T: VectorRepr> DynamicAccessor<'a, T> {
         Ok(DynamicAccessor {
             provider,
             context,
+            query,
             quantized,
             computer,
             id_buffer,
@@ -2130,7 +2160,7 @@ impl<T: VectorRepr> HasId for DynamicAccessor<'_, T> {
 }
 
 impl<T: VectorRepr> SearchAccessor for DynamicAccessor<'_, T> {
-    fn starting_points(&self) -> impl Future<Output = ANNResult<Vec<Self::Id>>> + Send {
+    fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<Self::Id>>> + Send {
         let points = if self.provider.start_points_exist() {
             vec![self.provider.start_point_id]
         } else {
@@ -2140,7 +2170,7 @@ impl<T: VectorRepr> SearchAccessor for DynamicAccessor<'_, T> {
     }
 
     fn is_not_start_point(
-        &self,
+        &mut self,
     ) -> impl Future<Output = ANNResult<impl Fn(Self::Id) -> bool + Send + Sync + 'static>> + Send
     {
         let start_point_id = self.provider.start_point_id;
@@ -2185,7 +2215,7 @@ impl<T: VectorRepr> SearchAccessor for DynamicAccessor<'_, T> {
 
         for nl_id in ids {
             self.provider
-                .get_neighbors(self.context, nl_id, &mut id_buffer);
+                .get_neighbors(self.context, nl_id, id_buffer.as_empty());
             self.filtered_ids.clear();
             for id in id_buffer.iter().copied().filter(|id| pred.eval_mut(id)) {
                 if id == self.provider.start_point_id {
@@ -2294,15 +2324,12 @@ impl PreprocessedDistanceFunction<&[u8]> for GarnetQueryComputer {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct CopyExternalIds;
 
-impl<'a, T: VectorRepr> SearchPostProcess<DynamicAccessor<'a, T>, &[T], GarnetId>
-    for CopyExternalIds
-{
+impl<'a, T: VectorRepr> SearchPostProcess<DynamicAccessor<'a, T>, GarnetId> for CopyExternalIds {
     type Error = GarnetProviderError;
 
     fn post_process<I, B>(
         &self,
         accessor: &mut DynamicAccessor<'a, T>,
-        _query: &[T],
         candidates: I,
         output: &mut B,
     ) -> impl Future<Output = Result<usize, Self::Error>> + Send
@@ -2331,9 +2358,7 @@ impl<'a, T: VectorRepr> SearchPostProcess<DynamicAccessor<'a, T>, &[T], GarnetId
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Rerank;
 
-impl<'a, 'b, T: VectorRepr> SearchPostProcessStep<DynamicAccessor<'a, T>, &'b [T], GarnetId>
-    for Rerank
-{
+impl<'a, T: VectorRepr> SearchPostProcessStep<DynamicAccessor<'a, T>, GarnetId> for Rerank {
     type Error<NextError>
         = GarnetProviderError
     where
@@ -2345,19 +2370,18 @@ impl<'a, 'b, T: VectorRepr> SearchPostProcessStep<DynamicAccessor<'a, T>, &'b [T
         &self,
         next: &Next,
         accessor: &mut DynamicAccessor<'a, T>,
-        query: &'b [T],
         candidates: I,
         output: &mut B,
     ) -> Result<usize, Self::Error<Next::Error>>
     where
         I: Iterator<Item = Neighbor<<DynamicAccessor<'a, T> as HasId>::Id>> + Send,
         B: SearchOutputBuffer<GarnetId> + Send + ?Sized,
-        Next: SearchPostProcess<Self::NextAccessor, &'b [T], GarnetId> + Sync,
+        Next: SearchPostProcess<Self::NextAccessor, GarnetId> + Sync,
     {
         if !accessor.quantized {
             // Skip reranking if the accessor if working with full precision
             return next
-                .post_process(accessor, query, candidates, output)
+                .post_process(accessor, candidates, output)
                 .await
                 .map_err(|e| GarnetProviderError::PostProcessing(Box::new(e)));
         }
@@ -2384,7 +2408,8 @@ impl<'a, 'b, T: VectorRepr> SearchPostProcessStep<DynamicAccessor<'a, T>, &'b [T
                 &accessor.filtered_ids,
                 provider.full_vector_size(),
                 |i, v| {
-                    let dist = f.evaluate_similarity(query, bytemuck::cast_slice::<u8, T>(v));
+                    let dist =
+                        f.evaluate_similarity(accessor.query, bytemuck::cast_slice::<u8, T>(v));
                     reranked.push(Neighbor::new(
                         accessor.filtered_ids[i as usize * 2 + 1],
                         dist,
@@ -2396,7 +2421,7 @@ impl<'a, 'b, T: VectorRepr> SearchPostProcessStep<DynamicAccessor<'a, T>, &'b [T
         // Sort the full precision distances.
         reranked.sort_unstable_by(diskann::neighbor::ord::fast_distance);
 
-        next.post_process(accessor, query, reranked.iter().copied(), output)
+        next.post_process(accessor, reranked.iter().copied(), output)
             .await
             .map_err(|e| GarnetProviderError::PostProcessing(Box::new(e)))
     }
@@ -2441,7 +2466,7 @@ impl<T: VectorRepr> FilteredAccessor for DynamicAccessor<'_, T> {
 
         for nl_id in ids {
             self.provider
-                .get_neighbors(self.context, nl_id, &mut id_buffer);
+                .get_neighbors(self.context, nl_id, id_buffer.as_empty());
 
             self.filtered_ids.clear();
 
@@ -2516,7 +2541,7 @@ impl<T: VectorRepr> FilteredAccessor for DynamicAccessor<'_, T> {
 
         for nl_id in ids {
             self.provider
-                .get_neighbors(self.context, nl_id, &mut id_buffer);
+                .get_neighbors(self.context, nl_id, id_buffer.as_empty());
             self.filtered_ids.clear();
 
             for id in id_buffer.iter().copied() {
@@ -2580,7 +2605,7 @@ impl<T: VectorRepr> FilteredAccessor for DynamicAccessor<'_, T> {
         future::ready(Ok(()))
     }
 
-    fn num_starting_points(&self) -> impl future::Future<Output = ANNResult<usize>> + Send {
+    fn num_starting_points(&mut self) -> impl future::Future<Output = ANNResult<usize>> + Send {
         if self.provider.start_points_exist() {
             future::ready(Ok(1))
         } else {
@@ -2739,7 +2764,7 @@ where
         Ok((self.set.view(), &self.distance))
     }
 
-    fn neighbors(&mut self) -> Self::Neighbors<'_> {
+    fn neighbors(&mut self) -> impl BorrowMut<Self::Neighbors<'_>> + Send {
         DelegateNeighborAccessor {
             provider: self.provider,
             context: self.context,
@@ -2765,7 +2790,7 @@ impl<T: VectorRepr> NeighborAccessor for DelegateNeighborAccessor<'_, T> {
     fn get_neighbors(
         &mut self,
         id: Self::Id,
-        neighbors: &mut AdjacencyList<Self::Id>,
+        neighbors: Empty<'_, u32>,
     ) -> impl Future<Output = ANNResult<()>> + Send {
         let result = if self.provider.get_neighbors(self.context, id, neighbors) {
             Ok(())
@@ -2807,104 +2832,144 @@ impl<T: VectorRepr> NeighborAccessorMut for DelegateNeighborAccessor<'_, T> {
 }
 
 ////////////////
-// Strategies //
+// Algorithms //
 ////////////////
 
-impl<'a, T: VectorRepr> SearchStrategy<'a, GarnetProvider<T>, &'a [T]> for DynamicQuantization {
-    type SearchAccessor = DynamicAccessor<'a, T>;
-    type SearchAccessorError = GarnetProviderError;
+pub(crate) struct Insert<'a, T: VectorRepr> {
+    search: DynamicAccessor<'a, T>,
+    prune: PruneAccessor<'a, T>,
+}
 
-    fn search_accessor(
-        &'a self,
-        provider: &'a GarnetProvider<T>,
-        context: &'a <GarnetProvider<T> as DataProvider>::Context,
-        query: &'a [T],
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        let quantized = provider.is_quantized();
-        DynamicAccessor::new(provider, context, query, quantized)
+impl<'a, T: VectorRepr> Insert<'a, T> {
+    fn new(search: DynamicAccessor<'a, T>, prune: PruneAccessor<'a, T>) -> Self {
+        Self { search, prune }
     }
 }
 
-impl<'a, T: VectorRepr> DefaultPostProcessor<'a, GarnetProvider<T>, &'a [T], GarnetId>
-    for DynamicQuantization
-{
+impl<T: VectorRepr> HasId for Insert<'_, T> {
+    type Id = u32;
+}
+
+impl<'a, T: VectorRepr> diskann::graph::algorithms::insert::Access for Insert<'a, T> {
+    type SearchAccessor<'x>
+        = DynamicAccessor<'a, T>
+    where
+        Self: 'x;
+    type PruneAccessor<'x>
+        = PruneAccessor<'a, T>
+    where
+        Self: 'x;
+
+    fn search_accessor(&mut self) -> impl BorrowMut<DynamicAccessor<'a, T>> + Send {
+        &mut self.search
+    }
+
+    fn prune_accessor(&mut self) -> impl BorrowMut<PruneAccessor<'a, T>> + Send {
+        &mut self.prune
+    }
+}
+
+impl<T: VectorRepr> GarnetProvider<T> {
+    pub(crate) fn search_accessor<'a>(
+        &'a self,
+        context: &'a Context,
+        query: &'a [T],
+    ) -> Result<DynamicAccessor<'a, T>, GarnetProviderError> {
+        let quantized = self.is_quantized();
+        DynamicAccessor::new(self, context, query, quantized)
+    }
+}
+
+impl<'a, T: VectorRepr> DefaultPostProcessor<GarnetId> for DynamicAccessor<'a, T> {
     default_post_processor!(
         glue::Pipeline<glue::FilterStartPoints, glue::Pipeline<Rerank, CopyExternalIds>>
     );
 }
 
-impl<T: VectorRepr> PruneStrategy<GarnetProvider<T>> for DynamicQuantization {
-    type PruneAccessor<'a> = PruneAccessor<'a, T>;
-    type PruneAccessorError = GarnetProviderError;
-
+impl<T: VectorRepr> GarnetProvider<T> {
     fn prune_accessor<'a>(
         &'a self,
-        provider: &'a GarnetProvider<T>,
-        context: &'a <GarnetProvider<T> as DataProvider>::Context,
-        capacity: usize,
-    ) -> Result<Self::PruneAccessor<'a>, Self::PruneAccessorError> {
-        let quantized = provider.is_quantized();
-        PruneAccessor::new(provider, context, quantized, capacity)
+        context: &'a Context,
+    ) -> Result<PruneAccessor<'a, T>, GarnetProviderError> {
+        let quantized = self.is_quantized();
+        PruneAccessor::new(
+            self,
+            context,
+            quantized,
+            self.graph_config().max_occlusion_size().get(),
+        )
     }
 }
 
-impl<'a, T: VectorRepr> InsertStrategy<'a, GarnetProvider<T>, (&'a [T], &'a [u8])>
-    for DynamicQuantization
+impl<T: VectorRepr> GarnetProvider<T> {
+    pub(crate) fn insert_access<'a>(
+        &'a self,
+        context: &'a Context,
+        vector: &'a [T],
+    ) -> Result<Insert<'a, T>, GarnetProviderError> {
+        Ok(Insert::new(
+            self.search_accessor(context, vector)?,
+            self.prune_accessor(context)?,
+        ))
+    }
+}
+
+pub(crate) struct InplaceDelete<'a, T: VectorRepr> {
+    prune: PruneAccessor<'a, T>,
+}
+
+impl<'a, T: VectorRepr> InplaceDelete<'a, T> {
+    fn new(prune: PruneAccessor<'a, T>) -> Self {
+        Self { prune }
+    }
+}
+
+impl<T: VectorRepr> HasId for InplaceDelete<'_, T> {
+    type Id = u32;
+}
+
+impl<'a, T: VectorRepr> diskann::graph::algorithms::inplace_delete::Access
+    for InplaceDelete<'a, T>
 {
-    type SearchAccessor = DynamicAccessor<'a, T>;
-    type SearchAccessorError = GarnetProviderError;
+    type PruneAccessor<'x>
+        = PruneAccessor<'a, T>
+    where
+        Self: 'x;
 
-    type PruneStrategy = Self;
-
-    fn insert_search_accessor(
-        &'a self,
-        provider: &'a GarnetProvider<T>,
-        context: &'a <GarnetProvider<T> as DataProvider>::Context,
-        vector_and_attrs: (&'a [T], &'a [u8]),
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        let quantized = provider.is_quantized();
-        DynamicAccessor::new(provider, context, vector_and_attrs.0, quantized)
+    fn prune_accessor(&mut self) -> impl BorrowMut<PruneAccessor<'a, T>> + Send {
+        &mut self.prune
     }
 
-    fn prune_strategy(&self) -> Self::PruneStrategy {
-        *self
+    // TODO: Faster bulk deletion checks.
+    async fn keep_live(&mut self, ids: &mut AdjacencyList<Self::Id>) -> ANNResult<()> {
+        let mut result: ANNResult<()> = Ok(());
+        ids.retain(|id| {
+            if result.is_ok() {
+                match self
+                    .prune
+                    .provider
+                    .status_by_internal_id(self.prune.context, *id)
+                {
+                    Ok(status) => status.is_valid(),
+                    Err(err) => {
+                        result = Err(err.into());
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        });
+        result
     }
 }
 
-impl<T: VectorRepr> InplaceDeleteStrategy<GarnetProvider<T>> for DynamicQuantization {
-    type DeleteElement<'a> = &'a [T];
-    type DeleteElementGuard = Box<[T]>;
-    type DeleteElementError = GarnetProviderError;
-
-    type PruneStrategy = Self;
-    type DeleteSearchAccessor<'a> = DynamicAccessor<'a, T>;
-    type SearchPostProcessor = glue::CopyIds;
-    type SearchStrategy = Self;
-
-    fn prune_strategy(&self) -> Self::PruneStrategy {
-        Self
-    }
-
-    fn search_strategy(&self) -> Self::SearchStrategy {
-        Self
-    }
-
-    fn search_post_processor(&self) -> Self::SearchPostProcessor {
-        glue::CopyIds
-    }
-
-    fn get_delete_element<'a>(
+impl<T: VectorRepr> GarnetProvider<T> {
+    pub(crate) fn inplace_delete_access<'a>(
         &'a self,
-        provider: &'a GarnetProvider<T>,
-        context: &'a <GarnetProvider<T> as DataProvider>::Context,
-        id: <GarnetProvider<T> as DataProvider>::InternalId,
-    ) -> impl Future<Output = Result<Self::DeleteElementGuard, Self::DeleteElementError>> + Send
-    {
-        let mut v = vec![T::default(); provider.dim];
-        if !provider.callbacks.read_single_iid(context, id, &mut v) {
-            return future::ready(Err(GarnetError::Read.into()));
-        }
-        future::ready(Ok(v.into()))
+        context: &'a Context,
+    ) -> Result<InplaceDelete<'a, T>, GarnetProviderError> {
+        Ok(InplaceDelete::new(self.prune_accessor(context)?))
     }
 }
 
@@ -2922,14 +2987,11 @@ mod tests {
     };
 
     use dashmap::DashMap;
-    use diskann::{
-        graph::{
-            config::{self, defaults::GRAPH_SLACK_FACTOR},
-            search,
-        },
-        provider::{DataProvider, Delete, ElementStatus, Guard, SetElement},
+    use diskann::graph::{
+        compat::ElementStatus,
+        config::{self, defaults::GRAPH_SLACK_FACTOR},
+        search,
     };
-    use diskann_providers::index::wrapped_async::DiskANNIndex;
     use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
     use diskann_vector::distance::Metric;
     use parking_lot::Mutex;
@@ -2944,14 +3006,26 @@ mod tests {
         },
         provider::{
             DEFAULT_START_POINT_ID, GarnetProvider, GarnetProviderError, QUANT_STATE_KEY,
-            RESERVATION_RETRY_LIMIT,
+            RESERVATION_RETRY_LIMIT, Runtime,
         },
         quantization::{GarnetQuantizer, Spherical1Bit},
         test_utils::{LOGS, Store, q8_state_with_identity_transform},
     };
 
-    #[tokio::test]
-    async fn simple_insert_delete() {
+    /// A simplified builder for [`diskann::graph::Config`].
+    fn graph_config(max_degree: usize, metric: Metric) -> diskann::graph::Config {
+        config::Builder::new(
+            (max_degree as f32 / GRAPH_SLACK_FACTOR) as usize,
+            config::MaxDegree::Value(max_degree),
+            max_degree,
+            metric.into(),
+        )
+        .build()
+        .unwrap()
+    }
+
+    #[test]
+    fn simple_insert_delete() {
         let store = Store::new();
         let ctx = Context::new(0);
         let provider = GarnetProvider::<f32>::new(
@@ -2960,22 +3034,23 @@ mod tests {
             Metric::L2,
             10,
             DEFAULT_START_POINT_ID,
+            graph_config(10, Metric::L2),
             store.callbacks(),
             &ctx,
+            Runtime::new_current_thread(),
         )
         .unwrap();
 
         let id = GarnetId::from(bytemuck::bytes_of(&0));
 
-        let res = provider.set_element(&ctx, &id, (&[0f32, 0f32], &[])).await;
-        res.unwrap().complete().await;
+        let res = provider.set_element(&ctx, &id, (&[0f32, 0f32], &[]));
+        res.unwrap().complete();
 
-        let res = provider.delete(&ctx, &id).await;
+        let res = provider.delete(&ctx, &id);
         assert!(res.is_ok());
 
         let guard = provider
             .set_element(&ctx, &id, (&[0f32, 0f32], &[]))
-            .await
             .unwrap();
         store.clear_read_counts();
         drop(guard);
@@ -3041,13 +3116,12 @@ mod tests {
         let store = Arc::new(DashMap::new());
         let state = ParallelContext::new(store);
         let ctx = state.context();
-        let index = create_2d_f32_index_with_callbacks(
+        let provider = create_2d_f32_index_with_callbacks(
             VectorQuantType::NoQuant,
             Metric::L2,
             ParallelContext::callbacks(),
             &ctx,
         );
-        let provider = index.inner.provider();
 
         for (active, requested, should_wait) in [
             (0..10, 5..6, true),
@@ -3057,7 +3131,7 @@ mod tests {
             (0..10, 10..20, false),
             (0..10, 5..5, false),
         ] {
-            assert_waits_for_range(provider, active, should_wait, || {
+            assert_waits_for_range(&provider, active, should_wait, || {
                 let _reservation = provider.reserve_backfill_range(requested);
             });
         }
@@ -3076,32 +3150,25 @@ mod tests {
             let store = Arc::new(DashMap::new());
             let state = ParallelContext::new(store.clone());
             let ctx = state.context();
-            let index = create_2d_f32_index_with_callbacks(
+            let provider = create_2d_f32_index_with_callbacks(
                 quant_type,
                 Metric::L2,
                 ParallelContext::callbacks(),
                 &ctx,
             );
-            let provider = index.inner.provider();
             let original = [0.0f32, 1.0];
             let mut id = GarnetId::from(bytemuck::bytes_of(&42u32));
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap();
+
             provider.maybe_set_start_point(&ctx, &original).unwrap();
-            let guard = runtime
-                .block_on(provider.set_element(&ctx, &id, (&original, &[])))
-                .unwrap();
-            runtime.block_on(guard.complete());
+            let guard = provider.set_element(&ctx, &id, (&original, &[])).unwrap();
+            guard.complete();
             if train {
-                train_for_backfill(provider, &ctx);
+                train_for_backfill(&provider, &ctx);
             }
             if above_boundary {
                 id = GarnetId::from(bytemuck::bytes_of(&43u32));
-                let guard = runtime
-                    .block_on(provider.set_element(&ctx, &id, (&original, &[])))
-                    .unwrap();
-                runtime.block_on(guard.complete());
+                let guard = provider.set_element(&ctx, &id, (&original, &[])).unwrap();
+                guard.complete();
             }
             if finish {
                 assert!(provider.backfill_quant_vectors(&ctx, 0, 1));
@@ -3110,12 +3177,12 @@ mod tests {
             let internal_id = parallel_get(&store, ctx.term(Term::IntMap).get(), &id).unwrap();
             let internal_id = bytemuck::pod_read_unaligned::<u32>(&internal_id);
             let update_ctx = state.context();
-            assert_waits_for_range(provider, internal_id..internal_id + 1, should_wait, || {
+            assert_waits_for_range(&provider, internal_id..internal_id + 1, should_wait, || {
                 let updated = [1.0f32, 0.0];
-                let guard = runtime
-                    .block_on(provider.set_element(&update_ctx, &id, (&updated, &[])))
+                let guard = provider
+                    .set_element(&update_ctx, &id, (&updated, &[]))
                     .unwrap();
-                runtime.block_on(guard.complete());
+                guard.complete();
                 assert!(update_ctx.insert_is_update());
                 if let Some(quantizer) = &provider.quantizer
                     && quantizer.is_trained()
@@ -3141,20 +3208,19 @@ mod tests {
             let store = Arc::new(DashMap::new());
             let state = ParallelContext::new(store);
             let ctx = state.context();
-            let index = create_2d_f32_index_with_callbacks(
+            let provider = create_2d_f32_index_with_callbacks(
                 VectorQuantType::Bin,
                 Metric::L2,
                 ParallelContext::callbacks(),
                 &ctx,
             );
-            let provider = index.inner.provider();
             let original = [0.0f32, 1.0];
             let id = GarnetId::from(bytemuck::bytes_of(&42u32));
             provider.maybe_set_start_point(&ctx, &original).unwrap();
-            DynIndex::insert(&index, &ctx, &id, bytemuck::cast_slice(&original), &[]).unwrap();
-            train_for_backfill(provider, &ctx);
+            DynIndex::insert(&provider, &ctx, &id, bytemuck::cast_slice(&original), &[]).unwrap();
+            train_for_backfill(&provider, &ctx);
             let range_start = provider.to_internal_id(&ctx, &id).unwrap() + offset;
-            assert_waits_for_range(provider, range_start..range_start + 1, should_wait, || {
+            assert_waits_for_range(&provider, range_start..range_start + 1, should_wait, || {
                 assert!(provider.backfill_quant_vectors(&ctx, 0, 1));
             });
             assert!(provider.all_quantized.load(Ordering::Acquire));
@@ -3346,8 +3412,10 @@ mod tests {
             Metric::L2,
             10,
             DEFAULT_START_POINT_ID,
+            graph_config(10, Metric::L2),
             ParallelContext::callbacks(),
             &ctx,
+            Runtime::new_current_thread(),
         )
         .unwrap();
         for (term, value) in [
@@ -3390,13 +3458,12 @@ mod tests {
             let first_context = ParallelContext::new(store.clone());
             let second_context = ParallelContext::new(store.clone());
             let ctx = first_context.context();
-            let index = create_2d_f32_index_with_callbacks(
+            let provider = create_2d_f32_index_with_callbacks(
                 VectorQuantType::NoQuant,
                 Metric::L2,
                 ParallelContext::callbacks(),
                 &ctx,
             );
-            let provider = index.inner.provider();
             let ordinary_vector = [1.0f32, 2.0];
             let imported_vector = [3.0f32, 4.0];
             let operate = |context: &Context, importing: bool| {
@@ -3409,7 +3476,7 @@ mod tests {
                     )
                 } else {
                     DynIndex::maybe_set_start_point(
-                        &index,
+                        &provider,
                         context,
                         bytemuck::cast_slice(&ordinary_vector),
                     )
@@ -3428,7 +3495,7 @@ mod tests {
                 let first = scope.spawn(|| {
                     if !import_first && !import_second {
                         // Start with a read so the two callers do not race start-point writes.
-                        matches!(DynIndex::approximate_count(&index, &ctx), Ok(0))
+                        matches!(DynIndex::approximate_count(&provider, &ctx), Ok(0))
                     } else {
                         operate(&ctx, import_first)
                     }
@@ -3482,13 +3549,12 @@ mod tests {
             let first_context = ParallelContext::new(store.clone());
             let second_context = ParallelContext::new(store.clone());
             let ctx = first_context.context();
-            let index = create_2d_f32_index_with_callbacks(
+            let provider = create_2d_f32_index_with_callbacks(
                 VectorQuantType::Q8,
                 Metric::L2,
                 ParallelContext::callbacks(),
                 &ctx,
             );
-            let provider = index.inner.provider();
             let quant_state = provider.quantizer().unwrap().serialize().unwrap();
             assert!(provider.set_quant_state(&ctx, &quant_state));
             let (first_id, first_value, second_id, second_value) = match term {
@@ -3520,7 +3586,7 @@ mod tests {
                     let imported = provider.import_term(&context, term, &second_id, &second_value);
                     let replaced = provider.set_quant_state(&context, &quant_state);
                     let ordinary = DynIndex::maybe_set_start_point(
-                        &index,
+                        &provider,
                         &context,
                         bytemuck::cast_slice(&[5.0f32, 6.0]),
                     )
@@ -3575,13 +3641,12 @@ mod tests {
                 let first_context = ParallelContext::new(store.clone());
                 let second_context = ParallelContext::new(store.clone());
                 let ctx = first_context.context();
-                let index = create_2d_f32_index_with_callbacks(
+                let provider = create_2d_f32_index_with_callbacks(
                     VectorQuantType::Q8,
                     Metric::L2,
                     ParallelContext::callbacks(),
                     &ctx,
                 );
-                let provider = index.inner.provider();
                 let original = provider.quantizer().unwrap().serialize().unwrap();
                 let replacement = q8_state_with_identity_transform(2);
                 assert!(provider.set_quant_state(&ctx, &original));
@@ -3693,13 +3758,12 @@ mod tests {
             let store = Arc::new(DashMap::new());
             let context = ParallelContext::new(store.clone());
             let ctx = context.context();
-            let index = create_2d_f32_index_with_callbacks(
+            let provider = create_2d_f32_index_with_callbacks(
                 VectorQuantType::Q8,
                 Metric::L2,
                 ParallelContext::callbacks(),
                 &ctx,
             );
-            let provider = index.inner.provider();
             let state = provider.quantizer().unwrap().serialize().unwrap();
             let replacement = q8_state_with_identity_transform(2);
             assert!(provider.set_quant_state(&ctx, &state));
@@ -3715,16 +3779,15 @@ mod tests {
             assert!(parallel_get(&store, ctx.term(Term::Quantized).get(), &id).is_none());
             let empty = matches!(failure_term, Term::Metadata);
             assert_eq!(provider.fsm.total_used(), usize::from(!empty));
-            drop(index);
+            drop(provider);
 
             // Recover a failed admission or a claimed ID whose term write failed.
-            let index = create_2d_f32_index_with_callbacks(
+            let provider = create_2d_f32_index_with_callbacks(
                 VectorQuantType::Q8,
                 Metric::L2,
                 ParallelContext::callbacks(),
                 &ctx,
             );
-            let provider = index.inner.provider();
             assert_eq!(provider.set_quant_state(&ctx, &replacement), empty);
             let expected_state = if empty { &replacement } else { &state };
             assert_eq!(
@@ -3796,9 +3859,8 @@ mod tests {
                 let state = ParallelContext::new(store.clone());
                 let ctx = state.context();
                 let callbacks = ParallelContext::callbacks();
-                let index =
+                let provider =
                     create_2d_f32_index_with_callbacks(quant_type, Metric::L2, callbacks, &ctx);
-                let provider = index.inner.provider();
                 let id = GarnetId::from(bytemuck::bytes_of(&42u32));
                 let first_vector = [0.0f32, 1.0];
                 let second_vector = [1.0f32, 0.0];
@@ -3824,7 +3886,7 @@ mod tests {
                         };
                         let context = state.context();
                         let result = DynIndex::insert(
-                            &index,
+                            &provider,
                             &context,
                             &id,
                             bytemuck::cast_slice(&first_vector),
@@ -3850,7 +3912,7 @@ mod tests {
                         };
                         let context = state.context();
                         let result = DynIndex::insert(
-                            &index,
+                            &provider,
                             &context,
                             &id,
                             bytemuck::cast_slice(&second_vector),
@@ -3859,7 +3921,7 @@ mod tests {
                         let snapshot = state.control.lock().before_vector.take().unwrap();
                         ((result.is_ok(), context.insert_is_update()), snapshot)
                     });
-                    let waiting = wait_for_pending_receiver(provider, &id);
+                    let waiting = wait_for_pending_receiver(&provider, &id);
                     let _ = resume_tx.send(());
                     let results = (first.join().unwrap(), second.join().unwrap());
                     assert!(entered.is_ok(), "first insert never acquired ownership");
@@ -3943,7 +4005,7 @@ mod tests {
                 // Insert again, which will update or insert depending on the first two.
                 let retry_context = state.context();
                 DynIndex::insert(
-                    &index,
+                    &provider,
                     &retry_context,
                     &id,
                     bytemuck::cast_slice(&first_vector),
@@ -3989,8 +4051,10 @@ mod tests {
             Metric::L2,
             10,
             DEFAULT_START_POINT_ID,
+            graph_config(10, Metric::L2),
             store.callbacks(),
             &ctx,
+            Runtime::in_current_runtime(),
         )
         .unwrap();
         let id = GarnetId::from(&b"same"[..]);
@@ -4049,8 +4113,10 @@ mod tests {
             Metric::L2,
             10,
             DEFAULT_START_POINT_ID,
+            graph_config(10, Metric::L2),
             store.callbacks(),
             &ctx,
+            Runtime::in_current_runtime(),
         )
         .unwrap();
         let id = GarnetId::from(&b"contended"[..]);
@@ -4114,30 +4180,36 @@ mod tests {
             let store = Arc::new(DashMap::new());
             let state = ParallelContext::new(store.clone());
             let ctx = state.context();
-            let index = create_2d_f32_index_with_callbacks(
+            let provider = create_2d_f32_index_with_callbacks(
                 VectorQuantType::NoQuant,
                 Metric::L2,
                 ParallelContext::callbacks(),
                 &ctx,
             );
-            let provider = index.inner.provider();
             let id = GarnetId::from(bytemuck::bytes_of(&42u32));
             let vector = [0.0f32, 1.0];
             provider.maybe_set_start_point(&ctx, &vector).unwrap();
-            DynIndex::insert(&index, &ctx, &id, bytemuck::cast_slice(&vector), b"before").unwrap();
+            DynIndex::insert(
+                &provider,
+                &ctx,
+                &id,
+                bytemuck::cast_slice(&vector),
+                b"before",
+            )
+            .unwrap();
             let internal_id = provider.to_internal_id(&ctx, &id).unwrap();
 
             // Hold the ID reservation and verify the mutation waits until it is released.
-            let owner = index.run(|_| provider.reserve_external_id(&id)).unwrap();
+            let owner = provider.run(provider.reserve_external_id(&id)).unwrap();
             thread::scope(|scope| {
                 let task = scope.spawn(|| match mutation {
                     Mutation::SetAttributes => {
-                        DynIndex::set_attributes(&index, &ctx, &id, b"after")
+                        DynIndex::set_attributes(&provider, &ctx, &id, b"after")
                     }
-                    Mutation::DeleteAttributes => DynIndex::delete_attributes(&index, &ctx, &id),
-                    Mutation::Remove => DynIndex::remove(&index, &ctx, &id),
+                    Mutation::DeleteAttributes => DynIndex::delete_attributes(&provider, &ctx, &id),
+                    Mutation::Remove => DynIndex::remove(&provider, &ctx, &id),
                 });
-                let waiting = wait_for_pending_receiver(provider, &id);
+                let waiting = wait_for_pending_receiver(&provider, &id);
                 drop(owner);
                 task.join().unwrap().unwrap();
                 assert!(waiting, "member mutation did not wait for insert ownership");
@@ -4164,8 +4236,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn update_reuses_id_and_preserves_entry_on_write_failure() {
+    #[test]
+    fn update_reuses_id_and_preserves_entry_on_write_failure() {
         unsafe extern "C" fn fail_write(
             _context: u64,
             _key: *const u8,
@@ -4204,8 +4276,10 @@ mod tests {
                 Metric::L2,
                 10,
                 DEFAULT_START_POINT_ID,
+                graph_config(10, Metric::L2),
                 store.callbacks(),
                 &ctx,
+                Runtime::new_current_thread(),
             )
             .unwrap();
             let id = GarnetId::from(bytemuck::bytes_of(&42u32));
@@ -4213,10 +4287,8 @@ mod tests {
             provider.maybe_set_start_point(&ctx, &original).unwrap();
             provider
                 .set_element(&ctx, &id, (&original, b"old"))
-                .await
                 .unwrap()
-                .complete()
-                .await;
+                .complete();
             let internal_id = store.get(ctx.term(Term::IntMap).get(), &id).unwrap();
             let max_id = provider.fsm.max_id();
             let total_used = provider.fsm.total_used();
@@ -4224,10 +4296,9 @@ mod tests {
             let updated = [1.0f32, 0.0];
             provider
                 .set_element(&ctx, &id, (&updated, b"new"))
-                .await
                 .unwrap()
-                .complete()
-                .await;
+                .complete();
+
             assert!(ctx.insert_is_update());
             assert_eq!(provider.fsm.max_id(), max_id);
             assert_eq!(provider.fsm.total_used(), total_used);
@@ -4261,7 +4332,6 @@ mod tests {
             let quantized_before = store.get(ctx.term(Term::Quantized).get(), &internal_id);
             let guard = provider
                 .set_element(&ctx, &id, (&original, b"discarded"))
-                .await
                 .unwrap();
             store.clear_read_counts();
             drop(guard);
@@ -4297,7 +4367,6 @@ mod tests {
                 );
                 let error = provider
                     .set_element(&ctx, &id, (&original, b"failed"))
-                    .await
                     .unwrap_err();
                 assert!(matches!(
                     error,
@@ -4330,8 +4399,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn quantization_threshold_excludes_start_point() {
+    #[test]
+    fn quantization_threshold_excludes_start_point() {
         let store = Store::new();
         let ctx = Context::new(0);
         let provider = GarnetProvider::<f32>::new(
@@ -4340,8 +4409,10 @@ mod tests {
             Metric::L2,
             10,
             DEFAULT_START_POINT_ID,
+            graph_config(10, Metric::L2),
             store.callbacks(),
             &ctx,
+            Runtime::new_current_thread(),
         )
         .unwrap();
         provider.maybe_set_start_point(&ctx, &[1.0, -1.0]).unwrap();
@@ -4349,9 +4420,8 @@ mod tests {
         assert_eq!(
             provider
                 .status_by_internal_id(&ctx, provider.start_point_id)
-                .await
                 .unwrap(),
-            diskann::provider::ElementStatus::Valid
+            ElementStatus::Valid
         );
 
         let required = Spherical1Bit::new(Metric::L2, 2).required_vectors();
@@ -4360,19 +4430,15 @@ mod tests {
             let vector = [(id % 17) as f32, (id % 31) as f32];
             provider
                 .set_element(&ctx, &external_id, (&vector, &[]))
-                .await
                 .unwrap()
                 .complete()
-                .await;
         }
         assert!(!ctx.quantizer_ready());
         let external_id = GarnetId::from(&(required as u32).to_ne_bytes()[..]);
         provider
             .set_element(&ctx, &external_id, (&[1.0, -1.0], &[]))
-            .await
             .unwrap()
-            .complete()
-            .await;
+            .complete();
         assert!(ctx.quantizer_ready());
         assert_eq!(provider.total_used(), required);
         assert!(provider.train_quantizer(&ctx));
@@ -4398,8 +4464,10 @@ mod tests {
                         Metric::L2,
                         10,
                         start_point_id,
+                        graph_config(10, Metric::L2),
                         store.callbacks(),
                         &ctx,
+                        Runtime::new_current_thread(),
                     )
                     .unwrap()
                 };
@@ -4490,8 +4558,10 @@ mod tests {
                 Metric::L2,
                 10,
                 DEFAULT_START_POINT_ID,
+                graph_config(10, Metric::L2),
                 store.callbacks(),
                 &ctx,
+                Runtime::new_current_thread(),
             )
             .unwrap();
             let quantizer = provider.quantizer().unwrap();
@@ -4543,8 +4613,10 @@ mod tests {
                 Metric::L2,
                 10,
                 DEFAULT_START_POINT_ID,
+                graph_config(10, Metric::L2),
                 store.callbacks(),
                 &ctx,
+                Runtime::new_current_thread(),
             )
             .unwrap();
             let mut neighbors = [0u32; 11];
@@ -4581,7 +4653,7 @@ mod tests {
         metric: Metric,
         store: &Store,
         ctx: &Context,
-    ) -> DiskANNIndex<GarnetProvider<f32>> {
+    ) -> GarnetProvider<f32> {
         create_2d_f32_index_with_callbacks(quant_type, metric, store.callbacks(), ctx)
     }
 
@@ -4590,18 +4662,7 @@ mod tests {
         metric: Metric,
         callbacks: Callbacks,
         ctx: &Context,
-    ) -> DiskANNIndex<GarnetProvider<f32>> {
-        let provider = GarnetProvider::<f32>::new(
-            2,
-            quant_type,
-            metric,
-            10,
-            DEFAULT_START_POINT_ID,
-            callbacks,
-            ctx,
-        )
-        .unwrap();
-
+    ) -> GarnetProvider<f32> {
         let config = config::Builder::new(
             (10.0 / GRAPH_SLACK_FACTOR) as usize,
             config::MaxDegree::Value(10),
@@ -4611,11 +4672,22 @@ mod tests {
         .build()
         .unwrap();
 
-        DiskANNIndex::new_with_current_thread_runtime(config, provider)
+        GarnetProvider::<f32>::new(
+            2,
+            quant_type,
+            metric,
+            10,
+            DEFAULT_START_POINT_ID,
+            config,
+            callbacks,
+            ctx,
+            Runtime::new_current_thread(),
+        )
+        .unwrap()
     }
 
-    #[tokio::test]
-    async fn start_point_is_frozen_and_untracked() {
+    #[test]
+    fn start_point_is_frozen_and_untracked() {
         for start_point_id in [DEFAULT_START_POINT_ID, 0, 2] {
             for quant_type in [VectorQuantType::NoQuant, VectorQuantType::Q8] {
                 let store = Store::new();
@@ -4627,8 +4699,10 @@ mod tests {
                         Metric::L2,
                         10,
                         start_point_id,
+                        graph_config(10, Metric::L2),
                         store.callbacks(),
                         &ctx,
+                        Runtime::new_current_thread(),
                     )
                     .unwrap()
                 };
@@ -4638,7 +4712,7 @@ mod tests {
                 assert!(!provider.start_points_exist());
                 assert!(!provider.vector_iid_exists(&ctx, start_point_id));
                 assert!(matches!(
-                    provider.status_by_internal_id(&ctx, start_point_id).await,
+                    provider.status_by_internal_id(&ctx, start_point_id),
                     Err(GarnetProviderError::StartPoint)
                 ));
                 assert!(provider.disable_import(&ctx));
@@ -4651,7 +4725,6 @@ mod tests {
                 assert_eq!(
                     provider
                         .status_by_internal_id(&ctx, start_point_id)
-                        .await
                         .unwrap(),
                     ElementStatus::Valid
                 );
@@ -4698,8 +4771,7 @@ mod tests {
     fn restart_during_quant_bootstrap_phase_one() {
         let store = Store::new();
         let ctx = Context::new(0);
-        let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-        let provider = index.inner.provider();
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
         let required_vecs = Spherical1Bit::new(Metric::L2, 2).required_vectors();
 
         let mut rng = rand::rng();
@@ -4715,7 +4787,7 @@ mod tests {
             }
 
             DynIndex::insert(
-                &index,
+                &provider,
                 &ctx,
                 &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
                 bytemuck::cast_slice::<f32, u8>(&v),
@@ -4754,7 +4826,7 @@ mod tests {
         );
         let query = [0.0f32, 0.0f32];
         let results = DynIndex::search_vector(
-            &index,
+            &provider,
             &ctx,
             bytemuck::cast_slice::<f32, u8>(&query),
             params,
@@ -4772,8 +4844,7 @@ mod tests {
     fn restart_during_quant_bootstrap_phase_two() {
         let store = Store::new();
         let ctx = Context::new(0);
-        let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-        let provider = index.inner.provider();
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
         let required_vecs = Spherical1Bit::new(Metric::L2, 2).required_vectors();
 
         let mut rng = rand::rng();
@@ -4789,7 +4860,7 @@ mod tests {
             }
 
             DynIndex::insert(
-                &index,
+                &provider,
                 &ctx,
                 &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
                 bytemuck::cast_slice::<f32, u8>(&v),
@@ -4825,8 +4896,7 @@ mod tests {
         assert_eq!(tqs[0], 0, "quant state should be pre-backfill");
 
         // Drop and re-create the index, keeping the same backing store
-        let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-        let provider = index.inner.provider();
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
 
         assert!(!provider.is_quantized());
         let max_id = provider.max_internal_id();
@@ -4857,7 +4927,7 @@ mod tests {
 
         let inserted_id = last_inserted_id + 1;
         DynIndex::insert(
-            &index,
+            &provider,
             &ctx,
             &GarnetId::from(bytemuck::bytes_of(&inserted_id)),
             bytemuck::cast_slice(&tv),
@@ -4892,8 +4962,7 @@ mod tests {
     fn restart_during_quant_bootstrap_phase_three() {
         let store = Store::new();
         let ctx = Context::new(0);
-        let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-        let provider = index.inner.provider();
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
         let required_vecs = Spherical1Bit::new(Metric::L2, 2).required_vectors();
 
         let mut rng = rand::rng();
@@ -4909,7 +4978,7 @@ mod tests {
             }
 
             DynIndex::insert(
-                &index,
+                &provider,
                 &ctx,
                 &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
                 bytemuck::cast_slice::<f32, u8>(&v),
@@ -4928,8 +4997,7 @@ mod tests {
         }
 
         // Drop and re-create the index, keeping the same backing store
-        let index = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
-        let provider = index.inner.provider();
+        let provider = create_2d_f32_index(VectorQuantType::Bin, Metric::L2, &store, &ctx);
 
         // Index should think it is fully quantized
         assert!(provider.is_quantized());
@@ -4980,7 +5048,7 @@ mod tests {
         store.clear_read_counts();
 
         let results = DynIndex::search_vector(
-            &index,
+            &provider,
             &ctx,
             bytemuck::cast_slice::<f32, u8>(&query),
             params,
@@ -5002,8 +5070,7 @@ mod tests {
     fn restart_q8() {
         let store = Store::new();
         let ctx = Context::new(0);
-        let index = create_2d_f32_index(VectorQuantType::Q8, Metric::L2, &store, &ctx);
-        let provider = index.inner.provider();
+        let provider = create_2d_f32_index(VectorQuantType::Q8, Metric::L2, &store, &ctx);
 
         let mut rng = rand::rng();
 
@@ -5017,7 +5084,7 @@ mod tests {
             }
 
             DynIndex::insert(
-                &index,
+                &provider,
                 &ctx,
                 &GarnetId::from(bytemuck::bytes_of::<u32>(&id)),
                 bytemuck::cast_slice::<f32, u8>(&v),
@@ -5032,8 +5099,7 @@ mod tests {
         assert_eq!(provider.quantizer().unwrap().serialize().unwrap(), state);
 
         // Drop and re-create the index, keeping the same backing store
-        let index = create_2d_f32_index(VectorQuantType::Q8, Metric::L2, &store, &ctx);
-        let provider = index.inner.provider();
+        let provider = create_2d_f32_index(VectorQuantType::Q8, Metric::L2, &store, &ctx);
         assert!(!provider.set_quant_state(&ctx, &replacement));
         assert_eq!(
             store.get(

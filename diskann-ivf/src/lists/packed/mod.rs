@@ -13,7 +13,7 @@ use std::{
     num::NonZeroUsize,
 };
 
-use diskann::{provider::HasId, utils::VectorId};
+use diskann::{utils::VectorId, HasId};
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 
 use super::{format::Format, ListError, Moves, Postings, RoutedBatch};
