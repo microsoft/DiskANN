@@ -9,7 +9,7 @@
 
 use hashbrown::HashSet;
 
-use crate::{neighbor::NeighborPriorityQueue, utils::VectorId};
+use crate::{Id, neighbor::NeighborPriorityQueue};
 
 /// In-mem index related limits
 pub(crate) const GRAPH_SLACK_FACTOR: f64 = 1.3_f64;
@@ -69,7 +69,7 @@ pub(crate) enum PriorityQueueConfiguration {
 
 impl<I> SearchScratch<I, NeighborPriorityQueue<I>>
 where
-    I: VectorId,
+    I: Id,
 {
     /// Create a new `SearchScratch` with an uninitializd `dim`-dimensional query.
     ///

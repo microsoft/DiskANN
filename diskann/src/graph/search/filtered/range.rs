@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 use diskann_utils::future::SendFuture;
 
 use crate::{
-    ANNResult,
+    ANNResult, Id,
     error::IntoANNResult,
     graph::{
         algorithms::{self, InternalSearchStats, SearchStats},
@@ -25,7 +25,6 @@ use crate::{
         search_output_buffer::SearchOutputBuffer,
     },
     neighbor::Neighbor,
-    utils::VectorId,
 };
 
 /// Parameters for range-based search.
@@ -118,7 +117,7 @@ impl From<Range> for FilteredRange {
 
 impl<I> FilteredSearch<I> for FilteredRange
 where
-    I: VectorId,
+    I: Id,
 {
     type Output = SearchStats;
 

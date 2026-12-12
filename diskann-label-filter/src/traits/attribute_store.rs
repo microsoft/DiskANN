@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-use diskann::{error::StandardError, utils::VectorId};
+use diskann::{error::StandardError, Id};
 
 use crate::{
     attribute::{Attribute, AttributeType},
@@ -12,7 +12,7 @@ use crate::{
 
 pub trait AttributeStore<IdType>: Send + Sync
 where
-    IdType: VectorId,
+    IdType: Id,
 {
     type AT: AttributeType;
     type Accessor: AttributeAccessor<IdType, AT = Self::AT>;

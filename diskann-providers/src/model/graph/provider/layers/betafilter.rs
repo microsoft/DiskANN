@@ -16,7 +16,7 @@
 use std::{future::Future, sync::Arc};
 
 use diskann::{
-    ANNResult, HasId,
+    ANNResult, HasId, Id,
     error::StandardError,
     graph::{
         SearchOutputBuffer,
@@ -25,7 +25,6 @@ use diskann::{
         glue::{self, SearchPostProcessStep},
     },
     neighbor::Neighbor,
-    utils::VectorId,
 };
 
 /// A [`SearchStrategy`] type that composes the inner distance computer with beta filtering.
@@ -101,7 +100,7 @@ where
 /// distance accordingly.
 impl<'a, Provider, Strategy, T, I> SearchStrategy<'a, Provider, T> for BetaFilter<Strategy, I>
 where
-    I: VectorId,
+    I: Id,
     Provider: DataProvider<InternalId = I>,
     Strategy: SearchStrategy<'a, Provider, T>,
 {
@@ -180,7 +179,7 @@ struct Filter<I> {
 
 impl<I> Filter<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn apply(&self, id: I, distance: f32) -> f32 {
         if self.labels.is_match(id) {

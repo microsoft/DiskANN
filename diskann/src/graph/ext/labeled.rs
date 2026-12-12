@@ -29,16 +29,15 @@
 //! * As of writing, [`QueryLabelProvider`] does not have batched accesses.
 
 use crate::{
-    ANNResult, HasId,
+    ANNResult, HasId, Id,
     graph::glue::{self, Accept, Decision},
     neighbor::Neighbor,
-    utils::VectorId,
 };
 
 /// Decide whether or not a vector ID is accepted or rejected for a filtered search.
 pub trait QueryLabelProvider<I>: std::fmt::Debug + Send + Sync
 where
-    I: VectorId,
+    I: Id,
 {
     /// Return `true` if `i` should be accepted. Otherwise, return `false`.
     fn is_match(&self, i: I) -> bool;
@@ -48,7 +47,7 @@ where
 // simpler signature. Does it matter? Probably not.
 fn decide<T, I>(provider: &T, i: I) -> Decision<I>
 where
-    I: VectorId,
+    I: Id,
     T: QueryLabelProvider<I> + ?Sized,
 {
     if provider.is_match(i) {
@@ -202,7 +201,7 @@ where
 #[derive(Debug)]
 struct EvalFiltered<'a, P, I>
 where
-    I: VectorId,
+    I: Id,
 {
     inner: P,
     labels: &'a dyn QueryLabelProvider<I>,
@@ -210,7 +209,7 @@ where
 
 impl<'a, P, I> EvalFiltered<'a, P, I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn new(inner: P, labels: &'a dyn QueryLabelProvider<I>) -> Self {
         Self { inner, labels }
@@ -220,7 +219,7 @@ where
 impl<P, I> glue::Predicate<I> for EvalFiltered<'_, P, I>
 where
     P: glue::Predicate<I>,
-    I: VectorId,
+    I: Id,
 {
     fn eval(&self, item: &I) -> bool {
         self.inner.eval(item) && self.labels.is_match(*item)
@@ -230,7 +229,7 @@ where
 impl<P, I> glue::PredicateMut<I> for EvalFiltered<'_, P, I>
 where
     P: glue::PredicateMut<Accept<I>>,
-    I: VectorId,
+    I: Id,
 {
     fn eval_mut(&mut self, item: &I) -> bool {
         // Order must be `label` -> `inner` because we have to know an ID is accepted before
@@ -242,7 +241,7 @@ where
 impl<P, I> glue::HybridPredicate<I> for EvalFiltered<'_, P, I>
 where
     P: glue::Predicate<I> + glue::PredicateMut<Accept<I>>,
-    I: VectorId,
+    I: Id,
 {
 }
 

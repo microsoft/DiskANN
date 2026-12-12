@@ -15,9 +15,8 @@ use super::{
 };
 
 use crate::{
-    ANNResult,
+    ANNResult, Id,
     neighbor::{Neighbor, NeighborQueue},
-    utils::VectorId,
 };
 
 //-------------//
@@ -65,7 +64,7 @@ pub(crate) fn search_scratch<I>(
     additional: usize,
 ) -> SearchScratch<I>
 where
-    I: VectorId,
+    I: Id,
 {
     SearchScratch::new(
         PriorityQueueConfiguration::Fixed(l + additional),

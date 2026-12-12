@@ -11,7 +11,7 @@ use diskann_utils::future::SendFuture;
 use thiserror::Error;
 
 use crate::{
-    ANNResult, convert_error,
+    ANNResult, Id, convert_error,
     error::IntoANNResult,
     graph::{
         Search,
@@ -20,7 +20,6 @@ use crate::{
         search::record::NoopSearchRecord,
         search_output_buffer::SearchOutputBuffer,
     },
-    utils::VectorId,
 };
 
 /// Error type for [`Knn`] parameter validation.
@@ -121,7 +120,7 @@ impl Knn {
 
 impl<I> Search<I> for Knn
 where
-    I: VectorId,
+    I: Id,
 {
     type Output = SearchStats;
 
@@ -203,7 +202,7 @@ impl<'r, I, SR: ?Sized> RecordedKnn<'r, I, SR> {
 
 impl<I, SR> Search<I> for RecordedKnn<'_, I, SR>
 where
-    I: VectorId,
+    I: Id,
     SR: super::record::SearchRecord<I> + ?Sized,
 {
     type Output = SearchStats;

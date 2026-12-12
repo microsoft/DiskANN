@@ -10,7 +10,7 @@ use std::{collections::HashSet, num::NonZeroUsize};
 use diskann_utils::future::SendFuture;
 
 use crate::{
-    ANNResult,
+    ANNResult, Id,
     error::IntoANNResult,
     graph::{
         algorithms::{self, SearchStats},
@@ -23,7 +23,6 @@ use crate::{
         search_output_buffer::SearchOutputBuffer,
     },
     neighbor::{self, Neighbor},
-    utils::VectorId,
 };
 
 /// Parameters for Filtered search using multi-hop expansion.
@@ -74,7 +73,7 @@ impl MultihopFilterSearch {
 
 impl<I> FilteredSearch<I> for MultihopFilterSearch
 where
-    I: VectorId,
+    I: Id,
 {
     type Output = SearchStats;
 
@@ -159,7 +158,7 @@ async fn multihop_search_internal<I, A, SR>(
     search_record: &mut SR,
 ) -> ANNResult<Ret<I>>
 where
-    I: VectorId,
+    I: Id,
     A: FilteredAccessor<Id = I>,
     SR: SearchRecord<I> + ?Sized,
 {

@@ -5,7 +5,7 @@
 
 use std::hash::Hash;
 
-use diskann::utils::{VectorId, VectorRepr};
+use diskann::{Id, utils::VectorRepr};
 use serde::{Deserialize, Serialize};
 
 /// `GraphDataType` is a trait used for specifying the properties of a graph.
@@ -36,7 +36,7 @@ pub trait GraphDataType: Send + Sync + 'static {
         + Copy;
 
     // FromPrimitive and ToPrimitive are used for converting between VectorIdType and u32/u64.
-    type VectorIdType: VectorId;
+    type VectorIdType: Id;
 }
 
 /// An adhoc `GraphDataType` for implementations that only need the `VectorDataType`
@@ -51,7 +51,7 @@ pub struct AdHoc<T, I = u32> {
 impl<T, I> GraphDataType for AdHoc<T, I>
 where
     T: VectorRepr,
-    I: VectorId + 'static,
+    I: Id,
 {
     type VectorDataType = T;
     type AssociatedDataType = ();

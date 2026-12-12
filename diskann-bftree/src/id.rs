@@ -7,12 +7,11 @@
 
 use std::marker::PhantomData;
 
-use diskann::utils::VectorId;
-use diskann::{ANNError, ANNResult};
+use diskann::{ANNError, ANNResult, Id};
 
 /// Identifier type usable as a `BfTreeProvider` vertex id.
 ///
-/// This bundles the bounds the core algorithm requires of an id ([`VectorId`],
+/// This bundles the bounds the core algorithm requires of an id ([`Id`],
 /// mandated by `HasId::Id` and `DataProvider::InternalId`) with the index
 /// arithmetic the provider needs: converting an id *to* a `usize` index
 /// ([`as_index`](BfTreeId::as_index), used to key the per-vector stores) and
@@ -24,7 +23,7 @@ use diskann::{ANNError, ANNResult};
 /// (for billion-scale-and-beyond, larger-than-memory datasets). On a 64-bit
 /// target `u64` covers every representable `usize`, so its conversions never
 /// fail.
-pub trait BfTreeId: VectorId {
+pub trait BfTreeId: Id {
     /// Compile-time proof that this id type's `usize` index conversions are
     /// lossless on the target platform.
     ///

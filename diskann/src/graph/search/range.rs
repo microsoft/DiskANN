@@ -12,7 +12,7 @@ use diskann_utils::future::SendFuture;
 use thiserror::Error;
 
 use crate::{
-    ANNResult, convert_error,
+    ANNResult, Id, convert_error,
     error::IntoANNResult,
     graph::{
         algorithms::{self, InternalSearchStats, SearchStats},
@@ -23,7 +23,6 @@ use crate::{
         search_output_buffer::SearchOutputBuffer,
     },
     neighbor::Neighbor,
-    utils::VectorId,
 };
 
 /// Error type for [`Range`] parameter validation.
@@ -297,7 +296,7 @@ impl RangeBuilder {
 
 impl<I> Search<I> for Range
 where
-    I: VectorId,
+    I: Id,
 {
     type Output = SearchStats;
 
