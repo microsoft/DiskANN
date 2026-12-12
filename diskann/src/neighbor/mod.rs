@@ -8,7 +8,7 @@ use crate::graph::{SearchOutputBuffer, search_output_buffer};
 
 // Exports
 mod queue;
-pub use queue::{NeighborPriorityQueue, NeighborPriorityQueueIdType, NeighborQueue};
+pub use queue::{NeighborPriorityQueue, NeighborQueue};
 
 #[cfg(feature = "experimental_diversity_search")]
 mod diverse_priority_queue;

@@ -167,10 +167,7 @@ where
 }
 
 #[derive(Debug)]
-pub(crate) struct Ret<I>
-where
-    I: Eq,
-{
+pub(crate) struct Ret<I> {
     pub(crate) cmps: u32,
     pub(crate) hops: u32,
     pub(crate) matched_results: Vec<Neighbor<I>>,

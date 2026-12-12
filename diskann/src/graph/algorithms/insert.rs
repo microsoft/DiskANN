@@ -182,19 +182,13 @@ pub trait Access: HasId + Send {
 
 /// Scratch space for [`insertion`](self).
 #[derive(Debug)]
-pub struct Workspace<I>
-where
-    I: Id,
-{
+pub struct Workspace<I> {
     search: SearchScratch<I>,
     prune: prune::Scratch<I>,
     additional: Vec<I>,
 }
 
-impl<I> Workspace<I>
-where
-    I: Id,
-{
+impl<I> Workspace<I> {
     /// Create a new workspace.
     pub fn new() -> Self {
         Self {
@@ -204,6 +198,25 @@ where
         }
     }
 
+    /// Return the candidates discovered during search.
+    ///
+    /// This is only valid after a successful run of [`Self::find_insert_candidates`].
+    pub(crate) fn candidates(&mut self) -> &mut AdjacencyList<I> {
+        &mut self.prune.neighbors
+    }
+
+    /// Return the prune scratch in an undefined state.
+    ///
+    /// The returned [`prune::Scratch`] should **only** be used for unrelated pruning operations.
+    pub(crate) fn prune(&mut self) -> &mut prune::Scratch<I> {
+        &mut self.prune
+    }
+}
+
+impl<I> Workspace<I>
+where
+    I: Id,
+{
     /// Run the [`insertion`](self) algorithm on the item referenced by `id`.
     ///
     /// The accessor requirements are the same as for [`insert`].
@@ -293,20 +306,6 @@ where
             .await?;
 
         Ok(())
-    }
-
-    /// Return the candidates discovered during search.
-    ///
-    /// This is only valid after a successful run of [`Self::find_insert_candidates`].
-    pub(crate) fn candidates(&mut self) -> &mut AdjacencyList<I> {
-        &mut self.prune.neighbors
-    }
-
-    /// Return the prune scratch in an undefined state.
-    ///
-    /// The returned [`prune::Scratch`] should **only** be used for unrelated pruning operations.
-    pub(crate) fn prune(&mut self) -> &mut prune::Scratch<I> {
-        &mut self.prune
     }
 
     /// Perform graph search and pruning using `accessor` to generate the outgoing neighbors `U`
@@ -434,10 +433,7 @@ where
     }
 }
 
-impl<I> Default for Workspace<I>
-where
-    I: Id,
-{
+impl<I> Default for Workspace<I> {
     fn default() -> Self {
         Self::new()
     }
