@@ -223,7 +223,6 @@ fn bftree_sq_streaming_impl(
 ) -> anyhow::Result<BfTreeStreamingPayload> {
     let topk = match input.search_phase() {
         SearchPhase::Topk(topk) => topk,
-        _ => anyhow::bail!("Only TopK is currently supported by the streaming index"),
     };
 
     let data = datafiles::load_dataset::<f32>(datafiles::BinFile(input.build().data()))?;

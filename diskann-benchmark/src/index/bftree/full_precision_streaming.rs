@@ -241,7 +241,6 @@ where
 {
     let topk = match &input.search_phase() {
         SearchPhase::Topk(topk) => topk,
-        _ => anyhow::bail!("Only TopK is currently supported by the streaming index"),
     };
 
     let data = datafiles::load_dataset::<T>(datafiles::BinFile(input.build().data()))?;
