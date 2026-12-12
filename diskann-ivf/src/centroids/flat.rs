@@ -72,7 +72,7 @@ impl Flat {
         }
     }
 
-    /// Publish a change that `prepare_add` or `prepare_retire` validated. The change has held the
+    /// Publish a change that `add` or `retire` validated. The change has held the
     /// table exclusively since then, so nothing here can fail or allocate.
     fn apply(&mut self, edit: Edit) {
         match edit {
@@ -100,7 +100,7 @@ impl Flat {
 
 impl Router for Flat {
     type Error = FlatError;
-    type Prepared<'a> = FlatChange<'a>;
+    type Change<'a> = FlatChange<'a>;
 
     fn get(&self, id: ListId) -> Option<&[f32]> {
         let &row = self.id_to_row.get(&id)?;
@@ -119,7 +119,7 @@ impl Router for Flat {
         Centers::new(values).ok_or(FlatError::NoCandidates)
     }
 
-    fn prepare_add(&mut self, center: &[f32]) -> Result<FlatChange<'_>, Self::Error> {
+    fn add(&mut self, center: &[f32]) -> Result<FlatChange<'_>, Self::Error> {
         DimensionMismatch::check(self.values.ncols(), center.len())?;
         let id = self.next_id.ok_or(FlatError::IdsExhausted)?;
         self.row_to_id.try_reserve(1)?;
@@ -142,7 +142,7 @@ impl Router for Flat {
         })
     }
 
-    fn prepare_retire(&mut self, id: ListId) -> Result<FlatChange<'_>, Self::Error> {
+    fn retire(&mut self, id: ListId) -> Result<FlatChange<'_>, Self::Error> {
         let &row = self.id_to_row.get(&id).ok_or(FlatError::UnknownList(id))?;
 
         // Publishing moves the last live centroid into `row`, so both rows must exist.
@@ -351,7 +351,7 @@ mod tests {
             {
                 let change = self
                     .table
-                    .prepare_add(&center)
+                    .add(&center)
                     .unwrap_or_else(|err| panic!("{ctx}: {err}"));
                 let id = change.id();
                 assert_eq!(id, ListId::new(self.reference.next_id), "{ctx}: issued ID");
@@ -377,7 +377,7 @@ mod tests {
             {
                 let change = self
                     .table
-                    .prepare_retire(id)
+                    .retire(id)
                     .unwrap_or_else(|err| panic!("{ctx}: {err}"));
                 assert_eq!(change.id(), id, "{ctx}: prepared ID");
                 if publish {
@@ -535,7 +535,7 @@ mod tests {
 
     /// Add and publish a list with centroid `center`.
     fn add(table: &mut Flat, center: &[f32]) -> ListId {
-        let change = table.prepare_add(center).unwrap();
+        let change = table.add(center).unwrap();
         let id = change.id();
         change.publish();
         id
@@ -555,17 +555,17 @@ mod tests {
 
         let a = add(&mut table, &[0.0, 0.0]);
         let b = add(&mut table, &[4.0, 4.0]);
-        table.prepare_retire(b).unwrap().publish();
+        table.retire(b).unwrap().publish();
         let before = table.clone();
 
         assert_matches!(
-            table.prepare_add(&[0.0; 3]),
+            table.add(&[0.0; 3]),
             Err(DimensionMismatch(crate::DimensionMismatch {
                 expected: 2,
                 actual: 3
             }))
         );
-        assert_matches!(table.prepare_retire(b), Err(UnknownList(id)) if id == b);
+        assert_matches!(table.retire(b), Err(UnknownList(id)) if id == b);
         let wide = rowmajor::Ref::row_vector(&[0.0f32; 3]);
         assert_matches!(
             table.assign(wide),
@@ -585,7 +585,7 @@ mod tests {
         table.next_id = Some(ListId::new(u32::MAX));
         assert_eq!(add(&mut table, &[1.0, 1.0]), ListId::new(u32::MAX));
         let before = table.clone();
-        assert_matches!(table.prepare_add(&[1.0, 1.0]), Err(IdsExhausted));
+        assert_matches!(table.add(&[1.0, 1.0]), Err(IdsExhausted));
         assert_eq!(table, before);
     }
 
@@ -599,14 +599,14 @@ mod tests {
         // `a` maps to a row past the live prefix.
         let mut broken = table.clone();
         broken.id_to_row.insert(a, 5);
-        assert_matches!(broken.prepare_retire(a), Err(Inconsistent(id)) if id == a);
+        assert_matches!(broken.retire(a), Err(Inconsistent(id)) if id == a);
 
         // A live list without a row, so there is no last centroid to move or spare row to fill.
         let mut broken = table.clone();
         let phantom = ListId::new(7);
         broken.row_to_id.push(phantom);
         broken.id_to_row.insert(phantom, 1);
-        assert_matches!(broken.prepare_retire(a), Err(Inconsistent(id)) if id == a);
-        assert_matches!(broken.prepare_add(&[0.0, 0.0]), Err(Inconsistent(_)));
+        assert_matches!(broken.retire(a), Err(Inconsistent(id)) if id == a);
+        assert_matches!(broken.add(&[0.0, 0.0]), Err(Inconsistent(_)));
     }
 }

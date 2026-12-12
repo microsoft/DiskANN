@@ -14,7 +14,5 @@ mod parallel;
 
 pub use clustering::{DimensionMismatch, KMeans};
 pub use ids::{ListId, PointId};
-pub use index::{
-    config, BatchError, Config, ConfigError, IVFIndex, MergeConfig, SeedError, SplitConfig,
-};
+pub use index::{config, BatchError, Config, IVFIndex, SeedError};
 pub use parallel::Parallelism;

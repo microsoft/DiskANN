@@ -17,7 +17,7 @@ use diskann_utils::views::rowmajor::LayoutError;
 use thiserror::Error;
 
 pub use batch::{Moves, MovesTo, RepeatedPoint, RoutedBatch, RoutedBatchError};
-pub use format::{LengthMismatch, Plain};
+pub use format::Plain;
 pub use packed::Packed;
 
 use crate::{

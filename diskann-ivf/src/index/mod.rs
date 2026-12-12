@@ -19,7 +19,7 @@ use diskann::{error::IntoANNResult, ANNError, ANNResult};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use thiserror::Error;
 
-pub use config::{Config, ConfigError, MergeConfig, SplitConfig};
+pub use config::Config;
 
 use crate::{
     centroids::{Change, Flat, Router},
@@ -161,7 +161,7 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
 
     /// Open a list with centroid `center` in the router and the posting lists together.
     fn open_pair(&mut self, center: &[f32]) -> ANNResult<ListId> {
-        let change = self.centroids.prepare_add(center).into_ann_result()?;
+        let change = self.centroids.add(center).into_ann_result()?;
         let id = change.id();
         self.lists.create_list(id)?;
         change.publish();
@@ -170,7 +170,7 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
 
     /// Retire an empty list from the router and the posting lists together.
     fn retire_pair(&mut self, list: ListId) -> ANNResult<()> {
-        let change = self.centroids.prepare_retire(list).into_ann_result()?;
+        let change = self.centroids.retire(list).into_ann_result()?;
         self.lists.retire_list(list)?;
         change.publish();
         Ok(())

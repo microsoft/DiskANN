@@ -224,7 +224,7 @@ fn seeds_must_fit_empty_lists_and_an_empty_router() {
     let seeds = rowmajor::Ref::column_vector(&[1.0]);
 
     let mut busy = Flat::new(DIM);
-    busy.prepare_add(&[0.0]).unwrap().publish();
+    busy.add(&[0.0]).unwrap().publish();
     let result = Index::with_seeds(config, lists(), busy, seeds);
     assert_eq!(error(result), SeedError::RouterNotEmpty);
 

@@ -33,8 +33,8 @@ pub trait Router {
     /// Backend failure, kept concrete until a caller needs an algorithm-level error.
     type Error: StandardError;
 
-    /// A change made by [`Self::prepare_add`] or [`Self::prepare_retire`].
-    type Prepared<'a>: Change
+    /// A change made by [`Self::add`] or [`Self::retire`].
+    type Change<'a>: Change
     where
         Self: 'a;
 
@@ -55,13 +55,13 @@ pub trait Router {
     ///
     /// # Errors
     /// `center` has the wrong length, or no list IDs are left.
-    fn prepare_add(&mut self, center: &[f32]) -> Result<Self::Prepared<'_>, Self::Error>;
+    fn add(&mut self, center: &[f32]) -> Result<Self::Change<'_>, Self::Error>;
 
     /// Prepare to retire a live list.
     ///
     /// # Errors
     /// `id` is not live.
-    fn prepare_retire(&mut self, id: ListId) -> Result<Self::Prepared<'_>, Self::Error>;
+    fn retire(&mut self, id: ListId) -> Result<Self::Change<'_>, Self::Error>;
 
     /// Up to `count` eligible live lists nearest to the centroid of `anchor`, nearest first.
     /// `anchor` itself is never included.

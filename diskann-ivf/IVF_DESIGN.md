@@ -229,14 +229,14 @@ trait Change {
 
 trait Router {
     type Error: StandardError;
-    type Prepared<'a>: Change where Self: 'a;
+    type Change<'a>: Change where Self: 'a;
 
     fn get(&self, id: ListId) -> Option<&[f32]>;
     fn iter_live(&self) -> impl ExactSizeIterator<Item = (ListId, &[f32])> + '_;
     fn gather(&self, lists: &[ListId]) -> Result<Centers, Self::Error>;
 
-    fn prepare_add(&mut self, center: &[f32]) -> Result<Self::Prepared<'_>, Self::Error>;
-    fn prepare_retire(&mut self, id: ListId) -> Result<Self::Prepared<'_>, Self::Error>;
+    fn add(&mut self, center: &[f32]) -> Result<Self::Change<'_>, Self::Error>;
+    fn retire(&mut self, id: ListId) -> Result<Self::Change<'_>, Self::Error>;
 
     fn nearest_lists(
         &self,
@@ -372,7 +372,7 @@ The smallest unit the index publishes is **one centroid and its posting list**. 
 ```rust,ignore
 impl<L: Postings, C: Router> IVFIndex<L, C> {
     fn open_pair(&mut self, center: &[f32]) -> ANNResult<ListId> {
-        let pending = self.centroids.prepare_add(center).into_ann_result()?;
+        let pending = self.centroids.add(center).into_ann_result()?;
         let id = pending.id();
         self.lists.create_list(id)?;
         pending.publish();
@@ -380,7 +380,7 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
     }
 
     fn retire_pair(&mut self, id: ListId) -> ANNResult<()> {
-        let pending = self.centroids.prepare_retire(id).into_ann_result()?;
+        let pending = self.centroids.retire(id).into_ann_result()?;
         self.lists.retire_list(id)?;
         pending.publish();
         Ok(())
@@ -444,7 +444,7 @@ Three boundaries keep extensions local:
 - **Encoding is not layout.** A new fixed-width encoding belongs beside `format/minmax.rs` and reuses `Packed`. Another layout, such as rows kept in slots or on disk, belongs beside `lists/packed/`, implements `Postings` with its own bookkeeping, and can specialize the computations over its rows. Neither changes the index. Lists with a new input element type need a centroid backend that supports `Assign` for that element; inputs that are not dense rows need the [input representation](#input-representation) revisited.
 - **Search is not a build requirement.** `search.rs` owns the query-only contracts, not concrete backends. Searchable lists and centroid backends supply their implementations; `index/query.rs` composes them. The posting lists own membership and rows, not top-k.
 
-Expose the index and caller-facing configuration through the crate root and keep backend contracts available through their domain modules. Keep list internals and offsets private, and seal `Format`. Add other modules and dependencies only when their first implementation lands.
+Expose the index and its `Config` through the crate root, with the rest of the configuration (`Builder`, `SplitConfig`, `MergeConfig`, and `ConfigError`) in the public `config` module, as `diskann` does for its graph config. Keep backend contracts available through their domain modules. Keep list internals and offsets private, and seal `Format`; its `LengthMismatch` reports a bug, not bad input, so it isn't exported. Add other modules and dependencies only when their first implementation lands.
 
 ## Implementation conventions
 
