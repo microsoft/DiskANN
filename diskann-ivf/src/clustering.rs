@@ -3,7 +3,8 @@
  * Licensed under the MIT license.
  */
 
-//! Centers, and the k-means fitter that finds them for a list that splits.
+//! Centers, the k-means fitter that finds them for a list that splits, and the width error
+//! that every component reports.
 
 use std::num::NonZeroUsize;
 
@@ -38,6 +39,24 @@ impl Centers {
     /// The centers as one matrix: row `i` is center `i`.
     pub fn as_matrix(&self) -> rowmajor::Ref<'_, f32> {
         self.values.as_view()
+    }
+}
+
+/// A row or center of the wrong width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("expected {expected} coordinates but found {actual}")]
+pub struct DimensionMismatch {
+    pub expected: usize,
+    pub actual: usize,
+}
+
+impl DimensionMismatch {
+    pub(crate) fn check(expected: usize, actual: usize) -> Result<(), Self> {
+        if expected == actual {
+            Ok(())
+        } else {
+            Err(Self { expected, actual })
+        }
     }
 }
 

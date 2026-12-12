@@ -66,6 +66,7 @@ where
 
         let threshold = self.config.split().threshold.get();
         let parents = self.select_lists(touched, |len| len >= threshold);
+        
         self.split(&parents, parallelism)
             .and_then(|children| match self.config.split().reassign_neighbors {
                 Some(neighbors) => self.reassign_around(&children, neighbors, parallelism),

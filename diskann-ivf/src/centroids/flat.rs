@@ -15,14 +15,17 @@ use diskann_vector::{distance::SquaredL2, PureDistanceFunction};
 use thiserror::Error;
 
 use super::{Assign, CentroidChange, CentroidRouter};
-use crate::{clustering::Centers, ListId};
+use crate::{
+    clustering::{Centers, DimensionMismatch},
+    ListId,
+};
 
 /// Errors from [`FlatCentroids`]. A rejected call leaves the live centroids unchanged.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum FlatCentroidsError {
-    #[error("expected {expected} coordinates but found {actual}")]
-    DimensionMismatch { expected: usize, actual: usize },
+    #[error(transparent)]
+    DimensionMismatch(#[from] DimensionMismatch),
     #[error("unknown list {0:?}")]
     UnknownList(ListId),
     #[error("no candidate lists")]
@@ -66,15 +69,6 @@ impl FlatCentroids {
             row_to_id: Vec::new(),
             id_to_row: HashMap::new(),
             next_id: Some(ListId::new(0)),
-        }
-    }
-
-    fn check_dim(&self, actual: usize) -> Result<(), FlatCentroidsError> {
-        let expected = self.values.ncols();
-        if actual == expected {
-            Ok(())
-        } else {
-            Err(FlatCentroidsError::DimensionMismatch { expected, actual })
         }
     }
 
@@ -126,7 +120,7 @@ impl CentroidRouter for FlatCentroids {
     }
 
     fn prepare_add(&mut self, center: &[f32]) -> Result<FlatCentroidChange<'_>, Self::Error> {
-        self.check_dim(center.len())?;
+        DimensionMismatch::check(self.values.ncols(), center.len())?;
         let id = self.next_id.ok_or(FlatCentroidsError::IdsExhausted)?;
         self.row_to_id.try_reserve(1)?;
         self.id_to_row.try_reserve(1)?;
@@ -190,7 +184,7 @@ where
     SquaredL2: for<'a, 'b> PureDistanceFunction<&'a [f32], &'b [E], f32>,
 {
     fn assign(&self, rows: rowmajor::Ref<'_, E>) -> Result<Vec<ListId>, Self::Error> {
-        self.check_dim(rows.ncols())?;
+        DimensionMismatch::check(self.values.ncols(), rows.ncols())?;
         rows.rows()
             .map(|row| {
                 self.iter_live()
@@ -571,19 +565,19 @@ mod tests {
 
         assert_matches!(
             table.prepare_add(&[0.0; 3]),
-            Err(DimensionMismatch {
+            Err(DimensionMismatch(crate::DimensionMismatch {
                 expected: 2,
                 actual: 3
-            })
+            }))
         );
         assert_matches!(table.prepare_retire(b), Err(UnknownList(id)) if id == b);
         let wide = rowmajor::Ref::row_vector(&[0.0f32; 3]);
         assert_matches!(
             table.assign(wide),
-            Err(DimensionMismatch {
+            Err(DimensionMismatch(crate::DimensionMismatch {
                 expected: 2,
                 actual: 3
-            })
+            }))
         );
         assert_matches!(table.gather(&[a, b]), Err(UnknownList(id)) if id == b);
         assert_matches!(table.gather(&[]), Err(NoCandidates));

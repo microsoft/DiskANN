@@ -23,6 +23,7 @@ pub use config::{ConfigError, IvfConfig, MergeConfig, SplitConfig};
 
 use crate::{
     centroids::{CentroidChange, CentroidRouter, FlatCentroids},
+    clustering::DimensionMismatch,
     lists::{AssignList, ListError, MovesTo, PostingLists},
     ListId,
 };
@@ -37,8 +38,8 @@ pub enum SeedError {
     ListsNotEmpty,
     #[error("an index needs at least one seed")]
     NoSeeds,
-    #[error("seeds have {actual} coordinates but stored rows have {expected}")]
-    Dimension { expected: usize, actual: usize },
+    #[error(transparent)]
+    DimensionMismatch(#[from] DimensionMismatch),
 }
 
 diskann::convert_error!(SeedError);
@@ -133,14 +134,7 @@ impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
         if seeds.nrows() == 0 {
             return Err(SeedError::NoSeeds.into());
         }
-        let expected = lists.dim().get();
-        if seeds.ncols() != expected {
-            return Err(SeedError::Dimension {
-                expected,
-                actual: seeds.ncols(),
-            }
-            .into());
-        }
+        DimensionMismatch::check(lists.dim().get(), seeds.ncols()).map_err(SeedError::from)?;
 
         let mut index = Self {
             lists,

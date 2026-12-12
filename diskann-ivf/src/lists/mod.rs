@@ -21,7 +21,7 @@ pub use format::{LengthMismatch, Plain};
 pub use packed::PackedLists;
 
 use crate::{
-    clustering::{Centers, KMeans, KMeansError},
+    clustering::{Centers, DimensionMismatch, KMeans, KMeansError},
     ListId, PointId,
 };
 
@@ -122,8 +122,8 @@ pub enum ListError {
     DestinationCountMismatch { ids: usize, destinations: usize },
     #[error("expected one row per point: {ids} IDs, {rows} rows")]
     RowCountMismatch { ids: usize, rows: usize },
-    #[error("expected {expected} coordinates but found {actual}")]
-    DimensionMismatch { expected: usize, actual: usize },
+    #[error(transparent)]
+    DimensionMismatch(#[from] DimensionMismatch),
     #[error("{0:?} is already live")]
     PointAlreadyPresent(PointId),
     #[error("{0:?} appears more than once in the batch")]

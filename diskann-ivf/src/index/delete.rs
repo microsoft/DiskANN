@@ -43,6 +43,7 @@ where
 
         let threshold = self.config.merge().threshold.get();
         let underfull = self.select_lists(touched, |len| len < threshold);
+        
         parallelism
             .try_map(&underfull, |&list| self.plan_merge(list, &underfull))
             .and_then(|plans| {

@@ -168,11 +168,15 @@ where
     let dim = h.dim();
     let data = h.sample_rows(2);
     let wide = rowmajor::Ref::try_from_data(&data[..dim + 1], 1, dim + 1).unwrap();
+    let mismatch = diskann_ivf::DimensionMismatch {
+        expected: dim,
+        actual: dim + 1,
+    };
 
     let err = h.rejected("insert of a wide row", |l| {
         l.insert(&RoutedInsert::try_new(&[fresh], wide, &[A])?)
     });
-    assert_matches!(err, DimensionMismatch { expected, actual } if expected == dim && actual == dim + 1);
+    assert_matches!(err, DimensionMismatch(found) if found == mismatch);
     let err = h.insert_rejected(&[100, 100], &[A, B]);
     assert_matches!(err, RepeatedPoint(id) if id == fresh);
     let err = h.insert_rejected(&[100, 1], &[A, B]);
@@ -222,7 +226,7 @@ where
     assert_matches!(err, Fit(KMeansError::TooFewRows { rows: 1, k: 2 }));
     let centers = Centers::new(rowmajor::Owned::from_element(1, dim + 1, 0.0)).unwrap();
     let err = h.rejected("assigning to wide centers", |l| l.assign_list(A, &centers));
-    assert_matches!(err, DimensionMismatch { expected, actual } if expected == dim && actual == dim + 1);
+    assert_matches!(err, DimensionMismatch(found) if found == mismatch);
     let origin = h.origin();
     let err = h.rejected("assigning an unknown list", |l| l.assign_list(C, &origin));
     assert_matches!(err, UnknownList(C));

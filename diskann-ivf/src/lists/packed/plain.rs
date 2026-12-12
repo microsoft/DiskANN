@@ -14,7 +14,7 @@ use half::f16;
 
 use super::PackedLists;
 use crate::{
-    clustering::{Centers, KMeans},
+    clustering::{Centers, DimensionMismatch, KMeans},
     lists::{format::RowFormat, AssignList, Fit, ListError, Plain},
     ListId, PointId,
 };
@@ -37,7 +37,7 @@ impl<T: ?Sized> Deref for MaybeOwned<'_, T> {
     }
 }
 
-/// A plain unit that the matrix product reads as `f32`.
+/// A plain unit that k-means and the matrix product read as `f32`.
 pub trait AsF32: Copy {
     /// Borrow `units` if they are `f32`, and widen a copy otherwise.
     fn as_f32(units: &[Self]) -> MaybeOwned<'_, [f32]>;
@@ -57,19 +57,17 @@ impl AsF32 for f16 {
     }
 }
 
-impl Fit for PackedLists<Plain<f32>> {
+impl<T> Fit for PackedLists<Plain<T>>
+where
+    T: AsF32,
+    Plain<T>: RowFormat<Unit = T>,
+{
     fn fit_centers(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError> {
         let rows = self.lists.get(list)?.as_matrix()?;
+        let widened = T::as_f32(rows.as_slice());
+        let rows = rowmajor::Ref::try_from_data(&widened, rows.nrows(), rows.ncols())
+            .map_err(|err| ListError::storage(err.as_static()))?;
         Ok(kmeans.fit(rows)?)
-    }
-}
-
-impl Fit for PackedLists<Plain<f16>> {
-    fn fit_centers(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError> {
-        let rows = self.lists.get(list)?.as_matrix()?;
-        let mut widened = rowmajor::Owned::try_from_element(rows.nrows(), rows.ncols(), 0.0)?;
-        widened.as_mut_slice().cast_from_slice(rows.as_slice());
-        Ok(kmeans.fit(widened.as_view())?)
     }
 }
 
@@ -82,13 +80,7 @@ where
         let list = self.lists.get(list)?;
         let rows = list.as_matrix()?;
         let centers = centers.as_matrix();
-
-        if centers.ncols() != rows.ncols() {
-            return Err(ListError::DimensionMismatch {
-                expected: rows.ncols(),
-                actual: centers.ncols(),
-            });
-        }
+        DimensionMismatch::check(rows.ncols(), centers.ncols())?;
 
         // `|x - c|^2 = |x|^2 + |c|^2 - 2<x, c>`, and a member's own norm is the same for every
         // center, so `|c|^2 - 2<x, c>` ranks them. One product computes every `-2<x, c>`.

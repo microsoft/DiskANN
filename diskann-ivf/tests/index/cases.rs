@@ -11,7 +11,8 @@ use diskann::ANNResult;
 use diskann_ivf::{
     centroids::{CentroidChange, CentroidRouter, FlatCentroids},
     lists::{AssignList, Fit, PackedLists, Plain, PostingLists},
-    IvfConfig, IvfIndex, KMeans, ListId, MergeConfig, Parallelism, SeedError, SplitConfig,
+    DimensionMismatch, IvfConfig, IvfIndex, KMeans, ListId, MergeConfig, Parallelism, SeedError,
+    SplitConfig,
 };
 use diskann_utils::views::rowmajor;
 
@@ -298,9 +299,9 @@ fn seeds_must_fit_empty_lists_and_an_empty_router() {
     );
     assert_eq!(
         error(result),
-        SeedError::Dimension {
+        SeedError::DimensionMismatch(DimensionMismatch {
             expected: 1,
             actual: 2
-        }
+        })
     );
 }

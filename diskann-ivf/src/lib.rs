@@ -12,7 +12,7 @@ mod index;
 pub mod lists;
 mod parallel;
 
-pub use clustering::KMeans;
+pub use clustering::{DimensionMismatch, KMeans};
 pub use ids::{ListId, PointId};
 pub use index::{
     BatchError, ConfigError, IvfConfig, IvfIndex, MergeConfig, SeedError, SplitConfig,

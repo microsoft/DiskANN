@@ -16,7 +16,7 @@ use std::{
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 
 use super::{format::RowFormat, ListError, Moves, PostingLists, RoutedInsert};
-use crate::{ListId, PointId};
+use crate::{clustering::DimensionMismatch, ListId, PointId};
 use list::{List, Lists};
 
 /// Posting lists that store each member's encoded row with its list, in member order.
@@ -104,13 +104,7 @@ impl<F: RowFormat> PostingLists for PackedLists<F> {
 
     fn insert(&mut self, batch: &RoutedInsert<'_, F::Element>) -> Result<(), ListError> {
         let rows = batch.rows();
-        let dim = self.dim().get();
-        if rows.ncols() != dim {
-            return Err(ListError::DimensionMismatch {
-                expected: dim,
-                actual: rows.ncols(),
-            });
-        }
+        DimensionMismatch::check(self.dim().get(), rows.ncols())?;
         if let Some((id, _)) = batch
             .routes()
             .find(|(id, _)| self.locations.contains_key(id))
