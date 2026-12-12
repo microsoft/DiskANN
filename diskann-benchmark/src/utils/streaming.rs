@@ -135,7 +135,6 @@ impl TagSlotManager {
     ///
     /// Used by hard-delete providers where slots can be reused immediately
     /// without waiting for a consolidation pass.
-    #[cfg(feature = "bftree")]
     pub fn recycle_tags(&mut self, tag_range: std::ops::Range<usize>) -> anyhow::Result<()> {
         for tag in tag_range {
             if let Some(slot) = self.tag_to_slot.remove(&tag) {

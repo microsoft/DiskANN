@@ -20,10 +20,8 @@ use diskann_label_filter::{
     },
     ASTExpr, DefaultKeyCodec,
 };
-use diskann_providers::model::graph::provider::layers::BetaFilter;
 
 use diskann_tools::utils::ground_truth::read_labels_and_compute_bitmap;
-use std::sync::Arc;
 
 pub struct QueryBitmapEvaluator {
     pub ast_expr: ASTExpr,
@@ -72,18 +70,7 @@ where
     }
 }
 
-#[derive(Debug)]
-pub struct BitmapFilter(pub BitSet);
-
-impl<T> QueryLabelProvider<T> for BitmapFilter
-where
-    T: VectorId + IntoUsize,
-{
-    fn is_match(&self, vec_id: T) -> bool {
-        self.0.contains(vec_id.into_usize())
-    }
-}
-
+#[expect(dead_code, reason = "this will be restored in the near future")]
 pub(crate) fn generate_bitmaps(
     query_predicates: &InputFile,
     data_labels: &InputFile,
@@ -98,60 +85,4 @@ pub(crate) fn generate_bitmaps(
         }
     };
     Ok(bit_maps)
-}
-
-pub(crate) fn setup_filter_strategies<I, S>(
-    beta: f32,
-    bit_maps: I,
-    search_strategy: S,
-) -> Vec<BetaFilter<S, u32>>
-where
-    I: IntoIterator<Item = Arc<dyn QueryLabelProvider<u32>>>,
-    S: Clone,
-{
-    bit_maps
-        .into_iter()
-        .map(|bit_map| BetaFilter::<S, u32>::new(search_strategy.clone(), bit_map, beta))
-        .collect::<Vec<_>>()
-}
-
-pub(crate) fn as_query_label_provider(set: BitSet) -> Arc<dyn QueryLabelProvider<u32>> {
-    Arc::new(BitmapFilter(set))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_bitmap_filter_match() {
-        let mut bitset = BitSet::new();
-        bitset.insert(1);
-        bitset.insert(3);
-        let filter = BitmapFilter(bitset);
-
-        assert!(filter.is_match(1u32));
-        assert!(filter.is_match(3u32));
-        assert!(!filter.is_match(2u32));
-        assert!(!filter.is_match(0u32));
-    }
-
-    #[test]
-    fn test_bitmap_filter_empty() {
-        let bitset = BitSet::new();
-        let filter = BitmapFilter(bitset);
-
-        assert!(!filter.is_match(0u32));
-        assert!(!filter.is_match(10u32));
-    }
-
-    #[test]
-    fn test_bitmap_filter_large_id() {
-        let mut bitset = BitSet::new();
-        bitset.insert(1000);
-        let filter = BitmapFilter(bitset);
-
-        assert!(filter.is_match(1000u32));
-        assert!(!filter.is_match(999u32));
-    }
 }
