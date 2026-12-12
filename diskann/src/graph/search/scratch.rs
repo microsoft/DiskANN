@@ -14,6 +14,9 @@ use crate::{neighbor::NeighborPriorityQueue, utils::VectorId};
 /// In-mem index related limits
 pub(crate) const GRAPH_SLACK_FACTOR: f64 = 1.3_f64;
 
+/// The largest ID tracked by the dense bitset of [`VisitedSet`].
+const MAX_DENSE_VISITED_ID: usize = (1 << 20) - 1;
+
 /// Scratch space used during graph search.
 #[derive(Debug)]
 pub(crate) struct SearchScratch<I, Q = NeighborPriorityQueue<I>> {
@@ -30,7 +33,7 @@ pub(crate) struct SearchScratch<I, Q = NeighborPriorityQueue<I>> {
     /// Used by both sync and async.
     ///
     /// This is used to prevent multiple requests to the same `id` from the vector providers.
-    pub(crate) visited: HashSet<I>,
+    pub(crate) visited: VisitedSet<I>,
 
     /// A buffer for adjacency lists.
     ///
@@ -82,8 +85,8 @@ where
     /// * `size_hint`: If provided, hints at the capacity for preallocating the `visited` set.
     pub(crate) fn new(nbest: PriorityQueueConfiguration, size_hint: Option<usize>) -> Self {
         let visited = match size_hint {
-            Some(size_hint) => HashSet::with_capacity(size_hint),
-            None => HashSet::new(),
+            Some(size_hint) => VisitedSet::with_capacity(size_hint),
+            None => VisitedSet::new(),
         };
 
         let best = match nbest {
@@ -129,6 +132,123 @@ where
     #[cfg(test)]
     pub(crate) fn search_l(&self) -> usize {
         self.best.search_l()
+    }
+}
+
+/// A set of visited IDs used to deduplicate candidates during graph search.
+///
+/// `u32` and `u64` IDs up to 2^20 - 1 are stored in a dense bitset that grows on demand to
+/// cover the largest such ID inserted, using at most 128 KiB. All other IDs, including IDs
+/// of other types, are stored in a hash set.
+///
+/// Clearing the set retains the allocated storage, and capacity reserved for the hash set is
+/// only allocated once an ID is actually stored there.
+#[derive(Debug)]
+pub struct VisitedSet<I> {
+    dense: Vec<u64>,
+    sparse: HashSet<I>,
+    sparse_reserve: Option<usize>,
+}
+
+impl<I> VisitedSet<I> {
+    /// Create a new empty set without allocating.
+    pub fn new() -> Self {
+        Self {
+            dense: Vec::new(),
+            sparse: HashSet::new(),
+            sparse_reserve: None,
+        }
+    }
+
+    /// Create a new empty set that reserves space for at least `capacity` hashed IDs once
+    /// the first ID that does not fit in the bitset is inserted.
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut this = Self::new();
+        this.reserve(capacity);
+        this
+    }
+
+    /// Reserve space for at least `additional` more hashed IDs.
+    ///
+    /// Like [`Self::with_capacity`], the reservation is deferred until the first ID that does
+    /// not fit in the bitset is inserted.
+    pub fn reserve(&mut self, additional: usize) {
+        self.sparse_reserve = Some(self.sparse_reserve.unwrap_or(0).max(additional));
+    }
+
+    /// Remove all IDs while retaining allocated storage.
+    pub fn clear(&mut self) {
+        self.dense.clear();
+        self.sparse.clear();
+    }
+
+    /// Return whether the set contains no IDs.
+    pub fn is_empty(&self) -> bool {
+        // `insert` only grows `dense` when setting a bit, and `clear` truncates it.
+        self.dense.is_empty() && self.sparse.is_empty()
+    }
+}
+
+impl<I> VisitedSet<I>
+where
+    I: Eq + std::hash::Hash + 'static,
+{
+    fn dense_index(id: &I) -> Option<usize> {
+        let id = id as &dyn std::any::Any;
+        let index = if let Some(id) = id.downcast_ref::<u32>() {
+            usize::try_from(*id).ok()?
+        } else {
+            usize::try_from(*id.downcast_ref::<u64>()?).ok()?
+        };
+        (index <= MAX_DENSE_VISITED_ID).then_some(index)
+    }
+
+    /// Insert `id`, returning whether it was not already present.
+    pub fn insert(&mut self, id: I) -> bool {
+        let Some(index) = Self::dense_index(&id) else {
+            if let Some(capacity) = self.sparse_reserve.take() {
+                self.sparse.reserve(capacity);
+            }
+            return self.sparse.insert(id);
+        };
+        let word_index = index / 64;
+        if word_index >= self.dense.len() {
+            self.dense.resize(word_index + 1, 0);
+        }
+        let (word, mask) = (&mut self.dense[word_index], 1 << (index % 64));
+        if *word & mask != 0 {
+            return false;
+        }
+        *word |= mask;
+        true
+    }
+
+    /// Return whether `id` is present.
+    pub fn contains(&self, id: &I) -> bool {
+        match Self::dense_index(id) {
+            Some(index) => self
+                .dense
+                .get(index / 64)
+                .is_some_and(|word| word & (1 << (index % 64)) != 0),
+            None => self.sparse.contains(id),
+        }
+    }
+}
+
+impl<I> Default for VisitedSet<I> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<I> Extend<I> for VisitedSet<I>
+where
+    I: Eq + std::hash::Hash + 'static,
+{
+    fn extend<T: IntoIterator<Item = I>>(&mut self, iter: T) {
+        iter.into_iter().for_each(|id| {
+            self.insert(id);
+        });
     }
 }
 
@@ -180,7 +300,8 @@ mod tests {
             assert!(!x.best.is_resizable());
             assert_eq!(x.search_l(), 10);
             assert_eq!(x.best.search_l(), 10);
-            assert_eq!(x.visited.capacity(), 0);
+            assert_eq!(x.visited.dense.capacity(), 0);
+            assert_eq!(x.visited.sparse.capacity(), 0);
 
             assert!(x.visited.is_empty());
             assert!(x.id_scratch.is_empty());
@@ -198,7 +319,8 @@ mod tests {
             assert!(x.best.is_resizable());
             assert_eq!(x.search_l(), 10);
             assert_eq!(x.best.search_l(), 10);
-            assert_eq!(x.visited.capacity(), 0);
+            assert_eq!(x.visited.dense.capacity(), 0);
+            assert_eq!(x.visited.sparse.capacity(), 0);
 
             assert!(x.visited.is_empty());
             assert!(x.id_scratch.is_empty());
@@ -253,5 +375,123 @@ mod tests {
 
         assert!(x.hops == 0);
         assert!(x.cmps == 0);
+    }
+
+    #[test]
+    fn visited_set_handles_dense_and_full_width_ids() {
+        let mut visited = VisitedSet::<u64>::new();
+
+        for id in [0, 63, 64, MAX_DENSE_VISITED_ID as u64] {
+            assert!(!visited.contains(&id));
+            assert!(visited.insert(id));
+            assert!(visited.contains(&id));
+            assert!(!visited.insert(id));
+        }
+
+        for id in [MAX_DENSE_VISITED_ID as u64 + 1, u32::MAX as u64, u64::MAX] {
+            assert!(!visited.contains(&id));
+            assert!(visited.insert(id));
+            assert!(visited.contains(&id));
+            assert!(!visited.insert(id));
+        }
+
+        assert!(!visited.contains(&1));
+        assert!(!visited.contains(&65));
+        assert!(!visited.is_empty());
+        assert_eq!(visited.dense.len(), (MAX_DENSE_VISITED_ID + 1) / 64);
+        assert_eq!(visited.sparse.len(), 3);
+
+        visited.clear();
+        assert!(visited.is_empty());
+        for id in [0, MAX_DENSE_VISITED_ID as u64 + 1, u64::MAX] {
+            assert!(!visited.contains(&id));
+            assert!(visited.insert(id));
+        }
+    }
+
+    #[test]
+    fn visited_set_handles_u32_ids() {
+        let mut visited = VisitedSet::<u32>::new();
+        for id in [5, MAX_DENSE_VISITED_ID as u32, u32::MAX] {
+            assert!(visited.insert(id));
+            assert!(visited.contains(&id));
+            assert!(!visited.insert(id));
+        }
+        assert_eq!(visited.sparse.len(), 1);
+    }
+
+    #[test]
+    fn visited_set_uses_hashing_for_other_id_types() {
+        let mut visited = VisitedSet::<i32>::new();
+        assert!(visited.is_empty());
+        for id in [-1, 0, 1] {
+            assert!(visited.insert(id));
+            assert!(!visited.insert(id));
+            assert!(visited.contains(&id));
+        }
+        assert!(!visited.is_empty());
+        assert!(visited.dense.is_empty());
+        assert_eq!(visited.sparse.len(), 3);
+
+        visited.clear();
+        assert!(visited.is_empty());
+        assert!(!visited.contains(&-1));
+    }
+
+    #[test]
+    fn visited_set_reserves_hash_set_lazily() {
+        let mut visited = VisitedSet::<u64>::with_capacity(100);
+        assert_eq!(visited.sparse.capacity(), 0);
+
+        visited.insert(1);
+        assert_eq!(visited.sparse.capacity(), 0);
+
+        visited.insert(u64::MAX);
+        assert!(visited.sparse.capacity() >= 100);
+
+        visited.clear();
+        visited.reserve(1000);
+        assert!(visited.sparse.capacity() < 1000);
+        visited.insert(u64::MAX - 1);
+        assert!(visited.sparse.capacity() >= 1000);
+    }
+
+    #[test]
+    fn visited_set_clear_retains_storage() {
+        let mut visited = VisitedSet::<u32>::new();
+        visited.extend([3, 1000, 3]);
+        assert!(visited.contains(&3));
+        assert!(visited.contains(&1000));
+
+        let capacity = visited.dense.capacity();
+        visited.clear();
+        assert!(visited.is_empty());
+        assert!(!visited.contains(&3));
+        assert!(!visited.contains(&1000));
+        assert_eq!(visited.dense.capacity(), capacity);
+
+        // Smaller IDs after a clear must not observe stale bits.
+        assert!(visited.insert(1000));
+        assert!(!visited.contains(&3));
+    }
+
+    #[test]
+    fn not_in_mut_suppresses_duplicates_for_dense_and_sparse_ids() {
+        use crate::graph::glue::{Accept, NotInMut, Predicate, PredicateMut};
+
+        let mut visited = VisitedSet::<u64>::new();
+        let mut predicate = NotInMut::new(&mut visited);
+
+        for id in [7, u64::MAX] {
+            assert!(predicate.eval(&id));
+            assert!(predicate.eval_mut(&id));
+            assert!(!predicate.eval(&id));
+            assert!(!predicate.eval_mut(&id));
+        }
+
+        let accepted = Accept::new(8);
+        assert!(predicate.eval_mut(&accepted));
+        assert!(!predicate.eval_mut(&accepted));
+        assert!(!predicate.eval(&8));
     }
 }
