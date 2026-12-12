@@ -54,7 +54,14 @@ where
         C: Assign<L::Element>,
     {
         let touched = self
-            .insert_points(ids, rows)
+            .centroids
+            .assign(rows)
+            .into_ann_result()
+            .and_then(|destinations| {
+                let batch = RoutedInsert::try_new(ids, rows, &destinations)?;
+                self.lists.insert(&batch)?;
+                Ok(batch.arrivals().map(|(list, _)| list).collect::<Vec<_>>())
+            })
             .map_err(BatchError::rejected)?;
 
         let threshold = self.config.split().threshold.get();
@@ -65,21 +72,6 @@ where
                 None => Ok(()),
             })
             .map_err(BatchError::unfinished)
-    }
-
-    /// Route each row to its nearest list and insert it, and return the lists it reached.
-    fn insert_points(
-        &mut self,
-        ids: &[PointId],
-        rows: rowmajor::Ref<'_, L::Element>,
-    ) -> ANNResult<Vec<ListId>>
-    where
-        C: Assign<L::Element>,
-    {
-        let destinations = self.centroids.assign(rows).into_ann_result()?;
-        let batch = RoutedInsert::try_new(ids, rows, &destinations)?;
-        self.lists.insert(&batch)?;
-        Ok(batch.arrivals().map(|(list, _)| list).collect())
     }
 
     /// Split each of `parents`, in order, and return the new lists.

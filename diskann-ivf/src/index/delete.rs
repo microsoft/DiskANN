@@ -46,10 +46,10 @@ where
         parallelism
             .try_map(&underfull, |&list| self.plan_merge(list, &underfull))
             .and_then(|plans| {
-                plans
-                    .into_iter()
-                    .flatten()
-                    .try_for_each(|plan| self.commit_merge(plan))
+                plans.into_iter().flatten().try_for_each(|plan| {
+                    self.lists.reassign(&plan.moves)?;
+                    self.retire_pair(plan.list)
+                })
             })
             .map_err(BatchError::unfinished)
     }
@@ -71,11 +71,5 @@ where
         })?)?;
 
         Ok(Some(MergePlan { list, moves }))
-    }
-
-    /// Move every member to its neighbor, then retire the list.
-    fn commit_merge(&mut self, plan: MergePlan) -> ANNResult<()> {
-        self.lists.reassign(&plan.moves)?;
-        self.retire_pair(plan.list)
     }
 }
