@@ -742,6 +742,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "diskann-ivf"
+version = "0.64.0"
+dependencies = [
+ "diskann",
+ "diskann-linalg",
+ "diskann-quantization",
+ "diskann-utils",
+ "diskann-vector",
+ "half",
+ "rand 0.9.5",
+ "rayon",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "diskann-label-filter"
 version = "0.64.0"
 dependencies = [
