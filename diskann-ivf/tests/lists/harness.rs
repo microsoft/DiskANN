@@ -14,28 +14,28 @@ use std::{
 use diskann_ivf::{
     clustering::{Centers, KMeans},
     lists::{AssignList, Fit, ListError, Moves, MovesTo, Postings, RoutedBatch},
-    ListId, PointId,
+    ListId,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::{rngs::StdRng, SeedableRng};
 
-use crate::common::{self, point_ids, Element, Steps};
+use crate::common::{self, point_ids, Element, Steps, TestId};
 
 /// The expected state of posting lists, kept independently of them.
 ///
 /// Each method mirrors an operation's contract and panics if a scenario breaks it. Retired lists
 /// and deleted points are remembered so that checks can confirm they are gone.
 #[derive(Debug)]
-struct Reference<T> {
+struct Reference<I, T> {
     /// Live lists, including empty ones, with their members.
-    lists: BTreeMap<ListId, BTreeSet<PointId>>,
+    lists: BTreeMap<ListId, BTreeSet<I>>,
     /// The list and inserted row of each live point.
-    points: BTreeMap<PointId, (ListId, Vec<T>)>,
+    points: BTreeMap<I, (ListId, Vec<T>)>,
     retired: BTreeSet<ListId>,
-    deleted: BTreeSet<PointId>,
+    deleted: BTreeSet<I>,
 }
 
-impl<T> Reference<T> {
+impl<I: TestId, T> Reference<I, T> {
     fn new() -> Self {
         Self {
             lists: BTreeMap::new(),
@@ -45,7 +45,7 @@ impl<T> Reference<T> {
         }
     }
 
-    fn members(&mut self, list: ListId) -> &mut BTreeSet<PointId> {
+    fn members(&mut self, list: ListId) -> &mut BTreeSet<I> {
         self.lists
             .get_mut(&list)
             .unwrap_or_else(|| panic!("{list:?} is not live"))
@@ -69,14 +69,14 @@ impl<T> Reference<T> {
         self.retired.insert(list);
     }
 
-    fn insert(&mut self, id: PointId, list: ListId, row: Vec<T>) {
+    fn insert(&mut self, id: I, list: ListId, row: Vec<T>) {
         assert!(!self.points.contains_key(&id), "{id:?} is already live");
         self.members(list).insert(id);
         self.points.insert(id, (list, row));
         self.deleted.remove(&id);
     }
 
-    fn relocate(&mut self, id: PointId, to: ListId) {
+    fn relocate(&mut self, id: I, to: ListId) {
         let (list, _) = self
             .points
             .get_mut(&id)
@@ -86,7 +86,7 @@ impl<T> Reference<T> {
         self.members(to).insert(id);
     }
 
-    fn remove(&mut self, id: PointId) -> ListId {
+    fn remove(&mut self, id: I) -> ListId {
         let (list, _) = self
             .points
             .remove(&id)
@@ -97,7 +97,7 @@ impl<T> Reference<T> {
     }
 }
 
-pub(crate) fn moves_to(to: ListId, ids: &[u32]) -> MovesTo {
+pub(crate) fn moves_to<I: TestId>(to: ListId, ids: &[u32]) -> MovesTo<I> {
     MovesTo {
         to,
         points: point_ids(ids),
@@ -110,7 +110,7 @@ pub(crate) fn moves_to(to: ListId, ids: &[u32]) -> MovesTo {
 /// exactly, as the plain formats do; a lossy format needs its own expectation.
 pub(crate) struct Harness<L: Postings> {
     lists: L,
-    reference: Reference<L::Element>,
+    reference: Reference<L::Id, L::Element>,
     rng: StdRng,
     steps: Steps,
 }
@@ -119,6 +119,7 @@ impl<L> Harness<L>
 where
     L: Fit + AssignList,
     L::Element: Element,
+    L::Id: TestId,
 {
     /// Wrap empty lists. `ctx` names the configuration in every assertion message.
     pub(crate) fn new(lists: L, seed: u64, ctx: &str) -> Self {
@@ -144,13 +145,13 @@ where
     }
 
     pub(crate) fn live_points(&self) -> Vec<u32> {
-        self.reference.points.keys().map(|id| id.value()).collect()
+        self.reference.points.keys().map(|id| id.number()).collect()
     }
 
     pub(crate) fn members(&self, list: ListId) -> Vec<u32> {
         self.reference.lists[&list]
             .iter()
-            .map(|id| id.value())
+            .map(|id| id.number())
             .collect()
     }
 
@@ -187,7 +188,7 @@ where
             .begin(format_args!("insert {ids:?} into {lists:?}"));
         let data = self.sample_rows(ids.len());
         let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
-        let ids = point_ids(ids);
+        let ids: Vec<L::Id> = point_ids(ids);
         let batch = RoutedBatch::try_new(&ids, rows, lists).unwrap();
         self.lists
             .insert(&batch)
@@ -199,17 +200,17 @@ where
     }
 
     /// Attempt an insert of new rows that the lists must reject, and return the error.
-    pub(crate) fn insert_rejected(&mut self, ids: &[u32], lists: &[ListId]) -> ListError {
+    pub(crate) fn insert_rejected(&mut self, ids: &[u32], lists: &[ListId]) -> ListError<L::Id> {
         let data = self.sample_rows(ids.len());
         let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
-        let points = point_ids(ids);
+        let points: Vec<L::Id> = point_ids(ids);
         let batch = RoutedBatch::try_new(&points, rows, lists).unwrap();
         self.rejected(&format!("insert of {ids:?} into {lists:?}"), |l| {
             l.insert(&batch)
         })
     }
 
-    pub(crate) fn reassign(&mut self, groups: Vec<MovesTo>) {
+    pub(crate) fn reassign(&mut self, groups: Vec<MovesTo<L::Id>>) {
         let ctx = self.steps.begin(format_args!("reassign {groups:?}"));
         let moves = Moves::try_new(groups).unwrap_or_else(|err| panic!("{ctx}: {err}"));
         self.lists
@@ -224,7 +225,7 @@ where
     /// Delete `ids` and check the lists they left. A repeated ID is one deletion.
     pub(crate) fn delete(&mut self, ids: &[u32]) {
         let ctx = self.steps.begin(format_args!("delete {ids:?}"));
-        let ids = point_ids(ids);
+        let ids: Vec<L::Id> = point_ids(ids);
         let left = self
             .lists
             .delete(&ids)
@@ -243,8 +244,8 @@ where
     pub(crate) fn rejected<T>(
         &mut self,
         call: &str,
-        attempt: impl FnOnce(&mut L) -> Result<T, ListError>,
-    ) -> ListError {
+        attempt: impl FnOnce(&mut L) -> Result<T, ListError<L::Id>>,
+    ) -> ListError<L::Id> {
         let ctx = self.steps.begin(format_args!("rejected {call}"));
         let before = self.snapshot();
         let Err(err) = attempt(&mut self.lists) else {
@@ -265,7 +266,7 @@ where
     }
 
     /// The members of every live list, in member order.
-    fn snapshot(&self) -> BTreeMap<ListId, Vec<PointId>> {
+    fn snapshot(&self) -> BTreeMap<ListId, Vec<L::Id>> {
         self.reference
             .lists
             .keys()
@@ -326,7 +327,7 @@ where
             let groups = l.assign_list(list, &self.origin()).unwrap();
             assert_eq!(
                 groups,
-                [Vec::<PointId>::new()],
+                [Vec::<L::Id>::new()],
                 "{ctx}: groups of empty {list:?}"
             );
             return;

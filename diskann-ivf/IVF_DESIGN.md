@@ -8,7 +8,7 @@ The [agreed behavior](#agreed-behavior) is the contract. The [component reviews]
 
 ### Data and ownership
 
-- **Points.** Each posting list stores the caller-supplied IDs (`PointId`) of its members. A point keeps its ID when it moves. The algorithm assigns each live point to one list; the posting lists reject an ID that is already live.
+- **Points.** Each posting list stores the caller-supplied IDs of its members, of the ID type that the lists declare through `diskann`'s `HasId`: `u32` or `u64`. A point keeps its ID when it moves. The algorithm assigns each live point to one list; the posting lists reject an ID that is already live.
 - **Vectors.** The index owns inserted vectors. The first iteration supports `f32`, `f16`, and MinMax; spherical quantization is out of scope for v1. Every point's stored representation is fixed at insertion. For quantized rows, the codes and quantizer state suffice without the original vector. Moving a point preserves its codes and their interpretation, so its score for the same query and metric does not change.
 - **Centroids.** The index owns the `f32` centroids and their `ListId`s. It starts with supplied seed centroids (for example, a few initial input rows). In v1, a centroid's coordinates are immutable for its live `ListId`, and retired IDs are not reused.
 - **Routing.** Find the nearest or top-k eligible centroids for a vector or an existing list's centroid, with a predicate on list IDs. Start with a flat scan that a graph router can replace without changing the IVF algorithm.
@@ -23,7 +23,7 @@ Split and merge thresholds trigger one maintenance pass per user batch; they are
 
 #### Insert, split, and reassign
 
-1. Route each incoming `(PointId, vector)` to its nearest centroid. Let `S` be the touched lists whose post-insert size is `>= split_threshold`.
+1. Route each incoming `(id, vector)` to its nearest centroid. Let `S` be the touched lists whose post-insert size is `>= split_threshold`.
 2. For each parent in `S`, fit k-means on its members to obtain the target number of children (usually two). Initially assign each member to its nearest child of that parent.
 3. For each new child `c`, find its `reassign_neighbors` nearest eligible centroids, excluding the parents in `S`. Children from the same or another split in this batch may be neighbors.
 4. Build candidate destinations in both directions: each child can send points to its neighbors, and each neighbor can send points to any child that selected it. For each affected list, assign its points to the closest candidate, including the option to stay in their current list.
@@ -51,35 +51,37 @@ Review these contracts in order. For each round, walk through one operation and 
 The index chooses destinations; only the posting lists change membership. They own neither centroids nor split/merge policy.
 
 ```rust,ignore
-trait Postings {
+trait Postings: HasId {
     type Element;
 
     fn dim(&self) -> NonZeroUsize;
     fn is_empty(&self) -> bool;
-    fn members(&self, list: ListId) -> Option<&[PointId]>;
-    fn list_of(&self, id: PointId) -> Option<ListId>;
+    fn members(&self, list: ListId) -> Option<&[Self::Id]>;
+    fn list_of(&self, id: Self::Id) -> Option<ListId>;
 
-    fn create_list(&mut self, list: ListId) -> Result<(), ListError>;
-    fn retire_list(&mut self, list: ListId) -> Result<(), ListError>;
+    fn create_list(&mut self, list: ListId) -> Result<(), ListError<Self::Id>>;
+    fn retire_list(&mut self, list: ListId) -> Result<(), ListError<Self::Id>>;
 
-    fn insert(&mut self, batch: &RoutedBatch<'_, Self::Element>) -> Result<(), ListError>;
-    fn reassign(&mut self, moves: &Moves) -> Result<(), ListError>;
-    fn delete(&mut self, ids: &[PointId]) -> Result<Vec<ListId>, ListError>;
+    fn insert(&mut self, batch: &RoutedBatch<'_, Self::Id, Self::Element>)
+        -> Result<(), ListError<Self::Id>>;
+    fn reassign(&mut self, moves: &Moves<Self::Id>) -> Result<(), ListError<Self::Id>>;
+    fn delete(&mut self, ids: &[Self::Id]) -> Result<Vec<ListId>, ListError<Self::Id>>;
 }
 
 trait Fit: Postings {
-    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError>;
+    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError<Self::Id>>;
 }
 
 trait AssignList: Postings {
     fn assign_list(&self, list: ListId, centers: &Centers)
-        -> Result<Vec<Vec<PointId>>, ListError>;
+        -> Result<Vec<Vec<Self::Id>>, ListError<Self::Id>>;
 }
 
-struct MovesTo { pub to: ListId, pub points: Vec<PointId> }
-struct Moves { /* groups, and counts per destination; built by `Moves::try_new` */ }
+struct MovesTo<I> { pub to: ListId, pub points: Vec<I> }
+struct Moves<I> { /* groups, and counts per destination; built by `Moves::try_new` */ }
 ```
 
+- **Point IDs:** The lists store the caller's point IDs unchanged, as their `HasId::Id`. Each list holds its members, and the lists find a point by its ID, so no dense internal ID space is needed. `ListError`, `RoutedBatch`, and `Moves` are generic over the ID type; list IDs stay a `u32` newtype that the router issues.
 - **All or nothing:** A call that returns an error changes nothing, so a caller never has to ask which part of a batch was applied. The exception is `ListError::Inconsistent`, which reports broken bookkeeping: a bug, not bad input. Discard the lists after one.
 - **Errors:** Every implementation reports the same [`ListError`](src/lists/mod.rs), so callers match validation failures by variant without downcasting, and the index propagates them with a bare `?`. The batch constructors check no list state, so they report a malformed batch with their own errors, [`RoutedBatchError` and `RepeatedPoint`](src/lists/batch.rs), before any list sees it. An implementation's own failure, such as a row format rejecting a row, travels in `ListError::Storage` as an `ANNError`; converting a `ListError` to `ANNError` forwards it unchanged.
 - **Growth:** A call that adds points or lists reserves room for them before its first change, and reports a failure to reserve as `ListError::Reserve` rather than aborting.
@@ -93,21 +95,21 @@ Alternatives considered: a `Partition<P: VectorStore>` owned membership and forw
 
 ### 2. Packed
 
-- [x] Implement `Postings` once for `Packed<F>`, which keeps each list's encoded rows together, in member order, with `Plain<T>` and `MinMaxRows<BITS>` as the v1 row formats.
+- [x] Implement `Postings` once for `Packed<F, I>`, which keeps each list's encoded rows together, in member order, with `Plain<T>` and `MinMaxRows<BITS>` as the v1 row formats.
 
 ```rust,ignore
-struct Packed<F: Format> {
+struct Packed<F: Format, I: VectorId = u32> {
     format: F,
-    lists: Lists<F::Unit>,
-    locations: HashMap<PointId, Location>,
+    lists: Lists<F::Unit, I>,
+    locations: HashMap<I, Location>,
 }
 
-struct Lists<U> {
-    lists: HashMap<ListId, List<U>>,
+struct Lists<U, I> {
+    lists: HashMap<ListId, List<U, I>>,
 }
 
-struct List<U> {
-    ids: Vec<PointId>,
+struct List<U, I> {
+    ids: Vec<I>,
     units: Vec<U>,  // row i holds `width` units and encodes ids[i]
     width: NonZeroUsize,
 }
@@ -177,7 +179,7 @@ The lists take a whole batch per call. Three input representations were compared
 
 | | (a) `type Element` (chosen) | (b′) `Insert<E>` | (b) `Insert<B>` + `Batch` |
 | --- | --- | --- | --- |
-| Lists input | `insert(&RoutedBatch<'_, Self::Element>)` | One `Insert<E>` impl per accepted element; `insert(&RoutedBatch<'_, E>)` | One `Insert<B>` impl per accepted batch type; `insert(ids, B, destinations)` |
+| Lists input | `insert(&RoutedBatch<'_, Self::Id, Self::Element>)` | One `Insert<E>` impl per accepted element; `insert(&RoutedBatch<'_, Self::Id, E>)` | One `Insert<B>` impl per accepted batch type; `insert(ids, B, destinations)` |
 | Caller's batch | `rowmajor::Ref<'_, L::Element>` | `rowmajor::Ref<'_, E>` | Any `B: Batch` that the lists accept |
 | Input types per implementation | One | Several element types | Anything a batch yields |
 | Inputs that are not dense rows | No | No | Yes: multi-vector, sparse, or pre-encoded |
@@ -192,7 +194,7 @@ When adding a quantized format, choose (b′) if one implementation should accep
 
 #### Search stays separate
 
-Searchable lists also implement `SearchAccessor`; build-only code needs no such bound. It prepares a scorer once per query and emits `(PointId, distance)` once per member of each probed list, in any order. The index combines results across lists.
+Searchable lists also implement `SearchAccessor`; build-only code needs no such bound. It prepares a scorer once per query and emits `(Self::Id, distance)` once per member of each probed list, in any order. The index combines results across lists.
 
 - [ ] Settle the separate `SearchAccessor` signatures for query preparation and list scanning.
 
@@ -335,7 +337,7 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
 impl<L: Fit + AssignList + Sync, C: Router + Sync> IVFIndex<L, C> {
     pub fn insert_batch(
         &mut self,
-        ids: &[PointId],
+        ids: &[L::Id],
         rows: rowmajor::Ref<'_, L::Element>,
         parallelism: Parallelism,
     ) -> Result<(), BatchError>
@@ -343,7 +345,7 @@ impl<L: Fit + AssignList + Sync, C: Router + Sync> IVFIndex<L, C> {
 }
 
 impl<L: AssignList + Sync, C: Router + Sync> IVFIndex<L, C> {
-    pub fn delete_batch(&mut self, ids: &[PointId], parallelism: Parallelism)
+    pub fn delete_batch(&mut self, ids: &[L::Id], parallelism: Parallelism)
         -> Result<(), BatchError>;
 }
 ```
@@ -399,7 +401,7 @@ Organize by responsibility, with interchangeable implementations next to their c
 ```text
 src/
   lib.rs                 Public entry points and re-exports
-  ids.rs                 PointId and ListId
+  ids.rs                 ListId
   parallel.rs            Parallelism, and the ordered map that plans maintenance
   lists/
     mod.rs               Postings, Fit, AssignList, and ListError
@@ -449,7 +451,7 @@ Expose the index and its `Config` through the crate root, with the rest of the c
 ## Implementation conventions
 
 - Follow the [core provider contracts](../diskann/src/provider.rs): require a capability only on the operation that uses it. Do not require search for a build-only operation.
-- Use [typed IDs and sizes](../diskann-inmem/src/num.rs) to distinguish caller identities, list identities, and physical offsets. The first implementation uses distinct `u32` newtypes for point and list IDs; offsets stay private.
+- Use [typed IDs and sizes](../diskann-inmem/src/num.rs) to distinguish caller identities, list identities, and physical offsets. Point IDs are the caller's own, of the lists' `HasId::Id` type; list IDs are a `u32` newtype; offsets stay private.
 - Use `NonZeroUsize` for every size that must be positive: row dimensions and widths (`Plain::new`, `Format::logical_dim` and `width`, `Postings::dim`, `Flat::new`), `KMeans::k`, the split threshold, and the merge threshold and neighbor count. Where turning a feature off is a real choice, make it explicit with `Option<NonZeroUsize>`: `split.reassign_neighbors` is `None` for no reassignment. Keep `usize` where zero is an ordinary value: Lloyd's `iterations` (keep the seeds) and the `count` of `nearest_lists` (no neighbors). Internal counts and offsets, and the sizes that errors report, stay `usize`.
 - Follow the [in-memory provider's publication order](../diskann-inmem/src/provider/mod.rs): validate and reserve, do the fallible work, such as encoding rows, then publish without another fallible step. Borrow state rather than exposing mutable maps or adding locks where `&mut self` already excludes readers.
 - Give a component's expected validation failures concrete types, as in the [in-memory ID map](../diskann-inmem/src/ids.rs). Every component reports a row or center of the wrong width as the shared [`DimensionMismatch`](src/clustering.rs), wrapped transparently in its own error type. It lives beside `Centers` because the lists, the router, and the index all depend on that module. Convert to [`ANNError`](../diskann/src/error/ann_error.rs) at algorithm boundaries with caller tracking; preserve the original cause of storage failures. Report bookkeeping that disagrees across structures, such as a point's location and its list's members, as a distinct error rather than panicking. A precondition that the caller guarantees by construction, such as the width of a row it encoded, is a debug assertion.
@@ -461,7 +463,7 @@ Expose the index and its `Config` through the crate root, with the rest of the c
 These rules follow the in-memory provider's tests, such as [`repr/full.rs`](../diskann-inmem/src/repr/full.rs) and its [reference model](../diskann-inmem/src/repr/test/mod.rs).
 
 - **Where tests live.** Test one component in an inline `#[cfg(test)] mod tests` in its module, even when the test uses only public methods; these tests may also inspect private state or implement sealed traits. Put multi-step scenarios through the public API under `tests/`, one target per `src` module, using a directory with `main.rs` when a target needs several files.
-- **Write each behavior once.** Make a scenario generic over what varies and run it for each configuration, including degenerate shapes the code supports, such as one-coordinate rows. Integration tests can't name the sealed `Format`, so they receive constructed lists and name the capabilities they exercise (`Fit + AssignList` for full maintenance). A macro that expands every scenario for each configuration keeps the configurations from drifting apart; covering `f16` or a new implementation is one line.
+- **Write each behavior once.** Make a scenario generic over what varies and run it for each configuration, including degenerate shapes the code supports, such as one-coordinate rows. Integration tests can't name the sealed `Format`, so they receive constructed lists and name the capabilities they exercise (`Fit + AssignList` for full maintenance). A macro that expands every scenario for each configuration keeps the configurations from drifting apart; covering `f16`, `u64` point IDs, or a new implementation is one line. Scenarios name points by small numbers, and the shared `TestId` trait maps them to each ID type; `u64` IDs lie above `u32::MAX`, so an implementation that truncates an ID fails.
 - **Check against an independent reference.** Keep the expected state in a simple model, update it alongside the system, and after every step check everything a caller can observe through one shared checker. Compute expected values without the code under test, for example by widening `f16` with `half` rather than the fitting path's SIMD conversion. Read stored rows back through the computations over them: fitting one center per member with no iterations returns the rows. Where an exact reference would repeat the algorithm, as for the index, check its invariants after every step and work small cases out by hand.
 - **Make runs reproducible and failures specific.** Generate data through a small per-element trait, shared in `tests/common`, from a `StdRng` with a fixed seed. Sample coordinates from a coarse grid, multiples of 1/64, so that sums and products of a few coordinates are exact in `f32` in any order: then a matrix product ranks centers exactly as direct squared distances do, and equal rows tie exactly. Pass a context naming the configuration, seed, and step into shared checkers, and include it in every assertion message.
 - **Cover failures, not just success.** Check that a rejected call changes nothing, and follow it with a retry. Match errors by variant with `assert_matches!`.

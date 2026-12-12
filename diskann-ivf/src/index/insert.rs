@@ -19,15 +19,15 @@ use crate::{
     centroids::{Assign, Router},
     clustering::Centers,
     lists::{AssignList, Fit, Moves, MovesTo, RoutedBatch},
-    ListId, Parallelism, PointId,
+    ListId, Parallelism,
 };
 
 /// A split planned from a parent's rows: one child per center, and the members nearest each.
-struct SplitPlan {
+struct SplitPlan<I> {
     parent: ListId,
     children: Centers,
     /// Group `i` holds the members nearest child `i`.
-    members: Vec<Vec<PointId>>,
+    members: Vec<Vec<I>>,
 }
 
 impl<L, C> IVFIndex<L, C>
@@ -44,11 +44,11 @@ where
     /// # Errors
     ///
     /// Returns [`BatchError::Rejected`], and changes nothing, if the rows cannot be routed or
-    /// inserted. Returns [`BatchError::Unfinished`] if maintenance fails after the points are 
+    /// inserted. Returns [`BatchError::Unfinished`] if maintenance fails after the points are
     /// inserted, and [`BatchError::Broken`] if the posting lists report broken bookkeeping.
     pub fn insert_batch(
         &mut self,
-        ids: &[PointId],
+        ids: &[L::Id],
         rows: rowmajor::Ref<'_, L::Element>,
         parallelism: Parallelism,
     ) -> Result<(), BatchError>
@@ -64,7 +64,7 @@ where
                 self.lists.insert(&batch)?;
                 Ok(batch.arrivals().map(|(list, _)| list).collect::<Vec<_>>())
             })
-            .map_err(BatchError::rejected)?;
+            .map_err(BatchError::rejected::<L::Id>)?;
 
         let threshold = self.config.split().threshold.get();
         let parents = self.select_lists(touched, |len| len >= threshold);
@@ -74,7 +74,7 @@ where
                 Some(neighbors) => self.reassign(&children, neighbors, parallelism),
                 None => Ok(()),
             })
-            .map_err(BatchError::unfinished)
+            .map_err(BatchError::unfinished::<L::Id>)
     }
 
     /// Split each of `parents`, in order, and return the new lists.
@@ -90,7 +90,7 @@ where
 
     /// Fit `parent`'s children and group its members by their nearest child, without changing
     /// anything.
-    fn plan_split(&self, parent: ListId) -> ANNResult<SplitPlan> {
+    fn plan_split(&self, parent: ListId) -> ANNResult<SplitPlan<L::Id>> {
         let children = self.lists.fit(parent, &self.config.split().kmeans)?;
         let members = self.lists.assign_list(parent, &children)?;
         Ok(SplitPlan {
@@ -103,7 +103,7 @@ where
     /// Open a list per child, move each member to its child, and retire the parent. If a child
     /// can't open or the members can't move, retire the children opened so far, so that the split
     /// changes nothing.
-    fn commit_split(&mut self, plan: SplitPlan) -> ANNResult<Vec<ListId>> {
+    fn commit_split(&mut self, plan: SplitPlan<L::Id>) -> ANNResult<Vec<ListId>> {
         let mut children = Vec::new();
         if let Err(err) = self.open_children(plan.children, plan.members, &mut children) {
             // Nothing moved into the children unless the lists broke, so retire the empty ones.
@@ -127,7 +127,7 @@ where
     fn open_children(
         &mut self,
         centers: Centers,
-        members: Vec<Vec<PointId>>,
+        members: Vec<Vec<L::Id>>,
         children: &mut Vec<ListId>,
     ) -> ANNResult<()> {
         let mut moves = Vec::new();

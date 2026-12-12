@@ -48,7 +48,7 @@ diskann::convert_error!(FlatError);
 /// A [`Router`] that keeps every live centroid in one dense `f32` table and searches it
 /// exhaustively.
 ///
-/// List IDs are issued in increasing order from 0. 
+/// List IDs are issued in increasing order from 0.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub struct Flat {
@@ -220,9 +220,9 @@ impl Change for FlatChange<'_> {
     }
 }
 
-/////////////
-/// Tests ///
-/////////////
+///////////
+// Tests //
+///////////
 
 #[cfg(test)]
 mod tests {

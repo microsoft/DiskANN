@@ -13,23 +13,25 @@ use std::{
     num::NonZeroUsize,
 };
 
+use diskann::{provider::HasId, utils::VectorId};
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 
 use super::{format::Format, ListError, Moves, Postings, RoutedBatch};
-use crate::{clustering::DimensionMismatch, ListId, PointId};
+use crate::{clustering::DimensionMismatch, ListId};
 use list::{List, Lists};
 
-/// [`Postings`] that keep each list's encoded rows together, in member order.
+/// [`Postings`] that keep each list's encoded rows together, in member order. Points are
+/// identified by `I`.
 ///
 /// Removing a point moves its list's last member into its place. Moving a point copies its
 /// encoded row without decoding it. Every call checks its input, encodes new rows, and reserves
 /// room before its first change, so committing a call neither fails nor allocates.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
-pub struct Packed<F: Format> {
+pub struct Packed<F: Format, I: VectorId = u32> {
     format: F,
-    lists: Lists<F::Unit>,
-    locations: HashMap<PointId, Location>,
+    lists: Lists<F::Unit, I>,
+    locations: HashMap<I, Location>,
 }
 
 /// Where a live point is: its list, and its offset among the list's members.
@@ -39,7 +41,7 @@ struct Location {
     offset: usize,
 }
 
-impl<F: Format> Packed<F> {
+impl<F: Format, I: VectorId> Packed<F, I> {
     /// Construct an empty [`Packed`] that stores rows encoded by `format`.
     pub fn new(format: F) -> Self {
         Self {
@@ -51,7 +53,7 @@ impl<F: Format> Packed<F> {
 
     /// Append `id` and its encoded `row` to `list`, which has room for them, and record where
     /// `id` is.
-    fn attach(&mut self, id: PointId, list: ListId, row: &[F::Unit]) -> Result<(), ListError> {
+    fn attach(&mut self, id: I, list: ListId, row: &[F::Unit]) -> Result<(), ListError<I>> {
         let offset = self.lists.get_mut(list)?.push(id, row);
         // Unlike `insert`, the entry API never reserves room to overwrite a moving point.
         self.locations
@@ -62,7 +64,7 @@ impl<F: Format> Packed<F> {
 
     /// Remove `id` and its row from `at`, and record where the member that fills the gap now
     /// is. The caller forgets or overwrites `id`'s own location.
-    fn detach(&mut self, id: PointId, at: Location) -> Result<(), ListError> {
+    fn detach(&mut self, id: I, at: Location) -> Result<(), ListError<I>> {
         if let Some(moved) = self.lists.get_mut(at.list)?.swap_remove(id, at.offset)? {
             self.locations
                 .get_mut(&moved)
@@ -73,7 +75,11 @@ impl<F: Format> Packed<F> {
     }
 }
 
-impl<F: Format> Postings for Packed<F> {
+impl<F: Format, I: VectorId> HasId for Packed<F, I> {
+    type Id = I;
+}
+
+impl<F: Format, I: VectorId> Postings for Packed<F, I> {
     type Element = F::Element;
 
     fn dim(&self) -> NonZeroUsize {
@@ -84,23 +90,23 @@ impl<F: Format> Postings for Packed<F> {
         self.lists.is_empty()
     }
 
-    fn members(&self, list: ListId) -> Option<&[PointId]> {
+    fn members(&self, list: ListId) -> Option<&[I]> {
         self.lists.get(list).ok().map(List::ids)
     }
 
-    fn list_of(&self, id: PointId) -> Option<ListId> {
+    fn list_of(&self, id: I) -> Option<ListId> {
         self.locations.get(&id).map(|at| at.list)
     }
 
-    fn create_list(&mut self, list: ListId) -> Result<(), ListError> {
+    fn create_list(&mut self, list: ListId) -> Result<(), ListError<I>> {
         self.lists.insert(list, self.format.width())
     }
 
-    fn retire_list(&mut self, list: ListId) -> Result<(), ListError> {
+    fn retire_list(&mut self, list: ListId) -> Result<(), ListError<I>> {
         self.lists.remove_empty(list)
     }
 
-    fn insert(&mut self, batch: &RoutedBatch<'_, F::Element>) -> Result<(), ListError> {
+    fn insert(&mut self, batch: &RoutedBatch<'_, I, F::Element>) -> Result<(), ListError<I>> {
         let rows = batch.rows();
         DimensionMismatch::check(self.dim().get(), rows.ncols())?;
         if let Some((id, _)) = batch
@@ -129,7 +135,7 @@ impl<F: Format> Postings for Packed<F> {
         Ok(())
     }
 
-    fn reassign(&mut self, moves: &Moves) -> Result<(), ListError> {
+    fn reassign(&mut self, moves: &Moves<I>) -> Result<(), ListError<I>> {
         if let Some((id, _)) = moves
             .routes()
             .find(|(id, _)| !self.locations.contains_key(id))
@@ -154,7 +160,7 @@ impl<F: Format> Postings for Packed<F> {
         Ok(())
     }
 
-    fn delete(&mut self, ids: &[PointId]) -> Result<Vec<ListId>, ListError> {
+    fn delete(&mut self, ids: &[I]) -> Result<Vec<ListId>, ListError<I>> {
         let mut touched = BTreeSet::new();
         for &id in ids {
             let at = self.locations.get(&id).ok_or(ListError::UnknownPoint(id))?;
@@ -181,10 +187,6 @@ mod tests {
 
     const LIST: ListId = ListId::new(5);
     const OTHER: ListId = ListId::new(7);
-
-    fn ids(values: &[u32]) -> Vec<PointId> {
-        values.iter().copied().map(PointId::new).collect()
-    }
 
     /// Writes a scalar's bytes before rejecting NaN. Encoded width differs from dimension.
     #[derive(Debug, Clone, PartialEq)]
@@ -225,16 +227,15 @@ mod tests {
         points: &[u32],
         values: &[f32],
         destinations: &[ListId],
-    ) -> Result<(), ListError> {
-        let points = ids(points);
+    ) -> Result<(), ListError<u32>> {
         let batch =
-            RoutedBatch::try_new(&points, rowmajor::Ref::column_vector(values), destinations)
+            RoutedBatch::try_new(points, rowmajor::Ref::column_vector(values), destinations)
                 .unwrap();
         lists.insert(&batch)
     }
 
     #[test]
-    fn a_rejected_row_changes_nothing_and_keeps_its_cause() -> Result<(), ListError> {
+    fn a_rejected_row_changes_nothing_and_keeps_its_cause() -> Result<(), ListError<u32>> {
         let mut lists = Packed::new(RejectNan);
         lists.create_list(LIST)?;
         insert_column(&mut lists, &[1], &[1.0], &[LIST])?;
@@ -248,12 +249,12 @@ mod tests {
 
         // A retry without the rejected row succeeds.
         insert_column(&mut lists, &[2], &[2.0], &[LIST])?;
-        assert_eq!(lists.members(LIST), Some(ids(&[1, 2]).as_slice()));
+        assert_eq!(lists.members(LIST), Some([1, 2].as_slice()));
         Ok(())
     }
 
     #[test]
-    fn moves_apply_in_group_and_point_order() -> Result<(), ListError> {
+    fn moves_apply_in_group_and_point_order() -> Result<(), ListError<u32>> {
         let mut lists = Packed::new(RejectNan);
         lists.create_list(LIST)?;
         lists.create_list(OTHER)?;
@@ -268,24 +269,21 @@ mod tests {
             &Moves::try_new(vec![
                 MovesTo {
                     to: OTHER,
-                    points: ids(&[10, 13]),
+                    points: vec![10, 13],
                 },
                 MovesTo {
                     to: LIST,
-                    points: ids(&[20]),
+                    points: vec![20],
                 },
                 MovesTo {
                     to: OTHER,
-                    points: ids(&[11]),
+                    points: vec![11],
                 },
             ])
             .unwrap(),
         )?;
         // 13 first fills 10's slot in LIST, then fills 20's slot in OTHER.
-        assert_eq!(
-            lists.members(OTHER),
-            Some(ids(&[13, 21, 10, 11]).as_slice())
-        );
+        assert_eq!(lists.members(OTHER), Some([13, 21, 10, 11].as_slice()));
         let expected = [4.0_f32, 6.0, 1.0, 2.0].map(f32::to_le_bytes);
         assert_eq!(
             lists.lists.get(OTHER)?.as_matrix()?.as_slice(),
@@ -295,9 +293,9 @@ mod tests {
     }
 
     #[test]
-    fn broken_bookkeeping_is_reported_instead_of_panicking() -> Result<(), ListError> {
-        let id = PointId::new(42);
-        let corrupted = || -> Result<_, ListError> {
+    fn broken_bookkeeping_is_reported_instead_of_panicking() -> Result<(), ListError<u32>> {
+        let id = 42;
+        let corrupted = || -> Result<_, ListError<u32>> {
             let mut lists = Packed::new(RejectNan);
             lists.create_list(LIST)?;
             lists.create_list(OTHER)?;

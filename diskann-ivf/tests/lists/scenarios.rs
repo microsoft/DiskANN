@@ -12,13 +12,13 @@ use diskann::ANNError;
 use diskann_ivf::{
     clustering::{Centers, KMeans, KMeansError},
     lists::{AssignList, Fit, ListError, Moves, RoutedBatch},
-    ListId, PointId,
+    ListId,
 };
 use diskann_utils::views::rowmajor;
 use rand::seq::IndexedRandom;
 
 use crate::{
-    common::Element,
+    common::{Element, TestId},
     harness::{moves_to, Harness},
 };
 
@@ -64,6 +64,7 @@ fn lifecycle<L>(lists: L, ctx: &str)
 where
     L: Fit + AssignList,
     L::Element: Element,
+    L::Id: TestId,
 {
     let mut h = Harness::new(lists, 0x3c4f_9d2e_a7b1_6085, ctx);
     h.create_lists(&[A, B, C]);
@@ -79,7 +80,7 @@ where
     h.retire_list(B);
 
     let err = h.insert_rejected(&[2, 5], &[A, A]);
-    assert_matches!(err, ListError::PointAlreadyPresent(id) if id == PointId::new(5));
+    assert_matches!(err, ListError::PointAlreadyPresent(id) if id.number() == 5);
     let err = h.insert_rejected(&[2], &[B]);
     assert_matches!(err, ListError::UnknownList(list) if list == B);
 
@@ -93,6 +94,7 @@ fn random_batches<L>(lists: L, ctx: &str)
 where
     L: Fit + AssignList,
     L::Element: Element,
+    L::Id: TestId,
 {
     const ROUNDS: u32 = 20;
     const LISTS: u32 = 3;
@@ -149,13 +151,14 @@ fn rejected_calls_change_nothing<L>(lists: L, ctx: &str)
 where
     L: Fit + AssignList,
     L::Element: Element,
+    L::Id: TestId,
 {
     use ListError::*;
 
     let mut h = Harness::new(lists, 0x0b5f_2e91_47c3_d86a, ctx);
     h.create_lists(&[A, B]);
     h.insert(&[1, 2, 3, 4], &[A, A, A, B]);
-    let [live, fresh] = [1, 100].map(PointId::new);
+    let [live, fresh]: [L::Id; 2] = [1, 100].map(TestId::from_number);
     let dim = h.dim();
     let data = h.sample_rows(2);
     let wide = rowmajor::Ref::try_from_data(&data[..dim + 1], 1, dim + 1).unwrap();
@@ -196,7 +199,7 @@ where
     assert_matches!(err, ListAlreadyExists(A));
     let err = h.rejected("retirement of an unknown list", |l| l.retire_list(C));
     let err = ANNError::from(err);
-    assert_matches!(err.downcast_ref::<ListError>(), Some(UnknownList(C)));
+    assert_matches!(err.downcast_ref::<ListError<L::Id>>(), Some(UnknownList(C)));
 
     let two = KMeans::new(NonZeroUsize::new(2).unwrap(), 1);
     let err = h.rejected("fit of an unknown list", |l| l.fit(C, &two));

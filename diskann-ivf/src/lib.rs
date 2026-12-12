@@ -13,6 +13,6 @@ pub mod lists;
 mod parallel;
 
 pub use clustering::{DimensionMismatch, KMeans};
-pub use ids::{ListId, PointId};
+pub use ids::ListId;
 pub use index::{config, BatchError, Config, IVFIndex, SeedError};
 pub use parallel::Parallelism;

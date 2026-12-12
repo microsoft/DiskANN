@@ -5,7 +5,7 @@
 
 //! Test support shared by the integration test targets.
 
-use diskann_ivf::PointId;
+use diskann::utils::VectorId;
 use half::f16;
 use rand::{rngs::StdRng, Rng};
 
@@ -50,8 +50,39 @@ pub(crate) fn sample_rows<E: Element>(rng: &mut StdRng, count: usize, dim: usize
     (0..count * dim).map(|_| E::sample(rng)).collect()
 }
 
-pub(crate) fn point_ids(ids: &[u32]) -> Vec<PointId> {
-    ids.iter().copied().map(PointId::new).collect()
+/// A point ID type whose IDs tests name by number.
+pub(crate) trait TestId: VectorId {
+    /// The ID that tests call `number`.
+    fn from_number(number: u32) -> Self;
+
+    /// The number that tests call this ID.
+    fn number(self) -> u32;
+}
+
+impl TestId for u32 {
+    fn from_number(number: u32) -> Self {
+        number
+    }
+
+    fn number(self) -> u32 {
+        self
+    }
+}
+
+/// Every ID is above `u32::MAX`, so truncating one changes it.
+impl TestId for u64 {
+    fn from_number(number: u32) -> Self {
+        u64::from(number) + (1 << 32)
+    }
+
+    fn number(self) -> u32 {
+        u32::try_from(self - (1 << 32)).unwrap()
+    }
+}
+
+/// The IDs that tests call `numbers`.
+pub(crate) fn point_ids<I: TestId>(numbers: &[u32]) -> Vec<I> {
+    numbers.iter().copied().map(I::from_number).collect()
 }
 
 /// Numbered steps, for assertion messages.
@@ -75,20 +106,21 @@ impl Steps {
 
 /// Invokes `$scenarios!` with every posting-lists configuration, so that each test target runs
 /// its scenarios on all of them. `dim` is the row width of every configuration but the
-/// one-dimensional one.
+/// one-dimensional one, and point IDs are `u32` in every configuration but the `u64` one.
 ///
 /// A configuration names everything by its full path, so it builds in whatever module
 /// `$scenarios!` puts it.
 macro_rules! for_each_lists {
     ($scenarios:ident, dim = $dim:literal) => {
         $scenarios! {
-            packed_f32 => $crate::common::for_each_lists!(@packed f32, $dim),
-            packed_f16 => $crate::common::for_each_lists!(@packed ::half::f16, $dim),
-            packed_f32_dim1 => $crate::common::for_each_lists!(@packed f32, 1),
+            packed_f32 => $crate::common::for_each_lists!(@packed f32, u32, $dim),
+            packed_f16 => $crate::common::for_each_lists!(@packed ::half::f16, u32, $dim),
+            packed_f32_dim1 => $crate::common::for_each_lists!(@packed f32, u32, 1),
+            packed_f32_u64 => $crate::common::for_each_lists!(@packed f32, u64, $dim),
         }
     };
-    (@packed $element:ty, $dim:literal) => {
-        ::diskann_ivf::lists::Packed::new(::diskann_ivf::lists::Plain::<$element>::new(
+    (@packed $element:ty, $id:ty, $dim:literal) => {
+        ::diskann_ivf::lists::Packed::<_, $id>::new(::diskann_ivf::lists::Plain::<$element>::new(
             ::std::num::NonZeroUsize::new($dim).unwrap(),
         ))
     };

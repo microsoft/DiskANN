@@ -15,15 +15,15 @@ use diskann::ANNError;
 use diskann_ivf::{
     centroids::{Assign, Flat, Router},
     lists::{AssignList, Fit, Postings},
-    BatchError, Config, IVFIndex, KMeans, ListId, Parallelism, PointId,
+    BatchError, Config, IVFIndex, KMeans, ListId, Parallelism,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::{rngs::StdRng, SeedableRng};
 
-use crate::common::{self, point_ids, Element, Steps};
+use crate::common::{self, point_ids, Element, Steps, TestId};
 
 /// Every live list's centroid and members, comparable between runs.
-pub(crate) type Snapshot = BTreeMap<ListId, (Vec<f32>, BTreeSet<PointId>)>;
+pub(crate) type Snapshot<I> = BTreeMap<ListId, (Vec<f32>, BTreeSet<I>)>;
 
 /// The cause of `result`, which must have left maintenance unfinished.
 fn unfinished(result: Result<(), BatchError>, ctx: &str) -> ANNError {
@@ -44,8 +44,8 @@ pub(crate) struct Harness<L: Postings> {
     /// Where every batch plans its maintenance.
     parallelism: Parallelism,
     /// The inserted row of each live point.
-    points: BTreeMap<PointId, Vec<L::Element>>,
-    deleted: BTreeSet<PointId>,
+    points: BTreeMap<L::Id, Vec<L::Element>>,
+    deleted: BTreeSet<L::Id>,
     /// The centroid of every list that has been live.
     centroids: BTreeMap<ListId, Vec<f32>>,
     /// Lists that inserts split and deletes merged away.
@@ -59,6 +59,7 @@ impl<L> Harness<L>
 where
     L: Fit + AssignList + Sync,
     L::Element: Element,
+    L::Id: TestId,
     Flat: Assign<L::Element>,
 {
     /// An index over `lists` with one list per row of `seeds`, whose batches plan their
@@ -100,13 +101,13 @@ where
     }
 
     pub(crate) fn live_points(&self) -> Vec<u32> {
-        self.points.keys().map(|id| id.value()).collect()
+        self.points.keys().map(|id| id.number()).collect()
     }
 
     /// The members of `list`, or `None` if it is not live.
     pub(crate) fn members(&self, list: ListId) -> Option<BTreeSet<u32>> {
         let members = self.index.lists().members(list)?;
-        Some(members.iter().map(|id| id.value()).collect())
+        Some(members.iter().map(|id| id.number()).collect())
     }
 
     pub(crate) fn centroid(&self, list: ListId) -> Option<&[f32]> {
@@ -131,7 +132,7 @@ where
         }
         let threshold = self.index.config().split().threshold.get();
 
-        let ids = point_ids(ids);
+        let ids: Vec<L::Id> = point_ids(ids);
         self.index
             .insert_batch(&ids, rows, self.parallelism)
             .unwrap_or_else(|err| panic!("{ctx}: {}", ANNError::from(err)));
@@ -160,7 +161,7 @@ where
     pub(crate) fn insert_failing(&mut self, ids: &[u32], data: &[L::Element]) -> ANNError {
         let ctx = self.steps.begin(format_args!("failing insert of {ids:?}"));
         let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
-        let ids = point_ids(ids);
+        let ids: Vec<L::Id> = point_ids(ids);
         let err = unfinished(self.index.insert_batch(&ids, rows, self.parallelism), &ctx);
         self.record_inserts(&ids, rows);
         self.verify(&ctx);
@@ -193,7 +194,7 @@ where
     /// merged, unless no list outside those could take its points.
     pub(crate) fn delete(&mut self, ids: &[u32]) {
         let ctx = self.steps.begin(format_args!("delete {ids:?}"));
-        let ids = point_ids(ids);
+        let ids: Vec<L::Id> = point_ids(ids);
 
         let mut sizes = BTreeMap::<ListId, usize>::new();
         for &id in ids.iter().collect::<BTreeSet<_>>() {
@@ -233,7 +234,7 @@ where
     /// still hold.
     pub(crate) fn delete_failing(&mut self, ids: &[u32]) -> ANNError {
         let ctx = self.steps.begin(format_args!("failing delete of {ids:?}"));
-        let ids = point_ids(ids);
+        let ids: Vec<L::Id> = point_ids(ids);
         let err = unfinished(self.index.delete_batch(&ids, self.parallelism), &ctx);
         self.record_deletes(ids);
         self.verify(&ctx);
@@ -268,7 +269,7 @@ where
         self.verify(&ctx);
     }
 
-    pub(crate) fn snapshot(&self) -> Snapshot {
+    pub(crate) fn snapshot(&self) -> Snapshot<L::Id> {
         self.index
             .centroids()
             .iter_live()
@@ -279,14 +280,14 @@ where
             .collect()
     }
 
-    fn record_inserts(&mut self, ids: &[PointId], rows: rowmajor::Ref<'_, L::Element>) {
+    fn record_inserts(&mut self, ids: &[L::Id], rows: rowmajor::Ref<'_, L::Element>) {
         for (&id, row) in ids.iter().zip(rows.rows()) {
             self.points.insert(id, row.to_vec());
             self.deleted.remove(&id);
         }
     }
 
-    fn record_deletes(&mut self, ids: Vec<PointId>) {
+    fn record_deletes(&mut self, ids: Vec<L::Id>) {
         for id in ids {
             self.points.remove(&id);
             self.deleted.insert(id);
@@ -355,7 +356,7 @@ where
 
     /// Check that `list` holds its members' inserted rows. Fitting one center per member with no
     /// iterations returns the members' rows, in member order.
-    fn verify_rows(&self, list: ListId, members: &[PointId], ctx: &str) {
+    fn verify_rows(&self, list: ListId, members: &[L::Id], ctx: &str) {
         let Some(k) = NonZeroUsize::new(members.len()) else {
             return;
         };

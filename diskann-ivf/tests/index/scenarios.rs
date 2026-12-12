@@ -18,7 +18,7 @@ use diskann_utils::views::rowmajor;
 use rand::{rngs::StdRng, seq::IndexedRandom, SeedableRng};
 
 use crate::{
-    common::{self, Element},
+    common::{self, Element, TestId},
     harness::{Harness, Snapshot},
 };
 
@@ -52,10 +52,11 @@ crate::common::for_each_lists!(lists, dim = 4);
 /// Rounds of random inserts and deletes: lists fill and split, and deletes leave lists underfull
 /// so that they merge. Each round also tries batches that must be rejected whole: an insert that
 /// repeats a live ID, and a delete of a deleted ID.
-fn random_batches<L>(parallelism: Parallelism, lists: L, ctx: &str) -> Snapshot
+fn random_batches<L>(parallelism: Parallelism, lists: L, ctx: &str) -> Snapshot<L::Id>
 where
     L: Fit + AssignList + Sync,
     L::Element: Element,
+    L::Id: TestId,
     Flat: Assign<L::Element>,
 {
     const SEED: u64 = 0x9e37_79b9_7f4a_7c15;

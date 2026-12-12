@@ -15,7 +15,7 @@ pub mod config;
 mod delete;
 mod insert;
 
-use diskann::{error::IntoANNResult, ANNError, ANNResult};
+use diskann::{error::IntoANNResult, utils::VectorId, ANNError, ANNResult};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use thiserror::Error;
 
@@ -45,7 +45,7 @@ pub enum SeedError {
 diskann::convert_error!(SeedError);
 
 /// Errors from [`IVFIndex::insert_batch`] and [`IVFIndex::delete_batch`], by what the failed
-/// batch changed. 
+/// batch changed.
 ///
 /// Converting a [`BatchError`] to [`ANNError`] keeps the cause, with the variant's message as
 /// context.
@@ -65,19 +65,21 @@ pub enum BatchError {
 }
 
 impl BatchError {
-    /// Classify `error` as [`Self::Rejected`], unless it reports broken bookkeeping.
-    fn rejected(error: impl Into<ANNError>) -> Self {
-        Self::unless_broken(error.into(), Self::Rejected)
+    /// Classify `error` as [`Self::Rejected`], unless it reports broken bookkeeping for points
+    /// identified by `I`.
+    fn rejected<I: VectorId>(error: impl Into<ANNError>) -> Self {
+        Self::unless_broken::<I>(error.into(), Self::Rejected)
     }
 
-    /// Classify `error` as [`Self::Unfinished`], unless it reports broken bookkeeping.
-    fn unfinished(error: ANNError) -> Self {
-        Self::unless_broken(error, Self::Unfinished)
+    /// Classify `error` as [`Self::Unfinished`], unless it reports broken bookkeeping for points
+    /// identified by `I`.
+    fn unfinished<I: VectorId>(error: ANNError) -> Self {
+        Self::unless_broken::<I>(error, Self::Unfinished)
     }
 
     /// Wrap `error` in `kind`, or in [`Self::Broken`] if it is [`ListError::Inconsistent`].
-    fn unless_broken(error: ANNError, kind: fn(ANNError) -> Self) -> Self {
-        if let Some(ListError::Inconsistent(_)) = error.downcast_ref::<ListError>() {
+    fn unless_broken<I: VectorId>(error: ANNError, kind: fn(ANNError) -> Self) -> Self {
+        if let Some(ListError::Inconsistent(_)) = error.downcast_ref::<ListError<I>>() {
             Self::Broken(error)
         } else {
             kind(error)
@@ -106,7 +108,7 @@ pub struct IVFIndex<L, C = Flat> {
     config: Config,
 }
 
-/// A list whose members may move, and the lists they may move to. 
+/// A list whose members may move, and the lists they may move to.
 #[derive(Debug)]
 struct Candidates {
     list: ListId,
@@ -201,7 +203,7 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
 
     /// Group the members of `candidates.list` by their nearest destination, without moving
     /// them. Members nearest the list itself get no group.
-    fn plan_moves(&self, candidates: &Candidates) -> ANNResult<Vec<MovesTo>>
+    fn plan_moves(&self, candidates: &Candidates) -> ANNResult<Vec<MovesTo<L::Id>>>
     where
         L: AssignList,
     {
@@ -221,9 +223,9 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
     }
 }
 
-/////////////
-/// Tests ///
-/////////////
+///////////
+// Tests //
+///////////
 
 #[cfg(test)]
 mod tests {
@@ -233,7 +235,7 @@ mod tests {
     use crate::{
         clustering::KMeans,
         lists::{Packed, Plain},
-        Parallelism, PointId,
+        Parallelism,
     };
 
     /// Points nearest their own list stay without a move, so no planned group targets it.
@@ -247,7 +249,7 @@ mod tests {
             Flat::new(one),
             rowmajor::Ref::column_vector(&[0.0, 10.0]),
         )?;
-        let ids = [1, 2].map(PointId::new);
+        let ids = [1u32, 2];
         let rows = rowmajor::Ref::column_vector(&[1.0, 2.0]);
         index.insert_batch(&ids, rows, Parallelism::Sequential)?;
 

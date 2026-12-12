@@ -7,6 +7,7 @@
 
 use std::ops::Deref;
 
+use diskann::utils::VectorId;
 use diskann_linalg::Transpose;
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use diskann_vector::{conversion::CastFromSlice, norm::FastL2NormSquared, Norm};
@@ -16,7 +17,7 @@ use super::Packed;
 use crate::{
     clustering::{Centers, DimensionMismatch, KMeans},
     lists::{format::Format, AssignList, Fit, ListError, Plain},
-    ListId, PointId,
+    ListId,
 };
 
 /// A borrowed or owned `T`, which may be unsized.
@@ -56,12 +57,13 @@ impl AsF32 for f16 {
     }
 }
 
-impl<T> Fit for Packed<Plain<T>>
+impl<T, I> Fit for Packed<Plain<T>, I>
 where
     T: AsF32,
+    I: VectorId,
     Plain<T>: Format<Unit = T>,
 {
-    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError> {
+    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError<I>> {
         let rows = self.lists.get(list)?.as_matrix()?;
         let widened = T::as_f32(rows.as_slice());
         let rows = rowmajor::Ref::try_from_data(&widened, rows.nrows(), rows.ncols())
@@ -70,12 +72,13 @@ where
     }
 }
 
-impl<T> AssignList for Packed<Plain<T>>
+impl<T, I> AssignList for Packed<Plain<T>, I>
 where
     T: AsF32,
+    I: VectorId,
     Plain<T>: Format<Unit = T>,
 {
-    fn assign_list(&self, list: ListId, centers: &Centers) -> Result<Vec<Vec<PointId>>, ListError> {
+    fn assign_list(&self, list: ListId, centers: &Centers) -> Result<Vec<Vec<I>>, ListError<I>> {
         let list = self.lists.get(list)?;
         let rows = list.as_matrix()?;
         let centers = centers.as_matrix();
@@ -141,7 +144,7 @@ mod tests {
     /// Small-integer coordinates make every score exact and ties common, so assignment must
     /// agree with direct squared distances, and the first of equally near centers must win.
     #[test]
-    fn members_join_the_first_of_their_nearest_centers() -> Result<(), ListError> {
+    fn members_join_the_first_of_their_nearest_centers() -> Result<(), ListError<u32>> {
         let seed = 0x6a09_e667_f3bc_c908;
         let mut rng = StdRng::seed_from_u64(seed);
         let mut sample = |len: usize| -> Vec<f32> {
@@ -149,7 +152,7 @@ mod tests {
                 .map(|_| f32::from(rng.random_range(-3i8..=3)))
                 .collect()
         };
-        let ids: Vec<PointId> = (0..20).map(PointId::new).collect();
+        let ids: Vec<u32> = (0..20).collect();
         let destinations = [LIST; 20];
         for dim in [1, 4] {
             let mut lists = Packed::new(Plain::<f32>::new(NonZeroUsize::new(dim).unwrap()));
@@ -182,10 +185,10 @@ mod tests {
     }
 
     #[test]
-    fn assigning_f16_rows_preserves_center_precision() -> Result<(), ListError> {
+    fn assigning_f16_rows_preserves_center_precision() -> Result<(), ListError<u32>> {
         let mut lists = Packed::new(Plain::<f16>::new(NonZeroUsize::MIN));
         lists.create_list(LIST)?;
-        let ids = [9, 2, 4].map(PointId::new);
+        let ids = [9u32, 2, 4];
         let rows = [2048.0, 2050.0, 2048.0].map(f16::from_f32);
         let destinations = [LIST; 3];
         let batch =

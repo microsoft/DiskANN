@@ -11,13 +11,13 @@ use super::{BatchError, Candidates, IVFIndex};
 use crate::{
     centroids::Router,
     lists::{AssignList, Moves},
-    ListId, Parallelism, PointId,
+    ListId, Parallelism,
 };
 
 /// A merge planned from a list's rows: every member moves to its nearest surviving neighbor.
-struct MergePlan {
+struct MergePlan<I> {
     list: ListId,
-    moves: Moves,
+    moves: Moves<I>,
 }
 
 impl<L, C> IVFIndex<L, C>
@@ -29,7 +29,7 @@ where
     /// the batch left below the merge threshold: find the
     /// [`MergeConfig::neighbors`](crate::config::MergeConfig::neighbors) lists nearest to it
     /// that the batch did not leave below the threshold, move each member to the nearest of
-    /// them, and retire the list. A list with no such neighbor stays. 
+    /// them, and retire the list. A list with no such neighbor stays.
     ///
     /// # Errors
     ///
@@ -38,10 +38,13 @@ where
     /// [`BatchError::Broken`] if the posting lists report broken bookkeeping.
     pub fn delete_batch(
         &mut self,
-        ids: &[PointId],
+        ids: &[L::Id],
         parallelism: Parallelism,
     ) -> Result<(), BatchError> {
-        let touched = self.lists.delete(ids).map_err(BatchError::rejected)?;
+        let touched = self
+            .lists
+            .delete(ids)
+            .map_err(BatchError::rejected::<L::Id>)?;
 
         let threshold = self.config.merge().threshold.get();
         let underfull = self.select_lists(touched, |len| len < threshold);
@@ -54,12 +57,16 @@ where
                     self.retire_pair(plan.list)
                 })
             })
-            .map_err(BatchError::unfinished)
+            .map_err(BatchError::unfinished::<L::Id>)
     }
 
     /// Plan to move each member of `list` to the nearest of the `merge.neighbors` lists nearest
     /// to `list` outside `underfull`, or return `None` if there are none.
-    fn plan_merge(&self, list: ListId, underfull: &[ListId]) -> ANNResult<Option<MergePlan>> {
+    fn plan_merge(
+        &self,
+        list: ListId,
+        underfull: &[ListId],
+    ) -> ANNResult<Option<MergePlan<L::Id>>> {
         let count = self.config.merge().neighbors.get();
         let neighbors = self
             .centroids

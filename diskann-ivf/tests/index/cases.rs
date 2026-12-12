@@ -17,6 +17,7 @@ use diskann_ivf::{
 use diskann_utils::views::rowmajor;
 
 use crate::{
+    common::TestId,
     faulty::{Call, Fault, Faulty, Injected},
     harness::Harness,
 };
@@ -29,6 +30,11 @@ fn kmeans(k: usize, iterations: usize) -> KMeans {
     KMeans::new(NonZeroUsize::new(k).unwrap(), iterations)
 }
 
+/// Empty lists of one-coordinate rows.
+fn packed() -> Packed<Plain<f32>> {
+    Packed::new(Plain::new(DIM))
+}
+
 fn ids(ids: &[u32]) -> Option<BTreeSet<u32>> {
     Some(ids.iter().copied().collect())
 }
@@ -38,6 +44,7 @@ fn ids(ids: &[u32]) -> Option<BTreeSet<u32>> {
 fn splitting<L>(lists: L, seeds: &[f32], reassign_neighbors: Option<usize>, ctx: &str) -> Harness<L>
 where
     L: Fit<Element = f32> + AssignList + Sync,
+    L::Id: TestId,
 {
     let config = config::Builder::new(4, kmeans(2, 5), reassign_neighbors, 1, 1)
         .build()
@@ -51,7 +58,7 @@ where
 /// Without reassignment, no other point moves.
 #[test]
 fn a_split_moves_each_point_to_its_nearest_child() {
-    let lists = Packed::new(Plain::<f32>::new(DIM));
+    let lists = packed();
     let mut h = splitting(lists, &[0.0, 10.0], None, "split");
     let [parent, far, low, high] = [0, 1, 2, 3].map(ListId::new);
 
@@ -70,7 +77,7 @@ fn a_split_moves_each_point_to_its_nearest_child() {
 /// nearer 4 than 10, so it moves into that child.
 #[test]
 fn a_split_pulls_nearby_points_into_its_children() {
-    let lists = Packed::new(Plain::<f32>::new(DIM));
+    let lists = packed();
     let mut h = splitting(lists, &[0.0, 10.0], Some(2), "pull");
     let [far, low, high] = [1, 2, 3].map(ListId::new);
 
@@ -87,7 +94,7 @@ fn a_split_pulls_nearby_points_into_its_children() {
 /// list at 4, and a tie keeps it where it is.
 #[test]
 fn a_tie_keeps_a_point_in_its_list() {
-    let lists = Packed::new(Plain::<f32>::new(DIM));
+    let lists = packed();
     let mut h = splitting(lists, &[0.0, 4.0], Some(2), "tie");
     let [own, low, high] = [1, 2, 3].map(ListId::new);
 
@@ -106,7 +113,7 @@ fn a_tie_keeps_a_point_in_its_list() {
 #[test]
 fn a_failed_split_keeps_its_parent() {
     let fault = Arc::<Fault>::default();
-    let lists = Faulty::new(Packed::new(Plain::<f32>::new(DIM)), fault.clone());
+    let lists = Faulty::new(packed(), fault.clone());
     let mut h = splitting(lists, &[0.0, 10.0], None, "failed split");
     let parent = ListId::new(0);
     let opened = [2, 3].map(ListId::new);
@@ -132,7 +139,7 @@ fn a_failed_split_keeps_its_parent() {
 #[test]
 fn broken_bookkeeping_is_reported() {
     let fault = Arc::<Fault>::default();
-    let lists = Faulty::new(Packed::new(Plain::<f32>::new(DIM)), fault.clone());
+    let lists = Faulty::new(packed(), fault.clone());
     let mut h = splitting(lists, &[0.0], None, "broken bookkeeping");
 
     fault.arm_inconsistent(Call::Reassign);
@@ -148,7 +155,7 @@ fn underfull_lists_merge_into_their_nearest_neighbors() {
     let config = config::Builder::new(100, kmeans(2, 1), None, 2, 2)
         .build()
         .unwrap();
-    let lists = Packed::new(Plain::<f32>::new(DIM));
+    let lists = packed();
     let seeds = rowmajor::Ref::column_vector(&[0.0, 10.0, 20.0]);
     let mut h = Harness::new(config, Parallelism::Sequential, lists, seeds, SEED, "merge");
     let [low, middle, high] = [0, 1, 2].map(ListId::new);
@@ -178,7 +185,7 @@ fn a_failed_merge_keeps_its_list() {
         .build()
         .unwrap();
     let fault = Arc::<Fault>::default();
-    let lists = Faulty::new(Packed::new(Plain::<f32>::new(DIM)), fault.clone());
+    let lists = Faulty::new(packed(), fault.clone());
     let seeds = rowmajor::Ref::column_vector(&[0.0, 10.0, 20.0]);
     let mut h = Harness::new(
         config,
@@ -219,28 +226,27 @@ fn seeds_must_fit_empty_lists_and_an_empty_router() {
     let config = config::Builder::new(4, kmeans(2, 1), Some(1), 1, 1)
         .build()
         .unwrap();
-    let lists = || Packed::new(Plain::<f32>::new(DIM));
     let error = |result: ANNResult<Index>| result.unwrap_err().downcast::<SeedError>().unwrap();
     let seeds = rowmajor::Ref::column_vector(&[1.0]);
 
     let mut busy = Flat::new(DIM);
     busy.add(&[0.0]).unwrap().publish();
-    let result = Index::with_seeds(config, lists(), busy, seeds);
+    let result = Index::with_seeds(config, packed(), busy, seeds);
     assert_eq!(error(result), SeedError::RouterNotEmpty);
 
-    let mut busy = lists();
+    let mut busy = packed();
     busy.create_list(ListId::new(0)).unwrap();
     let result = Index::with_seeds(config, busy, Flat::new(DIM), seeds);
     assert_eq!(error(result), SeedError::ListsNotEmpty);
 
     let none = rowmajor::Ref::<f32>::try_from_data(&[], 0, 1).unwrap();
-    let result = Index::with_seeds(config, lists(), Flat::new(DIM), none);
+    let result = Index::with_seeds(config, packed(), Flat::new(DIM), none);
     assert_eq!(error(result), SeedError::NoSeeds);
 
     let wide = rowmajor::Ref::row_vector(&[0.0f32, 0.0]);
     let result = Index::with_seeds(
         config,
-        lists(),
+        packed(),
         Flat::new(NonZeroUsize::new(2).unwrap()),
         wide,
     );

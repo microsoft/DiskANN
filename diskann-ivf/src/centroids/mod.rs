@@ -28,7 +28,7 @@ pub trait Change {
 /// The centroids of the live lists, searchable by ID and by distance.
 ///
 /// [`Self::add`] and [`Self::retire`] prepare a [`Change`]; the live centroids change only when
-/// it is published. 
+/// it is published.
 pub trait Router {
     /// Errors from the router's operations.
     type Error: StandardError;
