@@ -68,7 +68,26 @@ This is a skeleton of the input used to run benchmarks.
           ],
           "search_n": 10
         }
-      ]
+      ],
+      "search-type": "topk"
+    },
+    "source": {
+      "alpha": 1.2000000476837158,
+      "backedge_ratio": 1.0,
+      "data": "path/to/data",
+      "data_type": "float32",
+      "distance": "squared_l2",
+      "index-source": "Build",
+      "l_build": 50,
+      "max_degree": 32,
+      "multi_insert": {
+        "batch_parallelism": 32,
+        "batch_size": 128,
+        "intra_batch_candidates": "none"
+      },
+      "num_threads": 1,
+      "save_path": null,
+      "start_point_strategy": "medoid"
     }
   }
 }
