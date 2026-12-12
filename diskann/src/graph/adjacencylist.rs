@@ -49,6 +49,9 @@ impl<I> AdjacencyList<I> {
     }
 
     /// Retains only the elements specified by the predicate.
+    ///
+    /// This method operats in place, visiting each element exactly once in the original
+    /// order, and preserves the order of the retained elements.
     pub fn retain<F>(&mut self, f: F)
     where
         F: FnMut(&I) -> bool,
@@ -65,6 +68,31 @@ impl<I> AdjacencyList<I> {
     /// or equal to `len`, no change is made.
     pub fn truncate(&mut self, len: usize) {
         self.edges.truncate(len)
+    }
+
+    /// Remove an element from the adjacency list and return it.
+    ///
+    /// The removed element is replaced by the last element in the adjacency list.
+    ///
+    /// This does not preserve ordering of the remaining elements, but is `O(1)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is out of bounds.
+    pub fn swap_remove(&mut self, index: usize) -> I {
+        self.edges.swap_remove(index)
+    }
+
+    /// Swap the allocation in `self` with `raw`.
+    ///
+    /// After this call, `raw` will point to the vector in `self` and vice versa.
+    /// To maintain the uniqueness property of adjacency lists, `self` will be cleared
+    /// after the swap completes.
+    ///
+    /// This is useful to trade in and out allocated memory for memory buffering.
+    pub fn swap_with(&mut self, raw: &mut Vec<I>) {
+        std::mem::swap(&mut self.edges, raw);
+        self.clear();
     }
 }
 
@@ -89,6 +117,21 @@ where
         } else {
             false
         }
+    }
+
+    /// Append an element to the back of the collection, assuming it does not already exist.
+    ///
+    /// Uniqueness is checked in debug builds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `Vec::push` would panic while inserting `i`.
+    pub(crate) fn push_unique(&mut self, i: I)
+    where
+        I: ContainsSimd,
+    {
+        debug_assert!(!self.contains(i), "items should be unique");
+        self.edges.push(i)
     }
 
     /// Append all elements of `is` that are not already in the list. Duplicates within `is`
@@ -135,6 +178,15 @@ where
         }
     }
 
+    /// Replace the contents of `self` with those of `itr`.
+    pub(crate) fn replace_from_iter_unique<Itr>(&mut self, itr: Itr)
+    where
+        Itr: UniqueIter<Item = I>,
+    {
+        self.clear();
+        self.edges.extend(itr);
+    }
+
     /// Resize the underlying storage to `capacity` elements and return a guard allowing
     /// full mutable access to the resized span.
     ///
@@ -167,6 +219,11 @@ where
         ResizeGuard(self)
     }
 
+    /// Clear the adjacency list and return a proof that the adjacency list is empty.
+    pub fn as_empty(&mut self) -> Empty<'_, I> {
+        Empty::new(self)
+    }
+
     //-----------//
     // Untrusted //
     //-----------//
@@ -189,6 +246,20 @@ where
         Self { edges }
     }
 
+    /// Replace the contents of `self` with the unique items from `itr`.
+    ///
+    /// The order of elements yielded from `itr` is not preserved.
+    pub(crate) fn replace_from_iter_untrusted<Itr>(&mut self, itr: Itr)
+    where
+        Itr: IntoIterator<Item = I>,
+        I: Ord,
+    {
+        self.edges.clear();
+        self.edges.extend(itr);
+        self.edges.sort_unstable();
+        self.edges.dedup();
+    }
+
     //---------//
     // Trusted //
     //---------//
@@ -203,6 +274,20 @@ where
     {
         self.clear();
         self.edges.extend_from_slice(is);
+        self.debug_check_uniqueness();
+    }
+
+    /// Overwrite the contents of `self` with the contents of `itr` with the assumption
+    /// that the contents of `itr` are all unique.
+    ///
+    /// Uniqueness will be checked in debug builds but not in release builds.
+    pub(crate) fn replace_from_iter_trusted<Itr>(&mut self, itr: Itr)
+    where
+        Itr: IntoIterator<Item = I>,
+        I: Ord + ContainsSimd,
+    {
+        self.edges.clear();
+        self.edges.extend(itr);
         self.debug_check_uniqueness();
     }
 
@@ -379,6 +464,33 @@ where
     }
 }
 
+///////////
+// Empty //
+///////////
+
+/// A marker for API boundaries that expect an empty [`AdjacencyList`].
+///
+/// Lists retrieved from [`Self::take`] are guaranteed to have length 0.
+///
+/// Clearing happens upon construction, so simply creating and discarding an `Empty` is
+/// sufficient to clear an adjacency list.
+#[derive(Debug)]
+#[repr(transparent)]
+pub struct Empty<'a, I>(&'a mut AdjacencyList<I>);
+
+impl<'a, I> Empty<'a, I> {
+    /// Construct a new [`Empty`] after first clearing `list`.
+    pub fn new(list: &'a mut AdjacencyList<I>) -> Self {
+        list.clear();
+        Self(list)
+    }
+
+    /// Retrieve the empty [`AdjacencyList`].
+    pub fn take(self) -> &'a mut AdjacencyList<I> {
+        self.0
+    }
+}
+
 /////////////////
 // Unique Iter //
 /////////////////
@@ -397,6 +509,9 @@ impl<K> UniqueIter for std::collections::hash_set::IntoIter<K> {}
 
 /// Collections with only one item are trivially unique.
 impl<T> UniqueIter for std::iter::Once<T> {}
+
+/// Sets contain unique items.
+impl<K> UniqueIter for hashbrown::hash_set::Iter<'_, K> {}
 
 /// Sets contain unique items.
 impl<K> UniqueIter for hashbrown::hash_set::IntoIter<K> {}
@@ -514,6 +629,25 @@ mod tests {
         x.clear();
         assert!(x.is_empty());
         assert_eq!(x.capacity(), cap, "capacity should remain unchanged");
+    }
+
+    #[test]
+    fn test_empty() {
+        let mut x = AdjacencyList::<u32>::from_iter_unique(0..10);
+        assert!(!x.is_empty());
+        let _ = x.as_empty();
+        assert!(
+            x.is_empty(),
+            "calling `as_empty` should clear as a side-effect"
+        );
+
+        let mut x = AdjacencyList::<u32>::from_iter_unique(0..10);
+        let empty = x.as_empty();
+        let y = empty.take();
+        assert!(y.is_empty());
+        y.push(10);
+
+        assert_eq!(&*x, &[10]);
     }
 
     #[test]
@@ -676,6 +810,58 @@ mod tests {
 
         let x = AdjacencyList::<u32>::from_iter_untrusted([1, 2, 1]);
         assert_eq!(&*x, &[1, 2]);
+    }
+
+    #[test]
+    fn test_replace_from_iter_unique() {
+        let mut x = AdjacencyList::<u32>::from_iter_unique(99..101);
+        let items = hashbrown::HashSet::<u32>::from([4, 1, 3]);
+        let expected: Vec<_> = items.iter().copied().collect();
+
+        x.replace_from_iter_unique(items.iter().copied());
+        assert_eq!(&*x, expected.as_slice());
+
+        x.replace_from_iter_unique(std::iter::once(8));
+        assert_eq!(&*x, &[8]);
+
+        x.replace_from_iter_unique(0..0);
+        assert!(x.is_empty());
+    }
+
+    #[test]
+    fn test_replace_from_iter_untrusted() {
+        let mut x = AdjacencyList::<u32>::from_iter_unique(99..101);
+
+        x.replace_from_iter_untrusted([4, 1, 4, 2, 1]);
+        assert_eq!(&*x, &[1, 2, 4]);
+
+        x.replace_from_iter_untrusted([8]);
+        assert_eq!(&*x, &[8]);
+
+        x.replace_from_iter_untrusted([]);
+        assert!(x.is_empty());
+    }
+
+    #[test]
+    fn test_replace_from_iter_trusted() {
+        let mut x = AdjacencyList::<u32>::from_iter_unique(99..101);
+
+        x.replace_from_iter_trusted([4, 1, 3]);
+        assert_eq!(&*x, &[4, 1, 3]);
+
+        x.replace_from_iter_trusted([8]);
+        assert_eq!(&*x, &[8]);
+
+        x.replace_from_iter_trusted([]);
+        assert!(x.is_empty());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "duplicate items detected")]
+    fn test_replace_from_iter_trusted_rejects_duplicates() {
+        let mut x = AdjacencyList::<u32>::new();
+        x.replace_from_iter_trusted([4, 1, 4]);
     }
 
     #[test]

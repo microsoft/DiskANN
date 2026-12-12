@@ -8,7 +8,6 @@
 use std::{
     collections::HashSet,
     fmt::{self, Debug},
-    future::Future,
 };
 
 use diskann_utils::{
@@ -23,8 +22,8 @@ use crate::{
     error::{RankedError, ToRanked, TransientError},
     flat::DistancesUnordered,
     graph::test::synthetic::Grid,
+    id::has_id,
     internal::counter::{Counter, LocalCounter},
-    provider::{self, ExecutionContext, HasId, NoopGuard},
     utils::VectorRepr,
 };
 
@@ -115,24 +114,6 @@ pub struct ElementCounter {
 
 #[cfg(test)]
 crate::test::cmp::verbose_eq!(ElementCounter { count });
-
-/////////////
-// Context //
-/////////////
-
-/// Per-search execution context. No spawn/clone tracking — flat search runs on
-/// the calling task and never spawns.
-#[derive(Debug, Clone, Default)]
-pub struct Context;
-
-impl ExecutionContext for Context {
-    fn wrap_spawn<F, T>(&self, f: F) -> impl Future<Output = T> + Send + 'static
-    where
-        F: Future<Output = T> + Send + 'static,
-    {
-        f
-    }
-}
 
 /////////////////////
 // Errors / Guards //
@@ -238,26 +219,6 @@ impl ToRanked for AccessError {
     }
 }
 
-//////////////////
-// DataProvider //
-//////////////////
-
-impl provider::DataProvider for Provider {
-    type Context = Context;
-    type InternalId = u32;
-    type ExternalId = u32;
-    type Error = InvalidId;
-    type Guard = NoopGuard<u32>;
-
-    fn to_internal_id(&self, _ctx: &Context, gid: &u32) -> Result<u32, InvalidId> {
-        if (*gid as usize) < self.items.nrows() {
-            Ok(*gid)
-        } else {
-            Err(InvalidId(*gid))
-        }
-    }
-}
-
 /////////////
 // Visitor //
 /////////////
@@ -324,9 +285,7 @@ impl Debug for Visitor<'_> {
     }
 }
 
-impl HasId for Visitor<'_> {
-    type Id = u32;
-}
+has_id!(Visitor<'_> = u32);
 
 impl DistancesUnordered for Visitor<'_> {
     type Error = AccessError;

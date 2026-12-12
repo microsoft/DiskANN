@@ -16,7 +16,7 @@ pub fn default() -> DefaultOutput {
 ///
 /// * `sink`: A `&mut dyn std::io::Write` which is the target for all test prints.
 /// * `draw_target`: The target that all progress bars should use.
-pub trait Output {
+pub trait Output: Sync {
     fn sink(&mut self) -> &mut dyn std::io::Write;
     fn draw_target(&self) -> indicatif::ProgressDrawTarget;
 }

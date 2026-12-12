@@ -10,7 +10,7 @@
 //! inline filter without a predicate) are unrepresentable at the API boundary.
 
 use diskann::graph::ext::labeled::QueryLabelProvider;
-use diskann::graph::search::AdaptiveL;
+use diskann::graph::search::filtered::AdaptiveL;
 use diskann_providers::model::graph::provider::DeterminantDiversityParams;
 
 /// Owned closure used to filter vector IDs during disk search.

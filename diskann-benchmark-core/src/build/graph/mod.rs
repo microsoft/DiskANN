@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Built-in [`crate::build::Build`] implementations for the [`diskann::graph::DiskANNIndex`].
+//! Built-in [`crate::build::Build`] implementations for the [`diskann::graph::compat::DiskANNIndex`].
 
 mod multi;
 mod single;

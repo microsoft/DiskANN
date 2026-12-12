@@ -5,22 +5,22 @@
 
 //! Standard k-NN (k-nearest neighbor) graph-based search.
 
-use std::{fmt::Debug, num::NonZeroUsize};
+use std::{fmt::Debug, marker::PhantomData, num::NonZeroUsize};
 
 use diskann_utils::future::SendFuture;
 use thiserror::Error;
 
-use super::Search;
 use crate::{
     ANNResult, convert_error,
     error::IntoANNResult,
     graph::{
-        glue::{SearchAccessor, SearchPostProcess, SearchStrategy},
-        index::{DiskANNIndex, SearchStats},
+        Search,
+        algorithms::{self, SearchStats},
+        glue::{SearchAccessor, SearchPostProcess},
         search::record::NoopSearchRecord,
         search_output_buffer::SearchOutputBuffer,
     },
-    provider::DataProvider,
+    utils::VectorId,
 };
 
 /// Error type for [`Knn`] parameter validation.
@@ -119,72 +119,52 @@ impl Knn {
     }
 }
 
-impl<'a, DP, S, T> Search<'a, DP, S, T> for Knn
+impl<I> Search<I> for Knn
 where
-    DP: DataProvider,
-    S: SearchStrategy<'a, DP, T, SearchAccessor: SearchAccessor>,
-    T: Copy + Send + Sync,
+    I: VectorId,
 {
     type Output = SearchStats;
 
-    /// Execute the k-NN search on the given index.
-    ///
-    /// This method executes a search using the provided `strategy` to access and process elements.
-    /// It computes the similarity between the query vector and the elements in the index, traversing
-    /// the graph towards the nearest neighbors according to the search parameters.
-    ///
-    /// # Arguments
-    ///
-    /// * `index` - The DiskANN index to search.
-    /// * `strategy` - The search strategy to use for accessing and processing elements.
-    /// * `processor` - The post-processor to apply to the search results.
-    /// * `context` - The context to pass through to providers.
-    /// * `query` - The query vector for which nearest neighbors are sought.
-    /// * `output` - A mutable buffer to store the search results. Must be pre-allocated by the caller.
+    /// Execute the k-NN search on the given index and store the results into `output`.
     ///
     /// # Returns
     ///
     /// Returns [`SearchStats`] containing:
     /// - The number of distance computations performed.
     /// - The number of hops (graph traversal steps).
-    /// - Timing information for the search operation.
     ///
     /// # Errors
     ///
     /// Returns an error if there is a failure accessing elements or computing distances.
-    fn search<O, PP, OB>(
+    fn search<A, O, PP, OB>(
         self,
-        index: &'a DiskANNIndex<DP>,
-        strategy: &'a S,
+        accessor: &mut A,
         processor: PP,
-        context: &'a DP::Context,
-        query: T,
         output: &mut OB,
     ) -> impl SendFuture<ANNResult<Self::Output>>
     where
+        A: SearchAccessor<Id = I>,
         O: Send,
-        PP: SearchPostProcess<S::SearchAccessor, T, O> + Send + Sync,
+        PP: SearchPostProcess<A, O> + Send,
         OB: SearchOutputBuffer<O> + Send + ?Sized,
     {
         async move {
-            let mut accessor = strategy
-                .search_accessor(&index.data_provider, context, query)
-                .into_ann_result()?;
-
             let num_start_ids = accessor.num_starting_points().await?;
-            let mut scratch = index.search_scratch(self.l_value.get(), num_start_ids);
+            let max_degree = algorithms::max_degree_from_hint(accessor.max_degree_hint());
 
-            let stats = index
-                .search_internal(
-                    Some(self.beam_width.get()),
-                    &mut accessor,
-                    &mut scratch,
-                    &mut NoopSearchRecord::new(),
-                )
-                .await?;
+            let mut scratch =
+                algorithms::search_scratch(max_degree, self.l_value.get(), num_start_ids);
+
+            let stats = algorithms::search(
+                accessor,
+                self.beam_width(),
+                &mut scratch,
+                &mut NoopSearchRecord::new(),
+            )
+            .await?;
 
             let result_count = processor
-                .post_process(&mut accessor, query, scratch.best.iter(), output)
+                .post_process(accessor, scratch.best.iter(), output)
                 .await
                 .into_ann_result()?;
 
@@ -193,70 +173,69 @@ where
     }
 }
 
-////////////////////////
+//////////////////
 // Recorded Knn //
-////////////////////////
+//////////////////
 
 /// K-NN search with traversal path recording.
 ///
 /// Records the path taken during search for debugging or analysis.
 #[derive(Debug)]
-pub struct RecordedKnn<'r, SR: ?Sized> {
+pub struct RecordedKnn<'r, I, SR: ?Sized> {
     /// Base k-NN search parameters.
     pub inner: Knn,
     /// The recorder to capture search path.
     pub recorder: &'r mut SR,
+    /// The ID type expected.
+    _id_type: PhantomData<I>,
 }
 
-impl<'r, SR: ?Sized> RecordedKnn<'r, SR> {
+impl<'r, I, SR: ?Sized> RecordedKnn<'r, I, SR> {
     /// Create new recorded search parameters.
     pub fn new(inner: Knn, recorder: &'r mut SR) -> Self {
-        Self { inner, recorder }
+        Self {
+            inner,
+            recorder,
+            _id_type: PhantomData,
+        }
     }
 }
 
-impl<'a, DP, S, T, SR> Search<'a, DP, S, T> for RecordedKnn<'a, SR>
+impl<I, SR> Search<I> for RecordedKnn<'_, I, SR>
 where
-    DP: DataProvider,
-    S: SearchStrategy<'a, DP, T, SearchAccessor: SearchAccessor>,
-    T: Copy + Send + Sync,
-    SR: super::record::SearchRecord<DP::InternalId> + ?Sized,
+    I: VectorId,
+    SR: super::record::SearchRecord<I> + ?Sized,
 {
     type Output = SearchStats;
 
-    fn search<O, PP, OB>(
+    fn search<A, O, PP, OB>(
         self,
-        index: &'a DiskANNIndex<DP>,
-        strategy: &'a S,
+        accessor: &mut A,
         processor: PP,
-        context: &'a DP::Context,
-        query: T,
         output: &mut OB,
     ) -> impl SendFuture<ANNResult<Self::Output>>
     where
+        A: SearchAccessor<Id = I>,
         O: Send,
-        PP: SearchPostProcess<S::SearchAccessor, T, O> + Send + Sync,
+        PP: SearchPostProcess<A, O> + Send,
         OB: SearchOutputBuffer<O> + Send + ?Sized,
     {
         async move {
-            let mut accessor = strategy
-                .search_accessor(&index.data_provider, context, query)
-                .into_ann_result()?;
-
             let num_start_ids = accessor.num_starting_points().await?;
-            let mut scratch = index.search_scratch(self.inner.l_value.get(), num_start_ids);
+            let max_degree = algorithms::max_degree_from_hint(accessor.max_degree_hint());
+            let mut scratch =
+                algorithms::search_scratch(max_degree, self.inner.l_value.get(), num_start_ids);
 
-            let stats = index
-                .search_internal(
-                    Some(self.inner.beam_width.get()),
-                    &mut accessor,
-                    &mut scratch,
-                    self.recorder,
-                )
-                .await?;
+            let stats = algorithms::search(
+                accessor,
+                self.inner.beam_width(),
+                &mut scratch,
+                self.recorder,
+            )
+            .await?;
 
             let result_count = processor
-                .post_process(&mut accessor, query, scratch.best.iter(), output)
+                .post_process(accessor, scratch.best.iter(), output)
                 .await
                 .into_ann_result()?;
 

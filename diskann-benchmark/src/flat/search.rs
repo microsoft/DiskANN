@@ -13,9 +13,8 @@ use std::{io::Write, num::NonZeroUsize, sync::Arc};
 use diskann::{
     flat::{knn_search, DistancesUnordered},
     graph::{glue::CopyIds, SearchOutputBuffer},
-    provider::HasId,
     utils::VectorRepr,
-    ANNResult,
+    ANNResult, HasId,
 };
 use diskann_benchmark_core::{self as benchmark_core, recall::GroundTruthMode, search};
 use diskann_benchmark_runner::{
@@ -273,7 +272,7 @@ where
         let query = self.queries.row(index);
         let mut visitor = Visitor::new(&self.provider, query, self.metric);
 
-        let stats = knn_search(&mut visitor, parameters.k, CopyIds, query, buffer).await?;
+        let stats = knn_search(&mut visitor, parameters.k, CopyIds, buffer).await?;
 
         Ok(Metrics {
             comparisons: stats.cmps,

@@ -5,7 +5,7 @@
 
 //! # Data Representation
 //!
-//! A simplified interface for [`crate::Provider`] to use for building a graph index.
+//! A simplified interface for [`crate::Index`] to use for building a graph index.
 
 mod internal_docs {
     //! # Start Point Handling
@@ -62,7 +62,7 @@ mod test;
 
 /// Deferred creation of [`Representation`]s.
 ///
-/// This is used in APIs like [`crate::Provider::new`] to defer allocation of large
+/// This is used in APIs like [`crate::Index::new`] to defer allocation of large
 /// in-memory data structures.
 pub trait RepresentationConfig {
     /// The type of the resulting [`Representation`].
@@ -72,7 +72,7 @@ pub trait RepresentationConfig {
     fn build(self) -> ANNResult<Self::Representation>;
 }
 
-/// Configurable data representation for [`crate::Provider`].
+/// Configurable data representation for [`crate::Index`].
 ///
 /// A representation owns the adjacency lists and vector data for a concurrent in-memory graph
 /// index. Representations are expected to be indexed using `u32` IDs from
@@ -80,67 +80,32 @@ pub trait RepresentationConfig {
 ///
 /// See also:
 ///
-/// - [`Set`]: For assigning into the store.
-/// - [`Search`]: Search compatibility with [`crate::Provider`].
-/// - [`Insert`]: Insert compatibility with [`crate::Provider`].
-pub trait Representation: Send + Sync + 'static {
-    /// Return the [`MaxDegree`] of the internal graph.
-    fn max_degree(&self) -> MaxDegree;
+/// - [`Search`]: Search compatibility with [`crate::Index`].
+/// - [`Insert`]: Insert compatibility with [`crate::Index`].
+#[expect(private_bounds)]
+pub trait Representation: private::Representation {}
 
-    /// Return the [`IdLimit`] for the data store.
-    fn id_limit(&self) -> IdLimit;
-
-    /// Return the functional [`Capacity`] for the data store.
-    fn capacity(&self) -> Capacity;
-
-    /// Retire the internal ID `i`. Such IDs will eventually be recycled for reuse.
-    fn retire(&self, i: u32) -> ANNResult<()>;
-
-    /// Return `true` if internal ID `i` is currently readable, returning `None` if `i`
-    /// is outside `0..self.id_limit()`.
-    fn is_readable(&self, i: u32) -> Option<bool>;
-
-    /// Protect the [`Representation`] against recycling IDs.
-    ///
-    /// Holding onto the resulting [`ReadGuard`] prevents ID reuse in the parent and thus
-    /// should be held for as short a duration as possible.
-    fn read_guard(&self) -> ANNResult<ReadGuard<'_>>;
+/// Enable search over vectors defined by a [`Representation`].
+#[expect(private_bounds)]
+pub trait Search: Representation + for<'a> private::Search<'a, Self::Query<'a>> {
+    /// The type of the query.
+    type Query<'a>: Send + Sync + Copy; // FIXME: Remove unnecessary bounds
 }
 
-#[derive(Debug)]
-pub struct ReadGuard<'a> {
-    guard: epoch::ReadGuard<'a>,
-}
-
-impl<'a> ReadGuard<'a> {
-    pub(crate) fn new(guard: epoch::ReadGuard<'a>) -> Self {
-        Self { guard }
-    }
-
-    pub(crate) fn into_inner(self) -> epoch::ReadGuard<'a> {
-        self.guard
-    }
-}
-
-/// Attempt to write data into a [`Representation`].
+/// An insert-specific specialization of [`Search`].
 ///
-/// This will attempt to find an available internal ID to which `element` can be assigned,
-/// failing if no such ID can be found. The write is not eagerly committed. Instead, a
-/// [`Guard`] is returned, allowing writes to be aborted if necessary.
-pub trait Set<T>: Representation {
-    /// The type of the [`Guard`] used to defer commitment of the write.
-    type Guard<'a>: Guard;
-
-    /// Attempt to write the data in `element` into the [`Representation`].
-    ///
-    /// Returns [`Self::Guard`] to retrieve the allocated internal ID for `element` and to
-    /// defer commitment of the write until external code is ready.
-    ///
-    /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
-    fn set(&self, element: T) -> ANNResult<Self::Guard<'_>>;
+/// Note that the bounds for this trait are unnecessarily complicated, but require changes
+/// to [`diskann`] to fully resolve.
+#[expect(private_bounds)]
+pub trait Insert: Search + for<'a> private::Insert<'a, Self::Vector<'a>> {
+    type Vector<'a>: Send + Sync + Copy; // FIXME: Remove unnecessaryBounds
 }
 
-/// An insert guard for [`Set`] providing deferred commitment of pending writes.
+//----------------//
+// Private Traits //
+//----------------//
+
+/// An insert guard providing deferred commitment of pending writes.
 ///
 /// Guards provide several services:
 ///
@@ -149,79 +114,94 @@ pub trait Set<T>: Representation {
 ///
 /// Dropping a guard without calling [`Guard::publish`] indicates a failed insert and
 /// implementations should abort the write and leave the data unpublished.
-pub trait Guard {
+pub(crate) trait Guard {
     fn id(&self) -> u32;
     fn publish(self);
 }
 
-/// Enable search over vectors defined by a [`Representation`].
-pub trait Search: Representation {
-    /// The type of the query. This should be equivalent to the generic parameter in
-    /// [`Set`], but needs to be replicated here due to limitations in the current trait
-    /// design.
-    type Query<'a>;
+pub(crate) mod private {
+    use super::*;
 
-    /// Construct a [`crate::provider::SearchAccessor`] for the query.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `ReadGuard` did not come from `self`.
-    #[doc(hidden)]
-    fn search_accessor<'a>(
-        &'a self,
-        query: Self::Query<'a>,
-        provider: &'a (dyn std::any::Any + Send + Sync),
-        guard: Option<ReadGuard<'a>>,
-        counters: LocalCounters<'a>,
-    ) -> ANNResult<crate::provider::SearchAccessor<'a>>;
-}
+    pub(crate) trait Representation: std::fmt::Debug + Send + Sync + 'static {
+        /// Return the [`MaxDegree`] of the internal graph.
+        fn max_degree(&self) -> MaxDegree;
 
-/// An insert-specific specialization of [`Search`].
-///
-/// Note that the bounds for this trait are unnecessarily complicated, but require changes
-/// to [`diskann`] to fully resolve.
-pub trait Insert: Search + for<'a> Set<Self::Query<'a>> {
-    /// # Panics
-    ///
-    /// Panics if `ReadGuard` did not come from `self`.
-    #[doc(hidden)]
-    fn insert_search_accessor<'a>(
-        &'a self,
-        query: Self::Query<'a>,
-        provider: &'a (dyn std::any::Any + Send + Sync),
-        guard: Option<ReadGuard<'a>>,
-        counters: LocalCounters<'a>,
-    ) -> ANNResult<crate::provider::SearchAccessor<'a>> {
-        self.search_accessor(query, provider, guard, counters)
+        /// Return the [`IdLimit`] for the data store.
+        fn id_limit(&self) -> IdLimit;
+
+        /// Return the functional [`Capacity`] for the data store.
+        fn capacity(&self) -> Capacity;
+
+        /// Retire the internal ID `i`. Such IDs will eventually be recycled for reuse.
+        fn retire(&self, i: u32) -> ANNResult<()>;
+
+        /// Attempt to reclaim internal IDs, returning the number of IDs reclaimed.
+        fn reclaim(&self) -> Option<usize>;
+
+        /// Protect the [`Representation`] against recycling IDs.
+        ///
+        /// Holding onto the resulting [`epoch::ReadGuard`] prevents ID reuse in the parent
+        /// and thus should be held for as short a duration as possible.
+        fn read_guard(&self) -> Result<epoch::ReadGuard<'_>, epoch::Unavailable>;
+
+        /// Protect the [`Representation`] against recycling IDs.
+        ///
+        /// Holding onto the resulting [`epoch::WriteGuard`] prevents ID reuse in the parent
+        /// and thus should be held for as short a duration as possible.
+        fn write_guard(&self) -> Result<epoch::WriteGuard<'_>, epoch::Unavailable>;
+
+        /// Return a snapshot of the current adjacency list.
+        fn inspect_neighbors(&mut self) -> NeighborSnapshot<'_>;
     }
 
-    #[doc(hidden)]
-    fn prune_accessor<'a>(
-        &'a self,
-        counters: LocalCounters<'a>,
-    ) -> ANNResult<crate::provider::PruneAccessor<'a>>;
-}
+    pub(crate) trait Search<'a, T>: 'static {
+        /// Construct a [`crate::index::accessors::Search`] for the query.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `ReadGuard` did not come from `self`.
+        fn search_accessor(
+            &'a self,
+            query: T,
+            guard: Option<epoch::ReadGuard<'a>>,
+            counters: LocalCounters<'a>,
+        ) -> ANNResult<crate::index::accessors::Search<'a>>;
+    }
 
-//------------------//
-// Temporary Traits //
-//------------------//
+    pub(crate) trait Insert<'a, T>: Search<'a, T> {
+        type Guard: Guard;
 
-// These are crate-private traits that are still used to implement public functionality
-// and work as a bridge to `diskann-disk`'s static build case.
-//
-// These are expected to be removed pending future architectural changes to `diskann`.
+        /// Attempt to write the data in `element` into the [`Representation`].
+        ///
+        /// Returns [`Self::Guard`] to retrieve the allocated internal ID for `element` and to
+        /// defer commitment of the write until external code is ready.
+        ///
+        /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
+        fn set(&'a self, element: T) -> ANNResult<Self::Guard>;
 
-/// Like [`Set`], but forces use of the exact internal ID.
-#[doc(hidden)]
-pub(crate) trait SetAt<T>: Set<T> {
-    #[doc(hidden)]
-    fn set_at(&self, id: u32, element: T) -> ANNResult<Self::Guard<'_>>;
-}
+        /// Attempt to write the data in `element` into the [`Representation`] at the specified
+        /// slot.
+        ///
+        /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
+        fn set_at(&'a self, element: T, slot: u32) -> ANNResult<Self::Guard>;
 
-#[doc(hidden)]
-pub trait InspectNeighbors {
-    #[doc(hidden)]
-    fn inspect_neighbors(&mut self) -> NeighborSnapshot<'_>;
+        /// # Panics
+        ///
+        /// Panics if `ReadGuard` did not come from `self`.
+        fn insert_search_accessor(
+            &'a self,
+            query: T,
+            guard: Option<epoch::ReadGuard<'a>>,
+            counters: LocalCounters<'a>,
+        ) -> ANNResult<crate::index::accessors::Search<'a>> {
+            self.search_accessor(query, guard, counters)
+        }
+
+        fn prune_accessor(
+            &'a self,
+            counters: LocalCounters<'a>,
+        ) -> ANNResult<crate::index::accessors::Prune<'a>>;
+    }
 }
 
 //-----------------//

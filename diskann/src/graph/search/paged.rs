@@ -3,17 +3,21 @@
  * Licensed under the MIT license.
  */
 
+use std::num::NonZeroUsize;
+
 use diskann_utils::future::SendFuture;
 
 use crate::{
     ANNError, ANNResult,
     graph::{
-        DiskANNIndex,
-        glue::SearchAccessor,
-        search::{record::NoopSearchRecord, scratch::SearchScratch},
+        algorithms,
+        glue::{self, SearchAccessor},
+        search::{
+            record::NoopSearchRecord,
+            scratch::{PriorityQueueConfiguration, SearchScratch},
+        },
     },
     neighbor::{Neighbor, NeighborPriorityQueue},
-    provider::DataProvider,
     utils::VectorId,
 };
 
@@ -21,26 +25,21 @@ use crate::{
 ///
 /// Each call to [`next_page`](Self::next_page) resumes the graph search and returns the
 /// next page of nearest-neighbor results. Returns an empty `Vec` when the search is exhausted.
-///
-/// See also: [`DiskANNIndex::paged_search`], [`DiskANNIndex::paged_search_with_init_ids`].
 #[derive(Debug)]
-pub struct PagedSearch<'a, DP, A>
+pub struct PagedSearch<A>
 where
-    DP: DataProvider,
-    A: SearchAccessor<Id = DP::InternalId> + 'a,
+    A: SearchAccessor,
 {
-    pub(in crate::graph) index: &'a DiskANNIndex<DP>,
-    pub(in crate::graph) scratch: SearchScratch<DP::InternalId>,
-    pub(in crate::graph) computed_result: Vec<Neighbor<DP::InternalId>>,
+    pub(in crate::graph) scratch: SearchScratch<A::Id>,
+    pub(in crate::graph) computed_result: Vec<Neighbor<A::Id>>,
     pub(in crate::graph) next_result_index: usize,
     pub(in crate::graph) search_param_l: usize,
     pub(in crate::graph) accessor: A,
 }
 
-impl<'a, DP, A> PagedSearch<'a, DP, A>
+impl<A> PagedSearch<A>
 where
-    DP: DataProvider,
-    A: SearchAccessor<Id = DP::InternalId> + 'a,
+    A: SearchAccessor,
 {
     /// Return the contained [`SearchAccessor`].
     ///
@@ -50,11 +49,48 @@ where
     }
 }
 
-impl<'a, DP, A> PagedSearch<'a, DP, A>
+impl<A> PagedSearch<A>
 where
-    DP: DataProvider,
-    A: SearchAccessor<Id = DP::InternalId> + 'a,
+    A: SearchAccessor,
 {
+    /// Construct a new [`PagedSearch`] with `accessor`.
+    ///
+    /// Argument `l_value` controls the stopping condition for each search: each page will
+    /// be yielded when `l_value` new candidates have been explored.
+    pub async fn new(mut accessor: A, l_value: NonZeroUsize) -> ANNResult<Self> {
+        let start_ids = accessor.starting_points().await?;
+        let num_start_points = start_ids.len();
+
+        let mut scratch = SearchScratch::new(
+            PriorityQueueConfiguration::Resizable(l_value.get() + num_start_points),
+            None,
+        );
+
+        let mut neighbors =
+            Vec::with_capacity(algorithms::max_degree_from_hint(accessor.max_degree_hint()).get());
+        scratch.visited.extend(start_ids.iter().copied());
+        accessor
+            .expand_beam(
+                start_ids.into_iter(),
+                glue::NotInMut::new(&mut scratch.visited),
+                |id, distance| neighbors.push(Neighbor::new(id, distance)),
+            )
+            .await?;
+
+        // The predicate `NotInMut` ensures that the contents of `neighbors` are unique.
+        neighbors
+            .iter()
+            .for_each(|neighbor| scratch.best.insert(*neighbor));
+
+        Ok(Self {
+            scratch,
+            computed_result: vec![Neighbor::default(); l_value.get()],
+            next_result_index: l_value.get(),
+            search_param_l: l_value.get(),
+            accessor,
+        })
+    }
+
     /// Returns the next page of at most `k` nearest-neighbor results.
     ///
     /// Results across pages are non-overlapping but not guaranteed to be monotonic with
@@ -63,10 +99,7 @@ where
     /// Within a page, results ordered by non-decreasing distance.
     ///
     /// When the search is exhausted, returns an empty `Vec`.
-    pub fn next_page(
-        &mut self,
-        k: usize,
-    ) -> impl SendFuture<ANNResult<Vec<Neighbor<DP::InternalId>>>> {
+    pub fn next_page(&mut self, k: usize) -> impl SendFuture<ANNResult<Vec<Neighbor<A::Id>>>> {
         async move {
             if k > self.search_param_l {
                 return ANNResult::Err(ANNError::message(
@@ -98,14 +131,13 @@ where
             }
 
             // Resume graph search to fill the next batch.
-            self.index
-                .search_internal(
-                    None, // beam_width
-                    &mut self.accessor,
-                    &mut self.scratch,
-                    &mut NoopSearchRecord::new(),
-                )
-                .await?;
+            algorithms::search(
+                &mut self.accessor,
+                NonZeroUsize::MIN,
+                &mut self.scratch,
+                &mut NoopSearchRecord::new(),
+            )
+            .await?;
 
             let start_points = self.accessor.starting_points().await?;
             let (mut candidates, total_considered) =
