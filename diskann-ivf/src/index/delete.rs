@@ -7,7 +7,7 @@
 
 use diskann::{error::IntoANNResult, ANNResult};
 
-use super::{Candidates, IvfIndex};
+use super::{BatchError, Candidates, IvfIndex};
 use crate::{
     centroids::CentroidRouter,
     lists::{AssignList, Moves},
@@ -30,20 +30,28 @@ where
     /// chooses where the merges are planned.
     ///
     /// # Errors
-    /// Missing points change nothing; see [`PostingLists::delete`](crate::lists::PostingLists::delete).
-    /// Otherwise the steps before the one that failed stay applied.
-    pub fn delete_batch(&mut self, ids: &[PointId], parallelism: Parallelism) -> ANNResult<()> {
-        let touched = self.lists.delete(ids)?;
+    /// [`BatchError::Rejected`] if a point is missing; see
+    /// [`PostingLists::delete`](crate::lists::PostingLists::delete). [`BatchError::Unfinished`] if
+    /// a merge fails after the points are deleted, and [`BatchError::Broken`] if the posting lists
+    /// report broken bookkeeping.
+    pub fn delete_batch(
+        &mut self,
+        ids: &[PointId],
+        parallelism: Parallelism,
+    ) -> Result<(), BatchError> {
+        let touched = self.lists.delete(ids).map_err(BatchError::rejected)?;
 
         let threshold = self.config.merge().threshold.get();
         let underfull = self.select_lists(touched, |len| len < threshold);
-        let plans = parallelism.try_map(&underfull, |&list| self.plan_merge(list, &underfull))?;
-
-        for plan in plans.into_iter().flatten() {
-            self.commit_merge(plan)?;
-        }
-
-        Ok(())
+        parallelism
+            .try_map(&underfull, |&list| self.plan_merge(list, &underfull))
+            .and_then(|plans| {
+                plans
+                    .into_iter()
+                    .flatten()
+                    .try_for_each(|plan| self.commit_merge(plan))
+            })
+            .map_err(BatchError::unfinished)
     }
 
     /// `None` if `list` has no neighbor outside `underfull`, so it stays.

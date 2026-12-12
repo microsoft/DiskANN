@@ -132,9 +132,8 @@ fn a_tie_keeps_a_point_in_its_list() {
 }
 
 /// Lists start at 0 and 10. Four points fill list 0, but planning its split fails. A fifth point
-/// fills it again, and committing its split fails once both children are open: they stay, empty.
-/// A point at 0, which routes to list 0 whatever the children's centers, fills it a third time,
-/// and it splits.
+/// fills it again, and committing its split fails once both children are open: they retire, so
+/// the parent keeps its points. A point at 0 fills it a third time, and it splits.
 #[test]
 fn a_failed_split_keeps_its_parent() {
     let fault = Arc::<Fault>::default();
@@ -153,13 +152,22 @@ fn a_failed_split_keeps_its_parent() {
     assert_eq!(err.downcast_ref(), Some(&Injected(Call::Reassign)), "{err}");
     assert_eq!(h.members(parent), ids(&[1, 2, 3, 4, 5]));
     for list in opened {
-        assert_eq!(h.members(list), ids(&[]));
+        assert_eq!(h.members(list), None);
     }
 
     h.insert(&[6], &[0.0]);
-    for list in opened {
-        assert_eq!(h.members(list), ids(&[]));
-    }
+    assert_eq!(h.members(parent), None);
+}
+
+/// A list at 0 fills, but moving its points into its children reports broken bookkeeping.
+#[test]
+fn broken_bookkeeping_is_reported() {
+    let fault = Arc::<Fault>::default();
+    let lists = Faulty::new(PackedLists::new(Plain::<f32>::new(DIM)), fault.clone());
+    let mut h = splitting(lists, &[0.0], None, "broken bookkeeping");
+
+    fault.arm_inconsistent(Call::Reassign);
+    h.insert_broken(&[1, 2, 3, 4], &[-1.0, -0.5, 0.5, 4.0]);
 }
 
 /// Lists start at 0, 10 and 20. Deleting two of list 1's three points leaves it underfull. Its

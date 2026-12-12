@@ -15,7 +15,7 @@ use diskann::ANNError;
 use diskann_ivf::{
     centroids::{Assign, CentroidRouter, FlatCentroids},
     lists::{AssignList, Fit, PostingLists},
-    IvfConfig, IvfIndex, KMeans, ListId, Parallelism, PointId,
+    BatchError, IvfConfig, IvfIndex, KMeans, ListId, Parallelism, PointId,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::{rngs::StdRng, SeedableRng};
@@ -27,6 +27,14 @@ pub(crate) type Snapshot = BTreeMap<ListId, (Vec<f32>, BTreeSet<PointId>)>;
 
 fn point_ids(ids: &[u32]) -> Vec<PointId> {
     ids.iter().copied().map(PointId::new).collect()
+}
+
+/// The cause of `result`, which must have left maintenance unfinished.
+fn unfinished(result: Result<(), BatchError>, ctx: &str) -> ANNError {
+    match result {
+        Err(BatchError::Unfinished(cause)) => cause,
+        other => panic!("{ctx}: expected unfinished maintenance, found {other:?}"),
+    }
 }
 
 /// An index and the points it should hold, changed together and checked after every step.
@@ -134,7 +142,7 @@ where
         let ids = point_ids(ids);
         self.index
             .insert_batch(&ids, rows, self.parallelism)
-            .unwrap_or_else(|err| panic!("{ctx}: {err}"));
+            .unwrap_or_else(|err| panic!("{ctx}: {}", ANNError::from(err)));
         self.record_inserts(&ids, rows);
         self.verify(&ctx);
 
@@ -161,9 +169,7 @@ where
         let ctx = self.begin(format_args!("failing insert of {ids:?}"));
         let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
         let ids = point_ids(ids);
-        let Err(err) = self.index.insert_batch(&ids, rows, self.parallelism) else {
-            panic!("{ctx}: maintenance did not fail");
-        };
+        let err = unfinished(self.index.insert_batch(&ids, rows, self.parallelism), &ctx);
         self.record_inserts(&ids, rows);
         self.verify(&ctx);
         err
@@ -174,11 +180,12 @@ where
         let ctx = self.begin(format_args!("rejected insert of {ids:?}"));
         let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
         let before = self.snapshot();
+        let result = self
+            .index
+            .insert_batch(&point_ids(ids), rows, self.parallelism);
         assert!(
-            self.index
-                .insert_batch(&point_ids(ids), rows, self.parallelism)
-                .is_err(),
-            "{ctx}: the index accepted the batch"
+            matches!(result, Err(BatchError::Rejected(_))),
+            "{ctx}: expected a rejected batch, found {result:?}"
         );
         assert_eq!(
             self.snapshot(),
@@ -186,6 +193,20 @@ where
             "{ctx}: the rejected batch changed the index"
         );
         self.verify(&ctx);
+    }
+
+    /// Attempt an insert whose maintenance the posting lists report as broken bookkeeping. The
+    /// index should then be discarded, so nothing more is checked.
+    pub(crate) fn insert_broken(&mut self, ids: &[u32], data: &[L::Element]) {
+        let ctx = self.begin(format_args!("broken insert of {ids:?}"));
+        let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
+        let result = self
+            .index
+            .insert_batch(&point_ids(ids), rows, self.parallelism);
+        assert!(
+            matches!(result, Err(BatchError::Broken(_))),
+            "{ctx}: expected broken bookkeeping, found {result:?}"
+        );
     }
 
     /// Delete `ids`. Then check that each list the batch left below the merge threshold has
@@ -208,7 +229,7 @@ where
 
         self.index
             .delete_batch(&ids, self.parallelism)
-            .unwrap_or_else(|err| panic!("{ctx}: {err}"));
+            .unwrap_or_else(|err| panic!("{ctx}: {}", ANNError::from(err)));
         self.record_deletes(ids);
         self.verify(&ctx);
 
@@ -233,9 +254,7 @@ where
     pub(crate) fn delete_failing(&mut self, ids: &[u32]) -> ANNError {
         let ctx = self.begin(format_args!("failing delete of {ids:?}"));
         let ids = point_ids(ids);
-        let Err(err) = self.index.delete_batch(&ids, self.parallelism) else {
-            panic!("{ctx}: maintenance did not fail");
-        };
+        let err = unfinished(self.index.delete_batch(&ids, self.parallelism), &ctx);
         self.record_deletes(ids);
         self.verify(&ctx);
         err
@@ -245,11 +264,10 @@ where
     pub(crate) fn delete_rejected(&mut self, ids: &[u32]) {
         let ctx = self.begin(format_args!("rejected delete of {ids:?}"));
         let before = self.snapshot();
+        let result = self.index.delete_batch(&point_ids(ids), self.parallelism);
         assert!(
-            self.index
-                .delete_batch(&point_ids(ids), self.parallelism)
-                .is_err(),
-            "{ctx}: the index accepted the batch"
+            matches!(result, Err(BatchError::Rejected(_))),
+            "{ctx}: expected a rejected batch, found {result:?}"
         );
         assert_eq!(
             self.snapshot(),

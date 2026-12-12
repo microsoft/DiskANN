@@ -17,7 +17,7 @@ The [agreed behavior](#agreed-behavior) is the contract. The [component reviews]
 
 Inserts and deletes are batched to amortize list maintenance. All fitting, routing, and reassignment during mutations use L2. Search cannot overlap a mutation.
 
-Duplicate insert IDs and missing delete IDs are errors. A handled error may leave part of a batch applied. Each completed step must leave the lists and point lookup in agreement about the live vectors, and the router in agreement with the live centroids. If an error occurs, report which point changes were applied separately from any unfinished maintenance. Maintenance must be retryable without reinserting or redeleting those points. Recovery from process failure is out of scope.
+Duplicate insert IDs and missing delete IDs are errors. A handled error may leave part of a batch applied. Each completed step must leave the lists and point lookup in agreement about the live vectors, and the router in agreement with the live centroids. If an error occurs, report whether the batch's point changes were applied, separately from maintenance that failed. Failed maintenance is not retried; a later batch that reaches the same lists repeats it. Recovery from process failure is out of scope.
 
 Split and merge thresholds trigger one maintenance pass per user batch; they are not size bounds. A degenerate split or a merge that overfills a survivor is a valid outcome, not a maintenance failure. Do not recursively split or merge just to enforce a threshold.
 
@@ -338,12 +338,13 @@ impl<L: Fit + AssignList + Sync, C: CentroidRouter + Sync> IvfIndex<L, C> {
         ids: &[PointId],
         rows: rowmajor::Ref<'_, L::Element>,
         parallelism: Parallelism,
-    ) -> ANNResult<()>
+    ) -> Result<(), BatchError>
     where C: Assign<L::Element>;
 }
 
 impl<L: AssignList + Sync, C: CentroidRouter + Sync> IvfIndex<L, C> {
-    pub fn delete_batch(&mut self, ids: &[PointId], parallelism: Parallelism) -> ANNResult<()>;
+    pub fn delete_batch(&mut self, ids: &[PointId], parallelism: Parallelism)
+        -> Result<(), BatchError>;
 }
 ```
 
@@ -359,9 +360,9 @@ Reassignment and merges share one step: gather the candidate lists' centroids fr
 
 **Parallelism:** Each `insert_batch` and `delete_batch` call takes a `Parallelism`, which changes where its maintenance is planned but never what the index does, so it is an argument rather than configuration. `Parallelism::Sequential`, the default, plans on the calling thread. `Parallelism::Rayon`, behind the default `rayon` feature, plans on Rayon's current pool; make the index call inside a pool's `install` to choose one. Because planning shares `&self` across threads, `insert_batch` and `delete_batch` require `L: Sync` and `C: Sync` whichever variant runs, as `diskann-quantization` does. Planning is deterministic: a failure reports the first failing item in item order, and both variants produce the same index.
 
-**Errors:** `insert_batch` and `delete_batch` propagate the failing step's error with `?`, adding no context: router errors convert with `into_ann_result`, and list errors convert through `From`, so the error names the list or point that failed. An invalid batch changes nothing; otherwise the steps before the failure stay applied, and each committed step leaves the router and the posting lists in agreement. Because each call to the lists is all-or-nothing, failed moves commit none of their batch: a split whose moves fail leaves the parent with all its members, and a merge whose moves fail leaves the list whole.
+**Errors:** `insert_batch` and `delete_batch` return a `BatchError` that says what the failed batch changed. `Rejected`: nothing; the batch can be corrected and retried. `Unfinished`: the batch's points changed, and maintenance stopped at the failing step; the steps before it stay applied. `Broken`: the posting lists reported `Inconsistent`, a bug; discard the index. Each batch classifies errors at one boundary: a failure before its points change is `Rejected`, and one after is `Unfinished`. Within a batch, errors propagate with `?` and no added context: router errors convert with `into_ann_result`, and list errors convert through `From`, so the cause names the list or point that failed. `From<BatchError> for ANNError` forwards the cause with the variant's message as context. Each committed step leaves the router and the posting lists in agreement, and each step is all-or-nothing: a split's moves and a merge's moves are one `reassign` call each, and a split that cannot open all its children or move its members retires the children it opened. Failed maintenance is not retried: a list that failed to split splits when a later insert reaches it, a list that failed to merge merges when a later delete touches it, and a failed reassignment is skipped.
 
-- [ ] Report applied point changes separately from unfinished maintenance, and make maintenance resumable, as the [agreed behavior](#batch-mutations) asks.
+- [x] Report applied point changes separately from failed maintenance, as the [agreed behavior](#batch-mutations) asks.
 - [ ] Search: settle the search-side centroid probing bound and the returned inner-product score convention (proposed: negative dot product so smaller is better). Search takes a logical `f32` query regardless of storage format: `search(&self, query: &[f32], params: SearchParams { k, nprobe, metric })` where `L: SearchAccessor`.
 
 #### Pair publication
@@ -389,7 +390,7 @@ impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
 
 The call to the lists is the **last fallible step**. If it fails, `?` drops the guard. On an open failure neither side is live; on a retirement failure both remain live. After the lists succeed, exclusive mutation prevents a search from observing the interval before `publish()`. The lists need no guard or compensating rollback call.
 
-Atomicity is per pair, not per split or merge. If opening child B succeeds and opening child C fails, B remains a valid empty pair, C is absent, and the parent still owns its members. Likewise, if retirement fails after the points have moved, the parent remains as an empty live list.
+Pairs are atomic, and so are splits. If opening child B succeeds and opening child C fails, or the members fail to move, B retires again, C is absent, and the parent still owns its members. If retirement fails after the points have moved, which takes broken bookkeeping, the parent remains as an empty live list.
 
 ## Proposed module layout
 
@@ -417,7 +418,7 @@ src/
   clustering.rs          Centers, and KMeans: Lloyd's algorithm seeded with a list's first rows
   search.rs              SearchParams and query-only contracts, including SearchAccessor
   index/
-    mod.rs               IvfIndex, seeded construction, pair publication, and shared planning
+    mod.rs               IvfIndex, BatchError, seeded construction, pair publication, and shared planning
     config.rs            IvfConfig, SplitConfig, and MergeConfig
     insert.rs            Route inserts; split full lists and reassign around the children
     delete.rs            Remove points; merge underfull lists into their neighbors

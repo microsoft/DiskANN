@@ -14,5 +14,7 @@ mod parallel;
 
 pub use clustering::KMeans;
 pub use ids::{ListId, PointId};
-pub use index::{ConfigError, IvfConfig, IvfIndex, MergeConfig, SeedError, SplitConfig};
+pub use index::{
+    BatchError, ConfigError, IvfConfig, IvfIndex, MergeConfig, SeedError, SplitConfig,
+};
 pub use parallel::Parallelism;

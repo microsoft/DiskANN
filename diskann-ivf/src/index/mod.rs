@@ -15,7 +15,7 @@ mod config;
 mod delete;
 mod insert;
 
-use diskann::{error::IntoANNResult, ANNResult};
+use diskann::{error::IntoANNResult, ANNError, ANNResult};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use thiserror::Error;
 
@@ -23,7 +23,7 @@ pub use config::{ConfigError, IvfConfig, MergeConfig, SplitConfig};
 
 use crate::{
     centroids::{CentroidChange, CentroidRouter, FlatCentroids},
-    lists::{AssignList, MovesTo, PostingLists},
+    lists::{AssignList, ListError, MovesTo, PostingLists},
     ListId,
 };
 
@@ -42,6 +42,56 @@ pub enum SeedError {
 }
 
 diskann::convert_error!(SeedError);
+
+/// Errors from [`IvfIndex::insert_batch`] and [`IvfIndex::delete_batch`], by what the failed
+/// batch changed. Failed maintenance is not retried; a later batch that reaches the same lists
+/// repeats it.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum BatchError {
+    /// Nothing changed. Correct the batch and retry it.
+    #[error("the batch was rejected")]
+    Rejected(#[source] ANNError),
+    /// The batch's points changed, but list maintenance stopped at this failure. The steps
+    /// before it stay applied, and the index is valid.
+    #[error("list maintenance did not finish")]
+    Unfinished(#[source] ANNError),
+    /// The posting lists reported broken bookkeeping. This is a bug; discard the index.
+    #[error("the index's bookkeeping is broken")]
+    Broken(#[source] ANNError),
+}
+
+impl BatchError {
+    /// [`Self::Rejected`], unless the posting lists report broken bookkeeping.
+    fn rejected(error: impl Into<ANNError>) -> Self {
+        Self::unless_broken(error.into(), Self::Rejected)
+    }
+
+    /// [`Self::Unfinished`], unless the posting lists report broken bookkeeping.
+    fn unfinished(error: ANNError) -> Self {
+        Self::unless_broken(error, Self::Unfinished)
+    }
+
+    fn unless_broken(error: ANNError, kind: fn(ANNError) -> Self) -> Self {
+        if let Some(ListError::Inconsistent(_)) = error.downcast_ref::<ListError>() {
+            Self::Broken(error)
+        } else {
+            kind(error)
+        }
+    }
+}
+
+impl From<BatchError> for ANNError {
+    #[track_caller]
+    fn from(error: BatchError) -> Self {
+        let context = error.to_string();
+        match error {
+            BatchError::Rejected(cause)
+            | BatchError::Unfinished(cause)
+            | BatchError::Broken(cause) => cause.context(context),
+        }
+    }
+}
 
 /// An online IVF index: each point lives in the posting list of one centroid.
 ///

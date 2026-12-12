@@ -14,7 +14,7 @@ use std::{
 use diskann::{error::IntoANNResult, ANNResult};
 use diskann_utils::views::rowmajor;
 
-use super::{Candidates, IvfIndex};
+use super::{BatchError, Candidates, IvfIndex};
 use crate::{
     centroids::{Assign, CentroidRouter},
     clustering::Centers,
@@ -40,29 +40,46 @@ where
     /// and its neighbors. `parallelism` chooses where that maintenance is planned.
     ///
     /// # Errors
-    /// An invalid batch changes nothing; see [`PostingLists::insert`](crate::lists::PostingLists::insert).
-    /// Otherwise the steps before the one that failed stay applied.
+    /// [`BatchError::Rejected`] if the batch is invalid; see
+    /// [`PostingLists::insert`](crate::lists::PostingLists::insert). [`BatchError::Unfinished`] if
+    /// maintenance fails after the points are inserted, and [`BatchError::Broken`] if the posting
+    /// lists report broken bookkeeping.
     pub fn insert_batch(
         &mut self,
         ids: &[PointId],
         rows: rowmajor::Ref<'_, L::Element>,
         parallelism: Parallelism,
-    ) -> ANNResult<()>
+    ) -> Result<(), BatchError>
+    where
+        C: Assign<L::Element>,
+    {
+        let touched = self
+            .insert_points(ids, rows)
+            .map_err(BatchError::rejected)?;
+
+        let threshold = self.config.split().threshold.get();
+        let parents = self.select_lists(touched, |len| len >= threshold);
+        self.split(&parents, parallelism)
+            .and_then(|children| match self.config.split().reassign_neighbors {
+                Some(neighbors) => self.reassign_around(&children, neighbors, parallelism),
+                None => Ok(()),
+            })
+            .map_err(BatchError::unfinished)
+    }
+
+    /// Route each row to its nearest list and insert it, and return the lists it reached.
+    fn insert_points(
+        &mut self,
+        ids: &[PointId],
+        rows: rowmajor::Ref<'_, L::Element>,
+    ) -> ANNResult<Vec<ListId>>
     where
         C: Assign<L::Element>,
     {
         let destinations = self.centroids.assign(rows).into_ann_result()?;
         let batch = RoutedInsert::try_new(ids, rows, &destinations)?;
         self.lists.insert(&batch)?;
-
-        let threshold = self.config.split().threshold.get();
-        let touched = batch.arrivals().map(|(list, _)| list);
-        let parents = self.select_lists(touched, |len| len >= threshold);
-        let children = self.split(&parents, parallelism)?;
-        match self.config.split().reassign_neighbors {
-            Some(neighbors) => self.reassign_around(&children, neighbors, parallelism),
-            None => Ok(()),
-        }
+        Ok(batch.arrivals().map(|(list, _)| list).collect())
     }
 
     /// Split each of `parents`, in order, and return the new lists.
@@ -88,19 +105,44 @@ where
         })
     }
 
-    /// Open a list per child, move each member to its child, and retire the parent.
+    /// Open a list per child, move each member to its child, and retire the parent. If a child
+    /// can't open or the members can't move, retire the children opened so far, so that the split
+    /// changes nothing.
     fn commit_split(&mut self, plan: SplitPlan) -> ANNResult<Vec<ListId>> {
         let mut children = Vec::new();
+        if let Err(err) = self.open_children(plan.children, plan.members, &mut children) {
+            // Nothing moved into the children unless the lists broke, so retire the empty ones.
+            for &child in &children {
+                if self
+                    .lists
+                    .members(child)
+                    .is_some_and(|members| members.is_empty())
+                {
+                    self.retire_pair(child)?;
+                }
+            }
+            return Err(err);
+        }
+        self.retire_pair(plan.parent)?;
+        Ok(children)
+    }
+
+    /// Open a list per center, recording each in `children`, and move each group of members to
+    /// its list.
+    fn open_children(
+        &mut self,
+        centers: Centers,
+        members: Vec<Vec<PointId>>,
+        children: &mut Vec<ListId>,
+    ) -> ANNResult<()> {
         let mut moves = Vec::new();
-        for (center, points) in plan.children.rows().zip(plan.members) {
+        for (center, points) in centers.rows().zip(members) {
             let child = self.open_pair(center)?;
             moves.push(MovesTo { to: child, points });
             children.push(child);
         }
-
         self.lists.reassign(&Moves::try_new(moves)?)?;
-        self.retire_pair(plan.parent)?;
-        Ok(children)
+        Ok(())
     }
 
     /// Let points move between each new child and its `neighbors` nearest lists: a child's

@@ -25,24 +25,35 @@ pub(crate) enum Call {
     Reassign,
 }
 
-/// The call that fails next, shared with the test because the index lends out its lists only
-/// immutably.
+/// The call that fails next, and whether it reports broken bookkeeping rather than a storage
+/// failure. Shared with the test because the index lends out its lists only immutably.
 #[derive(Debug, Default)]
-pub(crate) struct Fault(Mutex<Option<Call>>);
+pub(crate) struct Fault(Mutex<Option<(Call, bool)>>);
 
 impl Fault {
-    /// Fail the next `call`, once.
+    /// Fail the next `call`, once, as a storage failure.
     pub(crate) fn arm(&self, call: Call) {
-        *self.0.lock().unwrap() = Some(call);
+        *self.0.lock().unwrap() = Some((call, false));
+    }
+
+    /// Fail the next `call`, once, as broken bookkeeping.
+    pub(crate) fn arm_inconsistent(&self, call: Call) {
+        *self.0.lock().unwrap() = Some((call, true));
     }
 
     fn check(&self, call: Call) -> Result<(), ListError> {
         let mut armed = self.0.lock().unwrap();
-        if *armed == Some(call) {
-            *armed = None;
-            return Err(ListError::Storage(Injected(call).into()));
+        match *armed {
+            Some((next, inconsistent)) if next == call => {
+                *armed = None;
+                Err(if inconsistent {
+                    ListError::Inconsistent(PointId::new(0))
+                } else {
+                    ListError::Storage(Injected(call).into())
+                })
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
