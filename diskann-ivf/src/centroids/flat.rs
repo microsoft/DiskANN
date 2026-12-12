@@ -14,16 +14,16 @@ use diskann_utils::views::rowmajor::{self, ExpandRowsError, LayoutError, Matrix,
 use diskann_vector::{distance::SquaredL2, PureDistanceFunction};
 use thiserror::Error;
 
-use super::{Assign, CentroidChange, CentroidRouter};
+use super::{Assign, Change, Router};
 use crate::{
     clustering::{Centers, DimensionMismatch},
     ListId,
 };
 
-/// Errors from [`FlatCentroids`]. A rejected call leaves the live centroids unchanged.
+/// Errors from [`Flat`]. A rejected call leaves the live centroids unchanged.
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum FlatCentroidsError {
+pub enum FlatError {
     #[error(transparent)]
     DimensionMismatch(#[from] DimensionMismatch),
     #[error("unknown list {0:?}")]
@@ -43,7 +43,7 @@ pub enum FlatCentroidsError {
     Inconsistent(ListId),
 }
 
-diskann::convert_error!(FlatCentroidsError);
+diskann::convert_error!(FlatError);
 
 /// Every live centroid in one dense `f32` table, searched exhaustively.
 ///
@@ -52,7 +52,7 @@ diskann::convert_error!(FlatCentroidsError);
 /// growing.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
-pub struct FlatCentroids {
+pub struct Flat {
     /// Rows `0..row_to_id.len()` are live; the rest are spare.
     values: rowmajor::Resizable<f32>,
     row_to_id: Vec<ListId>,
@@ -61,7 +61,7 @@ pub struct FlatCentroids {
     next_id: Option<ListId>,
 }
 
-impl FlatCentroids {
+impl Flat {
     /// An empty table of `dim`-dimensional centroids.
     pub fn new(dim: NonZeroUsize) -> Self {
         Self {
@@ -74,14 +74,14 @@ impl FlatCentroids {
 
     /// Publish a change that `prepare_add` or `prepare_retire` validated. The change has held the
     /// table exclusively since then, so nothing here can fail or allocate.
-    fn apply(&mut self, change: Change) {
-        match change {
-            Change::Add(id) => {
+    fn apply(&mut self, edit: Edit) {
+        match edit {
+            Edit::Add(id) => {
                 self.id_to_row.insert(id, self.row_to_id.len());
                 self.row_to_id.push(id);
                 self.next_id = id.value().checked_add(1).map(ListId::new);
             }
-            Change::Retire { id, row } => {
+            Edit::Retire { id, row } => {
                 self.id_to_row.remove(&id);
                 self.row_to_id.swap_remove(row);
                 // The last live list now occupies `row`; move its centroid there too.
@@ -98,9 +98,9 @@ impl FlatCentroids {
     }
 }
 
-impl CentroidRouter for FlatCentroids {
-    type Error = FlatCentroidsError;
-    type Prepared<'a> = FlatCentroidChange<'a>;
+impl Router for Flat {
+    type Error = FlatError;
+    type Prepared<'a> = FlatChange<'a>;
 
     fn get(&self, id: ListId) -> Option<&[f32]> {
         let &row = self.id_to_row.get(&id)?;
@@ -114,14 +114,14 @@ impl CentroidRouter for FlatCentroids {
     fn gather(&self, lists: &[ListId]) -> Result<Centers, Self::Error> {
         let mut values = rowmajor::Owned::try_from_element(lists.len(), self.values.ncols(), 0.0)?;
         for (&id, row) in lists.iter().zip(values.rows_mut()) {
-            row.copy_from_slice(self.get(id).ok_or(FlatCentroidsError::UnknownList(id))?);
+            row.copy_from_slice(self.get(id).ok_or(FlatError::UnknownList(id))?);
         }
-        Centers::new(values).ok_or(FlatCentroidsError::NoCandidates)
+        Centers::new(values).ok_or(FlatError::NoCandidates)
     }
 
-    fn prepare_add(&mut self, center: &[f32]) -> Result<FlatCentroidChange<'_>, Self::Error> {
+    fn prepare_add(&mut self, center: &[f32]) -> Result<FlatChange<'_>, Self::Error> {
         DimensionMismatch::check(self.values.ncols(), center.len())?;
-        let id = self.next_id.ok_or(FlatCentroidsError::IdsExhausted)?;
+        let id = self.next_id.ok_or(FlatError::IdsExhausted)?;
         self.row_to_id.try_reserve(1)?;
         self.id_to_row.try_reserve(1)?;
 
@@ -133,29 +133,26 @@ impl CentroidRouter for FlatCentroids {
 
         self.values
             .get_row_mut(row)
-            .ok_or(FlatCentroidsError::Inconsistent(id))?
+            .ok_or(FlatError::Inconsistent(id))?
             .copy_from_slice(center);
 
-        Ok(FlatCentroidChange {
+        Ok(FlatChange {
             table: self,
-            change: Change::Add(id),
+            edit: Edit::Add(id),
         })
     }
 
-    fn prepare_retire(&mut self, id: ListId) -> Result<FlatCentroidChange<'_>, Self::Error> {
-        let &row = self
-            .id_to_row
-            .get(&id)
-            .ok_or(FlatCentroidsError::UnknownList(id))?;
+    fn prepare_retire(&mut self, id: ListId) -> Result<FlatChange<'_>, Self::Error> {
+        let &row = self.id_to_row.get(&id).ok_or(FlatError::UnknownList(id))?;
 
         // Publishing moves the last live centroid into `row`, so both rows must exist.
         if self.row_to_id.get(row) != Some(&id) || self.row_to_id.len() > self.values.nrows() {
-            return Err(FlatCentroidsError::Inconsistent(id));
+            return Err(FlatError::Inconsistent(id));
         }
 
-        Ok(FlatCentroidChange {
+        Ok(FlatChange {
             table: self,
-            change: Change::Retire { id, row },
+            edit: Edit::Retire { id, row },
         })
     }
 
@@ -165,9 +162,7 @@ impl CentroidRouter for FlatCentroids {
         count: usize,
         eligible: impl Fn(ListId) -> bool,
     ) -> Result<Vec<ListId>, Self::Error> {
-        let center = self
-            .get(anchor)
-            .ok_or(FlatCentroidsError::UnknownList(anchor))?;
+        let center = self.get(anchor).ok_or(FlatError::UnknownList(anchor))?;
         let mut ranked: Vec<(f32, ListId)> = self
             .iter_live()
             .filter(|&(id, _)| id != anchor && eligible(id))
@@ -179,7 +174,7 @@ impl CentroidRouter for FlatCentroids {
     }
 }
 
-impl<E> Assign<E> for FlatCentroids
+impl<E> Assign<E> for Flat
 where
     SquaredL2: for<'a, 'b> PureDistanceFunction<&'a [f32], &'b [E], f32>,
 {
@@ -191,37 +186,37 @@ where
                     .map(|(id, centroid)| (SquaredL2::evaluate(centroid, row), id))
                     .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
                     .map(|(_, id)| id)
-                    .ok_or(FlatCentroidsError::NoCandidates)
+                    .ok_or(FlatError::NoCandidates)
             })
             .collect()
     }
 }
 
-/// A [`FlatCentroids`] change that is ready to publish.
+/// A [`Flat`] change that is ready to publish.
 #[derive(Debug)]
 #[must_use = "a prepared change takes effect only when published"]
-pub struct FlatCentroidChange<'a> {
-    table: &'a mut FlatCentroids,
-    change: Change,
+pub struct FlatChange<'a> {
+    table: &'a mut Flat,
+    edit: Edit,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Change {
+enum Edit {
     /// The first spare row holds the new centroid.
     Add(ListId),
     /// `row` holds the retiring centroid.
     Retire { id: ListId, row: usize },
 }
 
-impl CentroidChange for FlatCentroidChange<'_> {
+impl Change for FlatChange<'_> {
     fn id(&self) -> ListId {
-        match self.change {
-            Change::Add(id) | Change::Retire { id, .. } => id,
+        match self.edit {
+            Edit::Add(id) | Edit::Retire { id, .. } => id,
         }
     }
 
     fn publish(self) {
-        self.table.apply(self.change);
+        self.table.apply(self.edit);
     }
 }
 
@@ -319,7 +314,7 @@ mod tests {
 
     /// A table and its reference, changed together and checked after every step.
     struct Harness {
-        table: FlatCentroids,
+        table: Flat,
         reference: Reference,
         rng: StdRng,
         ctx: String,
@@ -329,7 +324,7 @@ mod tests {
     impl Harness {
         fn new(dim: NonZeroUsize, seed: u64, ctx: &str) -> Self {
             Self {
-                table: FlatCentroids::new(dim),
+                table: Flat::new(dim),
                 reference: Reference::default(),
                 rng: StdRng::seed_from_u64(seed),
                 ctx: format!("{ctx} (seed {seed:#x})"),
@@ -539,7 +534,7 @@ mod tests {
     }
 
     /// Add and publish a list with centroid `center`.
-    fn add(table: &mut FlatCentroids, center: &[f32]) -> ListId {
+    fn add(table: &mut Flat, center: &[f32]) -> ListId {
         let change = table.prepare_add(center).unwrap();
         let id = change.id();
         change.publish();
@@ -548,9 +543,9 @@ mod tests {
 
     #[test]
     fn rejected_calls_change_nothing() {
-        use FlatCentroidsError::*;
+        use FlatError::*;
 
-        let mut table = FlatCentroids::new(NonZeroUsize::new(2).unwrap());
+        let mut table = Flat::new(NonZeroUsize::new(2).unwrap());
         let rows = rowmajor::Ref::row_vector(&[1.0f32, 2.0]);
         let empty = rowmajor::Ref::<f32>::try_from_data(&[], 0, 2).unwrap();
 
@@ -596,9 +591,9 @@ mod tests {
 
     #[test]
     fn broken_bookkeeping_is_reported_instead_of_panicking() {
-        use FlatCentroidsError::Inconsistent;
+        use FlatError::Inconsistent;
 
-        let mut table = FlatCentroids::new(NonZeroUsize::new(2).unwrap());
+        let mut table = Flat::new(NonZeroUsize::new(2).unwrap());
         let a = add(&mut table, &[0.0, 0.0]);
 
         // `a` maps to a row past the live prefix.

@@ -23,11 +23,11 @@ pub(super) mod sealed {
 /// The lists check each row's length and size every slice before calling the format, which
 /// never sees point or list IDs. The trait is sealed rather than private because the lists'
 /// public `Element` type names [`Self::Element`].
-pub trait RowFormat: sealed::Sealed {
+pub trait Format: sealed::Sealed {
     /// Element of an input row.
     type Element;
 
-    /// Storage unit; an encoded row holds [`Self::encoded_width`] of them.
+    /// Storage unit; an encoded row holds [`Self::width`] of them.
     type Unit: Copy + Default;
 
     /// A low-level failure that the lists wrap; it need not convert to `ANNError` itself.
@@ -37,7 +37,7 @@ pub trait RowFormat: sealed::Sealed {
     fn logical_dim(&self) -> NonZeroUsize;
 
     /// Number of units in an encoded row.
-    fn encoded_width(&self) -> NonZeroUsize;
+    fn width(&self) -> NonZeroUsize;
 
     /// Encode `row` into `encoded`. On success every unit of `encoded` holds the encoding; on
     /// failure its contents are unspecified.

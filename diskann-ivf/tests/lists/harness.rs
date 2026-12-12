@@ -13,7 +13,7 @@ use std::{
 
 use diskann_ivf::{
     clustering::{Centers, KMeans},
-    lists::{AssignList, Fit, ListError, Moves, MovesTo, PostingLists, RoutedInsert},
+    lists::{AssignList, Fit, ListError, Moves, MovesTo, Postings, RoutedBatch},
     ListId, PointId,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
@@ -108,7 +108,7 @@ pub(crate) fn moves_to(to: ListId, ids: &[u32]) -> MovesTo {
 ///
 /// Rows come from an RNG seeded by the scenario. The checks expect each row to read back
 /// exactly, as the plain formats do; a lossy format needs its own expectation.
-pub(crate) struct Harness<L: PostingLists> {
+pub(crate) struct Harness<L: Postings> {
     lists: L,
     reference: Reference<L::Element>,
     rng: StdRng,
@@ -174,7 +174,7 @@ where
     pub(crate) fn retire_list(&mut self, list: ListId) {
         let ctx = self.steps.begin(format_args!("retire {list:?}"));
         self.lists
-            .retire_empty_list(list)
+            .retire_list(list)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
         self.reference.retire_list(list);
         self.verify(&ctx);
@@ -188,7 +188,7 @@ where
         let data = self.sample_rows(ids.len());
         let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
         let ids = point_ids(ids);
-        let batch = RoutedInsert::try_new(&ids, rows, lists).unwrap();
+        let batch = RoutedBatch::try_new(&ids, rows, lists).unwrap();
         self.lists
             .insert(&batch)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
@@ -203,7 +203,7 @@ where
         let data = self.sample_rows(ids.len());
         let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
         let points = point_ids(ids);
-        let batch = RoutedInsert::try_new(&points, rows, lists).unwrap();
+        let batch = RoutedBatch::try_new(&points, rows, lists).unwrap();
         self.rejected(&format!("insert of {ids:?} into {lists:?}"), |l| {
             l.insert(&batch)
         })
@@ -343,7 +343,7 @@ where
             .collect();
 
         let centers = l
-            .fit_centers(list, &KMeans::new(k, 0))
+            .fit(list, &KMeans::new(k, 0))
             .unwrap_or_else(|err| panic!("{ctx}: fitting {list:?} failed: {err}"));
         let fitted: Vec<Vec<f32>> = centers.rows().map(<[f32]>::to_vec).collect();
         assert_eq!(fitted, rows, "{ctx}: rows of {list:?}");

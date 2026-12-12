@@ -10,10 +10,10 @@ use thiserror::Error;
 
 use crate::{ListId, PointId};
 
-/// Errors from [`RoutedInsert::try_new`].
+/// Errors from [`RoutedBatch::try_new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
-pub enum RoutedInsertError {
+pub enum RoutedBatchError {
     #[error("expected one destination per point: {ids} IDs, {destinations} destinations")]
     DestinationCountMismatch { ids: usize, destinations: usize },
     #[error("expected one row per point: {ids} IDs, {rows} rows")]
@@ -22,7 +22,7 @@ pub enum RoutedInsertError {
     RepeatedPoint(#[from] RepeatedPoint),
 }
 
-diskann::convert_error!(RoutedInsertError);
+diskann::convert_error!(RoutedBatchError);
 
 /// A batch names a point more than once. [`Moves::try_new`] returns it alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -37,14 +37,14 @@ diskann::convert_error!(RepeatedPoint);
 /// for each list. The posting lists check the rest against their own state: the row width,
 /// IDs that are already live, and destinations that are not.
 #[derive(Debug)]
-pub struct RoutedInsert<'a, E> {
+pub struct RoutedBatch<'a, E> {
     ids: &'a [PointId],
     rows: rowmajor::Ref<'a, E>,
     destinations: &'a [ListId],
     arrivals: BTreeMap<ListId, usize>,
 }
 
-impl<'a, E> RoutedInsert<'a, E> {
+impl<'a, E> RoutedBatch<'a, E> {
     /// # Errors
     /// The number of rows or destinations differs from the number of point IDs, or an ID
     /// repeats.
@@ -52,15 +52,15 @@ impl<'a, E> RoutedInsert<'a, E> {
         ids: &'a [PointId],
         rows: rowmajor::Ref<'a, E>,
         destinations: &'a [ListId],
-    ) -> Result<Self, RoutedInsertError> {
+    ) -> Result<Self, RoutedBatchError> {
         if destinations.len() != ids.len() {
-            return Err(RoutedInsertError::DestinationCountMismatch {
+            return Err(RoutedBatchError::DestinationCountMismatch {
                 ids: ids.len(),
                 destinations: destinations.len(),
             });
         }
         if rows.nrows() != ids.len() {
-            return Err(RoutedInsertError::RowCountMismatch {
+            return Err(RoutedBatchError::RowCountMismatch {
                 ids: ids.len(),
                 rows: rows.nrows(),
             });
@@ -167,15 +167,15 @@ mod tests {
         let ids = [PointId::new(1)];
         let rows = rowmajor::Ref::column_vector(&[1.0, 2.0]);
         assert_matches!(
-            RoutedInsert::try_new(&ids, rows, &[]),
-            Err(RoutedInsertError::DestinationCountMismatch {
+            RoutedBatch::try_new(&ids, rows, &[]),
+            Err(RoutedBatchError::DestinationCountMismatch {
                 ids: 1,
                 destinations: 0
             })
         );
         assert_matches!(
-            RoutedInsert::try_new(&ids, rows, &[ListId::new(0)]),
-            Err(RoutedInsertError::RowCountMismatch { ids: 1, rows: 2 })
+            RoutedBatch::try_new(&ids, rows, &[ListId::new(0)]),
+            Err(RoutedBatchError::RowCountMismatch { ids: 1, rows: 2 })
         );
     }
 
@@ -185,13 +185,13 @@ mod tests {
         let rows = rowmajor::Ref::column_vector(&[1.0, 2.0, 3.0]);
         let destinations = [high, low, high];
         let ids = [4, 9, 6].map(PointId::new);
-        let batch = RoutedInsert::try_new(&ids, rows, &destinations).unwrap();
+        let batch = RoutedBatch::try_new(&ids, rows, &destinations).unwrap();
         assert_eq!(batch.arrivals().collect::<Vec<_>>(), [(low, 1), (high, 2)]);
 
         let ids = [4, 9, 4].map(PointId::new);
         assert_matches!(
-            RoutedInsert::try_new(&ids, rows, &destinations),
-            Err(RoutedInsertError::RepeatedPoint(RepeatedPoint(id))) if id == ids[0]
+            RoutedBatch::try_new(&ids, rows, &destinations),
+            Err(RoutedBatchError::RepeatedPoint(RepeatedPoint(id))) if id == ids[0]
         );
     }
 

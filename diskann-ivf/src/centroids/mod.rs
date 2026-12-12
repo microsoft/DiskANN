@@ -10,14 +10,14 @@ mod flat;
 use diskann::error::StandardError;
 use diskann_utils::views::rowmajor;
 
-pub use flat::{FlatCentroidChange, FlatCentroids, FlatCentroidsError};
+pub use flat::{Flat, FlatChange, FlatError};
 
 use crate::{clustering::Centers, ListId};
 
 /// A centroid change whose fallible work is done but which is not yet visible.
 ///
 /// Dropping it without publishing abandons the change and leaves the live centroids unchanged.
-pub trait CentroidChange {
+pub trait Change {
     /// The list that the change adds or retires.
     fn id(&self) -> ListId;
 
@@ -29,12 +29,12 @@ pub trait CentroidChange {
 ///
 /// Lists are ranked by squared L2 distance. Of equally near lists, the smaller `ListId` ranks
 /// first.
-pub trait CentroidRouter {
+pub trait Router {
     /// Backend failure, kept concrete until a caller needs an algorithm-level error.
     type Error: StandardError;
 
     /// A change made by [`Self::prepare_add`] or [`Self::prepare_retire`].
-    type Prepared<'a>: CentroidChange
+    type Prepared<'a>: Change
     where
         Self: 'a;
 
@@ -77,7 +77,7 @@ pub trait CentroidRouter {
 }
 
 /// Assigns rows of `E` to their nearest live list, to route new points.
-pub trait Assign<E>: CentroidRouter {
+pub trait Assign<E>: Router {
     /// The nearest live list to each row, in row order. A router may answer approximately.
     ///
     /// # Errors

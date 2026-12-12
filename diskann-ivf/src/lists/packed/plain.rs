@@ -12,10 +12,10 @@ use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use diskann_vector::{conversion::CastFromSlice, norm::FastL2NormSquared, Norm};
 use half::f16;
 
-use super::PackedLists;
+use super::Packed;
 use crate::{
     clustering::{Centers, DimensionMismatch, KMeans},
-    lists::{format::RowFormat, AssignList, Fit, ListError, Plain},
+    lists::{format::Format, AssignList, Fit, ListError, Plain},
     ListId, PointId,
 };
 
@@ -57,12 +57,12 @@ impl AsF32 for f16 {
     }
 }
 
-impl<T> Fit for PackedLists<Plain<T>>
+impl<T> Fit for Packed<Plain<T>>
 where
     T: AsF32,
-    Plain<T>: RowFormat<Unit = T>,
+    Plain<T>: Format<Unit = T>,
 {
-    fn fit_centers(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError> {
+    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError> {
         let rows = self.lists.get(list)?.as_matrix()?;
         let widened = T::as_f32(rows.as_slice());
         let rows = rowmajor::Ref::try_from_data(&widened, rows.nrows(), rows.ncols())
@@ -71,10 +71,10 @@ where
     }
 }
 
-impl<T> AssignList for PackedLists<Plain<T>>
+impl<T> AssignList for Packed<Plain<T>>
 where
     T: AsF32,
-    Plain<T>: RowFormat<Unit = T>,
+    Plain<T>: Format<Unit = T>,
 {
     fn assign_list(&self, list: ListId, centers: &Centers) -> Result<Vec<Vec<PointId>>, ListError> {
         let list = self.lists.get(list)?;
@@ -135,7 +135,7 @@ mod tests {
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
     use super::*;
-    use crate::lists::{PostingLists, RoutedInsert};
+    use crate::lists::{Postings, RoutedBatch};
 
     const LIST: ListId = ListId::new(0);
 
@@ -153,11 +153,11 @@ mod tests {
         let ids: Vec<PointId> = (0..20).map(PointId::new).collect();
         let destinations = [LIST; 20];
         for dim in [1, 4] {
-            let mut lists = PackedLists::new(Plain::<f32>::new(NonZeroUsize::new(dim).unwrap()));
+            let mut lists = Packed::new(Plain::<f32>::new(NonZeroUsize::new(dim).unwrap()));
             lists.create_list(LIST)?;
             let rows = sample(ids.len() * dim);
             let view = rowmajor::Ref::try_from_data(rows.as_slice(), ids.len(), dim).unwrap();
-            lists.insert(&RoutedInsert::try_new(&ids, view, &destinations).unwrap())?;
+            lists.insert(&RoutedBatch::try_new(&ids, view, &destinations).unwrap())?;
 
             for count in [1, 2, 5] {
                 let ctx = format!("seed {seed:#x}, dim {dim}, {count} centers");
@@ -184,13 +184,13 @@ mod tests {
 
     #[test]
     fn assigning_f16_rows_preserves_center_precision() -> Result<(), ListError> {
-        let mut lists = PackedLists::new(Plain::<f16>::new(NonZeroUsize::MIN));
+        let mut lists = Packed::new(Plain::<f16>::new(NonZeroUsize::MIN));
         lists.create_list(LIST)?;
         let ids = [9, 2, 4].map(PointId::new);
         let rows = [2048.0, 2050.0, 2048.0].map(f16::from_f32);
         let destinations = [LIST; 3];
-        let batch = RoutedInsert::try_new(&ids, rowmajor::Ref::column_vector(&rows), &destinations)
-            .unwrap();
+        let batch =
+            RoutedBatch::try_new(&ids, rowmajor::Ref::column_vector(&rows), &destinations).unwrap();
         lists.insert(&batch)?;
 
         // All three centers would round to 2048 in f16.

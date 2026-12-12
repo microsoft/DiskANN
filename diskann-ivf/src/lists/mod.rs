@@ -16,9 +16,9 @@ use diskann::ANNError;
 use diskann_utils::views::rowmajor::LayoutError;
 use thiserror::Error;
 
-pub use batch::{Moves, MovesTo, RepeatedPoint, RoutedInsert, RoutedInsertError};
+pub use batch::{Moves, MovesTo, RepeatedPoint, RoutedBatch, RoutedBatchError};
 pub use format::{LengthMismatch, Plain};
-pub use packed::PackedLists;
+pub use packed::Packed;
 
 use crate::{
     clustering::{Centers, DimensionMismatch, KMeans, KMeansError},
@@ -35,7 +35,7 @@ use crate::{
 ///   [`ListError::Reserve`], rather than aborting.
 /// * The caller chooses list IDs; the lists never issue or recycle them.
 /// * Member order is unspecified and may change with any mutation.
-pub trait PostingLists {
+pub trait Postings {
     /// Element of an input row. A row holds [`Self::dim`] elements.
     type Element;
 
@@ -61,14 +61,14 @@ pub trait PostingLists {
     ///
     /// # Errors
     /// The list is not live, or it holds points.
-    fn retire_empty_list(&mut self, list: ListId) -> Result<(), ListError>;
+    fn retire_list(&mut self, list: ListId) -> Result<(), ListError>;
 
     /// Insert the batch's points.
     ///
     /// # Errors
     /// The rows are not [`Self::dim`] wide, an ID is already live, a destination is not live,
     /// or the storage rejects a row.
-    fn insert(&mut self, batch: &RoutedInsert<'_, Self::Element>) -> Result<(), ListError>;
+    fn insert(&mut self, batch: &RoutedBatch<'_, Self::Element>) -> Result<(), ListError>;
 
     /// Apply the moves in group and point order. Groups may share a destination. An empty group
     /// needs no live destination. A point already at its destination stays.
@@ -86,23 +86,23 @@ pub trait PostingLists {
 }
 
 /// Fits centers to a list's stored rows without exposing their representation.
-pub trait Fit: PostingLists {
-    /// Fit `kmeans` to the rows of `list` in [`PostingLists::members`] order.
+pub trait Fit: Postings {
+    /// Fit `kmeans` to the rows of `list` in [`Postings::members`] order.
     ///
     /// # Errors
     /// The list is not live, its rows cannot be read, or [`KMeans::fit`] fails.
-    fn fit_centers(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError>;
+    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError>;
 }
 
 /// Assigns the stored members of a list to candidate centers without moving the points.
-pub trait AssignList: PostingLists {
+pub trait AssignList: Postings {
     /// Return one group per center, including empty groups. Each member appears in the group
-    /// of its nearest center by squared L2, in [`PostingLists::members`] order. Of centers at the
+    /// of its nearest center by squared L2, in [`Postings::members`] order. Of centers at the
     /// same computed distance, the first wins. Computed distances may round differently from a
     /// direct squared-L2 computation, for example when one matrix product computes them all.
     ///
     /// # Errors
-    /// The list is not live, its rows cannot be read, or the centers are not [`PostingLists::dim`]
+    /// The list is not live, its rows cannot be read, or the centers are not [`Postings::dim`]
     /// wide.
     fn assign_list(&self, list: ListId, centers: &Centers) -> Result<Vec<Vec<PointId>>, ListError>;
 }

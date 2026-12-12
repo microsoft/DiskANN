@@ -13,7 +13,7 @@ use crate::clustering::KMeans;
 
 /// When lists split and merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IvfConfig {
+pub struct Config {
     split: SplitConfig,
     merge: MergeConfig,
 }
@@ -40,7 +40,7 @@ pub struct MergeConfig {
     pub neighbors: NonZeroUsize,
 }
 
-/// Errors from [`Builder::build`] and [`IvfConfig::new`].
+/// Errors from [`Builder::build`] and [`Config::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -54,7 +54,7 @@ pub enum ConfigError {
 
 diskann::convert_error!(ConfigError);
 
-/// A builder for [`IvfConfig`]. Every parameter is required, and [`Self::build`] checks them.
+/// A builder for [`Config`]. Every parameter is required, and [`Self::build`] checks them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Builder {
     split_threshold: usize,
@@ -87,7 +87,7 @@ impl Builder {
     /// # Errors
     /// A count is zero, a split fits fewer than 2 children, or the split threshold is below
     /// the number of children.
-    pub fn build(self) -> Result<IvfConfig, ConfigError> {
+    pub fn build(self) -> Result<Config, ConfigError> {
         let nonzero = |name, value| NonZeroUsize::new(value).ok_or(ConfigError::Zero(name));
         let split = SplitConfig {
             threshold: nonzero("split_threshold", self.split_threshold)?,
@@ -101,11 +101,11 @@ impl Builder {
             threshold: nonzero("merge_threshold", self.merge_threshold)?,
             neighbors: nonzero("merge_neighbors", self.merge_neighbors)?,
         };
-        IvfConfig::new(split, merge)
+        Config::new(split, merge)
     }
 }
 
-impl IvfConfig {
+impl Config {
     /// A configuration with the given split and merge policies.
     ///
     /// # Errors
@@ -150,7 +150,7 @@ mod tests {
             threshold: NonZeroUsize::MIN,
             neighbors: NonZeroUsize::MIN,
         };
-        let new = |split| IvfConfig::new(split, merge);
+        let new = |split| Config::new(split, merge);
 
         assert_eq!(new(split(8, 1)), Err(ConfigError::TooFewChildren(1)));
         assert_eq!(
@@ -183,6 +183,6 @@ mod tests {
             threshold: size(3),
             neighbors: size(5),
         };
-        assert_eq!(build(4, Some(2), 3, 5), IvfConfig::new(split, merge));
+        assert_eq!(build(4, Some(2), 3, 5), Config::new(split, merge));
     }
 }

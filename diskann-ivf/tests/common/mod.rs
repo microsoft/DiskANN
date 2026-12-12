@@ -88,7 +88,7 @@ macro_rules! for_each_lists {
         }
     };
     (@packed $element:ty, $dim:literal) => {
-        ::diskann_ivf::lists::PackedLists::new(::diskann_ivf::lists::Plain::<$element>::new(
+        ::diskann_ivf::lists::Packed::new(::diskann_ivf::lists::Plain::<$element>::new(
             ::std::num::NonZeroUsize::new($dim).unwrap(),
         ))
     };

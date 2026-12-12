@@ -7,7 +7,7 @@ use std::{marker::PhantomData, num::NonZeroUsize};
 
 use half::f16;
 
-use super::{sealed::Sealed, LengthMismatch, RowFormat};
+use super::{sealed::Sealed, Format, LengthMismatch};
 
 /// `f32` or `f16` rows stored as their input elements, one per coordinate.
 #[derive(Debug, Clone, Copy)]
@@ -28,7 +28,7 @@ impl<T> Plain<T> {
 impl Sealed for Plain<f32> {}
 impl Sealed for Plain<f16> {}
 
-impl<T: Copy + Default> RowFormat for Plain<T>
+impl<T: Copy + Default> Format for Plain<T>
 where
     Self: Sealed,
 {
@@ -40,7 +40,7 @@ where
         self.dim
     }
 
-    fn encoded_width(&self) -> NonZeroUsize {
+    fn width(&self) -> NonZeroUsize {
         self.dim
     }
 

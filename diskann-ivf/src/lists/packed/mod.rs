@@ -15,7 +15,7 @@ use std::{
 
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 
-use super::{format::RowFormat, ListError, Moves, PostingLists, RoutedInsert};
+use super::{format::Format, ListError, Moves, Postings, RoutedBatch};
 use crate::{clustering::DimensionMismatch, ListId, PointId};
 use list::{List, Lists};
 
@@ -28,7 +28,7 @@ use list::{List, Lists};
 /// neither fails nor allocates.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
-pub struct PackedLists<F: RowFormat> {
+pub struct Packed<F: Format> {
     format: F,
     lists: Lists<F::Unit>,
     locations: HashMap<PointId, Location>,
@@ -41,7 +41,7 @@ struct Location {
     offset: usize,
 }
 
-impl<F: RowFormat> PackedLists<F> {
+impl<F: Format> Packed<F> {
     /// No lists, holding rows that `format` encodes.
     pub fn new(format: F) -> Self {
         Self {
@@ -75,7 +75,7 @@ impl<F: RowFormat> PackedLists<F> {
     }
 }
 
-impl<F: RowFormat> PostingLists for PackedLists<F> {
+impl<F: Format> Postings for Packed<F> {
     type Element = F::Element;
 
     fn dim(&self) -> NonZeroUsize {
@@ -95,14 +95,14 @@ impl<F: RowFormat> PostingLists for PackedLists<F> {
     }
 
     fn create_list(&mut self, list: ListId) -> Result<(), ListError> {
-        self.lists.insert(list, self.format.encoded_width())
+        self.lists.insert(list, self.format.width())
     }
 
-    fn retire_empty_list(&mut self, list: ListId) -> Result<(), ListError> {
+    fn retire_list(&mut self, list: ListId) -> Result<(), ListError> {
         self.lists.remove_empty(list)
     }
 
-    fn insert(&mut self, batch: &RoutedInsert<'_, F::Element>) -> Result<(), ListError> {
+    fn insert(&mut self, batch: &RoutedBatch<'_, F::Element>) -> Result<(), ListError> {
         let rows = batch.rows();
         DimensionMismatch::check(self.dim().get(), rows.ncols())?;
         if let Some((id, _)) = batch
@@ -115,7 +115,7 @@ impl<F: RowFormat> PostingLists for PackedLists<F> {
         self.locations.try_reserve(rows.nrows())?;
 
         // Encode every row before the first change, so a row the format rejects changes nothing.
-        let width = self.format.encoded_width().get();
+        let width = self.format.width().get();
         let mut encoded =
             rowmajor::Owned::try_from_element(rows.nrows(), width, F::Unit::default())?;
 
@@ -141,7 +141,7 @@ impl<F: RowFormat> PostingLists for PackedLists<F> {
         self.lists.reserve(moves.arrivals())?;
 
         // Each move copies its encoded row, unchanged, through this buffer.
-        let mut row = vec![F::Unit::default(); self.format.encoded_width().get()];
+        let mut row = vec![F::Unit::default(); self.format.width().get()];
         for (id, to) in moves.routes() {
             // An earlier move may have changed the point's offset, so look it up now.
             let from = *self.locations.get(&id).ok_or(ListError::UnknownPoint(id))?;
@@ -198,7 +198,7 @@ mod tests {
 
     impl Sealed for RejectNan {}
 
-    impl RowFormat for RejectNan {
+    impl Format for RejectNan {
         type Element = f32;
         type Unit = u8;
         type Error = NanRow;
@@ -207,7 +207,7 @@ mod tests {
             NonZeroUsize::MIN
         }
 
-        fn encoded_width(&self) -> NonZeroUsize {
+        fn width(&self) -> NonZeroUsize {
             NonZeroUsize::new(size_of::<f32>()).unwrap()
         }
 
@@ -223,21 +223,21 @@ mod tests {
     }
 
     fn insert_column(
-        lists: &mut PackedLists<RejectNan>,
+        lists: &mut Packed<RejectNan>,
         points: &[u32],
         values: &[f32],
         destinations: &[ListId],
     ) -> Result<(), ListError> {
         let points = ids(points);
         let batch =
-            RoutedInsert::try_new(&points, rowmajor::Ref::column_vector(values), destinations)
+            RoutedBatch::try_new(&points, rowmajor::Ref::column_vector(values), destinations)
                 .unwrap();
         lists.insert(&batch)
     }
 
     #[test]
     fn a_rejected_row_changes_nothing_and_keeps_its_cause() -> Result<(), ListError> {
-        let mut lists = PackedLists::new(RejectNan);
+        let mut lists = Packed::new(RejectNan);
         lists.create_list(LIST)?;
         insert_column(&mut lists, &[1], &[1.0], &[LIST])?;
         let before = lists.clone();
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn moves_apply_in_group_and_point_order() -> Result<(), ListError> {
-        let mut lists = PackedLists::new(RejectNan);
+        let mut lists = Packed::new(RejectNan);
         lists.create_list(LIST)?;
         lists.create_list(OTHER)?;
         insert_column(
@@ -300,7 +300,7 @@ mod tests {
     fn broken_bookkeeping_is_reported_instead_of_panicking() -> Result<(), ListError> {
         let id = PointId::new(42);
         let corrupted = || -> Result<_, ListError> {
-            let mut lists = PackedLists::new(RejectNan);
+            let mut lists = Packed::new(RejectNan);
             lists.create_list(LIST)?;
             lists.create_list(OTHER)?;
             insert_column(&mut lists, &[42], &[1.0], &[LIST])?;

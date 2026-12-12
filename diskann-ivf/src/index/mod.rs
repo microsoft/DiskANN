@@ -19,16 +19,16 @@ use diskann::{error::IntoANNResult, ANNError, ANNResult};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use thiserror::Error;
 
-pub use config::{ConfigError, IvfConfig, MergeConfig, SplitConfig};
+pub use config::{Config, ConfigError, MergeConfig, SplitConfig};
 
 use crate::{
-    centroids::{CentroidChange, CentroidRouter, FlatCentroids},
+    centroids::{Change, Flat, Router},
     clustering::DimensionMismatch,
-    lists::{AssignList, ListError, MovesTo, PostingLists},
+    lists::{AssignList, ListError, MovesTo, Postings},
     ListId,
 };
 
-/// Errors from [`IvfIndex::with_seeds`].
+/// Errors from [`IVFIndex::with_seeds`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum SeedError {
@@ -44,7 +44,7 @@ pub enum SeedError {
 
 diskann::convert_error!(SeedError);
 
-/// Errors from [`IvfIndex::insert_batch`] and [`IvfIndex::delete_batch`], by what the failed
+/// Errors from [`IVFIndex::insert_batch`] and [`IVFIndex::delete_batch`], by what the failed
 /// batch changed. Failed maintenance is not retried; a later batch that reaches the same lists
 /// repeats it.
 #[derive(Debug, Error)]
@@ -99,10 +99,10 @@ impl From<BatchError> for ANNError {
 /// A centroid and its posting list are published together. Whenever a method returns,
 /// including on error, a list is routable if and only if its posting list exists.
 #[derive(Debug)]
-pub struct IvfIndex<L, C = FlatCentroids> {
+pub struct IVFIndex<L, C = Flat> {
     lists: L,
     centroids: C,
-    config: IvfConfig,
+    config: Config,
 }
 
 /// A list whose members may move, and the lists they may move to. Each member moves to its
@@ -113,14 +113,14 @@ struct Candidates {
     destinations: Vec<ListId>,
 }
 
-impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
+impl<L: Postings, C: Router> IVFIndex<L, C> {
     /// An index with one empty list per row of `seeds`.
     ///
     /// # Errors
     /// `lists` or `centroids` already hold lists, `seeds` is empty or not as wide as the rows of
     /// `lists`, or a list cannot be opened.
     pub fn with_seeds(
-        config: IvfConfig,
+        config: Config,
         lists: L,
         centroids: C,
         seeds: rowmajor::Ref<'_, f32>,
@@ -155,7 +155,7 @@ impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
         &self.centroids
     }
 
-    pub fn config(&self) -> &IvfConfig {
+    pub fn config(&self) -> &Config {
         &self.config
     }
 
@@ -171,7 +171,7 @@ impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
     /// Retire an empty list from the router and the posting lists together.
     fn retire_pair(&mut self, list: ListId) -> ANNResult<()> {
         let change = self.centroids.prepare_retire(list).into_ann_result()?;
-        self.lists.retire_empty_list(list)?;
+        self.lists.retire_list(list)?;
         change.publish();
         Ok(())
     }
@@ -222,7 +222,7 @@ mod tests {
     use super::*;
     use crate::{
         clustering::KMeans,
-        lists::{PackedLists, Plain},
+        lists::{Packed, Plain},
         Parallelism, PointId,
     };
 
@@ -231,10 +231,10 @@ mod tests {
     fn planned_moves_leave_out_the_list_itself() -> ANNResult<()> {
         let one = NonZeroUsize::MIN;
         let kmeans = KMeans::new(NonZeroUsize::new(2).unwrap(), 1);
-        let mut index = IvfIndex::with_seeds(
+        let mut index = IVFIndex::with_seeds(
             config::Builder::new(8, kmeans, None, 1, 1).build()?,
-            PackedLists::new(Plain::<f32>::new(one)),
-            FlatCentroids::new(one),
+            Packed::new(Plain::<f32>::new(one)),
+            Flat::new(one),
             rowmajor::Ref::column_vector(&[0.0, 10.0]),
         )?;
         let ids = [1, 2].map(PointId::new);

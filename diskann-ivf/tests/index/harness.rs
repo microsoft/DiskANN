@@ -13,9 +13,9 @@ use std::{
 
 use diskann::ANNError;
 use diskann_ivf::{
-    centroids::{Assign, CentroidRouter, FlatCentroids},
-    lists::{AssignList, Fit, PostingLists},
-    BatchError, IvfConfig, IvfIndex, KMeans, ListId, Parallelism, PointId,
+    centroids::{Assign, Flat, Router},
+    lists::{AssignList, Fit, Postings},
+    BatchError, Config, IVFIndex, KMeans, ListId, Parallelism, PointId,
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::{rngs::StdRng, SeedableRng};
@@ -39,8 +39,8 @@ fn unfinished(result: Result<(), BatchError>, ctx: &str) -> ANNError {
 /// exists, a list's centroid never changes, every live point is in exactly one list and keeps
 /// its inserted row, and every deleted point is in none. Each insert and delete also checks the
 /// lists that it should have split or merged.
-pub(crate) struct Harness<L: PostingLists> {
-    index: IvfIndex<L>,
+pub(crate) struct Harness<L: Postings> {
+    index: IVFIndex<L>,
     /// Where every batch plans its maintenance.
     parallelism: Parallelism,
     /// The inserted row of each live point.
@@ -59,20 +59,20 @@ impl<L> Harness<L>
 where
     L: Fit + AssignList + Sync,
     L::Element: Element,
-    FlatCentroids: Assign<L::Element>,
+    Flat: Assign<L::Element>,
 {
     /// An index over `lists` with one list per row of `seeds`, whose batches plan their
     /// maintenance with `parallelism`. `ctx` names the configuration in every assertion message.
     pub(crate) fn new(
-        config: IvfConfig,
+        config: Config,
         parallelism: Parallelism,
         lists: L,
         seeds: rowmajor::Ref<'_, f32>,
         seed: u64,
         ctx: &str,
     ) -> Self {
-        let centroids = FlatCentroids::new(lists.dim());
-        let index = IvfIndex::with_seeds(config, lists, centroids, seeds)
+        let centroids = Flat::new(lists.dim());
+        let index = IVFIndex::with_seeds(config, lists, centroids, seeds)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
         let mut harness = Self {
             index,
@@ -251,7 +251,7 @@ where
     fn rejected(
         &mut self,
         call: &str,
-        attempt: impl FnOnce(&mut IvfIndex<L>, Parallelism) -> Result<(), BatchError>,
+        attempt: impl FnOnce(&mut IVFIndex<L>, Parallelism) -> Result<(), BatchError>,
     ) {
         let ctx = self.steps.begin(format_args!("rejected {call}"));
         let before = self.snapshot();
@@ -373,7 +373,7 @@ where
         let centers = self
             .index
             .lists()
-            .fit_centers(list, &KMeans::new(k, 0))
+            .fit(list, &KMeans::new(k, 0))
             .unwrap_or_else(|err| panic!("{ctx}: reading {list:?} failed: {err}"));
         let rows: Vec<Vec<f32>> = centers.rows().map(<[f32]>::to_vec).collect();
         assert_eq!(rows, expected, "{ctx}: rows of {list:?}");

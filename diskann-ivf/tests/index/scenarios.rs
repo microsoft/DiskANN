@@ -9,7 +9,7 @@
 use std::num::NonZeroUsize;
 
 use diskann_ivf::{
-    centroids::{Assign, FlatCentroids},
+    centroids::{Assign, Flat},
     config,
     lists::{AssignList, Fit},
     KMeans, Parallelism,
@@ -56,7 +56,7 @@ fn random_batches<L>(parallelism: Parallelism, lists: L, ctx: &str) -> Snapshot
 where
     L: Fit + AssignList + Sync,
     L::Element: Element,
-    FlatCentroids: Assign<L::Element>,
+    Flat: Assign<L::Element>,
 {
     const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
     const ROUNDS: u32 = 12;

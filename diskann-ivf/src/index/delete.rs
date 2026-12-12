@@ -7,9 +7,9 @@
 
 use diskann::{error::IntoANNResult, ANNResult};
 
-use super::{BatchError, Candidates, IvfIndex};
+use super::{BatchError, Candidates, IVFIndex};
 use crate::{
-    centroids::CentroidRouter,
+    centroids::Router,
     lists::{AssignList, Moves},
     ListId, Parallelism, PointId,
 };
@@ -20,10 +20,10 @@ struct MergePlan {
     moves: Moves,
 }
 
-impl<L, C> IvfIndex<L, C>
+impl<L, C> IVFIndex<L, C>
 where
     L: AssignList + Sync,
-    C: CentroidRouter + Sync,
+    C: Router + Sync,
 {
     /// Delete `ids`. Then merge each list that the batch left below the merge threshold into
     /// its nearest surviving neighbors; a list with no eligible neighbor stays. `parallelism`
@@ -31,7 +31,7 @@ where
     ///
     /// # Errors
     /// [`BatchError::Rejected`] if a point is missing; see
-    /// [`PostingLists::delete`](crate::lists::PostingLists::delete). [`BatchError::Unfinished`] if
+    /// [`Postings::delete`](crate::lists::Postings::delete). [`BatchError::Unfinished`] if
     /// a merge fails after the points are deleted, and [`BatchError::Broken`] if the posting lists
     /// report broken bookkeeping.
     pub fn delete_batch(
@@ -43,7 +43,7 @@ where
 
         let threshold = self.config.merge().threshold.get();
         let underfull = self.select_lists(touched, |len| len < threshold);
-        
+
         parallelism
             .try_map(&underfull, |&list| self.plan_merge(list, &underfull))
             .and_then(|plans| {

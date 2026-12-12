@@ -44,14 +44,14 @@ Each query chooses its metric (L2, cosine, or inner product), the number of list
 
 Review these contracts in order. For each round, walk through one operation and one failure case, agree on the smallest API that supports them, then check the box. A check means design agreement, not implementation; unchecked sketches are proposals.
 
-### 1. PostingLists
+### 1. Postings
 
-- [x] `PostingLists` owns membership and stored rows. Two independent capabilities compute over those rows: `Fit` for fitting split centers and `AssignList` for assigning members to supplied centers.
+- [x] `Postings` owns membership and stored rows. Two independent capabilities compute over those rows: `Fit` for fitting split centers and `AssignList` for assigning members to supplied centers.
 
 The index chooses destinations; only the posting lists change membership. They own neither centroids nor split/merge policy.
 
 ```rust,ignore
-trait PostingLists {
+trait Postings {
     type Element;
 
     fn dim(&self) -> NonZeroUsize;
@@ -60,18 +60,18 @@ trait PostingLists {
     fn list_of(&self, id: PointId) -> Option<ListId>;
 
     fn create_list(&mut self, list: ListId) -> Result<(), ListError>;
-    fn retire_empty_list(&mut self, list: ListId) -> Result<(), ListError>;
+    fn retire_list(&mut self, list: ListId) -> Result<(), ListError>;
 
-    fn insert(&mut self, batch: &RoutedInsert<'_, Self::Element>) -> Result<(), ListError>;
+    fn insert(&mut self, batch: &RoutedBatch<'_, Self::Element>) -> Result<(), ListError>;
     fn reassign(&mut self, moves: &Moves) -> Result<(), ListError>;
     fn delete(&mut self, ids: &[PointId]) -> Result<Vec<ListId>, ListError>;
 }
 
-trait Fit: PostingLists {
-    fn fit_centers(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError>;
+trait Fit: Postings {
+    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError>;
 }
 
-trait AssignList: PostingLists {
+trait AssignList: Postings {
     fn assign_list(&self, list: ListId, centers: &Centers)
         -> Result<Vec<Vec<PointId>>, ListError>;
 }
@@ -81,22 +81,22 @@ struct Moves { /* groups, and counts per destination; built by `Moves::try_new` 
 ```
 
 - **All or nothing:** A call that returns an error changes nothing, so a caller never has to ask which part of a batch was applied. The exception is `ListError::Inconsistent`, which reports broken bookkeeping: a bug, not bad input. Discard the lists after one.
-- **Errors:** Every implementation reports the same [`ListError`](src/lists/mod.rs), so callers match validation failures by variant without downcasting, and the index propagates them with a bare `?`. The batch constructors check no list state, so they report a malformed batch with their own errors, [`RoutedInsertError` and `RepeatedPoint`](src/lists/batch.rs), before any list sees it. An implementation's own failure, such as a row format rejecting a row, travels in `ListError::Storage` as an `ANNError`; converting a `ListError` to `ANNError` forwards it unchanged.
+- **Errors:** Every implementation reports the same [`ListError`](src/lists/mod.rs), so callers match validation failures by variant without downcasting, and the index propagates them with a bare `?`. The batch constructors check no list state, so they report a malformed batch with their own errors, [`RoutedBatchError` and `RepeatedPoint`](src/lists/batch.rs), before any list sees it. An implementation's own failure, such as a row format rejecting a row, travels in `ListError::Storage` as an `ANNError`; converting a `ListError` to `ANNError` forwards it unchanged.
 - **Growth:** A call that adds points or lists reserves room for them before its first change, and reports a failure to reserve as `ListError::Reserve` rather than aborting.
 - **List lifecycle:** The index supplies list IDs; the lists never issue or recycle them. `members` distinguishes an empty live list (`Some(&[])`) from an unknown or retired list (`None`). Retirement rejects a nonempty list. `with_seeds` uses `is_empty` to require lists that hold nothing.
-- **Insert and delete:** `RoutedInsert::try_new` borrows the inputs and proves everything that depends only on them: one row and one destination per ID, and no repeated ID. It also counts the points bound for each destination, so `arrivals` gives the lists that the batch touches, in `ListId` order, without asking the lists. The lists check only their own state: the row width, that no ID is already live, and that every destination is live. `insert` takes the batch by reference and returns nothing; the index selects split candidates from the batch's arrivals. Delete treats its IDs as a set: repeating a live ID deletes it once; an unknown ID rejects the batch. Its touched lists depend on where the points live, so `delete` returns them, sorted by `ListId`.
-- **Reassign:** `Moves::try_new` takes assignment's point groups with their destination IDs, rejects a point repeated anywhere in the batch, and counts the points bound for each destination. An empty group adds no destination, so it needs none to be live. As for inserts, the lists check only their own state: every point is live, and every destination with points is live. The whole batch applies in group and point order; several groups may share a destination. A point already at its destination stays, but it still counts, so the counts bound the arrivals from above. The index leaves out each list's own group, whose members stay, so its counts are exact. One private check, shared with `RoutedInsert`, rejects repeated points and counts arrivals.
+- **Insert and delete:** `RoutedBatch::try_new` borrows the inputs and proves everything that depends only on them: one row and one destination per ID, and no repeated ID. It also counts the points bound for each destination, so `arrivals` gives the lists that the batch touches, in `ListId` order, without asking the lists. The lists check only their own state: the row width, that no ID is already live, and that every destination is live. `insert` takes the batch by reference and returns nothing; the index selects split candidates from the batch's arrivals. Delete treats its IDs as a set: repeating a live ID deletes it once; an unknown ID rejects the batch. Its touched lists depend on where the points live, so `delete` returns them, sorted by `ListId`.
+- **Reassign:** `Moves::try_new` takes assignment's point groups with their destination IDs, rejects a point repeated anywhere in the batch, and counts the points bound for each destination. An empty group adds no destination, so it needs none to be live. As for inserts, the lists check only their own state: every point is live, and every destination with points is live. The whole batch applies in group and point order; several groups may share a destination. A point already at its destination stays, but it still counts, so the counts bound the arrivals from above. The index leaves out each list's own group, whose members stay, so its counts are exact. One private check, shared with `RoutedBatch`, rejects repeated points and counts arrivals.
 - **Member order:** Member order is unspecified and may change with any mutation, so callers plan moves by point ID. The computations take a list's rows in the order that `members` lists them.
-- **Computations over stored rows:** Rows never leave the lists. `fit_centers` fits k-means in member order. `assign_list` returns one group per supplied center, including empty groups. Members stay in member order within each group; of centers at the same computed distance, the first wins. The computed distance may round differently from a direct squared-L2 computation, for example when one matrix product computes them all. The index pairs groups with destination IDs by position; assignment itself moves nothing. A format can implement either computation without choosing the other's representation or algorithm.
+- **Computations over stored rows:** Rows never leave the lists. `Fit::fit` fits k-means in member order. `assign_list` returns one group per supplied center, including empty groups. Members stay in member order within each group; of centers at the same computed distance, the first wins. The computed distance may round differently from a direct squared-L2 computation, for example when one matrix product computes them all. The index pairs groups with destination IDs by position; assignment itself moves nothing. A format can implement either computation without choosing the other's representation or algorithm.
 
 Alternatives considered: a `Partition<P: VectorStore>` owned membership and forwarded every change, one point per call, to a vector store that owned the rows: opening and retiring lists, inserts, moves, and removals. Every store had to accept that stream, and a store that kept its rows by list had to mirror membership that the partition already kept. Behind one trait, each implementation keeps exactly the bookkeeping its layout needs. A future implementation may repeat some ID bookkeeping; that buys a smaller interface and a free choice of layout. Reporting per-point progress instead of all-or-nothing calls, as the partition's `Store { applied }` error did, barely simplifies an implementation and moves the complexity to its callers and tests. Reading a list's rows out and assigning them in the router (`read_for_fit`, `Partition::read_list`, and the router's `AssignAmong`) copied the large side, a list's rows, to compare it with a few centroids, and left no layout a way to specialize. Moving whole splits and reassignments into the lists would instead repeat the layout-independent orchestration, publishing pairs and ordering commits, in every implementation.
 
-### 2. PackedLists
+### 2. Packed
 
-- [x] Implement `PostingLists` once for `PackedLists<F>`, which keeps each list's encoded rows together, in member order, with `Plain<T>` and `MinMaxRows<BITS>` as the v1 row formats.
+- [x] Implement `Postings` once for `Packed<F>`, which keeps each list's encoded rows together, in member order, with `Plain<T>` and `MinMaxRows<BITS>` as the v1 row formats.
 
 ```rust,ignore
-struct PackedLists<F: RowFormat> {
+struct Packed<F: Format> {
     format: F,
     lists: Lists<F::Unit>,
     locations: HashMap<PointId, Location>,
@@ -115,7 +115,7 @@ struct List<U> {
 struct Location { list: ListId, offset: usize }
 ```
 
-**Layout invariant:** Every live point has one `Location`, and its list's `ids[offset]` is that point. `Lists` owns lookup, creation, retirement, and reservation by list ID. `PackedLists` keeps each point's location in sync with its row through two operations: `attach` appends a row and records its location, and `detach` swap-removes a row and repairs the offset of the member that fills the gap. Insert appends. Removal moves the list's last member, its ID and its row, into the gap, and that member inherits the removed point's offset. This gives expected amortized O(1) insert, membership check, and removal without a per-list hash set. Offsets are private.
+**Layout invariant:** Every live point has one `Location`, and its list's `ids[offset]` is that point. `Lists` owns lookup, creation, retirement, and reservation by list ID. `Packed` keeps each point's location in sync with its row through two operations: `attach` appends a row and records its location, and `detach` swap-removes a row and repairs the offset of the member that fills the gap. Insert appends. Removal moves the list's last member, its ID and its row, into the gap, and that member inherits the removed point's offset. This gives expected amortized O(1) insert, membership check, and removal without a per-list hash set. Offsets are private.
 
 **Move example:** Move `42` from `A = [42, 9]` to an empty `B`. Point `9` and its row now occupy `(A, 0)`, and `42` and its row occupy `(B, 0)`, so a later delete of `42` finds `B` directly. A move copies the encoded row as it is; it never decodes or re-encodes it, so a point's score does not change when it moves.
 
@@ -129,11 +129,11 @@ struct Location { list: ListId, offset: usize }
 
 - [x] Score a list's members against all candidate centers with one matrix product.
 
-The product replaces a loop that compared each member with each center through `SquaredL2`, one row pair at a time, which needed no scratch and widened `f16` coordinates as it went. The product is faster for large lists but rounds differently: subtracting large norms loses precision when rows are far from the origin relative to their spread, so nearly equal centers can rank differently from a direct computation. Assignment only needs a nearest center, not the exact one; the [router](#4-centroidrouter) still computes direct distances.
+The product replaces a loop that compared each member with each center through `SquaredL2`, one row pair at a time, which needed no scratch and widened `f16` coordinates as it went. The product is faster for large lists but rounds differently: subtracting large norms loses precision when rows are far from the origin relative to their spread, so nearly equal centers can rank differently from a direct computation. Assignment only needs a nearest center, not the exact one; the [router](#4-router) still computes direct distances.
 
 - [x] Pack rows by list: moving a point copies its encoded row.
 
-The earlier flat store kept each row in one slot from insert to delete, which needed a slot allocator: a slot per point, a free list, and slot reuse. Packing rows by list folds a row's position into the `Location` that membership already keeps, at the cost of copying one row per move and per removal, which is small next to comparing rows with centers. A list's rows are also contiguous, for fitting a splitting list now and scanning a probed list later. The layout is private to `PackedLists`; another layout implements `PostingLists` beside it.
+The earlier flat store kept each row in one slot from insert to delete, which needed a slot allocator: a slot per point, a free list, and slot reuse. Packing rows by list folds a row's position into the `Location` that membership already keeps, at the cost of copying one row per move and per removal, which is small next to comparing rows with centers. A list's rows are also contiguous, for fitting a splitting list now and scanning a probed list later. The layout is private to `Packed`; another layout implements `Postings` beside it.
 
 - [x] Encode into scratch, then commit. Every fallible step precedes the first change, so a failed call needs no undo.
 
@@ -148,26 +148,26 @@ Before the first change, each list's members and rows grow through `try_reserve_
 #### Row formats
 
 ```rust,ignore
-trait RowFormat: Sealed {
+trait Format: Sealed {
     type Element;
     type Unit: Copy + Default;
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn logical_dim(&self) -> NonZeroUsize;
-    fn encoded_width(&self) -> NonZeroUsize;
+    fn width(&self) -> NonZeroUsize;
     fn write_row(&self, row: &[Self::Element], encoded: &mut [Self::Unit])
         -> Result<(), Self::Error>;
 }
 ```
 
-As in the [in-memory representation layer](../diskann-inmem/src/repr/mod.rs), separate how a row is encoded from where it is kept. The lists check each row's length and size every slice; the [format](src/lists/format/mod.rs) never sees point IDs or list IDs. `RowFormat` is sealed rather than private because the lists' public `Element` type names `F::Element`, and a private trait there does not compile. Callers can use the formats but cannot name or implement the trait. Each format has its own low-level error type, which need not convert to `ANNError`; the lists carry it in `ListError::Storage`.
+As in the [in-memory representation layer](../diskann-inmem/src/repr/mod.rs), separate how a row is encoded from where it is kept. The lists check each row's length and size every slice; the [format](src/lists/format/mod.rs) never sees point IDs or list IDs. `Format` is sealed rather than private because the lists' public `Element` type names `F::Element`, and a private trait there does not compile. Callers can use the formats but cannot name or implement the trait. Each format has its own low-level error type, which need not convert to `ANNError`; the lists carry it in `ListError::Storage`.
 
 | Row format | Encoded row | Write |
 | --- | --- | --- |
 | `Plain<T>` (`f32` or `f16`) | `logical_dim` units of `T` | Copy the input row unchanged. |
 | `MinMaxRows<BITS>` | `u8` units; `Data::<BITS>::canonical_bytes(quantizer.output_dim())` | Encode the packed codes **and** compensation metadata into the [canonical row](../diskann-quantization/src/meta/vector.rs). Use the identity transform in v1 so [MinMax decompression](../diskann-quantization/src/minmax/vectors.rs) decodes coordinates in centroid space. |
 
-The two plain formats share one checked slice copy. A wrong input or destination length is an error, not a panic. `RowFormat` does not require conversion to `f32`: `Fit` and `AssignList` work on the stored units and convert only when their algorithm needs it.
+The two plain formats share one checked slice copy. A wrong input or destination length is an error, not a panic. `Format` does not require conversion to `f32`: `Fit` and `AssignList` work on the stored units and convert only when their algorithm needs it.
 
 #### Input representation
 
@@ -177,11 +177,11 @@ The lists take a whole batch per call. Three input representations were compared
 
 | | (a) `type Element` (chosen) | (b′) `Insert<E>` | (b) `Insert<B>` + `Batch` |
 | --- | --- | --- | --- |
-| Lists input | `insert(&RoutedInsert<'_, Self::Element>)` | One `Insert<E>` impl per accepted element; `insert(&RoutedInsert<'_, E>)` | One `Insert<B>` impl per accepted batch type; `insert(ids, B, destinations)` |
+| Lists input | `insert(&RoutedBatch<'_, Self::Element>)` | One `Insert<E>` impl per accepted element; `insert(&RoutedBatch<'_, E>)` | One `Insert<B>` impl per accepted batch type; `insert(ids, B, destinations)` |
 | Caller's batch | `rowmajor::Ref<'_, L::Element>` | `rowmajor::Ref<'_, E>` | Any `B: Batch` that the lists accept |
 | Input types per implementation | One | Several element types | Anything a batch yields |
 | Inputs that are not dense rows | No | No | Yes: multi-vector, sparse, or pre-encoded |
-| Up-front shape check | `RoutedInsert` checks counts and repeated IDs; lists check width | Same as (a) | Needs a shape hook on `Batch` |
+| Up-front shape check | `RoutedBatch` checks counts and repeated IDs; lists check width | Same as (a) | Needs a shape hook on `Batch` |
 | Router key | `Assign<E>` | `Assign<E>` | `Assign<B>` |
 
 - **(a)** needs no lifetime-parameterized associated types or higher-ranked bounds. A format's input `Element` and storage `Unit` are already independent, so "`f32` in, `f16` stored" is just another format.
@@ -198,10 +198,10 @@ Searchable lists also implement `SearchAccessor`; build-only code needs no such 
 
 ### 3. CentroidTable
 
-- [x] `FlatCentroids` owns the live centroid table and implements routing over it. The index never has to synchronize two separately mutable objects.
+- [x] `Flat` owns the live centroid table and implements routing over it. The index never has to synchronize two separately mutable objects.
 
 ```rust,ignore
-struct FlatCentroids {
+struct Flat {
     values: rowmajor::Resizable<f32>,
     row_to_id: Vec<ListId>,
     id_to_row: HashMap<ListId, usize>,
@@ -209,7 +209,7 @@ struct FlatCentroids {
 }
 ```
 
-**Layout:** The first `row_to_id.len()` matrix rows are live, and `id_to_row[row_to_id[r]] == r` for every live row `r`. A flat scan reads only that prefix; lookup by ID uses the reverse map. Spare or prepared rows are not routable. [`FlatCentroids::new(dim)`](src/centroids/flat.rs) starts from an empty `0 × dim` table, so `values.ncols()` supplies the width internally; there is no separate dimension field or public router `dim()` getter. The index checks the seeds against the lists' `dim()` and requires an empty router, so a router built for another width rejects the first seed.
+**Layout:** The first `row_to_id.len()` matrix rows are live, and `id_to_row[row_to_id[r]] == r` for every live row `r`. A flat scan reads only that prefix; lookup by ID uses the reverse map. Spare or prepared rows are not routable. [`Flat::new(dim)`](src/centroids/flat.rs) starts from an empty `0 × dim` table, so `values.ncols()` supplies the width internally; there is no separate dimension field or public router `dim()` getter. The index checks the seeds against the lists' `dim()` and requires an empty router, so a router built for another width rejects the first seed.
 
 **IDs:** List IDs are issued in increasing order from 0, and an ID is used up only when its addition is published: an abandoned addition offers the same ID again. A published ID is never reused. Once `u32::MAX` has been issued, additions fail with `IdsExhausted`.
 
@@ -217,19 +217,19 @@ struct FlatCentroids {
 
 **Matrix growth:** Grow the table with [`Resizable::expand_rows_with`](../diskann-utils/src/views/rowmajor.rs) (#1625), not the scratch `resize`. It appends rows and preserves the column count and every existing row; an invalid shape leaves the matrix unchanged. Because it only appends, the table never shrinks: a retired row stays in the matrix as spare capacity, and the next addition refills a spare row before growing. Unlike the crate's `try_reserve` calls, growth cannot report an allocation failure; it aborts, like `Vec::push`.
 
-### 4. CentroidRouter
+### 4. Router
 
-- [x] Build-side centroid lifecycle, list-neighbor lookup, and gathering the centroids of named lists (`CentroidRouter`), plus routing rows to their nearest live list (`Assign<E>`).
+- [x] Build-side centroid lifecycle, list-neighbor lookup, and gathering the centroids of named lists (`Router`), plus routing rows to their nearest live list (`Assign<E>`).
 
 ```rust,ignore
-trait CentroidChange {
+trait Change {
     fn id(&self) -> ListId;
     fn publish(self);
 }
 
-trait CentroidRouter {
+trait Router {
     type Error: StandardError;
-    type Prepared<'a>: CentroidChange where Self: 'a;
+    type Prepared<'a>: Change where Self: 'a;
 
     fn get(&self, id: ListId) -> Option<&[f32]>;
     fn iter_live(&self) -> impl ExactSizeIterator<Item = (ListId, &[f32])> + '_;
@@ -246,28 +246,28 @@ trait CentroidRouter {
     ) -> Result<Vec<ListId>, Self::Error>;
 }
 
-trait Assign<E>: CentroidRouter {
+trait Assign<E>: Router {
     fn assign(&self, rows: rowmajor::Ref<'_, E>) -> Result<Vec<ListId>, Self::Error>;
 }
 ```
 
-**Errors:** Each router chooses one concrete error type, so direct callers can match it without downcasting. [`FlatCentroidsError`](src/centroids/flat.rs) converts to `ANNError` as a whole.
+**Errors:** Each router chooses one concrete error type, so direct callers can match it without downcasting. [`FlatError`](src/centroids/flat.rs) converts to `ANNError` as a whole.
 
 **Lifecycle:** Preparation borrows the router and completes all fallible work without changing which IDs are live. Dropping an unpublished change leaves the live centroids unchanged; `publish(self)` commits without allocation or failure. A future graph router must prepare its edge changes under the same contract. No caller-visible `sync` or in-place centroid `update` is needed. The index uses these changes for [pair publication](#pair-publication).
 
 **Ranking:** Routers rank by squared L2, using `diskann_vector`'s `SquaredL2`, and compare distances with `f32::total_cmp`, so ranking never panics. Inputs are not checked for NaN or infinity. Of equally near lists, `nearest_lists` and `assign` prefer the smaller `ListId`. A fixed order keeps results independent of physical rows, which retirement reorders.
 
-**Maintenance:** `nearest_lists` returns up to `count` distinct eligible live IDs, excluding the anchor itself, nearest first. `FlatCentroids` computes the ranking exactly. A split uses each new child as an anchor; a merge uses the existing underfull centroid *before retirement* and excludes the merge set. The predicate filters destinations, not the anchor. An unknown or retired anchor is an error; no eligible destination is a successful empty result. This finds candidate lists. `gather` then copies their centroids, in order, into [`Centers`](#5-clustering), and the posting lists compare each member's row with them; an unknown list or an empty request is an error.
+**Maintenance:** `nearest_lists` returns up to `count` distinct eligible live IDs, excluding the anchor itself, nearest first. `Flat` computes the ranking exactly. A split uses each new child as an anchor; a merge uses the existing underfull centroid *before retirement* and excludes the merge set. The predicate filters destinations, not the anchor. An unknown or retired anchor is an error; no eligible destination is a successful empty result. This finds candidate lists. `gather` then copies their centroids, in order, into [`Centers`](#5-clustering), and the posting lists compare each member's row with them; an unknown list or an empty request is an error.
 
-**Routing:** `assign` routes new points to the nearest live list, one `ListId` per row, in row order; a router that doesn't scan every list, such as a future graph router, may answer approximately. An empty batch gets an empty result; rows with no live list are an error. Only `insert_batch` needs `C: Assign<L::Element>`; maintenance needs only `CentroidRouter`. On success `destinations[i]` belongs to `ids[i]`, and the index passes the same rows to the posting lists:
+**Routing:** `assign` routes new points to the nearest live list, one `ListId` per row, in row order; a router that doesn't scan every list, such as a future graph router, may answer approximately. An empty batch gets an empty result; rows with no live list are an error. Only `insert_batch` needs `C: Assign<L::Element>`; maintenance needs only `Router`. On success `destinations[i]` belongs to `ids[i]`, and the index passes the same rows to the posting lists:
 
 ```rust,ignore
 let destinations = self.centroids.assign(rows).into_ann_result()?;
-let batch = RoutedInsert::try_new(ids, rows, &destinations)?;
+let batch = RoutedBatch::try_new(ids, rows, &destinations)?;
 self.lists.insert(&batch)?;
 ```
 
-`FlatCentroids` implements `Assign<E>` once, for every `E` that `SquaredL2` can compare with an `f32` centroid: today `f32` and `f16`. The kernel converts `f16` as it goes, so rows aren't widened into scratch first, and lists whose element type the kernel doesn't support fail to compile at `insert_batch`. `assign` scans the live centroids and breaks ties by `ListId` as it compares, so it needs no sorted copy.
+`Flat` implements `Assign<E>` once, for every `E` that `SquaredL2` can compare with an `f32` centroid: today `f32` and `f16`. The kernel converts `f16` as it goes, so rows aren't widened into scratch first, and lists whose element type the kernel doesn't support fail to compile at `insert_batch`. `assign` scans the live centroids and breaks ties by `ListId` as it compares, so it needs no sorted copy.
 
 Alternatives considered: an `AssignAmong<E>` operation reassigned rows among lists that the caller named. It needed a list's rows copied out to the router, and a graph router has nothing to offer when comparing rows with a few named centroids; the posting lists now make that comparison over their own rows, with the centroids from `gather`. Earlier still, one `Assign<E>` took its candidates as `Among::{Live, Lists}`, which put two contracts behind one signature. A prepared candidate set, like a search accessor, adds two traits for reuse across calls that our flows don't need yet.
 
@@ -296,30 +296,30 @@ impl KMeans {
 }
 ```
 
-**Centers:** A split's fitted children and the centroids that a router [gathers](#4-centroidrouter) are both `Centers`. A `Centers` is never empty, so every member has a nearest center and the posting lists need no error for missing centers. `Centers` does not rank rows itself: each list format scores its own rows against `as_matrix`, by squared L2 with the first of equally scored centers winning, so the plain formats can score a whole list with [one matrix product](#2-packedlists). This is the one nearest-center rule for splits, reassignment, and merges. An earlier `Centers::nearest` ranked one row at a time.
+**Centers:** A split's fitted children and the centroids that a router [gathers](#4-router) are both `Centers`. A `Centers` is never empty, so every member has a nearest center and the posting lists need no error for missing centers. `Centers` does not rank rows itself: each list format scores its own rows against `as_matrix`, by squared L2 with the first of equally scored centers winning, so the plain formats can score a whole list with [one matrix product](#2-packed). This is the one nearest-center rule for splits, reassignment, and merges. An earlier `Centers::nearest` ranked one row at a time.
 
 **Fitting:** The first `k` rows seed the centers, and [`lloyds`](../diskann-quantization/src/algorithms/kmeans/lloyds.rs) refines them for exactly `iterations` rounds; with none, the seeds are the centers. `fit` keeps only the centers: Lloyd's own assignments predate its last update, so `assign_list` assigns members to the final centers. Fitting is deterministic and needs no random generator.
 
 **Degenerate fits:** A center that a round leaves without rows moves to the origin. Repeated seeds therefore restart a center at the origin, and a list of identical rows keeps them all in one child and leaves the others empty. Both are valid splits.
 
-**Errors:** [`KMeansError`](src/clustering.rs) reports fewer rows than `k` and Lloyd's packing failure, and converts to `ANNError` as a whole. The index can't reach the first: `IvfConfig` requires `2 <= k <= split_threshold`, and only lists of at least `split_threshold` points split.
+**Errors:** [`KMeansError`](src/clustering.rs) reports fewer rows than `k` and Lloyd's packing failure, and converts to `ANNError` as a whole. The index can't reach the first: `Config` requires `2 <= k <= split_threshold`, and only lists of at least `split_threshold` points split.
 
 **Index use:** The [split configuration](#6-ivfindex) holds the `KMeans` value. The posting lists fit a splitting parent's rows and group its members by nearest child, both from `&self`, so parents can be planned in parallel. Committing opens one child per center, in center order, and moves each group of members to its child.
 
 Alternatives considered: k-means++ seeding needs a random generator per parent and fails when a list has fewer distinct rows than `k`. A seeding or assignment policy parameter, as in #1187, adds generics with no second policy to choose. Returning each row's nearest center from `fit` repeated the nearest-center rule that the posting lists already apply.
 
-### 6. IvfIndex
+### 6. IVFIndex
 
 - [x] Seeded construction, batched inserts that split and reassign, and batched deletes that merge. `C` is the single centroid component.
 
 ```rust,ignore
-struct IvfIndex<L, C = FlatCentroids> {
+struct IVFIndex<L, C = Flat> {
     lists: L,
     centroids: C,
-    config: IvfConfig,
+    config: Config,
 }
 
-struct IvfConfig { split: SplitConfig, merge: MergeConfig }
+struct Config { split: SplitConfig, merge: MergeConfig }
 struct SplitConfig {
     pub threshold: NonZeroUsize,
     pub kmeans: KMeans,
@@ -327,12 +327,12 @@ struct SplitConfig {
 }
 struct MergeConfig { pub threshold: NonZeroUsize, pub neighbors: NonZeroUsize }
 
-impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
-    pub fn with_seeds(config: IvfConfig, lists: L, centroids: C, seeds: rowmajor::Ref<'_, f32>)
+impl<L: Postings, C: Router> IVFIndex<L, C> {
+    pub fn with_seeds(config: Config, lists: L, centroids: C, seeds: rowmajor::Ref<'_, f32>)
         -> ANNResult<Self>;
 }
 
-impl<L: Fit + AssignList + Sync, C: CentroidRouter + Sync> IvfIndex<L, C> {
+impl<L: Fit + AssignList + Sync, C: Router + Sync> IVFIndex<L, C> {
     pub fn insert_batch(
         &mut self,
         ids: &[PointId],
@@ -342,13 +342,13 @@ impl<L: Fit + AssignList + Sync, C: CentroidRouter + Sync> IvfIndex<L, C> {
     where C: Assign<L::Element>;
 }
 
-impl<L: AssignList + Sync, C: CentroidRouter + Sync> IvfIndex<L, C> {
+impl<L: AssignList + Sync, C: Router + Sync> IVFIndex<L, C> {
     pub fn delete_batch(&mut self, ids: &[PointId], parallelism: Parallelism)
         -> Result<(), BatchError>;
 }
 ```
 
-**Configuration:** Build an `IvfConfig` with [`config::Builder`](src/index/config.rs), modeled on `diskann`'s graph-config builder. Every parameter is a required argument of `Builder::new`, with no defaults: the split threshold, k-means, the reassignment neighbors (`None` for none), and the merge threshold and neighbors. Counts are plain `usize`, and `build` reports a zero count as `ConfigError::Zero` with its name, then checks that a split fits at least two children and that the split threshold leaves a row for each. `IvfConfig::new(split, merge)` makes the same checks on the public `SplitConfig` and `MergeConfig`. `with_seeds` requires an empty router, empty lists, and seeds as wide as the lists' rows, and opens one list per seed.
+**Configuration:** Build a `Config` with [`config::Builder`](src/index/config.rs), modeled on `diskann`'s graph-config builder. Every parameter is a required argument of `Builder::new`, with no defaults: the split threshold, k-means, the reassignment neighbors (`None` for none), and the merge threshold and neighbors. Counts are plain `usize`, and `build` reports a zero count as `ConfigError::Zero` with its name, then checks that a split fits at least two children and that the split threshold leaves a row for each. `Config::new(split, merge)` makes the same checks on the public `SplitConfig` and `MergeConfig`. `with_seeds` requires an empty router, empty lists, and seeds as wide as the lists' rows, and opens one list per seed.
 
 **Rounds:** Each maintenance round plans its changes from `&self`, in parallel under `Parallelism::Rayon`, then commits the plans in `ListId` order from `&mut self`. The router searches centroids, the posting lists compute over their rows, and the index decides what changes:
 
@@ -370,7 +370,7 @@ Reassignment and merges share one step: gather the candidate lists' centroids fr
 The smallest unit the index publishes is **one centroid and its posting list**. Whenever an index operation returns, including on error, a `ListId` is routable if and only if its posting list exists. Use these private helpers for seeds and split children, and for retiring emptied split parents and merge victims:
 
 ```rust,ignore
-impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
+impl<L: Postings, C: Router> IVFIndex<L, C> {
     fn open_pair(&mut self, center: &[f32]) -> ANNResult<ListId> {
         let pending = self.centroids.prepare_add(center).into_ann_result()?;
         let id = pending.id();
@@ -381,7 +381,7 @@ impl<L: PostingLists, C: CentroidRouter> IvfIndex<L, C> {
 
     fn retire_pair(&mut self, id: ListId) -> ANNResult<()> {
         let pending = self.centroids.prepare_retire(id).into_ann_result()?;
-        self.lists.retire_empty_list(id)?;
+        self.lists.retire_list(id)?;
         pending.publish();
         Ok(())
     }
@@ -402,24 +402,24 @@ src/
   ids.rs                 PointId and ListId
   parallel.rs            Parallelism, and the ordered map that plans maintenance
   lists/
-    mod.rs               PostingLists, Fit, AssignList, and ListError
+    mod.rs               Postings, Fit, AssignList, and ListError
     batch.rs             Checked batches, borrowed inserts and moves grouped by destination, and their errors
     packed/
-      mod.rs             PackedLists: batch validation, and attach and detach with point locations
+      mod.rs             Packed: batch validation, and attach and detach with point locations
       list.rs            Lists: lookup and lifecycle by ID; List: members and their packed rows
       plain.rs           Fit and AssignList for plain f32 and f16 rows
     format/
-      mod.rs             Sealed RowFormat contract
+      mod.rs             Sealed Format contract
       plain.rs           Plain<T> for f32 and f16
       minmax.rs          MinMax encoding and decoding
   centroids/
-    mod.rs               CentroidRouter and Assign<E>
-    flat.rs              FlatCentroids: dense table and exact routing
+    mod.rs               Router and Assign<E>
+    flat.rs              Flat: dense table and exact routing
   clustering.rs          Centers; KMeans: Lloyd's algorithm seeded with a list's first rows; and DimensionMismatch
   search.rs              SearchParams and query-only contracts, including SearchAccessor
   index/
-    mod.rs               IvfIndex, BatchError, seeded construction, pair publication, and shared planning
-    config.rs            IvfConfig, its Builder, SplitConfig, and MergeConfig
+    mod.rs               IVFIndex, BatchError, seeded construction, pair publication, and shared planning
+    config.rs            Config, its Builder, SplitConfig, and MergeConfig
     insert.rs            Route inserts; split full lists and reassign around the children
     delete.rs            Remove points; merge underfull lists into their neighbors
     query.rs             Probe centroids, scan live members, select top-k
@@ -441,16 +441,16 @@ tests/
 Three boundaries keep extensions local:
 
 - **Routing is not clustering.** A future `centroids/graph.rs` implements centroid lifecycle, filtered lookup, and batch assignment as one backend. The index never synchronizes graph edges. `Fit` supplies the stored rows to `KMeans` in `clustering.rs`, borrowing or converting them as the format requires. The index decides **when** to split; k-means decides **where** the child centers go.
-- **Encoding is not layout.** A new fixed-width encoding belongs beside `format/minmax.rs` and reuses `PackedLists`. Another layout, such as rows kept in slots or on disk, belongs beside `lists/packed/`, implements `PostingLists` with its own bookkeeping, and can specialize the computations over its rows. Neither changes the index. Lists with a new input element type need a centroid backend that supports `Assign` for that element; inputs that are not dense rows need the [input representation](#input-representation) revisited.
+- **Encoding is not layout.** A new fixed-width encoding belongs beside `format/minmax.rs` and reuses `Packed`. Another layout, such as rows kept in slots or on disk, belongs beside `lists/packed/`, implements `Postings` with its own bookkeeping, and can specialize the computations over its rows. Neither changes the index. Lists with a new input element type need a centroid backend that supports `Assign` for that element; inputs that are not dense rows need the [input representation](#input-representation) revisited.
 - **Search is not a build requirement.** `search.rs` owns the query-only contracts, not concrete backends. Searchable lists and centroid backends supply their implementations; `index/query.rs` composes them. The posting lists own membership and rows, not top-k.
 
-Expose the index and caller-facing configuration through the crate root and keep backend contracts available through their domain modules. Keep list internals and offsets private, and seal `RowFormat`. Add other modules and dependencies only when their first implementation lands.
+Expose the index and caller-facing configuration through the crate root and keep backend contracts available through their domain modules. Keep list internals and offsets private, and seal `Format`. Add other modules and dependencies only when their first implementation lands.
 
 ## Implementation conventions
 
 - Follow the [core provider contracts](../diskann/src/provider.rs): require a capability only on the operation that uses it. Do not require search for a build-only operation.
 - Use [typed IDs and sizes](../diskann-inmem/src/num.rs) to distinguish caller identities, list identities, and physical offsets. The first implementation uses distinct `u32` newtypes for point and list IDs; offsets stay private.
-- Use `NonZeroUsize` for every size that must be positive: row dimensions and widths (`Plain::new`, `RowFormat::logical_dim` and `encoded_width`, `PostingLists::dim`, `FlatCentroids::new`), `KMeans::k`, the split threshold, and the merge threshold and neighbor count. Where turning a feature off is a real choice, make it explicit with `Option<NonZeroUsize>`: `split.reassign_neighbors` is `None` for no reassignment. Keep `usize` where zero is an ordinary value: Lloyd's `iterations` (keep the seeds) and the `count` of `nearest_lists` (no neighbors). Internal counts and offsets, and the sizes that errors report, stay `usize`.
+- Use `NonZeroUsize` for every size that must be positive: row dimensions and widths (`Plain::new`, `Format::logical_dim` and `width`, `Postings::dim`, `Flat::new`), `KMeans::k`, the split threshold, and the merge threshold and neighbor count. Where turning a feature off is a real choice, make it explicit with `Option<NonZeroUsize>`: `split.reassign_neighbors` is `None` for no reassignment. Keep `usize` where zero is an ordinary value: Lloyd's `iterations` (keep the seeds) and the `count` of `nearest_lists` (no neighbors). Internal counts and offsets, and the sizes that errors report, stay `usize`.
 - Follow the [in-memory provider's publication order](../diskann-inmem/src/provider/mod.rs): validate and reserve, do the fallible work, such as encoding rows, then publish without another fallible step. Borrow state rather than exposing mutable maps or adding locks where `&mut self` already excludes readers.
 - Give a component's expected validation failures concrete types, as in the [in-memory ID map](../diskann-inmem/src/ids.rs). Every component reports a row or center of the wrong width as the shared [`DimensionMismatch`](src/clustering.rs), wrapped transparently in its own error type. It lives beside `Centers` because the lists, the router, and the index all depend on that module. Convert to [`ANNError`](../diskann/src/error/ann_error.rs) at algorithm boundaries with caller tracking; preserve the original cause of storage failures. Report bookkeeping that disagrees across structures, such as a point's location and its list's members, as a distinct error rather than panicking. A precondition that the caller guarantees by construction, such as the width of a row it encoded, is a debug assertion.
 - Keep error plumbing minimal: propagate with `?` and add no context. Let `#[from]` and `convert_error!` do conversions; convert an associated `Error` type with one `into_ann_result()`, as `diskann`'s graph index does. The posting lists share one error type, so the index propagates their errors with a bare `?`, and the lists wrap a format failure with one `map_err(ListError::storage)`.
@@ -461,7 +461,7 @@ Expose the index and caller-facing configuration through the crate root and keep
 These rules follow the in-memory provider's tests, such as [`repr/full.rs`](../diskann-inmem/src/repr/full.rs) and its [reference model](../diskann-inmem/src/repr/test/mod.rs).
 
 - **Where tests live.** Test one component in an inline `#[cfg(test)] mod tests` in its module, even when the test uses only public methods; these tests may also inspect private state or implement sealed traits. Put multi-step scenarios through the public API under `tests/`, one target per `src` module, using a directory with `main.rs` when a target needs several files.
-- **Write each behavior once.** Make a scenario generic over what varies and run it for each configuration, including degenerate shapes the code supports, such as one-coordinate rows. Integration tests can't name the sealed `RowFormat`, so they receive constructed lists and name the capabilities they exercise (`Fit + AssignList` for full maintenance). A macro that expands every scenario for each configuration keeps the configurations from drifting apart; covering `f16` or a new implementation is one line.
+- **Write each behavior once.** Make a scenario generic over what varies and run it for each configuration, including degenerate shapes the code supports, such as one-coordinate rows. Integration tests can't name the sealed `Format`, so they receive constructed lists and name the capabilities they exercise (`Fit + AssignList` for full maintenance). A macro that expands every scenario for each configuration keeps the configurations from drifting apart; covering `f16` or a new implementation is one line.
 - **Check against an independent reference.** Keep the expected state in a simple model, update it alongside the system, and after every step check everything a caller can observe through one shared checker. Compute expected values without the code under test, for example by widening `f16` with `half` rather than the fitting path's SIMD conversion. Read stored rows back through the computations over them: fitting one center per member with no iterations returns the rows. Where an exact reference would repeat the algorithm, as for the index, check its invariants after every step and work small cases out by hand.
 - **Make runs reproducible and failures specific.** Generate data through a small per-element trait, shared in `tests/common`, from a `StdRng` with a fixed seed. Sample coordinates from a coarse grid, multiples of 1/64, so that sums and products of a few coordinates are exact in `f32` in any order: then a matrix product ranks centers exactly as direct squared distances do, and equal rows tie exactly. Pass a context naming the configuration, seed, and step into shared checkers, and include it in every assertion message.
 - **Cover failures, not just success.** Check that a rejected call changes nothing, and follow it with a retry. Match errors by variant with `assert_matches!`.

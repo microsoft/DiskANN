@@ -14,11 +14,11 @@ use std::{
 use diskann::{error::IntoANNResult, ANNResult};
 use diskann_utils::views::rowmajor;
 
-use super::{BatchError, Candidates, IvfIndex};
+use super::{BatchError, Candidates, IVFIndex};
 use crate::{
-    centroids::{Assign, CentroidRouter},
+    centroids::{Assign, Router},
     clustering::Centers,
-    lists::{AssignList, Fit, Moves, MovesTo, RoutedInsert},
+    lists::{AssignList, Fit, Moves, MovesTo, RoutedBatch},
     ListId, Parallelism, PointId,
 };
 
@@ -30,10 +30,10 @@ struct SplitPlan {
     members: Vec<Vec<PointId>>,
 }
 
-impl<L, C> IvfIndex<L, C>
+impl<L, C> IVFIndex<L, C>
 where
     L: Fit + AssignList + Sync,
-    C: CentroidRouter + Sync,
+    C: Router + Sync,
 {
     /// Insert row `i` of `rows` as `ids[i]`, routed to its nearest list. Then split each list
     /// that the batch filled to the split threshold, and let points move between every new list
@@ -41,7 +41,7 @@ where
     ///
     /// # Errors
     /// [`BatchError::Rejected`] if the batch is invalid; see
-    /// [`PostingLists::insert`](crate::lists::PostingLists::insert). [`BatchError::Unfinished`] if
+    /// [`Postings::insert`](crate::lists::Postings::insert). [`BatchError::Unfinished`] if
     /// maintenance fails after the points are inserted, and [`BatchError::Broken`] if the posting
     /// lists report broken bookkeeping.
     pub fn insert_batch(
@@ -58,7 +58,7 @@ where
             .assign(rows)
             .into_ann_result()
             .and_then(|destinations| {
-                let batch = RoutedInsert::try_new(ids, rows, &destinations)?;
+                let batch = RoutedBatch::try_new(ids, rows, &destinations)?;
                 self.lists.insert(&batch)?;
                 Ok(batch.arrivals().map(|(list, _)| list).collect::<Vec<_>>())
             })
@@ -66,10 +66,10 @@ where
 
         let threshold = self.config.split().threshold.get();
         let parents = self.select_lists(touched, |len| len >= threshold);
-        
+
         self.split(&parents, parallelism)
             .and_then(|children| match self.config.split().reassign_neighbors {
-                Some(neighbors) => self.reassign_around(&children, neighbors, parallelism),
+                Some(neighbors) => self.reassign(&children, neighbors, parallelism),
                 None => Ok(()),
             })
             .map_err(BatchError::unfinished)
@@ -87,9 +87,7 @@ where
     }
 
     fn plan_split(&self, parent: ListId) -> ANNResult<SplitPlan> {
-        let children = self
-            .lists
-            .fit_centers(parent, &self.config.split().kmeans)?;
+        let children = self.lists.fit(parent, &self.config.split().kmeans)?;
         let members = self.lists.assign_list(parent, &children)?;
         Ok(SplitPlan {
             parent,
@@ -141,7 +139,7 @@ where
     /// Let points move between each new child and its `neighbors` nearest lists: a child's
     /// members may move to the lists it chose, and a chosen list's members may move to the
     /// children that chose it.
-    fn reassign_around(
+    fn reassign(
         &mut self,
         children: &[ListId],
         neighbors: NonZeroUsize,

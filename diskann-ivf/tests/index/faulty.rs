@@ -13,7 +13,7 @@ use std::{
 
 use diskann_ivf::{
     clustering::{Centers, KMeans},
-    lists::{AssignList, Fit, ListError, Moves, PostingLists, RoutedInsert},
+    lists::{AssignList, Fit, ListError, Moves, Postings, RoutedBatch},
     ListId, PointId,
 };
 
@@ -76,7 +76,7 @@ impl<L> Faulty<L> {
     }
 }
 
-impl<L: PostingLists> PostingLists for Faulty<L> {
+impl<L: Postings> Postings for Faulty<L> {
     type Element = L::Element;
 
     fn dim(&self) -> NonZeroUsize {
@@ -99,11 +99,11 @@ impl<L: PostingLists> PostingLists for Faulty<L> {
         self.inner.create_list(list)
     }
 
-    fn retire_empty_list(&mut self, list: ListId) -> Result<(), ListError> {
-        self.inner.retire_empty_list(list)
+    fn retire_list(&mut self, list: ListId) -> Result<(), ListError> {
+        self.inner.retire_list(list)
     }
 
-    fn insert(&mut self, batch: &RoutedInsert<'_, L::Element>) -> Result<(), ListError> {
+    fn insert(&mut self, batch: &RoutedBatch<'_, L::Element>) -> Result<(), ListError> {
         self.inner.insert(batch)
     }
 
@@ -118,9 +118,9 @@ impl<L: PostingLists> PostingLists for Faulty<L> {
 }
 
 impl<L: Fit> Fit for Faulty<L> {
-    fn fit_centers(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError> {
+    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError> {
         self.fault.check(Call::Fit)?;
-        self.inner.fit_centers(list, kmeans)
+        self.inner.fit(list, kmeans)
     }
 }
 

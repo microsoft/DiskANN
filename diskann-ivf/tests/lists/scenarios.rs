@@ -11,7 +11,7 @@ use std::{assert_matches, num::NonZeroUsize};
 use diskann::ANNError;
 use diskann_ivf::{
     clustering::{Centers, KMeans, KMeansError},
-    lists::{AssignList, Fit, ListError, Moves, RoutedInsert},
+    lists::{AssignList, Fit, ListError, Moves, RoutedBatch},
     ListId, PointId,
 };
 use diskann_utils::views::rowmajor;
@@ -165,7 +165,7 @@ where
     };
 
     let fresh_ids = [fresh];
-    let batch = RoutedInsert::try_new(&fresh_ids, wide, &[A]).unwrap();
+    let batch = RoutedBatch::try_new(&fresh_ids, wide, &[A]).unwrap();
     let err = h.rejected("insert of a wide row", |l| l.insert(&batch));
     assert_matches!(err, DimensionMismatch(found) if found == mismatch);
     let err = h.insert_rejected(&[100, 1], &[A, B]);
@@ -184,7 +184,7 @@ where
     let err = h.rejected("delete of an unknown ID", |l| l.delete(&[live, fresh]));
     assert_matches!(err, UnknownPoint(id) if id == fresh);
 
-    let err = h.rejected("retirement of a nonempty list", |l| l.retire_empty_list(A));
+    let err = h.rejected("retirement of a nonempty list", |l| l.retire_list(A));
     assert_matches!(
         err,
         ListNotEmpty {
@@ -194,14 +194,14 @@ where
     );
     let err = h.rejected("creation of a live list", |l| l.create_list(A));
     assert_matches!(err, ListAlreadyExists(A));
-    let err = h.rejected("retirement of an unknown list", |l| l.retire_empty_list(C));
+    let err = h.rejected("retirement of an unknown list", |l| l.retire_list(C));
     let err = ANNError::from(err);
     assert_matches!(err.downcast_ref::<ListError>(), Some(UnknownList(C)));
 
     let two = KMeans::new(NonZeroUsize::new(2).unwrap(), 1);
-    let err = h.rejected("fit of an unknown list", |l| l.fit_centers(C, &two));
+    let err = h.rejected("fit of an unknown list", |l| l.fit(C, &two));
     assert_matches!(err, UnknownList(C));
-    let err = h.rejected("fit of a list smaller than k", |l| l.fit_centers(B, &two));
+    let err = h.rejected("fit of a list smaller than k", |l| l.fit(B, &two));
     assert_matches!(err, Fit(KMeansError::TooFewRows { rows: 1, k: 2 }));
     let centers = Centers::new(rowmajor::Owned::from_element(1, dim + 1, 0.0)).unwrap();
     let err = h.rejected("assigning to wide centers", |l| l.assign_list(A, &centers));
