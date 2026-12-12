@@ -16,7 +16,7 @@ use diskann::ANNError;
 use diskann_utils::views::rowmajor::LayoutError;
 use thiserror::Error;
 
-pub use batch::{Moves, MovesTo, RoutedInsert};
+pub use batch::{Moves, MovesTo, RepeatedPoint, RoutedInsert, RoutedInsertError};
 pub use format::{LengthMismatch, Plain};
 pub use packed::PackedLists;
 
@@ -118,16 +118,10 @@ pub enum ListError {
     UnknownList(ListId),
     #[error("cannot retire nonempty {list:?} ({members} members)")]
     ListNotEmpty { list: ListId, members: usize },
-    #[error("expected one destination per point: {ids} IDs, {destinations} destinations")]
-    DestinationCountMismatch { ids: usize, destinations: usize },
-    #[error("expected one row per point: {ids} IDs, {rows} rows")]
-    RowCountMismatch { ids: usize, rows: usize },
     #[error(transparent)]
     DimensionMismatch(#[from] DimensionMismatch),
     #[error("{0:?} is already live")]
     PointAlreadyPresent(PointId),
-    #[error("{0:?} appears more than once in the batch")]
-    RepeatedPoint(PointId),
     #[error("unknown point {0:?}")]
     UnknownPoint(PointId),
     #[error("could not reserve space for the lists")]

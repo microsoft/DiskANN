@@ -157,7 +157,7 @@ mod tests {
             lists.create_list(LIST)?;
             let rows = sample(ids.len() * dim);
             let view = rowmajor::Ref::try_from_data(rows.as_slice(), ids.len(), dim).unwrap();
-            lists.insert(&RoutedInsert::try_new(&ids, view, &destinations)?)?;
+            lists.insert(&RoutedInsert::try_new(&ids, view, &destinations).unwrap())?;
 
             for count in [1, 2, 5] {
                 let ctx = format!("seed {seed:#x}, dim {dim}, {count} centers");
@@ -189,8 +189,8 @@ mod tests {
         let ids = [9, 2, 4].map(PointId::new);
         let rows = [2048.0, 2050.0, 2048.0].map(f16::from_f32);
         let destinations = [LIST; 3];
-        let batch =
-            RoutedInsert::try_new(&ids, rowmajor::Ref::column_vector(&rows), &destinations)?;
+        let batch = RoutedInsert::try_new(&ids, rowmajor::Ref::column_vector(&rows), &destinations)
+            .unwrap();
         lists.insert(&batch)?;
 
         // All three centers would round to 2048 in f16.

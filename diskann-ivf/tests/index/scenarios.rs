@@ -10,8 +10,9 @@ use std::num::NonZeroUsize;
 
 use diskann_ivf::{
     centroids::{Assign, FlatCentroids},
+    config,
     lists::{AssignList, Fit, PackedLists, Plain},
-    IvfConfig, KMeans, MergeConfig, Parallelism, SplitConfig,
+    KMeans, Parallelism,
 };
 use diskann_utils::views::rowmajor;
 use half::f16;
@@ -68,16 +69,15 @@ where
     const ROUNDS: u32 = 12;
     const BATCH: u32 = 10;
 
-    let split = SplitConfig {
-        threshold: NonZeroUsize::new(12).unwrap(),
-        kmeans: KMeans::new(NonZeroUsize::new(2).unwrap(), 3),
-        reassign_neighbors: Some(NonZeroUsize::new(2).unwrap()),
-    };
-    let merge = MergeConfig {
-        threshold: NonZeroUsize::new(4).unwrap(),
-        neighbors: NonZeroUsize::new(2).unwrap(),
-    };
-    let config = IvfConfig::new(split, merge).unwrap();
+    let config = config::Builder::new(
+        12,
+        KMeans::new(NonZeroUsize::new(2).unwrap(), 3),
+        Some(2),
+        4,
+        2,
+    )
+    .build()
+    .unwrap();
 
     let dim = lists.dim().get();
     let mut rng = StdRng::seed_from_u64(SEED);

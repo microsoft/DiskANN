@@ -207,10 +207,11 @@ where
     /// Attempt an insert of new rows that the lists must reject, and return the error.
     pub(crate) fn insert_rejected(&mut self, ids: &[u32], lists: &[ListId]) -> ListError {
         let data = self.sample_rows(ids.len());
-        let dim = self.dim();
+        let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
+        let points = point_ids(ids);
+        let batch = RoutedInsert::try_new(&points, rows, lists).unwrap();
         self.rejected(&format!("insert of {ids:?} into {lists:?}"), |l| {
-            let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), dim).unwrap();
-            l.insert(&RoutedInsert::try_new(&point_ids(ids), rows, lists)?)
+            l.insert(&batch)
         })
     }
 

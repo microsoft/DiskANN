@@ -11,7 +11,7 @@
 //! The router searches centroids, the lists compute over their rows, and the index decides what
 //! changes and in which order.
 
-mod config;
+pub mod config;
 mod delete;
 mod insert;
 
@@ -230,17 +230,9 @@ mod tests {
     #[test]
     fn planned_moves_leave_out_the_list_itself() -> ANNResult<()> {
         let one = NonZeroUsize::MIN;
-        let split = SplitConfig {
-            threshold: NonZeroUsize::new(8).unwrap(),
-            kmeans: KMeans::new(NonZeroUsize::new(2).unwrap(), 1),
-            reassign_neighbors: None,
-        };
-        let merge = MergeConfig {
-            threshold: one,
-            neighbors: one,
-        };
+        let kmeans = KMeans::new(NonZeroUsize::new(2).unwrap(), 1);
         let mut index = IvfIndex::with_seeds(
-            IvfConfig::new(split, merge)?,
+            config::Builder::new(8, kmeans, None, 1, 1).build()?,
             PackedLists::new(Plain::<f32>::new(one)),
             FlatCentroids::new(one),
             rowmajor::Ref::column_vector(&[0.0, 10.0]),

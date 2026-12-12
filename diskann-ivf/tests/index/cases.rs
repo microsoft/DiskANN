@@ -10,9 +10,9 @@ use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc};
 use diskann::ANNResult;
 use diskann_ivf::{
     centroids::{CentroidChange, CentroidRouter, FlatCentroids},
+    config,
     lists::{AssignList, Fit, PackedLists, Plain, PostingLists},
-    DimensionMismatch, IvfConfig, IvfIndex, KMeans, ListId, MergeConfig, Parallelism, SeedError,
-    SplitConfig,
+    DimensionMismatch, IvfIndex, KMeans, ListId, Parallelism, SeedError,
 };
 use diskann_utils::views::rowmajor;
 
@@ -25,10 +25,6 @@ const SEED: u64 = 0x243f_6a88_85a3_08d3;
 /// Every case is one-dimensional.
 const DIM: NonZeroUsize = NonZeroUsize::MIN;
 
-fn config(split: SplitConfig, merge: MergeConfig) -> IvfConfig {
-    IvfConfig::new(split, merge).unwrap()
-}
-
 fn kmeans(k: usize, iterations: usize) -> KMeans {
     KMeans::new(NonZeroUsize::new(k).unwrap(), iterations)
 }
@@ -39,33 +35,15 @@ fn ids(ids: &[u32]) -> Option<BTreeSet<u32>> {
 
 /// Lists at `seeds` over the one-coordinate rows of `lists`, which split in two at 4 points. The
 /// cases that use them delete nothing, so nothing merges.
-fn splitting<L>(
-    lists: L,
-    seeds: &[f32],
-    reassign_neighbors: Option<NonZeroUsize>,
-    ctx: &str,
-) -> Harness<L>
+fn splitting<L>(lists: L, seeds: &[f32], reassign_neighbors: Option<usize>, ctx: &str) -> Harness<L>
 where
     L: Fit<Element = f32> + AssignList + Sync,
 {
-    let split = SplitConfig {
-        threshold: NonZeroUsize::new(4).unwrap(),
-        kmeans: kmeans(2, 5),
-        reassign_neighbors,
-    };
-    let merge = MergeConfig {
-        threshold: NonZeroUsize::MIN,
-        neighbors: NonZeroUsize::MIN,
-    };
+    let config = config::Builder::new(4, kmeans(2, 5), reassign_neighbors, 1, 1)
+        .build()
+        .unwrap();
     let seeds = rowmajor::Ref::column_vector(seeds);
-    Harness::new(
-        config(split, merge),
-        Parallelism::Sequential,
-        lists,
-        seeds,
-        SEED,
-        ctx,
-    )
+    Harness::new(config, Parallelism::Sequential, lists, seeds, SEED, ctx)
 }
 
 /// Lists start at 0 and 10, and the point at 5.5 goes to list 1. Four points then fill list 0,
@@ -93,12 +71,7 @@ fn a_split_moves_each_point_to_its_nearest_child() {
 #[test]
 fn a_split_pulls_nearby_points_into_its_children() {
     let lists = PackedLists::new(Plain::<f32>::new(DIM));
-    let mut h = splitting(
-        lists,
-        &[0.0, 10.0],
-        Some(NonZeroUsize::new(2).unwrap()),
-        "pull",
-    );
+    let mut h = splitting(lists, &[0.0, 10.0], Some(2), "pull");
     let [far, low, high] = [1, 2, 3].map(ListId::new);
 
     h.insert(&[1], &[5.5]);
@@ -115,12 +88,7 @@ fn a_split_pulls_nearby_points_into_its_children() {
 #[test]
 fn a_tie_keeps_a_point_in_its_list() {
     let lists = PackedLists::new(Plain::<f32>::new(DIM));
-    let mut h = splitting(
-        lists,
-        &[0.0, 4.0],
-        Some(NonZeroUsize::new(2).unwrap()),
-        "tie",
-    );
+    let mut h = splitting(lists, &[0.0, 4.0], Some(2), "tie");
     let [own, low, high] = [1, 2, 3].map(ListId::new);
 
     h.insert(&[1], &[2.75]);
@@ -177,18 +145,11 @@ fn broken_bookkeeping_is_reported() {
 /// other, so neither has a neighbor to merge into, and both stay.
 #[test]
 fn underfull_lists_merge_into_their_nearest_neighbors() {
-    let split = SplitConfig {
-        threshold: NonZeroUsize::new(100).unwrap(),
-        kmeans: kmeans(2, 1),
-        reassign_neighbors: None,
-    };
-    let merge = MergeConfig {
-        threshold: NonZeroUsize::new(2).unwrap(),
-        neighbors: NonZeroUsize::new(2).unwrap(),
-    };
+    let config = config::Builder::new(100, kmeans(2, 1), None, 2, 2)
+        .build()
+        .unwrap();
     let lists = PackedLists::new(Plain::<f32>::new(DIM));
     let seeds = rowmajor::Ref::column_vector(&[0.0, 10.0, 20.0]);
-    let config = config(split, merge);
     let mut h = Harness::new(config, Parallelism::Sequential, lists, seeds, SEED, "merge");
     let [low, middle, high] = [0, 1, 2].map(ListId::new);
 
@@ -213,19 +174,12 @@ fn underfull_lists_merge_into_their_nearest_neighbors() {
 /// to the nearer neighbor, list 2.
 #[test]
 fn a_failed_merge_keeps_its_list() {
-    let split = SplitConfig {
-        threshold: NonZeroUsize::new(100).unwrap(),
-        kmeans: kmeans(2, 1),
-        reassign_neighbors: None,
-    };
-    let merge = MergeConfig {
-        threshold: NonZeroUsize::new(4).unwrap(),
-        neighbors: NonZeroUsize::new(2).unwrap(),
-    };
+    let config = config::Builder::new(100, kmeans(2, 1), None, 4, 2)
+        .build()
+        .unwrap();
     let fault = Arc::<Fault>::default();
     let lists = Faulty::new(PackedLists::new(Plain::<f32>::new(DIM)), fault.clone());
     let seeds = rowmajor::Ref::column_vector(&[0.0, 10.0, 20.0]);
-    let config = config(split, merge);
     let mut h = Harness::new(
         config,
         Parallelism::Sequential,
@@ -262,16 +216,9 @@ fn a_failed_merge_keeps_its_list() {
 fn seeds_must_fit_empty_lists_and_an_empty_router() {
     type Index = IvfIndex<PackedLists<Plain<f32>>>;
 
-    let split = SplitConfig {
-        threshold: NonZeroUsize::new(4).unwrap(),
-        kmeans: kmeans(2, 1),
-        reassign_neighbors: Some(NonZeroUsize::MIN),
-    };
-    let merge = MergeConfig {
-        threshold: NonZeroUsize::MIN,
-        neighbors: NonZeroUsize::MIN,
-    };
-    let config = config(split, merge);
+    let config = config::Builder::new(4, kmeans(2, 1), Some(1), 1, 1)
+        .build()
+        .unwrap();
     let lists = || PackedLists::new(Plain::<f32>::new(DIM));
     let error = |result: ANNResult<Index>| result.unwrap_err().downcast::<SeedError>().unwrap();
     let seeds = rowmajor::Ref::column_vector(&[1.0]);

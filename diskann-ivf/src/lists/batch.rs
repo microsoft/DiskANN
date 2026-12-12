@@ -6,9 +6,30 @@
 use std::collections::{BTreeMap, HashSet};
 
 use diskann_utils::views::rowmajor::{self, Matrix};
+use thiserror::Error;
 
-use super::ListError;
 use crate::{ListId, PointId};
+
+/// Errors from [`RoutedInsert::try_new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum RoutedInsertError {
+    #[error("expected one destination per point: {ids} IDs, {destinations} destinations")]
+    DestinationCountMismatch { ids: usize, destinations: usize },
+    #[error("expected one row per point: {ids} IDs, {rows} rows")]
+    RowCountMismatch { ids: usize, rows: usize },
+    #[error(transparent)]
+    RepeatedPoint(#[from] RepeatedPoint),
+}
+
+diskann::convert_error!(RoutedInsertError);
+
+/// A batch names a point more than once. [`Moves::try_new`] returns it alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("{0:?} appears more than once in the batch")]
+pub struct RepeatedPoint(pub PointId);
+
+diskann::convert_error!(RepeatedPoint);
 
 /// A borrowed insert batch: distinct point IDs, each with one row and one destination.
 ///
@@ -31,15 +52,15 @@ impl<'a, E> RoutedInsert<'a, E> {
         ids: &'a [PointId],
         rows: rowmajor::Ref<'a, E>,
         destinations: &'a [ListId],
-    ) -> Result<Self, ListError> {
+    ) -> Result<Self, RoutedInsertError> {
         if destinations.len() != ids.len() {
-            return Err(ListError::DestinationCountMismatch {
+            return Err(RoutedInsertError::DestinationCountMismatch {
                 ids: ids.len(),
                 destinations: destinations.len(),
             });
         }
         if rows.nrows() != ids.len() {
-            return Err(ListError::RowCountMismatch {
+            return Err(RoutedInsertError::RowCountMismatch {
                 ids: ids.len(),
                 rows: rows.nrows(),
             });
@@ -97,7 +118,7 @@ pub struct Moves {
 impl Moves {
     /// # Errors
     /// A point appears more than once across the groups.
-    pub fn try_new(groups: Vec<MovesTo>) -> Result<Self, ListError> {
+    pub fn try_new(groups: Vec<MovesTo>) -> Result<Self, RepeatedPoint> {
         let arrivals = count_arrivals(routes(&groups))?;
         Ok(Self { groups, arrivals })
     }
@@ -123,12 +144,12 @@ fn routes(groups: &[MovesTo]) -> impl Iterator<Item = (PointId, ListId)> + '_ {
 /// Check that no point repeats, and count the points bound for each list.
 fn count_arrivals(
     routes: impl Iterator<Item = (PointId, ListId)>,
-) -> Result<BTreeMap<ListId, usize>, ListError> {
+) -> Result<BTreeMap<ListId, usize>, RepeatedPoint> {
     let mut seen = HashSet::with_capacity(routes.size_hint().0);
     let mut arrivals = BTreeMap::new();
     for (id, to) in routes {
         if !seen.insert(id) {
-            return Err(ListError::RepeatedPoint(id));
+            return Err(RepeatedPoint(id));
         }
         *arrivals.entry(to).or_default() += 1;
     }
@@ -147,14 +168,14 @@ mod tests {
         let rows = rowmajor::Ref::column_vector(&[1.0, 2.0]);
         assert_matches!(
             RoutedInsert::try_new(&ids, rows, &[]),
-            Err(ListError::DestinationCountMismatch {
+            Err(RoutedInsertError::DestinationCountMismatch {
                 ids: 1,
                 destinations: 0
             })
         );
         assert_matches!(
             RoutedInsert::try_new(&ids, rows, &[ListId::new(0)]),
-            Err(ListError::RowCountMismatch { ids: 1, rows: 2 })
+            Err(RoutedInsertError::RowCountMismatch { ids: 1, rows: 2 })
         );
     }
 
@@ -170,7 +191,7 @@ mod tests {
         let ids = [4, 9, 4].map(PointId::new);
         assert_matches!(
             RoutedInsert::try_new(&ids, rows, &destinations),
-            Err(ListError::RepeatedPoint(id)) if id == ids[0]
+            Err(RoutedInsertError::RepeatedPoint(RepeatedPoint(id))) if id == ids[0]
         );
     }
 
@@ -194,7 +215,7 @@ mod tests {
 
         assert_matches!(
             Moves::try_new(vec![group(high, &[4]), group(low, &[9, 4])]),
-            Err(ListError::RepeatedPoint(id)) if id == PointId::new(4)
+            Err(RepeatedPoint(id)) if id == PointId::new(4)
         );
     }
 }

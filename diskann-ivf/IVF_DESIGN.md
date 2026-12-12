@@ -81,7 +81,7 @@ struct Moves { /* groups, and counts per destination; built by `Moves::try_new` 
 ```
 
 - **All or nothing:** A call that returns an error changes nothing, so a caller never has to ask which part of a batch was applied. The exception is `ListError::Inconsistent`, which reports broken bookkeeping: a bug, not bad input. Discard the lists after one.
-- **Errors:** Every implementation reports the same [`ListError`](src/lists/mod.rs), so callers match validation failures by variant without downcasting, and the index propagates them with a bare `?`. An implementation's own failure, such as a row format rejecting a row, travels in `ListError::Storage` as an `ANNError`; converting a `ListError` to `ANNError` forwards it unchanged.
+- **Errors:** Every implementation reports the same [`ListError`](src/lists/mod.rs), so callers match validation failures by variant without downcasting, and the index propagates them with a bare `?`. The batch constructors check no list state, so they report a malformed batch with their own errors, [`RoutedInsertError` and `RepeatedPoint`](src/lists/batch.rs), before any list sees it. An implementation's own failure, such as a row format rejecting a row, travels in `ListError::Storage` as an `ANNError`; converting a `ListError` to `ANNError` forwards it unchanged.
 - **Growth:** A call that adds points or lists reserves room for them before its first change, and reports a failure to reserve as `ListError::Reserve` rather than aborting.
 - **List lifecycle:** The index supplies list IDs; the lists never issue or recycle them. `members` distinguishes an empty live list (`Some(&[])`) from an unknown or retired list (`None`). Retirement rejects a nonempty list. `with_seeds` uses `is_empty` to require lists that hold nothing.
 - **Insert and delete:** `RoutedInsert::try_new` borrows the inputs and proves everything that depends only on them: one row and one destination per ID, and no repeated ID. It also counts the points bound for each destination, so `arrivals` gives the lists that the batch touches, in `ListId` order, without asking the lists. The lists check only their own state: the row width, that no ID is already live, and that every destination is live. `insert` takes the batch by reference and returns nothing; the index selects split candidates from the batch's arrivals. Delete treats its IDs as a set: repeating a live ID deletes it once; an unknown ID rejects the batch. Its touched lists depend on where the points live, so `delete` returns them, sorted by `ListId`.
@@ -348,7 +348,7 @@ impl<L: AssignList + Sync, C: CentroidRouter + Sync> IvfIndex<L, C> {
 }
 ```
 
-**Configuration:** `IvfConfig::new(split, merge)` checks only that a split fits at least two children and that the split threshold leaves a row for each. A builder like `diskann`'s graph `Config` can replace it later. `with_seeds` requires an empty router, empty lists, and seeds as wide as the lists' rows, and opens one list per seed.
+**Configuration:** Build an `IvfConfig` with [`config::Builder`](src/index/config.rs), modeled on `diskann`'s graph-config builder. Every parameter is a required argument of `Builder::new`, with no defaults: the split threshold, k-means, the reassignment neighbors (`None` for none), and the merge threshold and neighbors. Counts are plain `usize`, and `build` reports a zero count as `ConfigError::Zero` with its name, then checks that a split fits at least two children and that the split threshold leaves a row for each. `IvfConfig::new(split, merge)` makes the same checks on the public `SplitConfig` and `MergeConfig`. `with_seeds` requires an empty router, empty lists, and seeds as wide as the lists' rows, and opens one list per seed.
 
 **Rounds:** Each maintenance round plans its changes from `&self`, in parallel under `Parallelism::Rayon`, then commits the plans in `ListId` order from `&mut self`. The router searches centroids, the posting lists compute over their rows, and the index decides what changes:
 
@@ -403,7 +403,7 @@ src/
   parallel.rs            Parallelism, and the ordered map that plans maintenance
   lists/
     mod.rs               PostingLists, Fit, AssignList, and ListError
-    batch.rs             Checked batches: borrowed inserts, and moves grouped by destination
+    batch.rs             Checked batches, borrowed inserts and moves grouped by destination, and their errors
     packed/
       mod.rs             PackedLists: batch validation, and attach and detach with point locations
       list.rs            Lists: lookup and lifecycle by ID; List: members and their packed rows
@@ -419,7 +419,7 @@ src/
   search.rs              SearchParams and query-only contracts, including SearchAccessor
   index/
     mod.rs               IvfIndex, BatchError, seeded construction, pair publication, and shared planning
-    config.rs            IvfConfig, SplitConfig, and MergeConfig
+    config.rs            IvfConfig, its Builder, SplitConfig, and MergeConfig
     insert.rs            Route inserts; split full lists and reassign around the children
     delete.rs            Remove points; merge underfull lists into their neighbors
     query.rs             Probe centroids, scan live members, select top-k

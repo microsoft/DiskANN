@@ -230,7 +230,8 @@ mod tests {
     ) -> Result<(), ListError> {
         let points = ids(points);
         let batch =
-            RoutedInsert::try_new(&points, rowmajor::Ref::column_vector(values), destinations)?;
+            RoutedInsert::try_new(&points, rowmajor::Ref::column_vector(values), destinations)
+                .unwrap();
         lists.insert(&batch)
     }
 
@@ -265,20 +266,23 @@ mod tests {
             &[LIST; 4],
         )?;
         insert_column(&mut lists, &[20, 21], &[5.0, 6.0], &[OTHER; 2])?;
-        lists.reassign(&Moves::try_new(vec![
-            MovesTo {
-                to: OTHER,
-                points: ids(&[10, 13]),
-            },
-            MovesTo {
-                to: LIST,
-                points: ids(&[20]),
-            },
-            MovesTo {
-                to: OTHER,
-                points: ids(&[11]),
-            },
-        ])?)?;
+        lists.reassign(
+            &Moves::try_new(vec![
+                MovesTo {
+                    to: OTHER,
+                    points: ids(&[10, 13]),
+                },
+                MovesTo {
+                    to: LIST,
+                    points: ids(&[20]),
+                },
+                MovesTo {
+                    to: OTHER,
+                    points: ids(&[11]),
+                },
+            ])
+            .unwrap(),
+        )?;
         // 13 first fills 10's slot in LIST, then fills 20's slot in OTHER.
         assert_eq!(
             lists.members(OTHER),
@@ -315,7 +319,8 @@ mod tests {
         let moves = Moves::try_new(vec![MovesTo {
             to: OTHER,
             points: vec![id],
-        }])?;
+        }])
+        .unwrap();
         assert_matches!(corrupted()?.reassign(&moves), Err(ListError::Inconsistent(bad)) if bad == id);
         Ok(())
     }

@@ -173,33 +173,21 @@ where
         actual: dim + 1,
     };
 
-    let err = h.rejected("insert of a wide row", |l| {
-        l.insert(&RoutedInsert::try_new(&[fresh], wide, &[A])?)
-    });
+    let fresh_ids = [fresh];
+    let batch = RoutedInsert::try_new(&fresh_ids, wide, &[A]).unwrap();
+    let err = h.rejected("insert of a wide row", |l| l.insert(&batch));
     assert_matches!(err, DimensionMismatch(found) if found == mismatch);
-    let err = h.insert_rejected(&[100, 100], &[A, B]);
-    assert_matches!(err, RepeatedPoint(id) if id == fresh);
     let err = h.insert_rejected(&[100, 1], &[A, B]);
     assert_matches!(err, PointAlreadyPresent(id) if id == live);
     let err = h.insert_rejected(&[100, 101], &[A, C]);
     assert_matches!(err, UnknownList(C));
 
-    let err = h.rejected("move of an unknown ID", |l| {
-        l.reassign(&Moves::try_new(vec![moves_to(B, &[1, 100])])?)
-    });
+    let moves = Moves::try_new(vec![moves_to(B, &[1, 100])]).unwrap();
+    let err = h.rejected("move of an unknown ID", |l| l.reassign(&moves));
     assert_matches!(err, UnknownPoint(id) if id == fresh);
-    let err = h.rejected("a no-op repeated in a later group", |l| {
-        l.reassign(&Moves::try_new(vec![
-            moves_to(A, &[1, 2]),
-            moves_to(B, &[3, 1]),
-        ])?)
-    });
-    assert_matches!(err, RepeatedPoint(id) if id == live);
+    let moves = Moves::try_new(vec![moves_to(B, &[1, 2]), moves_to(C, &[3])]).unwrap();
     let err = h.rejected("unknown destination in the last group", |l| {
-        l.reassign(&Moves::try_new(vec![
-            moves_to(B, &[1, 2]),
-            moves_to(C, &[3]),
-        ])?)
+        l.reassign(&moves)
     });
     assert_matches!(err, UnknownList(C));
     let err = h.rejected("delete of an unknown ID", |l| l.delete(&[live, fresh]));
