@@ -400,8 +400,7 @@ Organize by responsibility, with interchangeable implementations next to their c
 
 ```text
 src/
-  lib.rs                 Public entry points and re-exports
-  ids.rs                 ListId
+  lib.rs                 Public entry points, re-exports, and ListId
   parallel.rs            Parallelism, and the ordered map that plans maintenance
   lists/
     mod.rs               Postings, Fit, AssignList, and ListError
