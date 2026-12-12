@@ -12,8 +12,7 @@ use diskann_quantization::algorithms::kmeans::lloyds::{lloyds, LloydsError};
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use thiserror::Error;
 
-/// One or more `f32` centers of equal width: the children fitted for a split, or the centroids
-/// of the lists that points may move to. Row `i` is center `i`.
+/// One or more `f32` centers of equal width, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Centers {
     /// At least one row.
@@ -21,22 +20,23 @@ pub struct Centers {
 }
 
 impl Centers {
-    /// `None` if `values` has no rows.
+    /// Construct a new [`Centers`] with one center per row of `values`, or return `None` if
+    /// `values` has no rows.
     pub fn new(values: rowmajor::Owned<f32>) -> Option<Self> {
         (values.nrows() > 0).then_some(Self { values })
     }
 
-    /// Number of coordinates in each center.
+    /// Return the number of coordinates in each center.
     pub fn dim(&self) -> usize {
         self.values.ncols()
     }
 
-    /// The centers, in order.
+    /// Return the centers, in order.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &[f32]> + '_ {
         self.values.rows()
     }
 
-    /// The centers as one matrix: row `i` is center `i`.
+    /// Return the centers as one matrix, with center `i` in row `i`.
     pub fn as_matrix(&self) -> rowmajor::Ref<'_, f32> {
         self.values.as_view()
     }
@@ -46,11 +46,14 @@ impl Centers {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("expected {expected} coordinates but found {actual}")]
 pub struct DimensionMismatch {
+    /// The required number of coordinates.
     pub expected: usize,
+    /// The number of coordinates found.
     pub actual: usize,
 }
 
 impl DimensionMismatch {
+    /// Return an error unless `actual == expected`.
     pub(crate) fn check(expected: usize, actual: usize) -> Result<(), Self> {
         if expected == actual {
             Ok(())
@@ -80,12 +83,13 @@ pub struct KMeans {
 }
 
 impl KMeans {
-    /// Fit `k` centers with `iterations` rounds of Lloyd's algorithm.
+    /// Construct a new [`KMeans`] that fits `k` centers with `iterations` rounds of Lloyd's
+    /// algorithm. With no iterations, [`Self::fit`] returns the first `k` rows.
     pub const fn new(k: NonZeroUsize, iterations: usize) -> Self {
         Self { k, iterations }
     }
 
-    /// The number of centers to fit.
+    /// Return the number of centers to fit.
     pub const fn k(&self) -> NonZeroUsize {
         self.k
     }
@@ -96,7 +100,9 @@ impl KMeans {
     /// the origin.
     ///
     /// # Errors
-    /// `rows` has fewer than `k` rows, or too many for Lloyd's algorithm to pack.
+    ///
+    /// Returns [`KMeansError::TooFewRows`] if `rows` has fewer than `k` rows, and
+    /// [`KMeansError::Lloyds`] if Lloyd's algorithm cannot pack them.
     pub fn fit(&self, rows: rowmajor::Ref<'_, f32>) -> Result<Centers, KMeansError> {
         let k = self.k.get();
         let mut values = rows

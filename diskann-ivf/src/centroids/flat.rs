@@ -45,11 +45,10 @@ pub enum FlatError {
 
 diskann::convert_error!(FlatError);
 
-/// Every live centroid in one dense `f32` table, searched exhaustively.
+/// A [`Router`] that keeps every live centroid in one dense `f32` table and searches it
+/// exhaustively.
 ///
-/// List IDs are issued in increasing order from 0. Retiring a list moves the last live centroid
-/// into its row, so the table never shrinks, and the next addition fills a spare row before
-/// growing.
+/// List IDs are issued in increasing order from 0. 
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub struct Flat {
@@ -62,7 +61,7 @@ pub struct Flat {
 }
 
 impl Flat {
-    /// An empty table of `dim`-dimensional centroids.
+    /// Construct an empty [`Flat`] for centroids of `dim` coordinates.
     pub fn new(dim: NonZeroUsize) -> Self {
         Self {
             values: rowmajor::Owned::from_element(0, dim.get(), 0.0).into(),
@@ -72,8 +71,8 @@ impl Flat {
         }
     }
 
-    /// Publish a change that `add` or `retire` validated. The change has held the
-    /// table exclusively since then, so nothing here can fail or allocate.
+    /// Make `edit` visible. [`Router::add`] or [`Router::retire`] validated it and the table
+    /// has not changed since, so this neither fails nor allocates.
     fn apply(&mut self, edit: Edit) {
         match edit {
             Edit::Add(id) => {
@@ -192,7 +191,7 @@ where
     }
 }
 
-/// A [`Flat`] change that is ready to publish.
+/// A prepared [`Flat`] change.
 #[derive(Debug)]
 #[must_use = "a prepared change takes effect only when published"]
 pub struct FlatChange<'a> {
@@ -200,6 +199,7 @@ pub struct FlatChange<'a> {
     edit: Edit,
 }
 
+/// What a [`FlatChange`] does when published.
 #[derive(Debug, Clone, Copy)]
 enum Edit {
     /// The first spare row holds the new centroid.
@@ -219,6 +219,10 @@ impl Change for FlatChange<'_> {
         self.table.apply(self.edit);
     }
 }
+
+/////////////
+/// Tests ///
+/////////////
 
 #[cfg(test)]
 mod tests {

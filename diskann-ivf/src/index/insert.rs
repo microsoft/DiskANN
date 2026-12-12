@@ -35,15 +35,17 @@ where
     L: Fit + AssignList + Sync,
     C: Router + Sync,
 {
-    /// Insert row `i` of `rows` as `ids[i]`, routed to its nearest list. Then split each list
-    /// that the batch filled to the split threshold, and let points move between every new list
-    /// and its neighbors. `parallelism` chooses where that maintenance is planned.
+    /// Insert row `i` of `rows` as point `ids[i]` into its nearest list. Then split each list
+    /// that the batch filled to the split threshold, and, if
+    /// [`SplitConfig::reassign_neighbors`](crate::config::SplitConfig::reassign_neighbors) is
+    /// set, let points move between each new list and its nearest lists. `parallelism` chooses
+    /// where that maintenance is planned.
     ///
     /// # Errors
-    /// [`BatchError::Rejected`] if the batch is invalid; see
-    /// [`Postings::insert`](crate::lists::Postings::insert). [`BatchError::Unfinished`] if
-    /// maintenance fails after the points are inserted, and [`BatchError::Broken`] if the posting
-    /// lists report broken bookkeeping.
+    ///
+    /// Returns [`BatchError::Rejected`], and changes nothing, if the rows cannot be routed or
+    /// inserted. Returns [`BatchError::Unfinished`] if maintenance fails after the points are 
+    /// inserted, and [`BatchError::Broken`] if the posting lists report broken bookkeeping.
     pub fn insert_batch(
         &mut self,
         ids: &[PointId],
@@ -86,6 +88,8 @@ where
         Ok(children)
     }
 
+    /// Fit `parent`'s children and group its members by their nearest child, without changing
+    /// anything.
     fn plan_split(&self, parent: ListId) -> ANNResult<SplitPlan> {
         let children = self.lists.fit(parent, &self.config.split().kmeans)?;
         let members = self.lists.assign_list(parent, &children)?;

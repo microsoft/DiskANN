@@ -23,8 +23,8 @@ pub enum Parallelism {
 }
 
 impl Parallelism {
-    /// `f(item)` for every item, in item order, or the error of the first item in that order
-    /// that fails.
+    /// Apply `f` to every item and return the results in item order, or the error of the first
+    /// failing item in that order.
     pub(crate) fn try_map<I, T, E, F>(self, items: &[I], f: F) -> Result<Vec<T>, E>
     where
         I: Sync,

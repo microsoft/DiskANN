@@ -9,7 +9,7 @@ use half::f16;
 
 use super::{sealed::Sealed, Format, LengthMismatch};
 
-/// `f32` or `f16` rows stored as their input elements, one per coordinate.
+/// A row format that stores `f32` or `f16` rows unchanged, one unit per coordinate.
 #[derive(Debug, Clone, Copy)]
 pub struct Plain<T> {
     dim: NonZeroUsize,
@@ -17,6 +17,7 @@ pub struct Plain<T> {
 }
 
 impl<T> Plain<T> {
+    /// Construct a new [`Plain`] format for rows of `dim` coordinates.
     pub const fn new(dim: NonZeroUsize) -> Self {
         Self {
             dim,

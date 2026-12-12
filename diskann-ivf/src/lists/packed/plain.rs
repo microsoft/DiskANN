@@ -19,8 +19,7 @@ use crate::{
     ListId, PointId,
 };
 
-/// Either a borrowed value or an owned one. The owned value is boxed so that `T` may be
-/// unsized, such as a slice.
+/// A borrowed or owned `T`, which may be unsized.
 pub enum MaybeOwned<'a, T: ?Sized> {
     Owned(Box<T>),
     Borrowed(&'a T),
@@ -37,7 +36,7 @@ impl<T: ?Sized> Deref for MaybeOwned<'_, T> {
     }
 }
 
-/// A plain unit that k-means and the matrix product read as `f32`.
+/// A plain storage unit that can be read as `f32`.
 pub trait AsF32: Copy {
     /// Borrow `units` if they are `f32`, and widen a copy otherwise.
     fn as_f32(units: &[Self]) -> MaybeOwned<'_, [f32]>;

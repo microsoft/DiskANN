@@ -45,8 +45,10 @@ pub enum SeedError {
 diskann::convert_error!(SeedError);
 
 /// Errors from [`IVFIndex::insert_batch`] and [`IVFIndex::delete_batch`], by what the failed
-/// batch changed. Failed maintenance is not retried; a later batch that reaches the same lists
-/// repeats it.
+/// batch changed. 
+///
+/// Converting a [`BatchError`] to [`ANNError`] keeps the cause, with the variant's message as
+/// context.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum BatchError {
@@ -63,16 +65,17 @@ pub enum BatchError {
 }
 
 impl BatchError {
-    /// [`Self::Rejected`], unless the posting lists report broken bookkeeping.
+    /// Classify `error` as [`Self::Rejected`], unless it reports broken bookkeeping.
     fn rejected(error: impl Into<ANNError>) -> Self {
         Self::unless_broken(error.into(), Self::Rejected)
     }
 
-    /// [`Self::Unfinished`], unless the posting lists report broken bookkeeping.
+    /// Classify `error` as [`Self::Unfinished`], unless it reports broken bookkeeping.
     fn unfinished(error: ANNError) -> Self {
         Self::unless_broken(error, Self::Unfinished)
     }
 
+    /// Wrap `error` in `kind`, or in [`Self::Broken`] if it is [`ListError::Inconsistent`].
     fn unless_broken(error: ANNError, kind: fn(ANNError) -> Self) -> Self {
         if let Some(ListError::Inconsistent(_)) = error.downcast_ref::<ListError>() {
             Self::Broken(error)
@@ -94,10 +97,8 @@ impl From<BatchError> for ANNError {
     }
 }
 
-/// An online IVF index: each point lives in the posting list of one centroid.
-///
-/// A centroid and its posting list are published together. Whenever a method returns,
-/// including on error, a list is routable if and only if its posting list exists.
+/// An online IVF index: each point lives in the posting list of one centroid. `L` stores the
+/// posting lists and `C` routes points to them.
 #[derive(Debug)]
 pub struct IVFIndex<L, C = Flat> {
     lists: L,
@@ -105,8 +106,7 @@ pub struct IVFIndex<L, C = Flat> {
     config: Config,
 }
 
-/// A list whose members may move, and the lists they may move to. Each member moves to its
-/// nearest destination; of equally near destinations, the earlier wins.
+/// A list whose members may move, and the lists they may move to. 
 #[derive(Debug)]
 struct Candidates {
     list: ListId,
@@ -114,11 +114,14 @@ struct Candidates {
 }
 
 impl<L: Postings, C: Router> IVFIndex<L, C> {
-    /// An index with one empty list per row of `seeds`.
+    /// Construct an index with one empty list per row of `seeds`, which become the lists'
+    /// centroids.
     ///
     /// # Errors
-    /// `lists` or `centroids` already hold lists, `seeds` is empty or not as wide as the rows of
-    /// `lists`, or a list cannot be opened.
+    ///
+    /// Returns a [`SeedError`] if `lists` or `centroids` already hold lists, or if `seeds` is
+    /// empty or not [`Postings::dim`] wide. Forwards errors from [`Router::add`] and
+    /// [`Postings::create_list`].
     pub fn with_seeds(
         config: Config,
         lists: L,
@@ -147,19 +150,23 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
         Ok(index)
     }
 
+    /// Return the posting lists.
     pub fn lists(&self) -> &L {
         &self.lists
     }
 
+    /// Return the router.
     pub fn centroids(&self) -> &C {
         &self.centroids
     }
 
+    /// Return the configuration.
     pub fn config(&self) -> &Config {
         &self.config
     }
 
-    /// Open a list with centroid `center` in the router and the posting lists together.
+    /// Open a list with centroid `center` in both the router and the posting lists, and return
+    /// its ID.
     fn open_pair(&mut self, center: &[f32]) -> ANNResult<ListId> {
         let change = self.centroids.add(center).into_ann_result()?;
         let id = change.id();
@@ -168,7 +175,7 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
         Ok(id)
     }
 
-    /// Retire an empty list from the router and the posting lists together.
+    /// Retire the empty list `list` from both the router and the posting lists.
     fn retire_pair(&mut self, list: ListId) -> ANNResult<()> {
         let change = self.centroids.retire(list).into_ann_result()?;
         self.lists.retire_list(list)?;
@@ -176,7 +183,7 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
         Ok(())
     }
 
-    /// The lists among `lists` whose size passes `select`, in the given order.
+    /// Return the live lists among `lists` whose size passes `select`, in the given order.
     fn select_lists(
         &self,
         lists: impl IntoIterator<Item = ListId>,
@@ -192,9 +199,8 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
             .collect()
     }
 
-    /// Group the members of `candidates.list` by their nearest destination without moving them.
-    /// Members nearest the list itself stay, so they get no group; every planned point moves,
-    /// and the lists reserve room only for points that arrive.
+    /// Group the members of `candidates.list` by their nearest destination, without moving
+    /// them. Members nearest the list itself get no group.
     fn plan_moves(&self, candidates: &Candidates) -> ANNResult<Vec<MovesTo>>
     where
         L: AssignList,
@@ -214,6 +220,10 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
             .collect())
     }
 }
+
+/////////////
+/// Tests ///
+/////////////
 
 #[cfg(test)]
 mod tests {

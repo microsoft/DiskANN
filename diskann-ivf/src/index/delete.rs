@@ -25,15 +25,17 @@ where
     L: AssignList + Sync,
     C: Router + Sync,
 {
-    /// Delete `ids`. Then merge each list that the batch left below the merge threshold into
-    /// its nearest surviving neighbors; a list with no eligible neighbor stays. `parallelism`
-    /// chooses where the merges are planned.
+    /// Delete the points `ids`; a repeated ID is deleted once. Then merge away each list that
+    /// the batch left below the merge threshold: find the
+    /// [`MergeConfig::neighbors`](crate::config::MergeConfig::neighbors) lists nearest to it
+    /// that the batch did not leave below the threshold, move each member to the nearest of
+    /// them, and retire the list. A list with no such neighbor stays. 
     ///
     /// # Errors
-    /// [`BatchError::Rejected`] if a point is missing; see
-    /// [`Postings::delete`](crate::lists::Postings::delete). [`BatchError::Unfinished`] if
-    /// a merge fails after the points are deleted, and [`BatchError::Broken`] if the posting lists
-    /// report broken bookkeeping.
+    ///
+    /// Returns [`BatchError::Rejected`], and changes nothing, if a point is not live. Returns
+    /// [`BatchError::Unfinished`] if a merge fails after the points are deleted, and
+    /// [`BatchError::Broken`] if the posting lists report broken bookkeeping.
     pub fn delete_batch(
         &mut self,
         ids: &[PointId],
@@ -55,7 +57,8 @@ where
             .map_err(BatchError::unfinished)
     }
 
-    /// `None` if `list` has no neighbor outside `underfull`, so it stays.
+    /// Plan to move each member of `list` to the nearest of the `merge.neighbors` lists nearest
+    /// to `list` outside `underfull`, or return `None` if there are none.
     fn plan_merge(&self, list: ListId, underfull: &[ListId]) -> ANNResult<Option<MergePlan>> {
         let count = self.config.merge().neighbors.get();
         let neighbors = self

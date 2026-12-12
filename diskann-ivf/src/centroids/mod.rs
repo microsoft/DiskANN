@@ -14,60 +14,65 @@ pub use flat::{Flat, FlatChange, FlatError};
 
 use crate::{clustering::Centers, ListId};
 
-/// A centroid change whose fallible work is done but which is not yet visible.
+/// A prepared addition or retirement of a list's centroid, not yet visible.
 ///
-/// Dropping it without publishing abandons the change and leaves the live centroids unchanged.
+/// Dropping it without publishing leaves the live centroids unchanged.
 pub trait Change {
-    /// The list that the change adds or retires.
+    /// Return the list that the change adds or retires.
     fn id(&self) -> ListId;
 
-    /// Make the change visible. This cannot fail or allocate.
+    /// Make the change visible. This must not fail or allocate.
     fn publish(self);
 }
 
-/// Owns the centroid of each live list.
+/// The centroids of the live lists, searchable by ID and by distance.
 ///
-/// Lists are ranked by squared L2 distance. Of equally near lists, the smaller `ListId` ranks
-/// first.
+/// [`Self::add`] and [`Self::retire`] prepare a [`Change`]; the live centroids change only when
+/// it is published. 
 pub trait Router {
-    /// Backend failure, kept concrete until a caller needs an algorithm-level error.
+    /// Errors from the router's operations.
     type Error: StandardError;
 
-    /// A change made by [`Self::add`] or [`Self::retire`].
+    /// The change prepared by [`Self::add`] and [`Self::retire`].
     type Change<'a>: Change
     where
         Self: 'a;
 
-    /// The centroid of `id`, if it is live.
+    /// Return the centroid of `id`, or `None` if `id` is not live.
     fn get(&self, id: ListId) -> Option<&[f32]>;
 
-    /// Every live list and its centroid, in no particular order.
+    /// Return every live list and its centroid, in no particular order.
     fn iter_live(&self) -> impl ExactSizeIterator<Item = (ListId, &[f32])> + '_;
 
-    /// The centroids of `lists`, in order, so that the posting lists can compare their rows with
-    /// them.
+    /// Return the centroids of `lists`, in order.
     ///
     /// # Errors
-    /// A list is not live, or `lists` is empty.
+    ///
+    /// Returns an error if a list is not live or `lists` is empty.
     fn gather(&self, lists: &[ListId]) -> Result<Centers, Self::Error>;
 
-    /// Prepare a new list with centroid `center`. A published ID is never issued again.
+    /// Prepare a new list with centroid `center`. Once the change is published, the list's ID
+    /// is never issued again.
     ///
     /// # Errors
-    /// `center` has the wrong length, or no list IDs are left.
+    ///
+    /// Returns an error if `center` is not as wide as the centroids, no list IDs are left, or
+    /// space for the list cannot be reserved.
     fn add(&mut self, center: &[f32]) -> Result<Self::Change<'_>, Self::Error>;
 
-    /// Prepare to retire a live list.
+    /// Prepare to retire the live list `id`.
     ///
     /// # Errors
-    /// `id` is not live.
+    ///
+    /// Returns an error if `id` is not live.
     fn retire(&mut self, id: ListId) -> Result<Self::Change<'_>, Self::Error>;
 
-    /// Up to `count` eligible live lists nearest to the centroid of `anchor`, nearest first.
-    /// `anchor` itself is never included.
+    /// Return up to `count` live lists nearest to the centroid of `anchor`, nearest first, among
+    /// those for which `eligible` returns `true`. `anchor` is never included.
     ///
     /// # Errors
-    /// `anchor` is not live. No eligible list is an empty result, not an error.
+    ///
+    /// Returns an error if `anchor` is not live. If no list is eligible, the result is empty.
     fn nearest_lists(
         &self,
         anchor: ListId,
@@ -76,11 +81,14 @@ pub trait Router {
     ) -> Result<Vec<ListId>, Self::Error>;
 }
 
-/// Assigns rows of `E` to their nearest live list, to route new points.
+/// A [`Router`] that routes rows of `E` to their nearest live lists.
 pub trait Assign<E>: Router {
-    /// The nearest live list to each row, in row order. A router may answer approximately.
+    /// Return the nearest live list to each row, in row order. Implementations may answer
+    /// approximately.
     ///
     /// # Errors
-    /// Rows of the wrong length, or rows but no live lists.
+    ///
+    /// Returns an error if the rows are not as wide as the centroids, or if there are rows but
+    /// no live lists.
     fn assign(&self, rows: rowmajor::Ref<'_, E>) -> Result<Vec<ListId>, Self::Error>;
 }

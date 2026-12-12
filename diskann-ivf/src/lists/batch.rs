@@ -24,7 +24,7 @@ pub enum RoutedBatchError {
 
 diskann::convert_error!(RoutedBatchError);
 
-/// A batch names a point more than once. [`Moves::try_new`] returns it alone.
+/// A batch names a point more than once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("{0:?} appears more than once in the batch")]
 pub struct RepeatedPoint(pub PointId);
@@ -45,9 +45,14 @@ pub struct RoutedBatch<'a, E> {
 }
 
 impl<'a, E> RoutedBatch<'a, E> {
+    /// Construct a new [`RoutedBatch`] in which point `ids[i]` has row `i` of `rows` and
+    /// destination `destinations[i]`.
+    ///
     /// # Errors
-    /// The number of rows or destinations differs from the number of point IDs, or an ID
-    /// repeats.
+    ///
+    /// Returns [`RoutedBatchError::DestinationCountMismatch`] or
+    /// [`RoutedBatchError::RowCountMismatch`] if `destinations` or `rows` do not match `ids` in
+    /// length, and [`RoutedBatchError::RepeatedPoint`] if an ID repeats.
     pub fn try_new(
         ids: &'a [PointId],
         rows: rowmajor::Ref<'a, E>,
@@ -77,11 +82,12 @@ impl<'a, E> RoutedBatch<'a, E> {
         })
     }
 
+    /// Return the rows, in the order of [`Self::routes`].
     pub fn rows(&self) -> rowmajor::Ref<'a, E> {
         self.rows
     }
 
-    /// Each point and its destination, in row order.
+    /// Return each point and its destination, in row order.
     pub fn routes(&self) -> impl ExactSizeIterator<Item = (PointId, ListId)> + '_ {
         self.ids
             .iter()
@@ -89,7 +95,7 @@ impl<'a, E> RoutedBatch<'a, E> {
             .zip(self.destinations.iter().copied())
     }
 
-    /// Each destination and the number of points bound for it, in `ListId` order.
+    /// Return each destination and the number of points bound for it, in [`ListId`] order.
     pub fn arrivals(&self) -> impl ExactSizeIterator<Item = (ListId, usize)> + '_ {
         self.arrivals.iter().map(|(&list, &count)| (list, count))
     }
@@ -98,17 +104,14 @@ impl<'a, E> RoutedBatch<'a, E> {
 /// Members assigned to one destination, in the order they should move.
 #[derive(Debug)]
 pub struct MovesTo {
+    /// The destination list.
     pub to: ListId,
+    /// The points to move.
     pub points: Vec<PointId>,
 }
 
 /// A reassignment batch: groups of points, distinct across the whole batch, and their
 /// destinations.
-///
-/// Construction counts the points bound for each destination. A point that is already at its
-/// destination counts too, so the counts bound the arrivals from above. The posting lists
-/// check the rest against their own state: points that are not live, and destinations with
-/// points that are not live.
 #[derive(Debug)]
 pub struct Moves {
     groups: Vec<MovesTo>,
@@ -116,25 +119,29 @@ pub struct Moves {
 }
 
 impl Moves {
+    /// Construct a new [`Moves`] from `groups`.
+    ///
     /// # Errors
-    /// A point appears more than once across the groups.
+    ///
+    /// Returns [`RepeatedPoint`] if a point appears more than once across the groups.
     pub fn try_new(groups: Vec<MovesTo>) -> Result<Self, RepeatedPoint> {
         let arrivals = count_arrivals(routes(&groups))?;
         Ok(Self { groups, arrivals })
     }
 
-    /// Each point and its destination, in group and point order.
+    /// Return each point and its destination, in group and point order.
     pub fn routes(&self) -> impl Iterator<Item = (PointId, ListId)> + '_ {
         routes(&self.groups)
     }
 
-    /// Each destination and the number of points bound for it, in `ListId` order. An empty
-    /// group adds no destination.
+    /// Return each destination and the number of points bound for it, in [`ListId`] order. An
+    /// empty group adds no destination.
     pub fn arrivals(&self) -> impl ExactSizeIterator<Item = (ListId, usize)> + '_ {
         self.arrivals.iter().map(|(&list, &count)| (list, count))
     }
 }
 
+/// Return each point in `groups` and its destination, in group and point order.
 fn routes(groups: &[MovesTo]) -> impl Iterator<Item = (PointId, ListId)> + '_ {
     groups
         .iter()

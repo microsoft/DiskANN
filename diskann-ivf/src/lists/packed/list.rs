@@ -22,19 +22,23 @@ pub(super) struct Lists<U> {
 }
 
 impl<U: Copy> Lists<U> {
+    /// Return `true` if no list is live.
     pub(super) fn is_empty(&self) -> bool {
         self.lists.is_empty()
     }
 
+    /// Return the list `id`, or [`ListError::UnknownList`] if it is not live.
     pub(super) fn get(&self, id: ListId) -> Result<&List<U>, ListError> {
         self.lists.get(&id).ok_or(ListError::UnknownList(id))
     }
 
+    /// Return the list `id` mutably, or [`ListError::UnknownList`] if it is not live.
     pub(super) fn get_mut(&mut self, id: ListId) -> Result<&mut List<U>, ListError> {
         self.lists.get_mut(&id).ok_or(ListError::UnknownList(id))
     }
 
-    /// Open an empty list of rows that are `width` units wide.
+    /// Open the empty list `id` of rows that are `width` units wide. Fails with
+    /// [`ListError::ListAlreadyExists`] if `id` is live.
     pub(super) fn insert(&mut self, id: ListId, width: NonZeroUsize) -> Result<(), ListError> {
         if self.lists.contains_key(&id) {
             return Err(ListError::ListAlreadyExists(id));
@@ -44,6 +48,8 @@ impl<U: Copy> Lists<U> {
         Ok(())
     }
 
+    /// Remove the empty list `id`. Fails with [`ListError::UnknownList`] if `id` is not live,
+    /// and [`ListError::ListNotEmpty`] if it holds points.
     pub(super) fn remove_empty(&mut self, id: ListId) -> Result<(), ListError> {
         let Entry::Occupied(entry) = self.lists.entry(id) else {
             return Err(ListError::UnknownList(id));
@@ -71,9 +77,7 @@ impl<U: Copy> Lists<U> {
 }
 
 /// Make room in `v` for `count` more elements. A vector that must grow takes a quarter more room
-/// than it had, or exactly what it needs if that is more. Doubling would leave a list as much as
-/// half empty after it grows; a quarter keeps it at least four-fifths full, for a few more copies
-/// of each row.
+/// than it had, or exactly what it needs if that is more.
 fn make_room<T>(v: &mut Vec<T>, count: usize) -> Result<(), TryReserveError> {
     let needed = v.len().saturating_add(count);
     if needed > v.capacity() {
@@ -94,6 +98,7 @@ pub(super) struct List<U> {
 }
 
 impl<U: Copy> List<U> {
+    /// Construct an empty list of rows that are `width` units wide.
     pub(super) fn new(width: NonZeroUsize) -> Self {
         Self {
             ids: Vec::new(),
@@ -102,6 +107,7 @@ impl<U: Copy> List<U> {
         }
     }
 
+    /// Return the members, in row order.
     pub(super) fn ids(&self) -> &[PointId] {
         &self.ids
     }
@@ -124,7 +130,8 @@ impl<U: Copy> List<U> {
     /// return that member, if any.
     ///
     /// # Errors
-    /// `id` is not at `offset`, which breaks the caller's bookkeeping.
+    ///
+    /// Returns [`ListError::Inconsistent`] if `id` is not at `offset`.
     pub(super) fn swap_remove(
         &mut self,
         id: PointId,

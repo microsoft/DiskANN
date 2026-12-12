@@ -19,13 +19,11 @@ use super::{format::Format, ListError, Moves, Postings, RoutedBatch};
 use crate::{clustering::DimensionMismatch, ListId, PointId};
 use list::{List, Lists};
 
-/// Posting lists that store each member's encoded row with its list, in member order.
+/// [`Postings`] that keep each list's encoded rows together, in member order.
 ///
-/// Every live point has a location: its list and its offset among the list's members. Removing
-/// a point moves its list's last member, ID and row, into its place, and moving a point copies
-/// its encoded row without decoding it. Each call checks everything that can fail, encodes new
-/// rows, and reserves room for every change before its first change, so committing a call
-/// neither fails nor allocates.
+/// Removing a point moves its list's last member into its place. Moving a point copies its
+/// encoded row without decoding it. Every call checks its input, encodes new rows, and reserves
+/// room before its first change, so committing a call neither fails nor allocates.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub struct Packed<F: Format> {
@@ -42,7 +40,7 @@ struct Location {
 }
 
 impl<F: Format> Packed<F> {
-    /// No lists, holding rows that `format` encodes.
+    /// Construct an empty [`Packed`] that stores rows encoded by `format`.
     pub fn new(format: F) -> Self {
         Self {
             format,

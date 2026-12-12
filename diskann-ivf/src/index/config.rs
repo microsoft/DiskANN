@@ -11,14 +11,17 @@ use thiserror::Error;
 
 use crate::clustering::KMeans;
 
-/// When lists split and merge.
+/// The split and merge policies of an [`IVFIndex`](crate::IVFIndex).
+///
+/// A split always fits at least two children, and the split threshold is at least the number of
+/// children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     split: SplitConfig,
     merge: MergeConfig,
 }
 
-/// When a list splits, and how its points are redistributed.
+/// The split policy: when a list splits, and how its points are redistributed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitConfig {
     /// A list that an insert batch touches splits once it holds at least this many points.
@@ -30,7 +33,7 @@ pub struct SplitConfig {
     pub reassign_neighbors: Option<NonZeroUsize>,
 }
 
-/// When a list merges into its neighbors.
+/// The merge policy: when a list merges into its neighbors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergeConfig {
     /// A list that a delete batch touches merges once it holds fewer than this many points; at 1,
@@ -65,9 +68,9 @@ pub struct Builder {
 }
 
 impl Builder {
-    /// A builder with every parameter; see [`SplitConfig`] and [`MergeConfig`] for what each
-    /// one means. `reassign_neighbors` is `None` when points should move only from a split
-    /// list to its children.
+    /// Construct a new [`Builder`]. See [`SplitConfig`] and [`MergeConfig`] for what each
+    /// parameter means; `reassign_neighbors` is `None` to move points only from a split list to
+    /// its children.
     pub fn new(
         split_threshold: usize,
         kmeans: KMeans,
@@ -84,9 +87,13 @@ impl Builder {
         }
     }
 
+    /// Check the parameters and build the [`Config`].
+    ///
     /// # Errors
-    /// A count is zero, a split fits fewer than 2 children, or the split threshold is below
-    /// the number of children.
+    ///
+    /// Returns [`ConfigError::Zero`] if a count is zero, [`ConfigError::TooFewChildren`] if
+    /// `kmeans` fits fewer than 2 centers, and [`ConfigError::ThresholdBelowChildren`] if
+    /// `split_threshold` is below that number.
     pub fn build(self) -> Result<Config, ConfigError> {
         let nonzero = |name, value| NonZeroUsize::new(value).ok_or(ConfigError::Zero(name));
         let split = SplitConfig {
@@ -106,11 +113,12 @@ impl Builder {
 }
 
 impl Config {
-    /// A configuration with the given split and merge policies.
+    /// Construct a new [`Config`] from its split and merge policies.
     ///
     /// # Errors
-    /// A split fits fewer than 2 children, or its threshold is below the number of children,
-    /// so that a list could split before it has a row for each child.
+    ///
+    /// Returns [`ConfigError::TooFewChildren`] if `split.kmeans` fits fewer than 2 centers, and
+    /// [`ConfigError::ThresholdBelowChildren`] if `split.threshold` is below that number.
     pub fn new(split: SplitConfig, merge: MergeConfig) -> Result<Self, ConfigError> {
         let k = split.kmeans.k();
         if k.get() < 2 {
@@ -126,10 +134,12 @@ impl Config {
         Ok(Self { split, merge })
     }
 
+    /// Return the split policy.
     pub fn split(&self) -> &SplitConfig {
         &self.split
     }
 
+    /// Return the merge policy.
     pub fn merge(&self) -> &MergeConfig {
         &self.merge
     }

@@ -25,7 +25,7 @@ use crate::{
     ListId, PointId,
 };
 
-/// Owns the index's stored rows and their list membership.
+/// The posting lists: each live point's stored row and the list that holds it.
 ///
 /// # Contract
 ///
@@ -36,74 +36,87 @@ use crate::{
 /// * The caller chooses list IDs; the lists never issue or recycle them.
 /// * Member order is unspecified and may change with any mutation.
 pub trait Postings {
-    /// Element of an input row. A row holds [`Self::dim`] elements.
+    /// The element type of an input row, which holds [`Self::dim`] elements.
     type Element;
 
-    /// Number of coordinates in a row.
+    /// Return the number of coordinates in a row.
     fn dim(&self) -> NonZeroUsize;
 
-    /// `true` if no list is live.
+    /// Return `true` if no list is live.
     fn is_empty(&self) -> bool;
 
-    /// The members of `list`, or `None` if it is not live.
+    /// Return the members of `list`, or `None` if it is not live.
     fn members(&self, list: ListId) -> Option<&[PointId]>;
 
-    /// The list that holds `id`, or `None` if `id` is not live.
+    /// Return the list that holds `id`, or `None` if `id` is not live.
     fn list_of(&self, id: PointId) -> Option<ListId>;
 
-    /// Open an empty list.
+    /// Open the empty list `list`.
     ///
     /// # Errors
-    /// The list is already live.
+    ///
+    /// Returns [`ListError::ListAlreadyExists`] if `list` is live.
     fn create_list(&mut self, list: ListId) -> Result<(), ListError>;
 
-    /// Retire an empty list.
+    /// Retire the empty list `list`.
     ///
     /// # Errors
-    /// The list is not live, or it holds points.
+    ///
+    /// Returns [`ListError::UnknownList`] if `list` is not live, and [`ListError::ListNotEmpty`]
+    /// if it holds points.
     fn retire_list(&mut self, list: ListId) -> Result<(), ListError>;
 
-    /// Insert the batch's points.
+    /// Insert each of the batch's points into its destination list.
     ///
     /// # Errors
-    /// The rows are not [`Self::dim`] wide, an ID is already live, a destination is not live,
-    /// or the storage rejects a row.
+    ///
+    /// Returns [`ListError::DimensionMismatch`] if the rows are not [`Self::dim`] wide,
+    /// [`ListError::PointAlreadyPresent`] if a point is already live, [`ListError::UnknownList`]
+    /// if a destination is not live, and [`ListError::Storage`] if the storage rejects a row.
     fn insert(&mut self, batch: &RoutedBatch<'_, Self::Element>) -> Result<(), ListError>;
 
-    /// Apply the moves in group and point order. Groups may share a destination. An empty group
-    /// needs no live destination. A point already at its destination stays.
+    /// Move each point to its group's destination, in group and point order. Groups may share a
+    /// destination, an empty group needs no live destination, and a point already at its
+    /// destination stays.
     ///
     /// # Errors
-    /// A point is not live, or a point's destination is not live.
+    ///
+    /// Returns [`ListError::UnknownPoint`] if a point is not live, and [`ListError::UnknownList`]
+    /// if a destination with points is not live.
     fn reassign(&mut self, moves: &Moves) -> Result<(), ListError>;
 
-    /// Delete a set of live points and return the distinct lists they left, in `ListId` order.
-    /// A repeated ID is deleted once.
+    /// Delete the points `ids` and return the distinct lists they left, in [`ListId`] order. A
+    /// repeated ID is deleted once.
     ///
     /// # Errors
-    /// An ID is not live, including one that an earlier call deleted.
+    ///
+    /// Returns [`ListError::UnknownPoint`] if an ID is not live.
     fn delete(&mut self, ids: &[PointId]) -> Result<Vec<ListId>, ListError>;
 }
 
-/// Fits centers to a list's stored rows without exposing their representation.
+/// [`Postings`] that can fit centers to a list's stored rows.
 pub trait Fit: Postings {
-    /// Fit `kmeans` to the rows of `list` in [`Postings::members`] order.
+    /// Fit `kmeans` to the rows of `list`, in [`Postings::members`] order.
     ///
     /// # Errors
-    /// The list is not live, its rows cannot be read, or [`KMeans::fit`] fails.
+    ///
+    /// Returns [`ListError::UnknownList`] if `list` is not live, [`ListError::Fit`] if
+    /// [`KMeans::fit`] fails, or another error if the rows cannot be read.
     fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError>;
 }
 
-/// Assigns the stored members of a list to candidate centers without moving the points.
+/// [`Postings`] that can group a list's members by their nearest center.
 pub trait AssignList: Postings {
-    /// Return one group per center, including empty groups. Each member appears in the group
-    /// of its nearest center by squared L2, in [`Postings::members`] order. Of centers at the
-    /// same computed distance, the first wins. Computed distances may round differently from a
-    /// direct squared-L2 computation, for example when one matrix product computes them all.
+    /// Return one group per center, including empty groups, without moving any point. Each
+    /// member appears in the group of its nearest center by squared L2, in
+    /// [`Postings::members`] order. Of centers at the same computed distance, the first wins.
+    /// Computed distances may round differently from a direct squared-L2 computation, for
+    /// example when one matrix product computes them all.
     ///
     /// # Errors
-    /// The list is not live, its rows cannot be read, or the centers are not [`Postings::dim`]
-    /// wide.
+    ///
+    /// Returns [`ListError::UnknownList`] if `list` is not live, [`ListError::DimensionMismatch`]
+    /// if `centers` are not [`Postings::dim`] wide, or another error if the rows cannot be read.
     fn assign_list(&self, list: ListId, centers: &Centers) -> Result<Vec<Vec<PointId>>, ListError>;
 }
 
@@ -140,6 +153,7 @@ pub enum ListError {
 }
 
 impl ListError {
+    /// Wrap an implementation's own failure in [`Self::Storage`].
     fn storage(error: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Storage(ANNError::new(error))
     }
