@@ -3,7 +3,10 @@
  * Licensed under the MIT license.
  */
 
-use diskann_wide::{arch::Target2, Architecture, ARCH};
+use diskann_wide::{
+    arch::{dispatch, Target, Target2},
+    Architecture, SIMDMulAdd, SIMDSumTree, SIMDVector, ARCH,
+};
 
 /// Experimental traits for distance functions.
 use super::simd;
@@ -320,6 +323,109 @@ use_simd_implementation!(InnerProduct, Half, Half);
 use_simd_implementation!(InnerProduct, i8, i8);
 use_simd_implementation!(InnerProduct, u8, u8);
 
+/// Scores one query against groups of up to four vectors at a time, sharing the query loads.
+///
+/// Each vector uses four independent accumulators so consecutive fused multiply-adds do not
+/// form a single dependency chain.
+struct BatchedInnerProduct<'a> {
+    query: &'a [f32],
+    vectors: &'a [&'a [f32]],
+    scores: &'a mut [f32],
+}
+
+impl<A> Target<A, ()> for BatchedInnerProduct<'_>
+where
+    A: Architecture,
+{
+    #[inline]
+    fn run(self, arch: A) {
+        type Vector<A> = <A as Architecture>::f32x8;
+
+        let full_width = self.query.len() / Vector::<A>::LANES * Vector::<A>::LANES;
+        let full_chunks = full_width / Vector::<A>::LANES;
+        for (vectors, scores) in self.vectors.chunks(4).zip(self.scores.chunks_mut(4)) {
+            let mut accumulators = [[Vector::<A>::default(arch); 4]; 4];
+            let mut chunk = 0;
+
+            macro_rules! accumulate_chunk {
+                ($chunk:expr, $accumulator:expr) => {{
+                    let offset = $chunk * Vector::<A>::LANES;
+                    let query =
+                        // SAFETY: The chunk index is below `full_chunks`, so this load is
+                        // in-bounds.
+                        unsafe { Vector::<A>::load_simd(arch, self.query.as_ptr().add(offset)) };
+                    for (index, vector) in vectors.iter().enumerate() {
+                        let values =
+                            // SAFETY: Every vector has the same length as the query.
+                            unsafe { Vector::<A>::load_simd(arch, vector.as_ptr().add(offset)) };
+                        accumulators[index][$accumulator] =
+                            query.mul_add_simd(values, accumulators[index][$accumulator]);
+                    }
+                }};
+            }
+
+            while chunk + 4 <= full_chunks {
+                accumulate_chunk!(chunk, 0);
+                accumulate_chunk!(chunk + 1, 1);
+                accumulate_chunk!(chunk + 2, 2);
+                accumulate_chunk!(chunk + 3, 3);
+                chunk += 4;
+            }
+
+            while chunk < full_chunks {
+                accumulate_chunk!(chunk, chunk % 4);
+                chunk += 1;
+            }
+
+            let remainder = self.query.len() - full_width;
+            if remainder != 0 {
+                let offset = full_width;
+                // SAFETY: The masked load only accesses the `remainder` valid elements.
+                let query = unsafe {
+                    Vector::<A>::load_simd_first(arch, self.query.as_ptr().add(offset), remainder)
+                };
+                for (index, vector) in vectors.iter().enumerate() {
+                    // SAFETY: The vector length matches the query, so the same masked range
+                    // is valid for this load.
+                    let values = unsafe {
+                        Vector::<A>::load_simd_first(arch, vector.as_ptr().add(offset), remainder)
+                    };
+                    let accumulator = chunk % 4;
+                    accumulators[index][accumulator] =
+                        query.mul_add_simd(values, accumulators[index][accumulator]);
+                }
+            }
+
+            for (score, accumulator) in scores.iter_mut().zip(accumulators) {
+                *score = -(((accumulator[0] + accumulator[1]) + (accumulator[2] + accumulator[3]))
+                    .sum_tree());
+            }
+        }
+    }
+}
+
+/// Compute [`InnerProduct`] similarity scores between `query` and each of `vectors`, writing
+/// the score for `vectors[i]` to `scores[i]`.
+///
+/// The scores follow the same convention as [`InnerProduct`] (the negated inner product), but
+/// may differ from it in the last bits because the summation order is different.
+///
+/// # Panics
+///
+/// Panics if `scores` and `vectors` have different lengths, or if any vector has a different
+/// length than `query`.
+#[inline]
+pub fn inner_product_f32_batch(query: &[f32], vectors: &[&[f32]], scores: &mut [f32]) {
+    assert_eq!(vectors.len(), scores.len());
+    assert!(vectors.iter().all(|vector| vector.len() == query.len()));
+
+    dispatch(BatchedInnerProduct {
+        query,
+        vectors,
+        scores,
+    });
+}
+
 ////////////
 // Cosine //
 ////////////
@@ -571,6 +677,124 @@ mod tests {
         test_pure_functions_impl(Metric::Cosine, Cosine {}, false);
         println!("CosineNormalized");
         test_pure_functions_impl(Metric::CosineNormalized, CosineNormalized {}, true);
+    }
+
+    #[test]
+    fn test_inner_product_f32_batch() {
+        let query = [0.5, -2.0, 3.0, 4.0];
+        let vectors = [
+            [2.0, 1.0, -1.0, 0.0],
+            [-3.0, 0.25, 2.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0, 3.0, 4.0],
+            [-1.0, 0.5, -2.0, 3.0],
+        ];
+        let vector_refs: Vec<_> = vectors.iter().map(<[_; 4]>::as_slice).collect();
+        let mut scores = [f32::NAN; 5];
+
+        inner_product_f32_batch(&query, &vector_refs, &mut scores);
+
+        for (vector, score) in vector_refs.iter().zip(scores) {
+            let expected = -query
+                .iter()
+                .zip(*vector)
+                .map(|(left, right)| left * right)
+                .sum::<f32>();
+            assert_eq!(score, expected);
+        }
+    }
+
+    #[test]
+    fn test_inner_product_f32_empty_batch() {
+        inner_product_f32_batch(&[1.0, 2.0], &[], &mut []);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_inner_product_f32_batch_panics_on_score_length() {
+        let vector = [1.0, 2.0];
+        inner_product_f32_batch(&[1.0, 2.0], &[&vector], &mut [0.0; 2]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_inner_product_f32_batch_panics_on_vector_length() {
+        let vector = [1.0, 2.0, 3.0];
+        inner_product_f32_batch(&[1.0, 2.0], &[&vector], &mut [0.0]);
+    }
+
+    /// Check a batched inner-product implementation against [`InnerProduct`] for all lengths
+    /// up to a few full unrolled iterations (covering every remainder) and for batch sizes
+    /// that cover partial and multiple groups of four.
+    fn check_inner_product_f32_batch(batch: impl Fn(&[f32], &[&[f32]], &mut [f32])) {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x0b47c4ed);
+        for dim in (0..=67).chain([128, 768]) {
+            let query: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+            let vectors: Vec<Vec<f32>> = (0..9)
+                .map(|_| (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect())
+                .collect();
+
+            for count in 0..=vectors.len() {
+                let vector_refs: Vec<_> = vectors[..count].iter().map(Vec::as_slice).collect();
+                let mut scores = vec![f32::NAN; count];
+                batch(&query, &vector_refs, &mut scores);
+
+                for (vector, score) in vector_refs.iter().zip(scores) {
+                    let expected: f32 = InnerProduct::evaluate(query.as_slice(), *vector);
+                    assert_relative_eq!(score, expected, epsilon = 1e-4, max_relative = 1e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_inner_product_f32_batch_matches_inner_product() {
+        check_inner_product_f32_batch(inner_product_f32_batch);
+        check_inner_product_f32_batch(|query, vectors, scores| {
+            BatchedInnerProduct {
+                query,
+                vectors,
+                scores,
+            }
+            .run(diskann_wide::arch::Scalar::new())
+        });
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if let Some(arch) = diskann_wide::arch::x86_64::V3::new_checked() {
+                check_inner_product_f32_batch(|query, vectors, scores| {
+                    BatchedInnerProduct {
+                        query,
+                        vectors,
+                        scores,
+                    }
+                    .run(arch)
+                });
+            }
+
+            if let Some(arch) = diskann_wide::arch::x86_64::V4::new_checked_miri() {
+                check_inner_product_f32_batch(|query, vectors, scores| {
+                    BatchedInnerProduct {
+                        query,
+                        vectors,
+                        scores,
+                    }
+                    .run(arch)
+                });
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if let Some(arch) = diskann_wide::arch::aarch64::Neon::new_checked() {
+            check_inner_product_f32_batch(|query, vectors, scores| {
+                BatchedInnerProduct {
+                    query,
+                    vectors,
+                    scores,
+                }
+                .run(arch)
+            });
+        }
     }
 
     /// Test that the constant function pointer implementation returns the same result as
