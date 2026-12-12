@@ -19,7 +19,7 @@ use diskann_ivf::{
 use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::{rngs::StdRng, SeedableRng};
 
-use crate::common::Element;
+use crate::common::{self, point_ids, Element, Steps};
 
 /// The expected state of posting lists, kept independently of them.
 ///
@@ -97,10 +97,6 @@ impl<T> Reference<T> {
     }
 }
 
-fn point_ids(ids: &[u32]) -> Vec<PointId> {
-    ids.iter().copied().map(PointId::new).collect()
-}
-
 pub(crate) fn moves_to(to: ListId, ids: &[u32]) -> MovesTo {
     MovesTo {
         to,
@@ -116,8 +112,7 @@ pub(crate) struct Harness<L: PostingLists> {
     lists: L,
     reference: Reference<L::Element>,
     rng: StdRng,
-    ctx: String,
-    step: usize,
+    steps: Steps,
 }
 
 impl<L> Harness<L>
@@ -132,8 +127,7 @@ where
             lists,
             reference: Reference::new(),
             rng: StdRng::seed_from_u64(seed),
-            ctx: format!("{ctx} (seed {seed:#x})"),
-            step: 0,
+            steps: Steps::new(format!("{ctx} (seed {seed:#x})")),
         }
     }
 
@@ -162,14 +156,12 @@ where
 
     /// `count` rows of elements from the RNG, one after another.
     pub(crate) fn sample_rows(&mut self, count: usize) -> Vec<L::Element> {
-        let len = count * self.dim();
-        (0..len)
-            .map(|_| L::Element::sample(&mut self.rng))
-            .collect()
+        let dim = self.dim();
+        common::sample_rows(&mut self.rng, count, dim)
     }
 
     pub(crate) fn create_lists(&mut self, lists: &[ListId]) {
-        let ctx = self.begin(format_args!("create {lists:?}"));
+        let ctx = self.steps.begin(format_args!("create {lists:?}"));
         for &list in lists {
             self.lists
                 .create_list(list)
@@ -180,7 +172,7 @@ where
     }
 
     pub(crate) fn retire_list(&mut self, list: ListId) {
-        let ctx = self.begin(format_args!("retire {list:?}"));
+        let ctx = self.steps.begin(format_args!("retire {list:?}"));
         self.lists
             .retire_empty_list(list)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
@@ -190,7 +182,9 @@ where
 
     /// Insert a new row from the RNG for each of `ids`, into the matching entry of `lists`.
     pub(crate) fn insert(&mut self, ids: &[u32], lists: &[ListId]) {
-        let ctx = self.begin(format_args!("insert {ids:?} into {lists:?}"));
+        let ctx = self
+            .steps
+            .begin(format_args!("insert {ids:?} into {lists:?}"));
         let data = self.sample_rows(ids.len());
         let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
         let ids = point_ids(ids);
@@ -216,7 +210,7 @@ where
     }
 
     pub(crate) fn reassign(&mut self, groups: Vec<MovesTo>) {
-        let ctx = self.begin(format_args!("reassign {groups:?}"));
+        let ctx = self.steps.begin(format_args!("reassign {groups:?}"));
         let moves = Moves::try_new(groups).unwrap_or_else(|err| panic!("{ctx}: {err}"));
         self.lists
             .reassign(&moves)
@@ -229,7 +223,7 @@ where
 
     /// Delete `ids` and check the lists they left. A repeated ID is one deletion.
     pub(crate) fn delete(&mut self, ids: &[u32]) {
-        let ctx = self.begin(format_args!("delete {ids:?}"));
+        let ctx = self.steps.begin(format_args!("delete {ids:?}"));
         let ids = point_ids(ids);
         let left = self
             .lists
@@ -251,7 +245,7 @@ where
         call: &str,
         attempt: impl FnOnce(&mut L) -> Result<T, ListError>,
     ) -> ListError {
-        let ctx = self.begin(format_args!("rejected {call}"));
+        let ctx = self.steps.begin(format_args!("rejected {call}"));
         let before = self.snapshot();
         let Err(err) = attempt(&mut self.lists) else {
             panic!("{ctx}: the lists accepted the call");
@@ -268,12 +262,6 @@ where
     /// One center at the origin, as wide as the stored rows.
     pub(crate) fn origin(&self) -> Centers {
         Centers::new(rowmajor::Owned::from_element(1, self.dim(), 0.0)).unwrap()
-    }
-
-    /// Start a numbered step and return its context for assertion messages.
-    fn begin(&mut self, step: std::fmt::Arguments<'_>) -> String {
-        self.step += 1;
-        format!("{}, step {}: {step}", self.ctx, self.step)
     }
 
     /// The members of every live list, in member order.

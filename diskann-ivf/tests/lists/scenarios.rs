@@ -11,11 +11,10 @@ use std::{assert_matches, num::NonZeroUsize};
 use diskann::ANNError;
 use diskann_ivf::{
     clustering::{Centers, KMeans, KMeansError},
-    lists::{AssignList, Fit, ListError, Moves, PackedLists, Plain, RoutedInsert},
+    lists::{AssignList, Fit, ListError, Moves, RoutedInsert},
     ListId, PointId,
 };
 use diskann_utils::views::rowmajor;
-use half::f16;
 use rand::seq::IndexedRandom;
 
 use crate::{
@@ -23,13 +22,12 @@ use crate::{
     harness::{moves_to, Harness},
 };
 
-/// Runs every scenario on each configuration, so the configurations can't drift apart. Each
-/// configuration becomes a module of tests named after the scenarios.
+/// Runs every scenario on each configuration that `common::for_each_lists!` supplies, so the
+/// configurations can't drift apart. Each configuration becomes a module of tests named after the
+/// scenarios.
 macro_rules! lists {
     ($($name:ident => $lists:expr),+ $(,)?) => {$(
         mod $name {
-            use super::*;
-
             #[test]
             fn lifecycle() {
                 super::lifecycle($lists, stringify!($name));
@@ -48,14 +46,7 @@ macro_rules! lists {
     )+};
 }
 
-/// The row width of the wider configurations.
-const DIM: NonZeroUsize = NonZeroUsize::new(5).unwrap();
-
-lists! {
-    packed_f32 => PackedLists::new(Plain::<f32>::new(DIM)),
-    packed_f16 => PackedLists::new(Plain::<f16>::new(DIM)),
-    packed_f32_dim1 => PackedLists::new(Plain::<f32>::new(NonZeroUsize::MIN)),
-}
+crate::common::for_each_lists!(lists, dim = 5);
 
 const A: ListId = ListId::new(5);
 const B: ListId = ListId::new(17);

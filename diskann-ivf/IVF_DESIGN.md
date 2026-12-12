@@ -425,7 +425,7 @@ src/
     query.rs             Probe centroids, scan live members, select top-k
 tests/
   common/
-    mod.rs               Seeded element sampling shared by the test targets
+    mod.rs               Seeded element and row sampling, point IDs, numbered steps, and the lists configurations, shared by the test targets
   lists/
     main.rs              Posting-list behavior through the public API
     harness.rs           Reference model and the shared checker

@@ -11,20 +11,20 @@ use std::num::NonZeroUsize;
 use diskann_ivf::{
     centroids::{Assign, FlatCentroids},
     config,
-    lists::{AssignList, Fit, PackedLists, Plain},
+    lists::{AssignList, Fit},
     KMeans, Parallelism,
 };
 use diskann_utils::views::rowmajor;
-use half::f16;
 use rand::{rngs::StdRng, seq::IndexedRandom, SeedableRng};
 
 use crate::{
-    common::Element,
+    common::{self, Element},
     harness::{Harness, Snapshot},
 };
 
-/// Runs every scenario on each lists configuration, so the configurations can't drift apart. Each
-/// configuration becomes a module of tests named after the scenarios.
+/// Runs every scenario on each lists configuration that `common::for_each_lists!` supplies, so
+/// the configurations can't drift apart. Each configuration becomes a module of tests named after
+/// the scenarios.
 macro_rules! lists {
     ($($name:ident => $lists:expr),+ $(,)?) => {$(
         mod $name {
@@ -47,14 +47,7 @@ macro_rules! lists {
     )+};
 }
 
-/// The row width of the wider configurations.
-const DIM: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-
-lists! {
-    packed_f32 => PackedLists::new(Plain::<f32>::new(DIM)),
-    packed_f16 => PackedLists::new(Plain::<f16>::new(DIM)),
-    packed_f32_dim1 => PackedLists::new(Plain::<f32>::new(NonZeroUsize::MIN)),
-}
+crate::common::for_each_lists!(lists, dim = 4);
 
 /// Rounds of random inserts and deletes: lists fill and split, and deletes leave lists underfull
 /// so that they merge. Each round also tries batches that must be rejected whole: an insert that
@@ -81,7 +74,7 @@ where
 
     let dim = lists.dim().get();
     let mut rng = StdRng::seed_from_u64(SEED);
-    let seeds: Vec<f32> = (0..3 * dim).map(|_| f32::sample(&mut rng)).collect();
+    let seeds: Vec<f32> = common::sample_rows(&mut rng, 3, dim);
     let seeds = rowmajor::Ref::try_from_data(seeds.as_slice(), 3, dim).unwrap();
     let mut h = Harness::new(config, parallelism, lists, seeds, SEED, ctx);
 
