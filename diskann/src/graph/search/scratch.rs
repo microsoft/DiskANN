@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     fn visited_set_clear_retains_storage() {
-        let mut visited = VisitedSet::<u32>::new();
+        let mut visited = VisitedSet::<u32>::default();
         visited.extend([3, 1000, 3]);
         assert!(visited.contains(&3));
         assert!(visited.contains(&1000));
