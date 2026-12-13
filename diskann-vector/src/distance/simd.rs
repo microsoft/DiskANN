@@ -746,6 +746,92 @@ where
     schema.reduce(s0)
 }
 
+/// A SIMD executor that applies `schema` between `x` and each of the `N` slices in `ys`.
+///
+/// Every full-width load of `x` is shared by all `N` right-hand sides. Full-width chunks
+/// are unrolled `UNROLL` times with independent accumulators, ignoring
+/// [`SIMDSchema::Main`]. The epilogue and reduction are the same as [`simd_op`], so
+/// results only differ from it by summation order.
+///
+/// # Panics
+///
+/// Panics if `ys[i].len() != x.len()` for any `i`.
+#[inline(always)]
+pub(crate) fn simd_op_batch<L, R, S, A, const N: usize, const UNROLL: usize>(
+    schema: &S,
+    arch: A,
+    x: &[L],
+    ys: [&[R]; N],
+) -> [S::Return; N]
+where
+    A: Architecture,
+    S: SIMDSchema<L, R, A>,
+{
+    const { assert!(UNROLL > 0) };
+
+    let len = x.len();
+    for y in ys {
+        if y.len() != len {
+            emit_length_error(len, y.len());
+        }
+    }
+
+    let px = x.as_ptr();
+    let pys = ys.map(<[R]>::as_ptr);
+
+    let simd_width = S::get_simd_width();
+    let full_chunks = len / simd_width;
+    let blocks = full_chunks / UNROLL;
+
+    let mut accumulators = [[schema.init(arch); N]; UNROLL];
+    for block in 0..blocks {
+        for (unroll, accumulators) in accumulators.iter_mut().enumerate() {
+            let offset = (block * UNROLL + unroll) * simd_width;
+            // SAFETY: `block * UNROLL + unroll < full_chunks`, so the `simd_width` elements
+            // starting at `offset` are in-bounds for `x`.
+            let left = unsafe { S::Left::load_simd(arch, px.add(offset)) };
+            for (accumulator, py) in accumulators.iter_mut().zip(pys) {
+                // SAFETY: Every slice in `ys` has length `len`, so the bounds argument for `x`
+                // applies.
+                let right = unsafe { S::Right::load_simd(arch, py.add(offset)) };
+                *accumulator = schema.accumulate(left, right, *accumulator);
+            }
+        }
+    }
+
+    let mut sums = accumulators[0];
+    for chunk in (blocks * UNROLL)..full_chunks {
+        let offset = chunk * simd_width;
+        // SAFETY: `chunk < full_chunks`, so the `simd_width` elements starting at `offset`
+        // are in-bounds for `x`.
+        let left = unsafe { S::Left::load_simd(arch, px.add(offset)) };
+        for (sum, py) in sums.iter_mut().zip(pys) {
+            // SAFETY: Every slice in `ys` has length `len`, so the bounds argument for `x`
+            // applies.
+            let right = unsafe { S::Right::load_simd(arch, py.add(offset)) };
+            *sum = schema.accumulate(left, right, *sum);
+        }
+    }
+
+    for accumulators in &accumulators[1..] {
+        for (sum, accumulator) in sums.iter_mut().zip(*accumulators) {
+            *sum = schema.combine(*sum, accumulator);
+        }
+    }
+
+    let remainder = len % simd_width;
+    if remainder != 0 {
+        let i = len - remainder;
+        for (sum, py) in sums.iter_mut().zip(pys) {
+            // SAFETY: Every slice has length `len`, so the `remainder` elements starting at
+            // `i` are in-bounds for `x` and every slice in `ys`.
+            *sum = unsafe { schema.epilogue(arch, px.add(i), py.add(i), remainder, *sum) };
+        }
+    }
+
+    sums.map(|sum| schema.reduce(sum))
+}
+
 //----------//
 // Epilogue //
 //----------//

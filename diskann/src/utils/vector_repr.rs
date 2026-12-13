@@ -8,7 +8,7 @@ use std::fmt::Debug;
 use diskann_vector::{
     AsUnaligned, DistanceFunction, PreprocessedDistanceFunction, UnalignedSlice,
     conversion::CastFromSlice,
-    distance::{DistanceProvider, Metric},
+    distance::{BatchDistance, DistanceProvider, Metric},
 };
 use half::f16;
 use thiserror::Error;
@@ -99,6 +99,44 @@ pub trait VectorRepr: VectorElement {
     /// This function can throw an error if conversion to a full-precision f32 vector fails
     /// or if trhe dimensions do not match.
     fn as_f32_into(src: &[Self], dst: &mut [f32]) -> Result<(), Self::Error>;
+
+    /// Return `true` if [`Self::query_distances`] uses a batched kernel for `computer`.
+    ///
+    /// Callers can use this to only group vectors for [`Self::query_distances`] when that is
+    /// beneficial. The default implementation returns `false`.
+    fn has_batched_query_distances(computer: &Self::QueryDistance) -> bool {
+        let _ = computer;
+        false
+    }
+
+    /// Write the distance between the query of `computer` and `vectors[i]` to
+    /// `distances[i]` for every `i`.
+    ///
+    /// Each distance matches `computer.evaluate_similarity(vectors[i])` up to floating-point
+    /// summation order. The default implementation calls
+    /// [`PreprocessedDistanceFunction::evaluate_similarity`] for each vector.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `vectors.len() != distances.len()`, or if a vector has a different length
+    /// than the query.
+    fn query_distances(computer: &Self::QueryDistance, vectors: &[&[Self]], distances: &mut [f32]) {
+        evaluate_each(computer, vectors, distances);
+    }
+}
+
+fn evaluate_each<T, F>(computer: &F, vectors: &[&[T]], distances: &mut [f32])
+where
+    F: for<'a> PreprocessedDistanceFunction<&'a [T], f32>,
+{
+    assert_eq!(
+        vectors.len(),
+        distances.len(),
+        "expected one distance per vector"
+    );
+    for (distance, vector) in distances.iter_mut().zip(vectors) {
+        *distance = computer.evaluate_similarity(vector);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -144,6 +182,18 @@ macro_rules! default_impl {
                 }
                 ($into_impl)(src, dst);
                 Ok(())
+            }
+
+            fn has_batched_query_distances(computer: &Self::QueryDistance) -> bool {
+                computer.batch.is_some()
+            }
+
+            fn query_distances(
+                computer: &Self::QueryDistance,
+                vectors: &[&[Self]],
+                distances: &mut [f32],
+            ) {
+                computer.evaluate_similarities(vectors, distances)
             }
         }
     };
@@ -205,6 +255,7 @@ where
 {
     query: Box<[U]>,
     f: diskann_vector::distance::Distance<U, T>,
+    batch: Option<BatchDistance<U, T>>,
 }
 
 impl<T, U> BufferedDistance<T, U> {
@@ -218,6 +269,14 @@ impl<T, U> BufferedDistance<T, U> {
         Self {
             query,
             f: U::distance_comparer(metric, Some(dim)),
+            batch: U::batch_distance_comparer(metric),
+        }
+    }
+
+    fn evaluate_similarities(&self, xs: &[&[T]], distances: &mut [f32]) {
+        match &self.batch {
+            Some(batch) => batch.call(&self.query, xs, distances),
+            None => evaluate_each(self, xs, distances),
         }
     }
 }

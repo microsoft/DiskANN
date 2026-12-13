@@ -8,12 +8,16 @@ use diskann_wide::arch::aarch64::Neon;
 #[cfg(target_arch = "x86_64")]
 use diskann_wide::arch::x86_64::{V3, V4};
 use diskann_wide::{
-    arch::{Dispatched2, FTarget2, Scalar},
+    arch::{Dispatched2, Dispatched3, FTarget2, FTarget3, Scalar},
+    lifetime::{Mut, Ref},
     Architecture,
 };
 use half::f16;
 
-use super::{implementations::Specialize, Cosine, CosineNormalized, InnerProduct, SquaredL2};
+use super::{
+    implementations::{Batched, Specialize},
+    Cosine, CosineNormalized, InnerProduct, SquaredL2,
+};
 use crate::{distance::Metric, AsUnaligned, UnalignedSlice};
 
 /// Return a function pointer-like [`Distance`] to compute the requested metric.
@@ -43,6 +47,16 @@ use crate::{distance::Metric, AsUnaligned, UnalignedSlice};
 ///   behaves as if `Cosine` was provided.
 pub trait DistanceProvider<T>: Sized + 'static {
     fn distance_comparer(metric: Metric, dimension: Option<usize>) -> Distance<Self, T>;
+
+    /// Return a [`BatchDistance`] computing `metric` between one query and many vectors, or
+    /// `None` if no batched implementation is available.
+    ///
+    /// When provided, each distance matches [`Self::distance_comparer`] for the same `metric`
+    /// up to floating-point summation order.
+    fn batch_distance_comparer(metric: Metric) -> Option<BatchDistance<Self, T>> {
+        let _ = metric;
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -145,6 +159,75 @@ where
     }
 }
 
+#[derive(Debug)]
+struct Slices<T>(std::marker::PhantomData<T>);
+
+impl<T> diskann_wide::lifetime::AddLifetime for Slices<T>
+where
+    T: 'static,
+{
+    type Of<'a> = &'a [&'a [T]];
+}
+
+/// The dispatched function behind [`BatchDistance`].
+type BatchFn<T, U> = Dispatched3<(), Ref<[T]>, Slices<U>, Mut<[f32]>>;
+
+/// A function pointer-like type for computing the distances between one `&[T]` and many
+/// `&[U]`.
+///
+/// See: [`DistanceProvider::batch_distance_comparer`].
+#[derive(Debug)]
+pub struct BatchDistance<T, U>
+where
+    T: 'static,
+    U: 'static,
+{
+    f: BatchFn<T, U>,
+}
+
+impl<T, U> BatchDistance<T, U>
+where
+    T: 'static,
+    U: 'static,
+{
+    fn over<A, F>(arch: A) -> Self
+    where
+        A: Architecture,
+        F: for<'a, 'b, 'c> FTarget3<A, (), &'a [T], &'b [&'b [U]], &'c mut [f32]>,
+    {
+        Self {
+            f: arch.dispatch3::<F, (), Ref<[T]>, Slices<U>, Mut<[f32]>>(),
+        }
+    }
+
+    /// Write the distance between `x` and `ys[i]` to `distances[i]` for every `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ys.len() != distances.len()` or if any `ys[i].len() != x.len()`.
+    #[inline]
+    pub fn call(&self, x: &[T], ys: &[&[U]], distances: &mut [f32]) {
+        self.f.call(x, ys, distances)
+    }
+}
+
+impl<T, U> Clone for BatchDistance<T, U>
+where
+    T: 'static,
+    U: 'static,
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, U> Copy for BatchDistance<T, U>
+where
+    T: 'static,
+    U: 'static,
+{
+}
+
 ////////////////////
 // Implementation //
 ////////////////////
@@ -198,7 +281,7 @@ where
 //    metrics and invokes `Cons:specialize` on the requested metric.
 
 macro_rules! provider {
-    ($T:ty, $U:ty) => {
+    ($T:ty, $U:ty, $cosine_normalized:ty) => {
         impl DistanceProvider<$U> for $T {
             fn distance_comparer(metric: Metric, dimension: Option<usize>) -> Distance<$T, $U> {
                 // Use the `no-features` variant because we do not care if the target gets
@@ -211,15 +294,59 @@ macro_rules! provider {
                     dimension,
                 )
             }
+
+            fn batch_distance_comparer(metric: Metric) -> Option<BatchDistance<$T, $U>> {
+                Some(diskann_wide::arch::dispatch1_no_features(
+                    ArgumentTypes::<$T, $U>::new(),
+                    metric,
+                ))
+            }
+        }
+
+        impl<A> diskann_wide::arch::Target1<A, BatchDistance<$T, $U>, Metric>
+            for ArgumentTypes<$T, $U>
+        where
+            A: Architecture,
+            Batched<SquaredL2>: BatchTarget<A, $T, $U>,
+            Batched<InnerProduct>: BatchTarget<A, $T, $U>,
+            Batched<Cosine>: BatchTarget<A, $T, $U>,
+            Batched<$cosine_normalized>: BatchTarget<A, $T, $U>,
+        {
+            fn run(self, arch: A, metric: Metric) -> BatchDistance<$T, $U> {
+                match metric {
+                    Metric::L2 => BatchDistance::over::<A, Batched<SquaredL2>>(arch),
+                    Metric::InnerProduct => BatchDistance::over::<A, Batched<InnerProduct>>(arch),
+                    Metric::Cosine => BatchDistance::over::<A, Batched<Cosine>>(arch),
+                    Metric::CosineNormalized => {
+                        BatchDistance::over::<A, Batched<$cosine_normalized>>(arch)
+                    }
+                }
+            }
         }
     };
 }
 
-provider!(f32, f32);
-provider!(f16, f16);
-provider!(f32, f16);
-provider!(i8, i8);
-provider!(u8, u8);
+/// A shorthand for the bound required by [`BatchDistance::over`].
+trait BatchTarget<A, T, U>:
+    for<'a, 'b, 'c> FTarget3<A, (), &'a [T], &'b [&'b [U]], &'c mut [f32]>
+where
+    A: Architecture,
+{
+}
+
+impl<A, T, U, F> BatchTarget<A, T, U> for F
+where
+    A: Architecture,
+    F: for<'a, 'b, 'c> FTarget3<A, (), &'a [T], &'b [&'b [U]], &'c mut [f32]>,
+{
+}
+
+// Integer types redirect `CosineNormalized` to `Cosine`.
+provider!(f32, f32, CosineNormalized);
+provider!(f16, f16, CosineNormalized);
+provider!(f32, f16, CosineNormalized);
+provider!(i8, i8, Cosine);
+provider!(u8, u8, Cosine);
 
 /////////////////////////
 // Specialization List //
@@ -611,6 +738,172 @@ mod test_unaligned_distance_provider {
                 do_test(unaligned, simple, bounds, dim, dist);
             }
         }
+    }
+
+    ///////////////////
+    // BatchDistance //
+    ///////////////////
+
+    /// The largest number of vectors passed to a single [`BatchDistance::call`].
+    const MAX_BATCH: usize = 9;
+
+    /// Return the batched and per-vector implementations of `metric` for `arch`.
+    fn on_arch<A, T, U>(arch: A, metric: Metric) -> (BatchDistance<T, U>, Distance<T, U>)
+    where
+        A: Architecture,
+        ArgumentTypes<T, U>: diskann_wide::arch::Target1<A, BatchDistance<T, U>, Metric>
+            + diskann_wide::arch::Target2<A, Distance<T, U>, Metric, Option<usize>>,
+    {
+        use diskann_wide::arch::{Target1, Target2};
+        (
+            Target1::run(ArgumentTypes::new(), arch, metric),
+            Target2::run(ArgumentTypes::new(), arch, metric, None),
+        )
+    }
+
+    /// Check that `batch` matches `reference` for random and corner-case vectors across
+    /// dimensions and batch sizes.
+    fn check_batch<T, U, D>(
+        batch: BatchDistance<T, U>,
+        reference: Distance<T, U>,
+        bounds: EpsilonAndRelative,
+        distribution: D,
+    ) where
+        T: test_util::CornerCases,
+        U: test_util::CornerCases,
+        D: test_util::GenerateRandomArguments<T> + test_util::GenerateRandomArguments<U>,
+    {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5b1d0a6e3c47f982);
+        let check = |query: &[T], vectors: &[&[U]]| {
+            let mut distances = vec![f32::NAN; vectors.len()];
+            batch.call(query, vectors, &mut distances);
+            for (i, (got, vector)) in std::iter::zip(distances, vectors).enumerate() {
+                let expected = reference.call(query, vector);
+                assert!(
+                    approx::relative_eq!(
+                        got,
+                        expected,
+                        epsilon = bounds.epsilon,
+                        max_relative = bounds.max_relative
+                    ),
+                    "got {got}, expected {expected} for vector {i} of {}, dim = {}",
+                    vectors.len(),
+                    query.len(),
+                );
+            }
+        };
+
+        for dim in (0..=67).chain([128, 192, 768, 1536]) {
+            let query: Vec<T> = distribution.generate(&mut rng, dim);
+            let random: Vec<Vec<U>> = (0..MAX_BATCH)
+                .map(|_| distribution.generate(&mut rng, dim))
+                .collect();
+            let random: Vec<&[U]> = random.iter().map(|v| v.as_slice()).collect();
+            for len in 0..=MAX_BATCH {
+                check(&query, &random[..len]);
+            }
+
+            // Constant vectors cover zero norms and the extremes of integer types.
+            let corners: Vec<Vec<U>> = U::corner_cases()
+                .into_iter()
+                .map(|c| vec![c; dim])
+                .collect();
+            let corners: Vec<&[U]> = corners
+                .iter()
+                .map(|v| v.as_slice())
+                .chain([random[0]])
+                .collect();
+            check(&query, &corners);
+            for c in T::corner_cases() {
+                check(&vec![c; dim], &corners);
+            }
+        }
+    }
+
+    macro_rules! test_batch {
+        ($name:ident, $T:ty, $U:ty, $bounds:ident, $distribution:expr) => {
+            #[test]
+            fn $name() {
+                for metric in all_metrics() {
+                    let mut implementations = vec![
+                        (
+                            <$T as DistanceProvider<$U>>::batch_distance_comparer(metric).unwrap(),
+                            <$T as DistanceProvider<$U>>::distance_comparer(metric, None),
+                        ),
+                        on_arch::<_, $T, $U>(Scalar, metric),
+                    ];
+
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if let Some(arch) = V3::new_checked() {
+                            implementations.push(on_arch(arch, metric));
+                        }
+                        if let Some(arch) = V4::new_checked_miri() {
+                            implementations.push(on_arch(arch, metric));
+                        }
+                    }
+
+                    #[cfg(target_arch = "aarch64")]
+                    if let Some(arch) = Neon::new_checked() {
+                        implementations.push(on_arch(arch, metric));
+                    }
+
+                    for (batch, reference) in implementations {
+                        check_batch(batch, reference, $bounds(metric), $distribution);
+                    }
+                }
+            }
+        };
+    }
+
+    test_batch!(
+        test_batch_f32,
+        f32,
+        f32,
+        get_float_bounds,
+        rand_distr::Normal::new(0.0, 1.0).unwrap()
+    );
+    test_batch!(
+        test_batch_f16,
+        f16,
+        f16,
+        get_float_bounds,
+        rand_distr::Normal::new(0.0, 1.0).unwrap()
+    );
+    test_batch!(
+        test_batch_f32_f16,
+        f32,
+        f16,
+        get_float_bounds,
+        rand_distr::Normal::new(0.0, 1.0).unwrap()
+    );
+    test_batch!(
+        test_batch_u8,
+        u8,
+        u8,
+        get_int_bounds,
+        rand::distr::StandardUniform
+    );
+    test_batch!(
+        test_batch_i8,
+        i8,
+        i8,
+        get_int_bounds,
+        rand::distr::StandardUniform
+    );
+
+    #[test]
+    #[should_panic(expected = "expected 2 distances for 2 vectors, instead got 1")]
+    fn test_batch_distances_length_mismatch() {
+        let batch = <f32 as DistanceProvider<f32>>::batch_distance_comparer(Metric::L2).unwrap();
+        batch.call(&[1.0], &[&[1.0], &[2.0]], &mut [0.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "lengths must be equal, instead got: xlen = 2, ylen = 1")]
+    fn test_batch_vector_length_mismatch() {
+        let batch = <f32 as DistanceProvider<f32>>::batch_distance_comparer(Metric::L2).unwrap();
+        batch.call(&[1.0, 2.0], &[&[1.0, 2.0], &[2.0]], &mut [0.0; 2]);
     }
 }
 
