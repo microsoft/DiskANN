@@ -22,6 +22,7 @@ pub(super) fn register_benchmarks(registry: &mut dbr::Registry) -> anyhow::Resul
     registry.register_regression("inmem2-f32", RunBuildAndSearch::<f32>::new())?;
     registry.register_regression("inmem2-f16", RunBuildAndSearch::<half::f16>::new())?;
     registry.register_regression("inmem2-u8", RunBuildAndSearch::<u8>::new())?;
+    registry.register_regression("inmem2-i8", RunBuildAndSearch::<i8>::new())?;
 
     registry.register("inmem2-f32-stream", RunStream::<f32>::new())?;
     Ok(())
