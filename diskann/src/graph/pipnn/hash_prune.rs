@@ -8,20 +8,19 @@
 //! replace a neighbor in the same direction or the farthest neighbor of a full
 //! reservoir. Equal distances keep the earlier edge.
 //!
-//! Each source has one lock. The block pool gives each reservoir storage as
-//! it grows. Only the job with the source lock can access those blocks.
-
-mod block_pool;
+//! One lock protects a group of sources and their shared block storage. A
+//! worker holds it only while adding one source's edges. The row borrow ends
+//! before the worker releases the lock, so no block reference escapes.
 
 use crate::{ANNResult, graph::AdjacencyList};
-use diskann_utils::views::rowmajor::{self, Matrix};
+use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use diskann_wide::{
     SIMDMask, SIMDPartialEq, SIMDVector,
     arch::{self, Target},
 };
+use parking_lot::Mutex;
 use rayon::prelude::*;
 
-use self::block_pool::{BLOCK_LEN, Group, Row};
 use super::{
     HashPruneConfig,
     dataset::inner::Dataset,
@@ -33,9 +32,13 @@ use super::{
 /// The length and the farthest position each fit in one byte.
 pub(super) const MAX_RESERVOIR_LEN: usize = u8::MAX as usize;
 
-// Even full reservoirs fit the group's block index space. The block pool
-// checks this bound against its block length at compile time.
+// Eight entries occupy 64 bytes. One SIMD comparison checks all eight
+// hashes. Smaller blocks reduce tail waste but need more directory entries.
+const BLOCK_LEN: usize = 8;
+
+// Local block indices fit in u16 even when every source fills its row.
 pub(super) const GROUP_SIZE: usize = 2048;
+const _: () = assert!(GROUP_SIZE * MAX_RESERVOIR_LEN.div_ceil(BLOCK_LEN) <= 1 << u16::BITS);
 
 #[derive(Default)]
 struct Reservoir {
@@ -54,7 +57,68 @@ fn distance_key(distance: f32) -> u16 {
     if bits > 0x8000 { !bits } else { bits | 0x8000 }
 }
 
+#[derive(Default)]
+struct Block {
+    // Signed SIMD lanes preserve all 16 bits for equality comparisons.
+    hashes: [i16; BLOCK_LEN],
+    distances: [u16; BLOCK_LEN],
+    neighbors: [u32; BLOCK_LEN],
+}
+
+struct Group {
+    states: Vec<Reservoir>,
+    // Each row lists its block IDs in insertion order. The reservoir length
+    // determines the active prefix because zero is a valid block ID.
+    directory: rowmajor::Owned<u16>,
+    blocks: Vec<Block>,
+    capacity: u8,
+}
+
+impl Group {
+    fn new(rows: usize, capacity: usize) -> Self {
+        let stride = capacity.div_ceil(BLOCK_LEN);
+        Self {
+            states: (0..rows).map(|_| Reservoir::default()).collect(),
+            directory: rowmajor::Owned::from_element(rows, stride, 0),
+            // Reserve once to avoid moving blocks under the group lock.
+            // Initialize only the blocks that the reservoirs actually use.
+            blocks: Vec::with_capacity(rows * stride),
+            capacity: capacity as u8,
+        }
+    }
+
+    fn row(&mut self, source: usize) -> Row<'_> {
+        Row {
+            state: &mut self.states[source],
+            ids: self.directory.row_mut(source),
+            blocks: &mut self.blocks,
+            capacity: self.capacity,
+        }
+    }
+}
+
+struct Row<'a> {
+    state: &'a mut Reservoir,
+    ids: &'a mut [u16],
+    blocks: &'a mut Vec<Block>,
+    capacity: u8,
+}
+
 impl Row<'_> {
+    fn block(&self, k: usize) -> &Block {
+        &self.blocks[usize::from(self.ids[k])]
+    }
+
+    fn block_mut(&mut self, k: usize) -> &mut Block {
+        &mut self.blocks[usize::from(self.ids[k])]
+    }
+
+    fn prefetch(&self) {
+        for &id in &self.ids[..usize::from(self.state.len).div_ceil(BLOCK_LEN)] {
+            diskann_vector::prefetch_hint_all(std::slice::from_ref(&self.blocks[usize::from(id)]));
+        }
+    }
+
     /// Scan full hash vectors, but never match an unused lane in the last block.
     #[inline]
     fn find_hash<A: Simd>(&self, arch: A, hash: u16) -> Option<usize> {
@@ -101,7 +165,7 @@ impl Row<'_> {
         }
         let key = distance_key(distance);
         let len = self.state.len;
-        let full = len == self.capacity();
+        let full = len == self.capacity;
         if full && key >= self.state.farthest_dist {
             return;
         }
@@ -125,8 +189,9 @@ impl Row<'_> {
         let index = usize::from(if full { self.state.farthest_idx } else { len });
         let block = index / BLOCK_LEN;
         let lane = index % BLOCK_LEN;
-        if !full && lane == 0 && block != 0 {
-            self.claim_overflow(block);
+        if !full && lane == 0 {
+            self.ids[block] = self.blocks.len() as u16;
+            self.blocks.push(Block::default());
         }
         let block = self.block_mut(block);
         block.hashes[lane] = hash as i16;
@@ -135,7 +200,7 @@ impl Row<'_> {
         if !full {
             self.state.len += 1;
         }
-        if self.state.len == self.capacity() {
+        if self.state.len == self.capacity {
             self.update_farthest();
         }
     }
@@ -177,7 +242,7 @@ impl Row<'_> {
 }
 
 pub(super) struct HashPrune {
-    groups: Vec<Group>,
+    groups: Vec<Mutex<Group>>,
     sketches: Sketches,
 }
 
@@ -189,15 +254,14 @@ impl HashPrune {
         let points = data.nrows();
         let groups = (0..points)
             .step_by(GROUP_SIZE)
-            .map(|first| Group::new((points - first).min(GROUP_SIZE), config.capacity()))
+            .map(|first| {
+                Mutex::new(Group::new(
+                    (points - first).min(GROUP_SIZE),
+                    config.capacity(),
+                ))
+            })
             .collect();
         Ok(Self { groups, sketches })
-    }
-
-    #[inline]
-    fn source(&self, id: u32) -> (&Group, usize) {
-        let id = id as usize;
-        (&self.groups[id / GROUP_SIZE], id % GROUP_SIZE)
     }
 
     /// A leaf lists both directions of each selected pair in local IDs.
@@ -229,9 +293,9 @@ impl HashPrune {
             .into_par_iter()
             .flat_map_iter(|group| {
                 let mut scratch = Vec::new();
-                (0..group.len()).map(move |source| {
-                    group.with_row(source, |row| row.extract(nearest, &mut scratch))
-                })
+                let mut group = group.into_inner();
+                (0..group.states.len())
+                    .map(move |source| group.row(source).extract(nearest, &mut scratch))
             })
             .collect()
     }
@@ -250,37 +314,35 @@ struct Leaf<'a> {
 impl<A: Simd> Target<A, ()> for Leaf<'_> {
     #[inline]
     fn run(self, arch: A) {
-        // Overlap the two dependent reads. Fetch the directory first and
-        // the blocks four sources later, without taking a second lock.
-        const LOOKAHEAD: usize = 4;
+        // Fetch the group header ahead of the lock. Only the lock holder
+        // can follow the directory to prefetch the source's blocks.
+        const LOOKAHEAD: usize = 8;
         for (source, &id) in self.ids.iter().enumerate() {
-            if let Some(&next) = self.ids.get(source + 2 * LOOKAHEAD) {
-                let (group, index) = self.reservoirs.source(next);
-                group.prefetch_row(index);
-            }
             if let Some(&next) = self.ids.get(source + LOOKAHEAD) {
-                let (group, index) = self.reservoirs.source(next);
-                group.prefetch_blocks(index);
+                diskann_vector::prefetch_hint_all(std::slice::from_ref(
+                    &self.reservoirs.groups[next as usize / GROUP_SIZE],
+                ));
             }
             let neighbors = &self.edges[source];
             if neighbors.is_empty() {
                 continue;
             }
-            let (group, index) = self.reservoirs.source(id);
-            group.with_row(index, |row| {
-                for edge in neighbors {
-                    let target = edge.local_idx as usize;
-                    row.insert(arch, self.ids[target], edge.distance, || {
-                        self.reservoirs.sketches.relative_hash(
-                            arch,
-                            self.points,
-                            self.sketches,
-                            source,
-                            target,
-                        )
-                    });
-                }
-            });
+            let id = id as usize;
+            let mut group = self.reservoirs.groups[id / GROUP_SIZE].lock();
+            let mut row = group.row(id % GROUP_SIZE);
+            row.prefetch();
+            for edge in neighbors {
+                let target = edge.local_idx as usize;
+                row.insert(arch, self.ids[target], edge.distance, || {
+                    self.reservoirs.sketches.relative_hash(
+                        arch,
+                        self.points,
+                        self.sketches,
+                        source,
+                        target,
+                    )
+                });
+            }
         }
     }
 }
@@ -292,7 +354,17 @@ mod tests {
     use crate::graph::pipnn::test_support::{ArchCheck, for_each_arch};
     use diskann_wide::ARCH;
 
-    impl Group {
+    struct Fixture(Mutex<Group>);
+
+    impl Fixture {
+        fn new(n: usize, cap: usize) -> Self {
+            Self(Mutex::new(Group::new(n, cap)))
+        }
+
+        fn with_row<T>(&self, source: usize, f: impl FnOnce(&mut Row<'_>) -> T) -> T {
+            f(&mut self.0.lock().row(source))
+        }
+
         fn add(&self, source: usize, hash: u16, neighbor: u32, distance: f32) {
             self.with_row(source, |row| row.insert(ARCH, neighbor, distance, || hash));
         }
@@ -323,7 +395,7 @@ mod tests {
 
     #[test]
     fn only_a_closer_neighbor_replaces_a_direction() {
-        let group = Group::new(1, 3);
+        let group = Fixture::new(1, 3);
         group.add(0, 7, 20, -1.0);
         group.add(0, 7, 30, -2.0);
         group.add(0, 7, 10, -2.001); // Same bfloat16 key.
@@ -334,7 +406,7 @@ mod tests {
 
     #[test]
     fn a_full_reservoir_refreshes_the_threshold_after_replacement_and_eviction() {
-        let group = Group::new(1, 3);
+        let group = Fixture::new(1, 3);
         group.add(0, 1, 1, 4.0);
         group.add(0, 2, 2, 3.0);
         group.add(0, 3, 3, 3.0);
@@ -351,7 +423,7 @@ mod tests {
 
     #[test]
     fn a_partial_block_never_matches_an_evicted_hash_in_its_padding() {
-        let group = Group::new(1, 1);
+        let group = Fixture::new(1, 1);
         group.add(0, 0, 1, 3.0);
         group.add(0, u16::MAX, 2, 2.0);
         group.add(0, 0, 3, 1.0);
@@ -361,7 +433,7 @@ mod tests {
 
     #[test]
     fn nearest_extraction_breaks_ties_by_id_and_reuses_scratch_across_rows() {
-        let group = Group::new(3, 4);
+        let group = Fixture::new(3, 4);
         let mut scratch = Vec::new();
         group.add(0, 1, 30, 1.0);
         group.add(0, 2, 20, 1.0);
@@ -375,7 +447,7 @@ mod tests {
 
     #[test]
     fn neither_sign_of_nan_can_claim_or_replace_a_direction() {
-        let group = Group::new(1, 2);
+        let group = Fixture::new(1, 2);
         group.add(0, 7, 1, 1.0);
         group.add(0, 7, 2, -f32::NAN);
         group.add(0, 9, 3, f32::NAN);
@@ -388,14 +460,12 @@ mod tests {
         // Each source crosses two block boundaries. A shared block would
         // replace one row's IDs with the IDs of another row.
         let count = 2 * BLOCK_LEN + 1;
-        let group = Group::new(2, count);
+        let group = Fixture::new(2, count);
         std::thread::scope(|scope| {
             for source in 0..2 {
                 let group = &group;
                 scope.spawn(move || {
                     for i in 0..count {
-                        group.prefetch_row(1 - source);
-                        group.prefetch_blocks(1 - source);
                         group.add(source, i as u16, (source * count + i) as u32, 1.0);
                     }
                 });
@@ -417,7 +487,7 @@ mod tests {
         struct Check;
         impl ArchCheck for Check {
             fn check<A: Simd>(&self, arch: A) {
-                let group = Group::new(1, 17);
+                let group = Fixture::new(1, 17);
                 group.with_row(0, |row| {
                     assert_eq!(row.find_hash(arch, 0), None);
                     for i in 0..17 {
@@ -437,7 +507,7 @@ mod tests {
     fn the_last_source_can_fill_the_last_block_of_a_full_group() {
         // All block IDs, including the last one, must address disjoint slots.
         // A wrapped index would overwrite a neighbor of the first source.
-        let group = Group::new(GROUP_SIZE, MAX_RESERVOIR_LEN);
+        let group = Fixture::new(GROUP_SIZE, MAX_RESERVOIR_LEN);
         for source in 0..GROUP_SIZE {
             for hash in 0..MAX_RESERVOIR_LEN {
                 let neighbor = (source * MAX_RESERVOIR_LEN + hash) as u32;
@@ -459,7 +529,7 @@ mod tests {
         // row must drop the oldest direction. Repeated directions then replace
         // every retained neighbor without growing the row.
         for capacity in [1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 254, 255] {
-            let group = Group::new(2, capacity);
+            let group = Fixture::new(2, capacity);
             let mut scratch = Vec::new();
             for i in 0..=capacity {
                 let distance = (capacity + 1 - i) as f32;
