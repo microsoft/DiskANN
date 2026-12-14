@@ -75,7 +75,7 @@ impl<I> BackedgeBuffer<I> {
 
 impl<I> BackedgeBuffer<I>
 where
-    I: Copy + Debug + Default + PartialEq + FindIn,
+    I: Copy + Debug + Default + FindIn,
 {
     /// Append `value` to the buffer if it does not compare equal to any value already in
     /// the buffer. Return `true` if `value` was inserted.
@@ -163,7 +163,7 @@ impl<I> Deref for BackedgeBuffer<I> {
 
 impl<I> FromIterator<I> for BackedgeBuffer<I>
 where
-    I: Copy + Debug + Default + PartialEq + FindIn,
+    I: Copy + Debug + Default + FindIn,
 {
     fn from_iter<T: IntoIterator<Item = I>>(iter: T) -> Self {
         let mut me = Self::default();
