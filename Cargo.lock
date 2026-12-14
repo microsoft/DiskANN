@@ -456,7 +456,6 @@ dependencies = [
  "futures-util",
  "half",
  "hashbrown 0.16.1",
- "libc",
  "num-traits",
  "parking_lot",
  "pin-project",

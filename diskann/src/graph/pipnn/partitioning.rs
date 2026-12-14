@@ -98,32 +98,67 @@ impl AsPooled<()> for StripeBuffers {
 /// lease, not the pool lock.
 type StripeBufferPool = ObjectPool<StripeBuffers>;
 
-/// Partition the dataset into leaves.
+/// Consume the leaves below each child of the root as a batch. Only active
+/// subtrees need space for deeper levels of overlapping leaves.
 ///
-/// A point whose distances to all leaders of a split are not rankable, for
-/// example a NaN vector, joins no child of that split.
-///
-/// Each level splits all pending clusters with the fanout of that level. A
-/// cluster that is still larger than `c_max` after `max_depth` levels is cut
-/// into equal leaves in point order.
+/// Each child has its own seed and point order, so processing the children
+/// independently changes only the order between leaves. A point whose distances
+/// to all leaders are unrankable, for example a NaN vector, joins no child.
 pub(super) fn partition(
     data: &dyn Dataset,
     kernels: &dyn Kernels,
     config: &PartitionConfig,
-) -> ANNResult<Vec<Vec<u32>>> {
-    let initial_point_ids = (0..data.nrows() as u32).collect();
-    let c_max = config.c_max.get();
-    if data.nrows() <= c_max {
-        return Ok(vec![initial_point_ids]);
+    visit: impl Fn(Vec<Vec<u32>>) -> ANNResult<()> + Sync,
+) -> ANNResult<()> {
+    let point_ids = (0..data.nrows() as u32).collect();
+    if data.nrows() <= config.c_max.get() {
+        return visit(vec![point_ids]);
     }
 
     let stripe_buffers = StripeBufferPool::new((), 0, None);
+    let root = split_cluster(
+        data,
+        kernels,
+        config,
+        config.fanout[0].get(),
+        Cluster {
+            point_ids,
+            seed: config.seed,
+        },
+        &stripe_buffers,
+    )?;
+    visit(root.leaves)?;
+    let cut_points = root
+        .next_level
+        .into_par_iter()
+        .map(|child| {
+            let (leaves, cut) = partition_child(data, kernels, config, child, &stripe_buffers)?;
+            visit(leaves)?;
+            Ok(cut)
+        })
+        .sum::<ANNResult<usize>>()?;
+    if cut_points > 0 {
+        tracked_warn!(
+            "PiPNN cut {cut_points} points into leaves in point order because their clusters \
+             were still larger than c_max at max_depth; these leaves group points arbitrarily \
+             and can lower recall"
+        );
+    }
+    Ok(())
+}
+
+/// Split a root child from level one. Count the points that still need a cut
+/// at the depth limit so the build issues a single warning.
+fn partition_child(
+    data: &dyn Dataset,
+    kernels: &dyn Kernels,
+    config: &PartitionConfig,
+    child: Cluster,
+    stripe_buffers: &StripeBufferPool,
+) -> ANNResult<(Vec<Vec<u32>>, usize)> {
     let mut leaves = Vec::new();
-    let mut pending = vec![Cluster {
-        point_ids: initial_point_ids,
-        seed: config.seed,
-    }];
-    for level in 0..config.max_depth.get() {
+    let mut pending = vec![child];
+    for level in 1..config.max_depth.get() {
         if pending.is_empty() {
             break;
         }
@@ -131,7 +166,7 @@ pub(super) fn partition(
         // Indexed parallel collection keeps the parent order.
         let splits: ANNResult<Vec<_>> = pending
             .into_par_iter()
-            .map(|cluster| split_cluster(data, kernels, config, fanout, cluster, &stripe_buffers))
+            .map(|cluster| split_cluster(data, kernels, config, fanout, cluster, stripe_buffers))
             .collect();
 
         pending = Vec::new();
@@ -142,17 +177,10 @@ pub(super) fn partition(
     }
 
     let cut_points: usize = pending.iter().map(|cluster| cluster.point_ids.len()).sum();
-    if cut_points > 0 {
-        tracked_warn!(
-            "PiPNN cut {cut_points} points into leaves in point order because their clusters \
-             were still larger than c_max at max_depth; these leaves group points arbitrarily \
-             and can lower recall"
-        );
-    }
     for cluster in pending {
-        leaves.extend(cut_into_leaves(&cluster.point_ids, c_max));
+        leaves.extend(cut_into_leaves(&cluster.point_ids, config.c_max.get()));
     }
-    Ok(leaves)
+    Ok((leaves, cut_points))
 }
 
 /// Split one cluster into leaves and clusters for the next level.
@@ -411,12 +439,18 @@ mod tests {
 
     /// Partition `data` under L2.
     fn partition_l2(data: rowmajor::Ref<'_, f32>, config: &PartitionConfig) -> Vec<Vec<u32>> {
+        let leaves = std::sync::Mutex::new(Vec::new());
         partition(
             Rows::new(data, Metric::L2).backend().dataset(),
             &*kernels::select(Metric::L2),
             config,
+            |batch| {
+                leaves.lock().unwrap().extend(batch);
+                Ok(())
+            },
         )
-        .unwrap()
+        .unwrap();
+        leaves.into_inner().unwrap()
     }
 
     #[test]
@@ -629,6 +663,37 @@ mod tests {
             panic!("expected one pending cluster");
         };
         assert_eq!(child.point_ids, [2, 3, 4]);
+    }
+
+    #[test]
+    fn root_leaves_and_deeper_batches_keep_repeated_memberships_in_point_order() {
+        // Every point is a leader. At the root, points 0 and 1 pick each
+        // other. Points 2 and 3 do the same, but point 4 also picks 3.
+        // Only leader 3 has an overfull child: [2, 3, 4].
+        let x = [0.0, 1.0, 10.0, 11.0, 13.0];
+        let data = rowmajor::Ref::try_from_data(&x[..], x.len(), 1).unwrap();
+        let config = partition_config(
+            splitting_config()
+                .fanout(vec![nz(2), nz(2)])
+                .max_depth(nz(2)),
+        );
+        // That child produces [2, 3] and [4] again. The remaining copy of
+        // [2, 3, 4] reaches the depth limit and gives the same two leaves.
+        let expected = [
+            vec![0, 1],
+            vec![0, 1],
+            vec![2, 3],
+            vec![2, 3],
+            vec![2, 3],
+            vec![4],
+            vec![4],
+            vec![4],
+        ];
+
+        let mut actual = partition_l2(data, &config);
+        actual.sort_unstable();
+
+        assert_eq!(actual, expected);
     }
 
     #[test]
