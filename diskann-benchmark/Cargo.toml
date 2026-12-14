@@ -86,3 +86,6 @@ disk-index = [
     "dep:opentelemetry_sdk",
     "dep:scopeguard",
 ]
+
+# Compare the Disk and quantization K-means implementations.
+kmeans-comparison = ["dep:diskann-disk"]
