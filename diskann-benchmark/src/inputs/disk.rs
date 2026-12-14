@@ -89,8 +89,11 @@ impl DiskSearchMode {
         post_processor: Option<&TopkPostProcessor>,
     ) -> SearchMode<'a> {
         let adaptive_l = self.adaptive_l.as_ref().map(|adaptive_l| {
-            graph::search::AdaptiveL::new(adaptive_l.sample_count.into(), adaptive_l.scale_factor)
-                .expect("validated adaptive L must construct")
+            graph::search::filtered::AdaptiveL::new(
+                adaptive_l.sample_count.into(),
+                adaptive_l.scale_factor,
+            )
+            .expect("validated adaptive L must construct")
         });
 
         match (
@@ -234,9 +237,13 @@ impl DiskIndexBuild {
             anyhow::bail!("build_ram_limit_gb must be strictly positive");
         }
 
-        // Relative save path with respect to output directory is not supported.
-        if checker.output_directory().is_some() {
-            anyhow::bail!("relative save_path with respect to output_directory is not supported");
+        if Path::new(&self.save_path).is_relative() {
+            if let Some(output_dir) = checker.output_directory() {
+                self.save_path = output_dir
+                    .join(&self.save_path)
+                    .to_string_lossy()
+                    .into_owned();
+            }
         }
 
         // We allow overwriting of already existing save paths, since users like to do this.

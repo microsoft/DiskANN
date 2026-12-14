@@ -15,16 +15,15 @@ use crate::{
     ANNResult, convert_error,
     error::IntoANNResult,
     graph::{
-        glue::{self, SearchAccessor, SearchStrategy},
-        index::{DiskANNIndex, InternalSearchStats, SearchStats},
+        algorithms::{self, InternalSearchStats, SearchStats},
+        glue::{self, SearchAccessor},
         search::{
-            Knn, Search, filtered_range_search::FilteredRange, record::NoopSearchRecord,
-            scratch::SearchScratch,
+            Knn, Search, filtered::FilteredRange, record::NoopSearchRecord, scratch::SearchScratch,
         },
         search_output_buffer::SearchOutputBuffer,
     },
     neighbor::Neighbor,
-    provider::DataProvider,
+    utils::VectorId,
 };
 
 /// Error type for [`Range`] parameter validation.
@@ -296,45 +295,39 @@ impl RangeBuilder {
     }
 }
 
-impl<'a, DP, S, T> Search<'a, DP, S, T> for Range
+impl<I> Search<I> for Range
 where
-    DP: DataProvider,
-    S: SearchStrategy<'a, DP, T, SearchAccessor: SearchAccessor>,
-    T: Copy + Send + Sync,
+    I: VectorId,
 {
     type Output = SearchStats;
 
-    fn search<O, PP, OB>(
+    fn search<A, O, PP, OB>(
         self,
-        index: &'a DiskANNIndex<DP>,
-        strategy: &'a S,
+        accessor: &mut A,
         processor: PP,
-        context: &'a DP::Context,
-        query: T,
         output: &mut OB,
     ) -> impl SendFuture<ANNResult<Self::Output>>
     where
+        A: SearchAccessor<Id = I>,
         O: Send,
-        PP: glue::SearchPostProcess<S::SearchAccessor, T, O> + Send + Sync,
+        PP: glue::SearchPostProcess<A, O> + Send,
         OB: SearchOutputBuffer<O> + Send + ?Sized,
     {
         async move {
-            let mut accessor = strategy
-                .search_accessor(&index.data_provider, context, query)
-                .into_ann_result()?;
             let num_start_ids = accessor.num_starting_points().await?;
 
             let starting_l = self.starting_l().get();
-            let mut scratch = index.search_scratch(starting_l, num_start_ids);
+            let max_degree = algorithms::max_degree_from_hint(accessor.max_degree_hint());
 
-            let initial_stats = index
-                .search_internal(
-                    Some(self.beam_width().get()),
-                    &mut accessor,
-                    &mut scratch,
-                    &mut NoopSearchRecord::new(),
-                )
-                .await?;
+            let mut scratch = algorithms::search_scratch(max_degree, starting_l, num_start_ids);
+
+            let initial_stats = algorithms::search(
+                accessor,
+                self.beam_width(),
+                &mut scratch,
+                &mut NoopSearchRecord::new(),
+            )
+            .await?;
 
             let in_outer_range = InRange::new(self.radius(), None, starting_l, scratch.best.iter());
 
@@ -366,9 +359,9 @@ where
 
                 // Move to range search
                 let range_stats = range_search_internal(
-                    index.max_degree_with_slack(),
+                    max_degree.get(),
                     &self,
-                    &mut accessor,
+                    accessor,
                     &mut scratch,
                     &mut range_frontier,
                     &mut in_range,
@@ -385,7 +378,7 @@ where
             };
 
             let result_count = processor
-                .post_process(&mut accessor, query, in_range.iter(), output)
+                .post_process(accessor, in_range.iter(), output)
                 .await
                 .into_ann_result()?;
 
@@ -496,7 +489,7 @@ impl<I> InRange<I> {
 ///
 /// Expands the search frontier to find all points within the specified radius.
 /// Called after the initial graph search has identified starting candidates.
-pub(crate) async fn range_search_internal<A>(
+pub(super) async fn range_search_internal<A>(
     max_degree_with_slack: usize,
     search_params: &Range,
     accessor: &mut A,

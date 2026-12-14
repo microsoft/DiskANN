@@ -26,6 +26,22 @@ pub struct SearchStats {
     pub result_count: u32,
 }
 
+/// Minimum batch size for [`NeighborPriorityQueue::batch_insert`] in [`knn_search`].
+///
+/// A practical floor chosen to amortize per-call `batch_insert` overhead for small `k`
+/// while keeping the upfront allocation modest on short scans (2 KiB for `Neighbor<u32>`).
+const MIN_BATCH_SIZE: usize = 256;
+
+/// Maximum batch size for [`NeighborPriorityQueue::batch_insert`] in [`knn_search`].
+///
+/// Larger batches reduce merge frequency when `k` is large, but `slice::sort_by`
+/// inside `batch_insert` can allocate a scratch buffer as large as the batch,
+/// doubling transient memory to `2 * batch_size * size_of::<Neighbor<I>>()`.
+/// Capping at 4096 keeps that transient buffer to a fraction of a typical
+/// 256–512 KiB per-core L2 cache (64 KiB for `Neighbor<u32>`, up to ~192 KiB for
+/// wider ID types), leaving room for the queue and streamed vectors.
+const MAX_BATCH_SIZE: usize = 4096;
+
 /// Brute-force k-nearest-neighbor search over an initialized visitor.
 ///
 /// Borrows `visitor` for the duration of the search, streams every distance it produces,
@@ -40,35 +56,40 @@ pub struct SearchStats {
 /// Returns an error if distance scanning or result post-processing fails. Distance-scan
 /// errors are escalated because a partial flat scan cannot produce correct k-nearest-neighbor
 /// results.
-pub fn knn_search<V, T, O, PP, OB>(
+pub fn knn_search<V, O, PP, OB>(
     visitor: &mut V,
     k: NonZeroUsize,
     processor: PP,
-    query: T,
     output: &mut OB,
 ) -> impl SendFuture<ANNResult<SearchStats>>
 where
     V: DistancesUnordered,
-    T: Copy + Send + Sync,
     O: Send,
-    PP: SearchPostProcess<V, T, O> + Send + Sync,
+    PP: SearchPostProcess<V, O> + Send + Sync,
     OB: SearchOutputBuffer<O> + Send + ?Sized,
 {
     async move {
         let k = k.get();
         let mut queue = NeighborPriorityQueue::new(k);
+        let mut batch = Vec::with_capacity(k.clamp(MIN_BATCH_SIZE, MAX_BATCH_SIZE));
         let mut cmps: u32 = 0;
 
         visitor
             .distances_unordered(|id, dist| {
                 cmps += 1;
-                queue.insert(Neighbor::new(id, dist));
+                // Flush before pushing so the push never triggers reallocation.
+                if batch.len() == batch.capacity() {
+                    queue.batch_insert(&mut batch);
+                }
+                batch.push(Neighbor::new(id, dist));
             })
             .await
             .escalate("flat scan must complete to produce correct k-NN results")?;
 
+        queue.batch_insert(&mut batch);
+
         let result_count = processor
-            .post_process(visitor, query, queue.iter().take(k), output)
+            .post_process(visitor, queue.iter().take(k), output)
             .await
             .into_ann_result()? as u32;
 
@@ -202,5 +223,19 @@ mod tests {
     #[test]
     fn visitor_constructor_errors() {
         assert_visitor_error(&[0.0, 0.0, 0.0], "dimension mismatch");
+    }
+
+    /// Exercise mid-scan and tail `batch_insert` flushes across batch boundaries.
+    #[test]
+    fn multi_batch_knn_search() {
+        let b = super::MIN_BATCH_SIZE;
+        for len in [b + 1, 2 * b + 1] {
+            let (provider, _) = fixture(Grid::One, len);
+            for query in [&[-1.0][..], &[(len - 1) as f32][..]] {
+                let outcome = KnnOracleRun::run_sync(&provider, &CopyIdsOracle, query, 10).unwrap();
+                assert_eq!(outcome.top_k, outcome.ground_truth);
+                assert_eq!(outcome.stats.cmps as usize, len);
+            }
+        }
     }
 }

@@ -299,7 +299,7 @@ fn full_batch_one_epoch_equals_lloyd_update() -> TestResult {
         &DontCancel,
     )?;
     let (labels, _) =
-        crate::algorithms::kmeans::lloyds::lloyds(data.as_view(), baseline.as_view_mut(), 1);
+        crate::algorithms::kmeans::lloyds::lloyds(data.as_view(), baseline.as_view_mut(), 1)?;
     assert_eq!(result.assignments, labels);
     assert_eq!(centers.as_slice(), baseline.as_slice());
     Ok(())

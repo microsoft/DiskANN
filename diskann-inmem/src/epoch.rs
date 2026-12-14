@@ -418,10 +418,6 @@ impl GuardSlot {
     /// We abort if we overflow this reference count, which can only happen if a thread is
     /// creating shared references and [`std::mem::forget`]ting them. In the words of the
     /// standard library, we don't care to support such degenerate programs.
-    #[cfg_attr(
-        not(any(feature = "quantization", test)),
-        expect(dead_code, reason = "this is used when features are enabled")
-    )]
     const MAX_REFCOUNT: usize = (isize::MAX) as usize;
 }
 
@@ -968,6 +964,10 @@ fn last_queue(epoch: u64) -> usize {
 }
 
 impl Registry {
+    /// The number of epoch advancements (in a [`Registry`] with no workers), required to
+    /// fully drain the reclamation queues.
+    pub(crate) const RECLAIM_DEPTH: usize = 3;
+
     /// Return the default number of guard slots.
     pub(crate) const fn default_guard_slots() -> NonZeroUsize {
         DEFAULT_GUARD_SLOTS
@@ -1499,7 +1499,6 @@ impl<'a> WriteGuard<'a> {
     ///
     /// The returned [`ReadGuard`] will still be classified internally as a writer and will
     /// thus delay acquisition of a [`WriterExclusionGuard`] while alive.
-    #[cfg(test)]
     pub(crate) fn read_guard(&self) -> &ReadGuard<'a> {
         &self.inner
     }

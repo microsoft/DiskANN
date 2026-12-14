@@ -162,10 +162,6 @@ where
 ///////////
 
 /// The inner search method is only parameterized by the ID type to minimize monomorphization.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "this is scoped behind a threadpool"
-)]
 fn search_inner<I>(
     search: &dyn SearchInner<Id = I>,
     ntasks: NonZeroUsize,

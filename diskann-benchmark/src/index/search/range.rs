@@ -6,7 +6,9 @@
 use std::{num::NonZeroUsize, sync::Arc};
 
 use crate::{index::result::RangeSearchResults, inputs::graph_index::GraphRangeSearch};
-use diskann::graph::search::{FilteredRange as FilteredRangeParameters, Range as RangeParameters};
+use diskann::graph::search::{
+    filtered::FilteredRange as FilteredRangeParameters, Range as RangeParameters,
+};
 use diskann_benchmark_core::{self as benchmark_core, search as core_search};
 
 #[derive(Debug, Clone, Copy)]
@@ -109,7 +111,7 @@ pub(crate) fn run<I>(
 
 impl<DP, T, S> Range<DP::InternalId> for Arc<core_search::graph::Range<DP, T, S>>
 where
-    DP: diskann::provider::DataProvider,
+    DP: diskann::graph::compat::DataProvider,
     core_search::graph::Range<DP, T, S>: core_search::Search<
         Id = DP::InternalId,
         Parameters = RangeParameters,
@@ -136,7 +138,7 @@ where
 impl<DP, T, S> Range<DP::InternalId>
     for Arc<core_search::graph::filtered_range::FilteredRange<DP, T, S>>
 where
-    DP: diskann::provider::DataProvider,
+    DP: diskann::graph::compat::DataProvider,
     core_search::graph::filtered_range::FilteredRange<DP, T, S>: core_search::Search<
         Id = DP::InternalId,
         Parameters = FilteredRangeParameters,

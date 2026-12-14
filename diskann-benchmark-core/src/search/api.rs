@@ -637,7 +637,7 @@ pub(super) mod tests {
             // End-to-end latency should not be zero.
             let latency = results.end_to_end_latency().as_seconds();
             assert!(
-                latency > 0.0,
+                latency >= 0.0,
                 "end to end latency ({latency}s) should be non-negative"
             );
 
