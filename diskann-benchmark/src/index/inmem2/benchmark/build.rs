@@ -4,7 +4,7 @@
  */
 
 //! Use [`Config`] to create a valid [`diskann::graph::Config`], then [`Config::engine`] to
-//! create a [`diskann::graph::DiskANNIndex`] and [`tokio::runtime::Runtime`].
+//! create a [`diskann_inmem::Index`] and [`rayon::ThreadPool`].
 //!
 //! Finally, [`Engine::build`] or [`Engine::build_for`] are used to run the actual index
 //! construction.
@@ -13,7 +13,11 @@
 
 use std::{io::Write, num::NonZeroUsize, sync::Arc};
 
-use diskann_benchmark_core::{self as dbc};
+use diskann::{ANNError, ANNResult};
+use diskann_benchmark_core::{
+    self as dbc,
+    build::ids::{ToId, ToIdSized},
+};
 use diskann_benchmark_runner::{
     self as dbr,
     report::{
@@ -28,7 +32,7 @@ use diskann_vector::{self as dv};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    index::inmem2::{Index, Provider},
+    index::inmem2::Index,
     utils::{nz, progress::Progress},
 };
 
@@ -189,14 +193,14 @@ impl Config {
 
     /// Return an [`Engine`] to be used for index build operations around `provider`.
     ///
-    /// The resulting [`diskann::graph::DiskANNIndex`] will use the parsed
+    /// The resulting [`diskann_inmem::repr::RepresentationConfig`] will use the parsed
     /// [`diskann::graph::Config`] contained within `self`.
-    pub(in crate::index::inmem2) fn engine<R>(
+    pub(in crate::index::inmem2) fn engine<C>(
         &self,
-        provider: Provider<R>,
-    ) -> anyhow::Result<Engine<R>>
+        repr_config: C,
+    ) -> anyhow::Result<Engine<C::Representation>>
     where
-        R: di::repr::Representation,
+        C: di::repr::RepresentationConfig,
     {
         let Self {
             config,
@@ -205,11 +209,7 @@ impl Config {
         } = self;
 
         Engine::new(
-            Arc::new(diskann::graph::DiskANNIndex::new(
-                config.clone(),
-                provider,
-                None,
-            )),
+            Arc::new(Index::new(repr_config, config.clone())?),
             insert.clone(),
             *num_threads,
         )
@@ -241,15 +241,12 @@ impl std::fmt::Display for Config {
     }
 }
 
-/// An execution engine for running index builds on the [`diskann::graph::DiskANNIndex`]
+/// An execution engine for running index builds on the [`diskann_inmem::Index`]
 /// constructed from the [`di::repr::Representation`] `R`.
 #[derive(Debug)]
-pub(in crate::index::inmem2) struct Engine<R>
-where
-    R: Send + Sync + 'static,
-{
+pub(in crate::index::inmem2) struct Engine<R> {
     index: Arc<Index<R>>,
-    runtime: tokio::runtime::Runtime,
+    runtime: rayon::ThreadPool,
     insert: Insert,
     num_threads: NonZeroUsize,
 }
@@ -263,7 +260,7 @@ where
         insert: Insert,
         num_threads: NonZeroUsize,
     ) -> anyhow::Result<Self> {
-        let runtime = dbc::tokio::runtime(num_threads.get())?;
+        let runtime = dbc::rayon::runtime(num_threads)?;
         Ok(Self {
             index,
             runtime,
@@ -278,7 +275,7 @@ where
     }
 
     /// Return the underlying [`tokio::runtime::Runtime`].
-    pub(in crate::index::inmem2) fn runtime(&self) -> &tokio::runtime::Runtime {
+    pub(in crate::index::inmem2) fn runtime(&self) -> &rayon::ThreadPool {
         &self.runtime
     }
 
@@ -293,8 +290,8 @@ where
         mut output: Option<&mut dyn dbr::Output>,
     ) -> anyhow::Result<Stats>
     where
-        R: for<'a> di::repr::Insert<Query<'a> = &'a [T]>,
-        T: Clone + Send + Sync + 'static,
+        R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
+        T: Clone + std::fmt::Debug + Send + Sync + 'static,
     {
         if ids.is_empty() {
             anyhow::bail!("empty builds are not supported");
@@ -308,9 +305,7 @@ where
             );
         }
 
-        let index = self.index.clone();
         let runtime = self.runtime();
-        let strategy = di::Strategy;
         let ids = dbc::build::ids::Range::<u32>::new(ids);
 
         let progress_binding = output.as_mut().map(|o| Progress::new(*o));
@@ -320,20 +315,33 @@ where
 
         let results = match self.insert {
             Insert::Single => {
-                let runner = dbc::build::graph::SingleInsert::new(index, data, strategy, ids);
-                dbc::build::build_tracked(
-                    runner,
-                    dbc::build::Parallelism::dynamic(diskann::utils::ONE, self.num_threads),
-                    runtime,
-                    progress,
-                )?
+                let runner = Build {
+                    write: self.index.write()?,
+                    data: data.as_view(),
+                    ids,
+                };
+
+                runtime.install(|| {
+                    dbc::build::sync::build_tracked(
+                        &runner,
+                        dbc::build::Parallelism::dynamic(diskann::utils::ONE, self.num_threads),
+                        progress,
+                    )
+                })?
             }
             Insert::Multi { batch_size } => {
-                let runner = dbc::build::graph::MultiInsert::new(index, data, strategy, ids);
+                let runner = Arc::new(BatchBuild {
+                    index: self.index.clone(),
+                    data,
+                    ids,
+                });
+
+                let rt = dbc::tokio::runtime(self.num_threads.get())?;
+
                 dbc::build::build_tracked(
                     runner,
                     dbc::build::Parallelism::sequential(batch_size),
-                    runtime,
+                    &rt,
                     progress,
                 )?
             }
@@ -355,8 +363,8 @@ where
         output: Option<&mut dyn dbr::Output>,
     ) -> anyhow::Result<Stats>
     where
-        R: for<'a> di::repr::Insert<Query<'a> = &'a [T]>,
-        T: Clone + Send + Sync + 'static,
+        R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
+        T: Clone + std::fmt::Debug + Send + Sync + 'static,
     {
         let nrows = u32::try_from(data.nrows()).map_err(|_| {
             anyhow::anyhow!(
@@ -366,6 +374,72 @@ where
         })?;
 
         self.build_for(data, 0..nrows, output)
+    }
+}
+
+//----------//
+// Builders //
+//----------//
+
+#[derive(Debug)]
+struct Build<'a, R, T> {
+    write: di::index::Write<'a, R, u32>,
+    data: rowmajor::Ref<'a, T>,
+    ids: dbc::build::ids::Range<u32>,
+}
+
+impl<R, T> dbc::build::sync::Build for Build<'_, R, T>
+where
+    R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
+    T: Sync,
+{
+    type Output = ();
+
+    fn num_data(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn build(&self, range: std::ops::Range<usize>) -> ANNResult<()> {
+        for position in range {
+            let external = self.ids.to_id(position)?;
+            self.write.insert(self.data.row(position), external)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct BatchBuild<R, T> {
+    index: Arc<Index<R>>,
+    data: Arc<rowmajor::Owned<T>>,
+    ids: dbc::build::ids::Range<u32>,
+}
+
+impl<R, T> dbc::build::Build for BatchBuild<R, T>
+where
+    R: for<'a> di::repr::Insert<Vector<'a> = &'a [T]>,
+    T: Clone + std::fmt::Debug + Send + Sync + 'static,
+{
+    type Output = ();
+
+    fn num_data(&self) -> usize {
+        self.ids.len()
+    }
+
+    async fn build(&self, range: std::ops::Range<usize>) -> ANNResult<()> {
+        let handle = tokio::runtime::Handle::current();
+        let data = self
+            .data
+            .subview(range.clone())
+            .ok_or_else(|| ANNError::message("invalid range"))?
+            .to_rowmajor_owned();
+
+        let ids = range
+            .map(|i| self.ids.to_id(i))
+            .collect::<ANNResult<Vec<_>>>()?;
+
+        self.index.batch_insert_builtin(data, &ids, &handle).await?;
+        Ok(())
     }
 }
 

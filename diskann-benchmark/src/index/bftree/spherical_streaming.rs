@@ -8,7 +8,7 @@
 
 use std::{borrow::Cow, io::Write, num::NonZeroUsize, sync::Arc};
 
-use diskann::graph::{DiskANNIndex, InplaceDeleteMethod};
+use diskann::graph::compat::{DiskANNIndex, InplaceDeleteMethod};
 use diskann::utils::ONE;
 use diskann_benchmark_core as benchmark_core;
 use diskann_benchmark_core::{
@@ -261,7 +261,7 @@ fn bftree_sq_streaming_impl(
         .start_point_strategy()
         .compute(data.as_view())?;
     let provider = BfTreeProvider::new(params, start_points.as_view(), quantizer_poly)?;
-    let index = Arc::new(DiskANNIndex::new(config, provider, None));
+    let index = Arc::new(DiskANNIndex::new(config, provider));
     let index_handle = index.clone();
 
     let num_threads_and_tasks = NonZeroUsize::new(input.build().num_threads()).unwrap();

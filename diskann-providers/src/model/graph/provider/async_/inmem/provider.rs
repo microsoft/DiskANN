@@ -8,10 +8,13 @@ use std::{fmt::Debug, future::Future, num::NonZeroUsize};
 use crate::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann::{
     ANNError, ANNResult,
-    graph::AdjacencyList,
-    provider::{
-        DataProvider, DefaultAccessor, DefaultContext, Delete, ElementStatus, ExecutionContext,
-        NeighborAccessor, NeighborAccessorMut, NoopGuard, SetElement,
+    graph::{
+        adjacencylist::Empty,
+        compat::{
+            DataProvider, DefaultAccessor, DefaultContext, Delete, ElementStatus, ExecutionContext,
+            NoopGuard, SetElement,
+        },
+        glue::{NeighborAccessor, NeighborAccessorMut},
     },
     utils::{IntoUsize, ONE, VectorRepr},
 };
@@ -26,7 +29,7 @@ use crate::{
             SetElementHelper, VectorStore,
         },
     },
-    storage::{AsyncIndexMetadata, AsyncQuantLoadContext, DiskGraphOnly, LoadWith, SaveWith},
+    storage::{AsyncIndexMetadata, AsyncQuantLoadContext, LoadWith, SaveWith},
 };
 
 /////////////////////
@@ -98,7 +101,7 @@ use crate::{
 /// ```
 /// use std::num::NonZeroUsize;
 ///
-/// use diskann::provider::DefaultContext;
+/// use diskann::graph::compat::DefaultContext;
 /// use diskann_providers::model::graph::provider::async_::{
 ///     inmem::{
 ///         DefaultProvider, DefaultProviderParameters,
@@ -137,7 +140,7 @@ use crate::{
 /// ```
 /// use std::num::NonZeroUsize;
 ///
-/// use diskann::provider::DefaultContext;
+/// use diskann::graph::compat::DefaultContext;
 /// use diskann_providers::model::{
 ///     pq::FixedChunkPQTable,
 ///     graph::provider::async_::{
@@ -186,7 +189,7 @@ use crate::{
 /// ```
 /// use std::num::NonZeroUsize;
 ///
-/// use diskann::provider::DefaultContext;
+/// use diskann::graph::compat::DefaultContext;
 /// use diskann_providers::model::{
 ///     pq::FixedChunkPQTable,
 ///     graph::provider::async_::{
@@ -369,20 +372,6 @@ impl<U, V, Ctx> DefaultProvider<U, V, TableDeleteProviderAsync, Ctx> {
     }
 }
 
-impl<U, V, D, Ctx> DefaultProvider<U, V, D, Ctx>
-where
-    U: VectorStore,
-    V: VectorStore,
-{
-    /// Return the number of vector reads for base vector and aux vector stores respectively.
-    pub fn counts_for_get_vector(&self) -> (usize, usize) {
-        (
-            self.base_vectors.count_for_get_vector(),
-            self.aux_vectors.count_for_get_vector(),
-        )
-    }
-}
-
 pub trait SetStartPoints<T>
 where
     T: ?Sized + 'static,
@@ -448,31 +437,6 @@ where
     {
         self.base_vectors.save_with(provider, &auxiliary.1).await?;
         self.aux_vectors.save_with(provider, &auxiliary.1).await?;
-        self.neighbor_provider
-            .save_with(provider, auxiliary)
-            .await?;
-        Ok(())
-    }
-}
-
-impl<U, V, D, Ctx> SaveWith<(u32, u32, DiskGraphOnly)> for DefaultProvider<U, V, D, Ctx>
-where
-    U: AsyncFriendly,
-    V: AsyncFriendly,
-    D: AsyncFriendly,
-    Ctx: ExecutionContext,
-{
-    type Ok = ();
-    type Error = ANNError;
-
-    async fn save_with<P>(
-        &self,
-        provider: &P,
-        auxiliary: &(u32, u32, DiskGraphOnly),
-    ) -> Result<Self::Ok, Self::Error>
-    where
-        P: StorageWriteProvider,
-    {
         self.neighbor_provider
             .save_with(provider, auxiliary)
             .await?;
@@ -584,6 +548,23 @@ where
     }
 }
 
+impl<U, V, D, Ctx> DefaultAccessor for DefaultProvider<U, V, D, Ctx>
+where
+    U: AsyncFriendly,
+    V: AsyncFriendly,
+    D: AsyncFriendly,
+    Ctx: ExecutionContext,
+{
+    type Accessor<'a>
+        = &'a SimpleNeighborProviderAsync
+    where
+        Self: 'a;
+
+    fn default_accessor(&self) -> Self::Accessor<'_> {
+        self.neighbors()
+    }
+}
+
 /// Support deletes when we have a valid delete provider.
 impl<U, V, Ctx> Delete for DefaultProvider<U, V, TableDeleteProviderAsync, Ctx>
 where
@@ -646,9 +627,9 @@ impl NeighborAccessor for &SimpleNeighborProviderAsync {
     async fn get_neighbors(
         &mut self,
         id: Self::Id,
-        neighbors: &mut AdjacencyList<Self::Id>,
+        neighbors: Empty<'_, Self::Id>,
     ) -> ANNResult<()> {
-        self.get_neighbors_sync(id.into_usize(), neighbors)?;
+        self.get_neighbors_sync(id.into_usize(), neighbors.take())?;
         Ok(())
     }
 }
@@ -662,19 +643,6 @@ impl NeighborAccessorMut for &SimpleNeighborProviderAsync {
     async fn append_vector(&mut self, id: u32, new_neighbor_ids: &[u32]) -> ANNResult<()> {
         self.append_vector_sync(id.into_usize(), new_neighbor_ids)?;
         Ok(())
-    }
-}
-
-impl<U, V, D, Ctx> DefaultAccessor for DefaultProvider<U, V, D, Ctx>
-where
-    U: AsyncFriendly,
-    V: AsyncFriendly,
-    D: AsyncFriendly,
-    Ctx: ExecutionContext,
-{
-    type Accessor<'a> = &'a SimpleNeighborProviderAsync;
-    fn default_accessor(&self) -> Self::Accessor<'_> {
-        self.neighbors()
     }
 }
 
@@ -726,6 +694,8 @@ mod tests {
         common::{NoStore, TableBasedDeletes},
         inmem::CreateFullPrecision,
     };
+
+    use diskann::graph::AdjacencyList;
 
     #[tokio::test]
     async fn test_data_provider_and_delete_interface() {
@@ -794,7 +764,7 @@ mod tests {
             let mut neighbors = AdjacencyList::new();
             provider
                 .neighbors()
-                .get_neighbors(i, &mut neighbors)
+                .get_neighbors(i, neighbors.as_empty())
                 .await
                 .unwrap();
             assert!(neighbors.to_vec().is_empty());

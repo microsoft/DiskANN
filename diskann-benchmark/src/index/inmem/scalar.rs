@@ -90,7 +90,7 @@ mod imp {
         inmem::FullPrecisionStore<T>,
         inmem::SQStore<NBITS>,
         common::NoDeletes,
-        diskann::provider::DefaultContext,
+        diskann::graph::compat::DefaultContext,
     >;
 
     impl<const NBITS: usize, T> QueryType for SQProvider<NBITS, T>

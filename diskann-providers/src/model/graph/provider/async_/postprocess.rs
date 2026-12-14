@@ -6,9 +6,9 @@
 //! Shared search post-processing.
 
 use diskann::{
+    HasId,
     graph::{SearchOutputBuffer, glue},
     neighbor::Neighbor,
-    provider::HasId,
 };
 
 /// A bridge allowing `Accessors` to opt-in to [`RemoveDeletedIdsAndCopy`] by delegating to
@@ -16,14 +16,14 @@ use diskann::{
 ///
 /// # Note
 ///
-/// This **must not** be used as a general replacement for [`diskann::provider::Delete`].
+/// This **must not** be used as a general replacement for [`diskann::graph::compat::Delete`].
 /// This must only be used as a performance improvement for [`RemoveDeletedIdsAndCopy`].
 pub(crate) trait AsDeletionCheck {
     type Checker: DeletionCheck;
     fn as_deletion_check(&self) -> &Self::Checker;
 }
 
-/// A light-weight, synchronous alternative to [`diskann::provider::Delete`], targeted at
+/// A light-weight, synchronous alternative to [`diskann::graph::compat::Delete`], targeted at
 /// quickly filtering out deleted IDs during search post-processing.
 ///
 /// For the [`NoDeletes`](super::common::NoDeletes) case, we rely on constant-propagation
@@ -37,7 +37,7 @@ pub(crate) trait DeletionCheck {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RemoveDeletedIdsAndCopy;
 
-impl<A, T> glue::SearchPostProcess<A, T> for RemoveDeletedIdsAndCopy
+impl<A> glue::SearchPostProcess<A, u32> for RemoveDeletedIdsAndCopy
 where
     A: HasId<Id = u32> + AsDeletionCheck,
 {
@@ -46,7 +46,6 @@ where
     fn post_process<I, B>(
         &self,
         accessor: &mut A,
-        _query: T,
         candidates: I,
         output: &mut B,
     ) -> impl std::future::Future<Output = Result<usize, Self::Error>> + Send

@@ -10,15 +10,13 @@ use std::{iter, sync::Arc};
 use diskann_utils::views::rowmajor::Matrix;
 use diskann_vector::distance::Metric;
 
-use crate::{
-    graph::{
-        self, AdjacencyList, DiskANNIndex,
-        test::{
-            provider::{self as test_provider, Provider, StartPoint},
-            synthetic::Grid,
-        },
+use crate::graph::{
+    self, AdjacencyList,
+    test::{
+        self,
+        index::{Index, StartPoint},
+        synthetic::Grid,
     },
-    provider::NeighborAccessor,
 };
 
 /// Build a 2D square index with a start point at (0.5, 0.5).
@@ -29,7 +27,7 @@ use crate::{
 pub(super) fn setup_2d_square(
     adjacency_lists: Vec<AdjacencyList<u32>>,
     pruned_degree: usize,
-) -> Arc<DiskANNIndex<Provider>> {
+) -> Arc<Index> {
     let vectors = Grid::Two.data(2);
     let num_points = vectors.nrows();
     let dim = vectors.ncols();
@@ -55,10 +53,19 @@ pub(super) fn setup_2d_square(
         .unwrap_or(pruned_degree)
         .max(start_adj.len());
 
-    let provider_config = test_provider::Config::new(
+    let index_config = graph::config::Builder::new(
+        pruned_degree,
+        graph::config::MaxDegree::new(provider_max_degree),
+        10,
+        Metric::L2.into(),
+    )
+    .build()
+    .unwrap();
+
+    let provider_config = test::index::Config::new(
+        index_config,
         Metric::L2,
-        provider_max_degree,
-        test_provider::StartPoint::new(start_id, vec![0.5; dim]),
+        test::index::StartPoint::new(start_id, vec![0.5; dim]),
     )
     .unwrap();
 
@@ -69,48 +76,39 @@ pub(super) fn setup_2d_square(
         .map(|(id, (row, adj))| (id as u32, row.to_vec(), adj));
 
     let provider =
-        Provider::new_from(provider_config, iter::once((start_id, start_adj)), points).unwrap();
+        Index::new_from(provider_config, iter::once((start_id, start_adj)), points).unwrap();
 
-    let index_config = graph::config::Builder::new(
-        pruned_degree,
-        graph::config::MaxDegree::same(),
-        10,
-        Metric::L2.into(),
-    )
-    .build()
-    .unwrap();
-
-    Arc::new(DiskANNIndex::new(index_config, provider, None))
+    Arc::new(provider)
 }
 
 pub(super) fn setup_2d_square_using_synthetics_grid(
     size: usize,
     start_id: u32,
     pruned_degree: usize,
-) -> Arc<DiskANNIndex<Provider>> {
+) -> Arc<Index> {
     let grid = Grid::Two;
     let setup = grid.setup(size, start_id);
 
-    let provider_config = test_provider::Config::new(
-        Metric::L2,
-        (grid.dim() * 2).into(),
-        StartPoint::new(setup.start_id(), setup.start_point()),
-    )
-    .unwrap();
-
-    let provider =
-        Provider::new_from(provider_config, setup.start_neighbors(), setup.setup()).unwrap();
-
     let index_config = graph::config::Builder::new(
         pruned_degree,
-        graph::config::MaxDegree::same(),
+        graph::config::MaxDegree::new((grid.dim() * 2).into()),
         10,
         Metric::L2.into(),
     )
     .build()
     .unwrap();
 
-    Arc::new(DiskANNIndex::new(index_config, provider, None))
+    let provider_config = test::index::Config::new(
+        index_config,
+        Metric::L2,
+        StartPoint::new(setup.start_id(), setup.start_point()),
+    )
+    .unwrap();
+
+    let provider =
+        Index::new_from(provider_config, setup.start_neighbors(), setup.setup()).unwrap();
+
+    Arc::new(provider)
 }
 
 /// Create a basic adjacency list for 2d square validation
@@ -125,14 +123,10 @@ pub(super) fn generate_2d_square_adjacency_list() -> Vec<AdjacencyList<u32>> {
 }
 
 /// Assert that `id`'s sorted neighbor list equals `expected`.
-pub(super) fn assert_neighbors(
-    rt: &tokio::runtime::Runtime,
-    index: &DiskANNIndex<Provider>,
-    id: u32,
-    expected: &[u32],
-) {
+pub(super) fn assert_neighbors(index: &Index, id: u32, expected: &[u32]) {
     let mut list = AdjacencyList::new();
-    rt.block_on(index.provider().neighbors().get_neighbors(id, &mut list))
+    index
+        .get_neighbors(id, list.as_empty())
         .expect("get_neighbors failed");
     list.sort();
     assert_eq!(&*list, expected, "neighbors of node {id}");

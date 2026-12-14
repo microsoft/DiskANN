@@ -163,6 +163,19 @@ impl<I> Deref for BackedgeBuffer<I> {
     }
 }
 
+impl<I> FromIterator<I> for BackedgeBuffer<I>
+where
+    I: Copy + Debug + Default + PartialEq + ContainsSimd,
+{
+    fn from_iter<T: IntoIterator<Item = I>>(iter: T) -> Self {
+        let mut me = Self::default();
+        for i in iter {
+            me.push(i);
+        }
+        me
+    }
+}
+
 ///////////
 // Tests //
 ///////////
@@ -214,5 +227,20 @@ mod tests {
                 assert!(!buf.push(*j), "repeat elements are not allowed");
             }
         }
+    }
+
+    #[test]
+    fn test_from_iter() {
+        let buf: BackedgeBuffer<_> = std::iter::empty::<u32>().collect();
+        assert!(buf.is_empty());
+
+        let buf: BackedgeBuffer<_> = [0u32, 0].into_iter().collect();
+        assert_eq!(buf.as_slice(), &[0]);
+
+        let buf: BackedgeBuffer<_> = [0u32, 1, 0, 1].into_iter().collect();
+        assert_eq!(buf.as_slice(), &[0, 1]);
+
+        let buf: BackedgeBuffer<_> = [0u32, 1, 2, 3, 0, 4, 5, 1].into_iter().collect();
+        assert_eq!(buf.as_slice(), &[0, 1, 2, 3, 4, 5]);
     }
 }

@@ -73,7 +73,7 @@ mod imp {
         inmem::FullPrecisionStore<T>,
         inmem::DefaultQuant,
         common::NoDeletes,
-        diskann::provider::DefaultContext,
+        diskann::graph::compat::DefaultContext,
     >;
 
     impl<T> QueryType for PQProvider<T>

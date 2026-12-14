@@ -1109,10 +1109,12 @@ impl<'a, T> ReborrowMut<'a> for Owned<T> {
 
 /// A row-major matrix that owns its storage and can change shape in place.
 ///
-/// Use it as reusable scratch storage for matrices of different shapes.
+/// Use it as reusable storage for matrices of different shapes.
 /// [`Resizable::resize`] and [`Resizable::resize_with`] may reuse the existing
-/// allocation. After a resize, every element holds a valid `T`, but the values
-/// are unspecified: write the matrix before you read it.
+/// allocation. After either operation, every element holds a valid `T`, but the
+/// values are unspecified: write the matrix before you read it.
+///
+/// To append rows while preserving existing values, use [`Resizable::expand_rows_with`].
 ///
 /// ```
 /// use diskann_utils::views::rowmajor::{Matrix, MatrixMut, Resizable};
@@ -1121,12 +1123,15 @@ impl<'a, T> ReborrowMut<'a> for Owned<T> {
 /// scratch.resize(2, 3).unwrap();
 /// scratch.as_mut_slice().fill(1.0);
 /// assert_eq!((scratch.nrows(), scratch.ncols()), (2, 3));
+///
+/// scratch.expand_rows_with(1, |rc| (rc.row + rc.col) as f32).unwrap();
 /// assert_eq!(scratch.row(1), &[1.0, 1.0, 1.0]);
+/// assert_eq!(scratch.row(2), &[2.0, 3.0, 4.0]);
 /// ```
 #[derive(Debug, Clone)]
 pub struct Resizable<T> {
     /// Invariant: `data.len() >= layout.num_elements()`. Elements past the
-    /// current shape are kept for later resizes.
+    /// current shape may be reused by scratch resizes.
     data: Vec<T>,
     layout: Layout<T>,
 }
@@ -1180,6 +1185,56 @@ impl<T> Resizable<T> {
         T: Default,
     {
         self.resize_with(nrows, ncols, T::default)
+    }
+
+    /// Append `by` rows, preserving the column count and all existing rows.
+    ///
+    /// Elements outside the current shape may be dropped. `f` receives each
+    /// new element's [`RowCol`] in the expanded matrix, once per element in
+    /// row-major order. Appending zero rows or growing a matrix with zero
+    /// columns does not call `f`.
+    ///
+    /// # Errors
+    ///
+    /// If the row count overflows or the new [`Layout`] is invalid, the matrix
+    /// is unchanged and `f` is not called.
+    ///
+    /// # Panics
+    ///
+    /// If `f` panics, the original shape and its elements are preserved.
+    pub fn expand_rows_with<F>(&mut self, by: usize, mut f: F) -> Result<(), ExpandRowsError>
+    where
+        F: FnMut(RowCol) -> T,
+    {
+        let first_row = self.nrows();
+        let nrows = first_row
+            .checked_add(by)
+            .ok_or(ExpandRowsError::RowCountOverflow)?;
+
+        let layout = Layout::new(nrows, self.ncols())?;
+
+        // Append at the end of the visible rows.
+        self.data.truncate(self.layout.num_elements());
+
+        let mut cursor = RowCol {
+            row: first_row,
+            col: 0,
+        };
+
+        self.data.resize_with(layout.num_elements(), || {
+            let value = f(cursor);
+            cursor.col += 1;
+
+            if cursor.col == layout.ncols() {
+                cursor.col = 0;
+                cursor.row += 1;
+            }
+
+            value
+        });
+
+        self.layout = layout;
+        Ok(())
     }
 
     /// Set the shape to `0 x 0`. The allocation is kept.
@@ -1474,6 +1529,17 @@ impl<'a, T> ReborrowMut<'a> for Mut<'_, T> {
 // Errors //
 //--------//
 
+/// Errors from [`Resizable::expand_rows_with`].
+#[derive(Debug, Error, Clone, Copy)]
+pub enum ExpandRowsError {
+    /// The sum of the current and additional row counts does not fit in a `usize`.
+    #[error("expanded row count exceeds `usize::MAX`")]
+    RowCountOverflow,
+    /// The row count fits, but the resulting matrix layout is invalid.
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+}
+
 /// Errors from [`Owned::try_from_data`], [`Ref::try_from_data`], and [`Mut::try_from_data`].
 pub struct TryFromError<T> {
     data: T,
@@ -1558,100 +1624,6 @@ enum TryFromErrorInner {
 mod tests {
     use super::*;
     use crate::{assert_contains, lazy_format};
-
-    #[test]
-    fn resizable_takes_each_shape_and_reuses_its_storage() {
-        let mut matrix = Resizable::<u32>::new();
-        assert_eq!((matrix.nrows(), matrix.ncols()), (0, 0));
-        assert_eq!(matrix.as_slice(), &[]);
-
-        // The views cover the current shape and see the written values.
-        matrix.resize(2, 3).unwrap();
-        for (i, x) in matrix.as_mut_slice().iter_mut().enumerate() {
-            *x = i as u32;
-        }
-        assert_eq!((matrix.nrows(), matrix.ncols()), (2, 3));
-        assert_eq!(matrix.row(1), &[3, 4, 5]);
-        assert_eq!(matrix.as_view_mut().row_mut(0), &mut [0, 1, 2]);
-
-        // A smaller shape keeps the allocation.
-        let capacity = matrix.capacity();
-        matrix.resize(1, 2).unwrap();
-        assert_eq!((matrix.nrows(), matrix.ncols()), (1, 2));
-        assert_eq!(matrix.as_slice().len(), 2);
-        assert_eq!(matrix.capacity(), capacity);
-
-        // A larger shape covers every element.
-        matrix.resize(2, 4).unwrap();
-        assert_eq!(matrix.as_slice().len(), 8);
-    }
-
-    #[test]
-    fn resizable_rejects_an_overflowing_shape_and_keeps_the_old_one() {
-        let mut matrix = Resizable::<u32>::new();
-        matrix.resize(2, 4).unwrap();
-
-        assert!(matrix.resize(usize::MAX, 2).is_err());
-
-        assert_eq!((matrix.nrows(), matrix.ncols()), (2, 4));
-    }
-
-    #[test]
-    fn resizable_holds_types_without_default() {
-        // `NonZeroUsize` has no `Default`, so only `resize_with` can create elements.
-        let one = NonZeroUsize::MIN;
-        let mut matrix = Resizable::new();
-
-        matrix.resize_with(2, 2, || one).unwrap();
-
-        assert_eq!(matrix.as_slice(), &[one; 4]);
-    }
-
-    #[test]
-    fn resizable_clear_and_shrink_release_only_what_they_promise() {
-        let mut matrix = Resizable::<u8>::with_capacity(16);
-        assert!(matrix.capacity() >= 16);
-        matrix.resize(2, 4).unwrap();
-
-        // Clearing keeps the allocation.
-        let capacity = matrix.capacity();
-        matrix.clear();
-        assert_eq!((matrix.nrows(), matrix.ncols()), (0, 0));
-        assert_eq!(matrix.capacity(), capacity);
-
-        // Shrinking keeps only the current shape.
-        matrix.resize(1, 3).unwrap();
-        matrix.shrink_to_fit();
-        assert_eq!(matrix.as_slice().len(), 3);
-        assert!(matrix.capacity() < capacity);
-    }
-
-    #[test]
-    fn resizable_converts_to_and_from_owned() {
-        let owned = Owned::from_fn(2, 3, |rc| rc.row * 3 + rc.col);
-
-        let mut matrix = Resizable::from(owned.clone());
-        assert_eq!(matrix.as_view(), owned.as_view());
-
-        // Only the elements of the current shape move into the owned matrix.
-        matrix.resize(1, 3).unwrap();
-        let back = Owned::from(matrix);
-        assert_eq!((back.nrows(), back.ncols()), (1, 3));
-        assert_eq!(back.as_slice(), &[0, 1, 2]);
-    }
-
-    #[test]
-    fn resizable_equality_compares_the_shape_and_its_elements() {
-        let mut left = Resizable::from(Owned::from_element(2, 2, 7_u8));
-        let mut right = Resizable::from(Owned::from_element(1, 4, 7_u8));
-        // Same elements, different shapes.
-        assert_ne!(left, right);
-
-        // Storage past the shape does not take part.
-        right.resize(1, 2).unwrap();
-        left.resize(1, 2).unwrap();
-        assert_eq!(left, right);
-    }
 
     /// This function is only callable with copyable types.
     ///
@@ -2826,5 +2798,122 @@ mod tests {
         };
         let debug_str = format!("{:?}", non_debug_err);
         assert_contains!(debug_str, "TryFromError");
+    }
+
+    //-----------//
+    // Resizable //
+    //-----------//
+
+    #[test]
+    fn test_resizable_resize() {
+        let mut m = Resizable::new();
+        assert_eq!(m.nrows(), 0);
+        assert_eq!(m.ncols(), 0);
+        assert!(m.as_slice().is_empty());
+
+        m.resize(4, 3).unwrap();
+        m.as_view_mut()
+            .as_mut_slice()
+            .copy_from_slice(&make_test_matrix());
+        test_basic_indexing(&m);
+
+        let capacity = m.capacity();
+        m.resize(1, 2).unwrap();
+        assert_eq!(m.nrows(), 1);
+        assert_eq!(m.ncols(), 2);
+        assert_eq!(m.as_slice().len(), 2);
+        assert_eq!(m.capacity(), capacity);
+
+        m.clear();
+        assert_eq!(m.nrows(), 0);
+        assert_eq!(m.ncols(), 0);
+        assert_eq!(m.capacity(), capacity);
+
+        m.resize(2, 4).unwrap();
+        m.shrink_to_fit();
+        assert_eq!(m.as_slice().len(), 8);
+        assert!(m.capacity() < capacity);
+
+        assert!(m.resize(usize::MAX, 2).is_err());
+        assert_eq!(m.nrows(), 2);
+        assert_eq!(m.ncols(), 4);
+    }
+
+    #[test]
+    fn test_resizable_expand_rows_with() {
+        let mut m = Resizable::with_capacity(8);
+        assert!(m.capacity() >= 8);
+        m.resize_with(4, 2, || NonZeroUsize::MAX).unwrap();
+        m.resize_with(2, 2, || NonZeroUsize::MAX).unwrap();
+
+        let expected: Vec<_> = (1..=10).map(|i| NonZeroUsize::new(i).unwrap()).collect();
+        m.as_mut_slice().copy_from_slice(&expected[..4]);
+        let mut indices = 4..expected.len();
+
+        // Grow immediately after a shrink, append nothing, then grow past the original shape.
+        for (by, nrows) in [(1, 3), (0, 3), (2, 5)] {
+            m.expand_rows_with(by, |rc| {
+                let i = indices.next().unwrap();
+                assert_eq!((rc.row, rc.col), (i / 2, i % 2));
+                expected[i]
+            })
+            .unwrap();
+            let len = nrows * 2;
+            assert_eq!(m.nrows(), nrows);
+            assert_eq!(m.ncols(), 2);
+            assert_eq!(m.as_slice(), &expected[..len]);
+            assert_eq!(indices.len(), expected.len() - len);
+        }
+    }
+
+    #[test]
+    fn test_resizable_expand_rows_with_errors() {
+        let expected = Ref::row_vector(&[0u8, 1]);
+        let mut m = Resizable::from(expected.to_rowmajor_owned());
+
+        // Byte span and element count overflow, respectively.
+        for by in [isize::MAX as usize / 2, usize::MAX - 1] {
+            assert!(matches!(
+                m.expand_rows_with(by, |_| unreachable!()),
+                Err(ExpandRowsError::Layout(_))
+            ));
+            assert_eq!(m.as_view(), expected);
+        }
+
+        let mut values = std::iter::once(2);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            m.expand_rows_with(1, |_| values.next().expect("initializer ran out"))
+        }));
+        assert!(result.is_err());
+        assert_eq!(m.as_view(), expected);
+
+        // Empty rows can reach the row count limit without allocating.
+        m.clear();
+        m.expand_rows_with(usize::MAX, |_| unreachable!()).unwrap();
+        let layout = Layout::new(usize::MAX, 0).unwrap();
+        assert_eq!(m.layout(), layout);
+        assert!(m.as_slice().is_empty());
+        assert!(matches!(
+            m.expand_rows_with(1, |_| unreachable!()),
+            Err(ExpandRowsError::RowCountOverflow)
+        ));
+        assert_eq!(m.layout(), layout);
+    }
+
+    #[test]
+    fn test_resizable_conversions_and_equality() {
+        let owned = striped_matrix(2, 3);
+        let mut m = Resizable::from(owned.clone());
+        assert_eq!(m.as_view(), owned.as_view());
+
+        let row = Owned::row_vector(owned.row(1).into());
+        m.resize(1, 3).unwrap();
+        m.row_mut(0).copy_from_slice(row.as_slice());
+
+        // Equality and conversion use the visible shape, not the retained tail.
+        assert_eq!(m, Resizable::from(row.clone()));
+        assert_ne!(m, Resizable::from(row.transpose()));
+        assert_ne!(m, Resizable::from(striped_matrix(1, 3)));
+        assert_eq!(Owned::from(m), row);
     }
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use diskann::{
     ANNResult,
-    graph::{Config, DiskANNIndex},
+    graph::{Config, compat::DiskANNIndex},
     utils::VectorRepr,
 };
 use diskann_utils::{future::AsyncFriendly, views::rowmajor::Matrix};
@@ -94,8 +94,6 @@ pub type QuantMemoryIndex<T, Q, D = NoDeletes> = Arc<DiskANNIndex<FullPrecisionP
 
 pub type PQMemoryIndex<T, D = NoDeletes> = QuantMemoryIndex<T, DefaultQuant, D>;
 
-pub type QuantOnlyIndex<Q, D = NoDeletes> = DiskANNIndex<DefaultProvider<NoStore, Q, D>>;
-
 pub fn new_index<T, D>(
     config: Config,
     params: DefaultProviderParameters,
@@ -108,7 +106,7 @@ where
 {
     let fp_precursor = CreateFullPrecision::new(params.dim, params.prefetch_cache_line_level);
     let data_provider = DefaultProvider::new_empty(params, fp_precursor, NoStore, deleter)?;
-    Ok(Arc::new(DiskANNIndex::new(config, data_provider, None)))
+    Ok(Arc::new(DiskANNIndex::new(config, data_provider)))
 }
 
 pub fn new_quant_index<T, Q, D>(
@@ -126,23 +124,7 @@ where
 {
     let fp_precursor = CreateFullPrecision::new(params.dim, params.prefetch_cache_line_level);
     let data_provider = DefaultProvider::new_empty(params, fp_precursor, quant, deleter)?;
-    Ok(Arc::new(DiskANNIndex::new(config, data_provider, None)))
-}
-
-pub fn new_quant_only_index<Q, D>(
-    config: Config,
-    params: DefaultProviderParameters,
-    quant: Q,
-    deleter: D,
-) -> ANNResult<QuantOnlyIndex<Q::Target, D::Target>>
-where
-    Q: CreateVectorStore,
-    Q::Target: AsyncFriendly,
-    D: CreateDeleteProvider,
-    D::Target: AsyncFriendly,
-{
-    let data = DefaultProvider::new_empty(params, NoStore, quant, deleter)?;
-    Ok(DiskANNIndex::new(config, data, None))
+    Ok(Arc::new(DiskANNIndex::new(config, data_provider)))
 }
 
 ///////////
@@ -158,25 +140,22 @@ pub(crate) mod tests {
     };
 
     use crate::storage::VirtualStorageProvider;
-    use approx::assert_abs_diff_eq;
     use diskann::graph::test::synthetic::Grid;
     use diskann::{
         graph::{
-            self, AdjacencyList, InplaceDeleteMethod, StartPointStrategy,
+            self, AdjacencyList, StartPointStrategy,
+            compat::{
+                DataProvider, DefaultContext, Delete, ExecutionContext, Guard, InplaceDeleteMethod,
+                InplaceDeleteStrategy, InsertStrategy, MultiInsertStrategy, SearchStrategy,
+                SetElement,
+            },
             config::IntraBatchCandidates,
             ext::labeled::QueryLabelProvider,
-            glue::{
-                self, DefaultSearchStrategy, InplaceDeleteStrategy, InsertStrategy,
-                MultiInsertStrategy, SearchStrategy,
-            },
+            glue::{self, DefaultPostProcessor, NeighborAccessor, NeighborAccessorMut},
             search::Range,
             search_output_buffer,
         },
         neighbor::{self, Neighbor},
-        provider::{
-            DataProvider, DefaultContext, Delete, ExecutionContext, Guard, NeighborAccessor,
-            NeighborAccessorMut, SetElement,
-        },
         utils::{IntoUsize, ONE},
     };
     use diskann_quantization::scalar::train::ScalarQuantizationParameters;
@@ -343,7 +322,12 @@ pub(crate) mod tests {
         mut checker: Checker,
     ) where
         DP: DataProvider<InternalId = u32>,
-        S: DefaultSearchStrategy<'a, DP, Q, SearchAccessor: glue::SearchAccessor>,
+        S: SearchStrategy<
+                'a,
+                DP,
+                Q,
+                SearchAccessor: glue::SearchAccessor + DefaultPostProcessor<u32>,
+            >,
         Q: Copy + std::fmt::Debug + Send + Sync + 'a,
         Checker: FnMut(usize, (u32, f32)) -> Result<(), Box<dyn std::fmt::Display>>,
     {
@@ -439,11 +423,19 @@ pub(crate) mod tests {
         quant_strategy: QS,
     ) where
         DP: DataProvider<InternalId = u32, Context: Default>,
-        FS: for<'a> DefaultSearchStrategy<'a, DP, &'a [T], SearchAccessor: glue::SearchAccessor>
-            + Clone
+        FS: for<'a> SearchStrategy<
+                'a,
+                DP,
+                &'a [T],
+                SearchAccessor: glue::SearchAccessor + DefaultPostProcessor<u32>,
+            > + Clone
             + 'static,
-        QS: for<'a> DefaultSearchStrategy<'a, DP, &'a [T], SearchAccessor: glue::SearchAccessor>
-            + Clone
+        QS: for<'a> SearchStrategy<
+                'a,
+                DP,
+                &'a [T],
+                SearchAccessor: glue::SearchAccessor + DefaultPostProcessor<u32>,
+            > + Clone
             + 'static,
         T: Default + Clone + Send + Sync + std::fmt::Debug + 'static,
     {
@@ -620,7 +612,7 @@ pub(crate) mod tests {
 
         let index = new_quant_index::<f32, _, _>(config, parameters, table, NoDeletes).unwrap();
         let neighbor_accessor = &mut index.provider().neighbors();
-        populate_data(&index.data_provider, &DefaultContext, &vectors).await;
+        populate_data(index.provider(), &DefaultContext, &vectors).await;
         populate_graph(neighbor_accessor, &adjacency_lists).await;
 
         // The corpus of actual vectors consists of all but the last point, which we use
@@ -866,11 +858,11 @@ pub(crate) mod tests {
     ) where
         T: VectorRepr + GenerateSphericalData + Into<f32>,
         S: for<'a> InsertStrategy<'a, FullPrecisionProvider<T, DefaultQuant>, &'a [T]>
-            + for<'a> DefaultSearchStrategy<
+            + for<'a> SearchStrategy<
                 'a,
                 FullPrecisionProvider<T, DefaultQuant>,
                 &'a [T],
-                SearchAccessor: glue::SearchAccessor,
+                SearchAccessor: glue::SearchAccessor + DefaultPostProcessor<u32>,
             > + Clone
             + 'static,
         rand::distr::StandardUniform: Distribution<T>,
@@ -996,11 +988,11 @@ pub(crate) mod tests {
     ) where
         T: VectorRepr + GenerateSphericalData + Into<f32>,
         S: for<'a> InsertStrategy<'a, FullPrecisionProvider<T, DefaultQuant>, &'a [T]>
-            + for<'a> DefaultSearchStrategy<
+            + for<'a> SearchStrategy<
                 'a,
                 FullPrecisionProvider<T, DefaultQuant>,
                 &'a [T],
-                SearchAccessor: glue::SearchAccessor,
+                SearchAccessor: glue::SearchAccessor + DefaultPostProcessor<u32>,
             > + Clone
             + 'static,
         rand::distr::StandardUniform: Distribution<T>,
@@ -1081,7 +1073,7 @@ pub(crate) mod tests {
 
         let index = new_quant_index::<f32, _, _>(config, parameters, table, NoDeletes).unwrap();
         let neighbor_accessor = &mut index.provider().neighbors();
-        populate_data(&index.data_provider, &DefaultContext, &vectors).await;
+        populate_data(index.provider(), &DefaultContext, &vectors).await;
         populate_graph(neighbor_accessor, &adjacency_lists).await;
 
         let beta = 0.5;
@@ -1224,7 +1216,7 @@ pub(crate) mod tests {
 
         let ctx = DefaultContext;
         populate_graph(neighbor_accessor, &adjacency_lists).await;
-        populate_data(&index.data_provider, &ctx, &vectors).await;
+        populate_data(index.provider(), &ctx, &vectors).await;
 
         index
             .inplace_delete(
@@ -1243,7 +1235,7 @@ pub(crate) mod tests {
         // Check that the vertex was marked as deleted.
         assert!(
             index
-                .data_provider
+                .provider()
                 .status_by_internal_id(&ctx, 3)
                 .await
                 .unwrap()
@@ -1260,35 +1252,50 @@ pub(crate) mod tests {
         // vertex 3 should be dropped
         {
             let mut list = AdjacencyList::new();
-            neighbor_accessor.get_neighbors(4, &mut list).await.unwrap();
+            neighbor_accessor
+                .get_neighbors(4, list.as_empty())
+                .await
+                .unwrap();
             list.sort();
             assert_eq!(&*list, &[0, 1, 2]);
         }
 
         {
             let mut list = AdjacencyList::new();
-            neighbor_accessor.get_neighbors(2, &mut list).await.unwrap();
+            neighbor_accessor
+                .get_neighbors(2, list.as_empty())
+                .await
+                .unwrap();
             list.sort();
             assert_eq!(&*list, &[0, 1, 4]);
         }
 
         {
             let mut list = AdjacencyList::new();
-            neighbor_accessor.get_neighbors(0, &mut list).await.unwrap();
+            neighbor_accessor
+                .get_neighbors(0, list.as_empty())
+                .await
+                .unwrap();
             list.sort();
             assert_eq!(&*list, &[1, 2, 4]);
         }
 
         {
             let mut list = AdjacencyList::new();
-            neighbor_accessor.get_neighbors(1, &mut list).await.unwrap();
+            neighbor_accessor
+                .get_neighbors(1, list.as_empty())
+                .await
+                .unwrap();
             list.sort();
             assert_eq!(&*list, &[0, 2, 4]);
         }
 
         {
             let mut list = AdjacencyList::new();
-            neighbor_accessor.get_neighbors(3, &mut list).await.unwrap();
+            neighbor_accessor
+                .get_neighbors(3, list.as_empty())
+                .await
+                .unwrap();
             assert!(list.is_empty());
         }
     }
@@ -1340,7 +1347,7 @@ pub(crate) mod tests {
 
         let ctx = DefaultContext;
         populate_graph(neighbor_accessor, &adjacency_lists).await;
-        populate_data(&index.data_provider, &ctx, &vectors).await;
+        populate_data(index.provider(), &ctx, &vectors).await;
 
         let starting_point_ids = index.provider().starting_points().unwrap();
         assert!(starting_point_ids.contains(&4));
@@ -1348,7 +1355,7 @@ pub(crate) mod tests {
 
         // delete id number 3
         index
-            .data_provider
+            .provider()
             .delete(&ctx, &3_u32)
             .await
             .expect("Error in delete");
@@ -1370,35 +1377,46 @@ pub(crate) mod tests {
         // vertex 4 (the start point) has its edge to 3 deleted
         {
             let mut list = AdjacencyList::new();
-            neighbor_accessor.get_neighbors(0, &mut list).await.unwrap();
+            neighbor_accessor
+                .get_neighbors(0, list.as_empty())
+                .await
+                .unwrap();
             list.sort();
             assert_eq!(&*list, &[1, 2, 4]);
         }
 
         {
             let mut list = AdjacencyList::new();
-            neighbor_accessor.get_neighbors(1, &mut list).await.unwrap();
+            neighbor_accessor
+                .get_neighbors(1, list.as_empty())
+                .await
+                .unwrap();
             list.sort();
             assert_eq!(&*list, &[0, 2, 4]);
         }
 
         {
             let mut list = AdjacencyList::new();
-            neighbor_accessor.get_neighbors(2, &mut list).await.unwrap();
+            neighbor_accessor
+                .get_neighbors(2, list.as_empty())
+                .await
+                .unwrap();
             list.sort();
             assert_eq!(&*list, &[0, 1, 4]);
         }
 
         {
             let mut list = AdjacencyList::new();
-            neighbor_accessor.get_neighbors(4, &mut list).await.unwrap();
+            neighbor_accessor
+                .get_neighbors(4, list.as_empty())
+                .await
+                .unwrap();
             list.sort();
             assert_eq!(&*list, &[0, 1, 2]);
         }
     }
 
     const SIFTSMALL: &str = "/sift/siftsmall_learn_256pts.fbin";
-    const SIFTSMALL_NORMALIZED: &str = "/sift/siftsmall_learn_256pts_normalized.fbin";
 
     #[rstest]
     #[tokio::test]
@@ -1616,7 +1634,7 @@ pub(crate) mod tests {
         C: FnOnce(Arc<rowmajor::Owned<f32>>, &[f32]) -> Arc<DiskANNIndex<DP>>,
         B: AsyncFnOnce(Arc<DiskANNIndex<DP>>, Arc<rowmajor::Owned<f32>>),
         DP: DataProvider<Context = DefaultContext, ExternalId = u32>
-            + for<'a> diskann::provider::SetElement<&'a [f32]>,
+            + for<'a> SetElement<&'a [f32]>,
     {
         let storage = VirtualStorageProvider::new_overlay(test_data_root());
         let mut reader = storage.open_reader(file).unwrap();
@@ -1637,7 +1655,7 @@ pub(crate) mod tests {
         data: Arc<rowmajor::Owned<f32>>,
     ) where
         DP: DataProvider<Context = DefaultContext, ExternalId = u32>
-            + for<'a> diskann::provider::SetElement<&'a [f32]>,
+            + for<'a> SetElement<&'a [f32]>,
         Quantized: for<'a> InsertStrategy<'a, DP, &'a [f32]> + Clone + Send + Sync,
     {
         let ctx = &DefaultContext;
@@ -1753,95 +1771,6 @@ pub(crate) mod tests {
     scalar_quant_test!(test_sift_build_and_search_scalar_q_4bit, 4, 20);
     scalar_quant_test!(test_sift_build_and_search_scalar_q_8bit, 8, 20);
     scalar_quant_test!(test_sift_build_and_search_scalar_q_7bit, 7, 20);
-
-    macro_rules! scalar_only_test {
-        ($name:ident, $nbits:literal) => {
-            #[tokio::test]
-            async fn $name() {
-                let ctx = &DefaultContext;
-                let parameters = InitParams {
-                    l_build: 64,
-                    max_degree: 16,
-                    metric: Metric::L2,
-                    batchsize: NonZeroUsize::new(1).unwrap(),
-                };
-
-                let create_fn = |data: Arc<rowmajor::Owned<f32>>, start_point: &[f32]| {
-                    let quantizer = ScalarQuantizationParameters::default().train(data.as_view());
-                    let (config, params) =
-                        parameters.materialize(data.nrows(), data.ncols()).unwrap();
-                    let index = Arc::new(
-                        new_quant_only_index(
-                            config,
-                            params,
-                            inmem::WithBits::<$nbits>::new(quantizer),
-                            NoDeletes,
-                        )
-                        .unwrap(),
-                    );
-                    index
-                        .provider()
-                        .set_start_points(std::iter::once(start_point))
-                        .unwrap();
-                    index
-                };
-                let (index, data) =
-                    init_and_build_index_from_file(SIFTSMALL, create_fn, build_using_single_insert)
-                        .await;
-
-                let neighbor_accessor = &mut index.provider().neighbors();
-                // There should be one more reachable node than points in the dataset to account for
-                // the start point.
-                assert_eq!(
-                    index
-                        .count_reachable_nodes(
-                            &index.provider().starting_points().unwrap(),
-                            neighbor_accessor
-                        )
-                        .await
-                        .unwrap(),
-                    data.nrows() + 1,
-                );
-
-                let top_k = 10;
-                let mut ids = vec![0; top_k];
-                let mut distances = vec![0.0; top_k];
-
-                // Here, we use elements of the dataset to search the dataset itself.
-                //
-                // We do this for each query, computing the expected ground truth and verifying
-                // that our simple graph search matches.
-                //
-                // Because this dataset is small, we can expect exact equality.
-                for (q, query) in data.rows().enumerate() {
-                    {
-                        let mut result_output_buffer =
-                            search_output_buffer::IdDistance::new(&mut ids, &mut distances);
-                        let graph_search = graph::search::Knn::new_default(top_k).unwrap();
-                        // Quantized Search
-                        index
-                            .search(
-                                graph_search,
-                                &Quantized,
-                                ctx,
-                                query,
-                                &mut result_output_buffer,
-                            )
-                            .await
-                            .unwrap();
-                    }
-
-                    // Easy assert as there is no reranking for this small(100) dim data.
-                    assert!(ids.contains(&(q as u32)));
-                }
-            }
-        };
-    }
-
-    scalar_only_test!(test_sift_quant_only_build_and_search_scalar_1bit, 1);
-    scalar_only_test!(test_sift_quant_only_build_and_search_scalar_4bit, 4);
-    scalar_only_test!(test_sift_quant_only_build_and_search_scalar_8bit, 8);
-    scalar_only_test!(test_sift_quant_only_build_and_search_scalar_7bit, 7);
 
     //////////////////////////////
     // Spherical Build & Search //
@@ -1963,199 +1892,6 @@ pub(crate) mod tests {
         );
     }
 
-    ///////////////////////////////////
-    // Spherical only Build & Search //
-    ///////////////////////////////////
-
-    #[tokio::test]
-    async fn test_sift_spherical_only_build_and_search_() {
-        let ctx = &DefaultContext;
-        let rng = &mut create_rnd_from_seed_in_tests(0x56870bccb0c44b66);
-
-        let create_fn = |data: Arc<rowmajor::Owned<f32>>, start_points: &[f32]| {
-            let quantizer = diskann_quantization::spherical::SphericalQuantizer::train(
-                data.as_view(),
-                diskann_quantization::algorithms::transforms::TransformKind::PaddingHadamard {
-                    target_dim: diskann_quantization::algorithms::transforms::TargetDim::Natural,
-                },
-                Metric::L2.try_into().unwrap(),
-                diskann_quantization::spherical::PreScale::ReciprocalMeanNorm,
-                rng,
-                diskann_quantization::alloc::GlobalAllocator,
-            )
-            .unwrap();
-
-            let (config, params) =
-                simplified_builder(64, 16, Metric::L2, data.ncols(), data.nrows(), no_modify)
-                    .unwrap();
-
-            let index = new_quant_only_index(
-                config,
-                params,
-                diskann_quantization::spherical::iface::Impl::<1>::new(quantizer).unwrap(),
-                NoDeletes,
-            )
-            .unwrap();
-            index
-                .provider()
-                .set_start_points(std::iter::once(start_points))
-                .unwrap();
-            Arc::new(index)
-        };
-
-        let build_fn = async |index: Arc<DiskANNIndex<_>>, data: Arc<rowmajor::Owned<f32>>| {
-            let ctx = &DefaultContext;
-            let strategy = inmem::spherical::Quantized::build();
-            for (i, vector) in data.rows().enumerate() {
-                index
-                    .insert(&strategy, ctx, &(i as u32), vector)
-                    .await
-                    .unwrap()
-            }
-        };
-
-        let (index, data) = init_and_build_index_from_file(SIFTSMALL, create_fn, build_fn).await;
-
-        let neighbor_accessor = &mut index.provider().neighbors();
-        // There should be one more reachable node than points in the dataset to account for
-        // the start point.
-        assert_eq!(
-            index
-                .count_reachable_nodes(
-                    &index.provider().starting_points().unwrap(),
-                    neighbor_accessor
-                )
-                .await
-                .unwrap(),
-            data.nrows() + 1,
-        );
-
-        let top_k = 5;
-        let search_l = 80;
-        let mut ids = vec![0; top_k];
-        let mut distances = vec![0.0; top_k];
-
-        // Here, we use elements of the dataset to search the dataset itself.
-        //
-        // We do this for each query, computing the expected ground truth and verifying
-        // that our simple graph search matches.
-        //
-        // Because this dataset is small, we can expect exact equality.
-        for (q, query) in data.rows().enumerate() {
-            // Quantized Search
-            let mut output = search_output_buffer::IdDistance::new(&mut ids, &mut distances);
-            let strategy = inmem::spherical::Quantized::search(
-                diskann_quantization::spherical::iface::QueryLayout::FourBitTransposed,
-            );
-            let graph_search = graph::search::Knn::new_default(search_l).unwrap();
-
-            index
-                .search(graph_search, &strategy, ctx, query, &mut output)
-                .await
-                .unwrap();
-
-            // Easy assert as there is no reranking for this small(100) dim data.
-            assert!(ids.contains(&(q as u32)));
-        }
-
-        // Ensure that the query computer used for insertion uses the `SameAsData` layout.
-        let strategy = inmem::spherical::Quantized::build();
-        let accessor =
-            <inmem::spherical::Quantized as InsertStrategy<
-                DefaultProvider<NoStore, inmem::spherical::SphericalStore>,
-                &[f32],
-            >>::insert_search_accessor(&strategy, index.provider(), ctx, data.row(0))
-            .unwrap();
-        assert_eq!(
-            accessor.computer().layout(),
-            diskann_quantization::spherical::iface::QueryLayout::SameAsData
-        );
-    }
-
-    //////////////////////////////
-    /// PQ only Build & Search ///
-    //////////////////////////////
-
-    #[rstest]
-    #[case(Metric::L2, SIFTSMALL)]
-    #[case(Metric::CosineNormalized, SIFTSMALL_NORMALIZED)]
-    #[tokio::test]
-    async fn test_sift_pq_only_build_and_search(#[case] metric: Metric, #[case] file: &str) {
-        let ctx = &DefaultContext;
-        let create_fn = |data: Arc<rowmajor::Owned<f32>>, start_points: &[f32]| {
-            let pq_table = train_pq(
-                data.as_view(),
-                32,
-                &mut create_rnd_from_seed_in_tests(0xe3c52ef001bc7ade),
-                crate::utils::create_thread_pool(1).unwrap().as_ref(),
-            )
-            .unwrap();
-
-            let (config, parameters) =
-                simplified_builder(64, 16, metric, data.ncols(), data.nrows(), no_modify).unwrap();
-
-            let index =
-                Arc::new(new_quant_only_index(config, parameters, pq_table, NoDeletes).unwrap());
-            index
-                .provider()
-                .set_start_points(std::iter::once(start_points))
-                .unwrap();
-            index
-        };
-        let (index, data) =
-            init_and_build_index_from_file(file, create_fn, build_using_single_insert).await;
-
-        let neighbor_accessor = &mut index.provider().neighbors();
-        // There should be one more reachable node than points in the dataset to account for
-        // the start point.
-        assert_eq!(
-            index
-                .count_reachable_nodes(
-                    &index.provider().starting_points().unwrap(),
-                    neighbor_accessor
-                )
-                .await
-                .unwrap(),
-            data.nrows() + 1,
-        );
-
-        let top_k = 10;
-        let search_l = 32;
-        let mut ids = vec![0; top_k];
-        let mut distances = vec![0.0; top_k];
-
-        // Here, we use elements of the dataset to search the dataset itself.
-        //
-        // We do this for each query, computing the expected ground truth and verifying
-        // that our simple graph search matches.
-        //
-        // Because this dataset is small, we can expect exact equality.
-        for (q, query) in data.rows().enumerate() {
-            let gt = groundtruth(data.as_view(), query, |a, b| SquaredL2::evaluate(a, b));
-
-            let mut result_output_buffer =
-                search_output_buffer::IdDistance::new(&mut ids, &mut distances);
-            let graph_search = graph::search::Knn::new_default(search_l).unwrap();
-            // Full Precision Search.
-            index
-                .search(
-                    graph_search,
-                    &Quantized,
-                    ctx,
-                    query,
-                    &mut result_output_buffer,
-                )
-                .await
-                .unwrap();
-
-            for i in 0..top_k {
-                let expected = gt[gt.len() - 1 - i];
-                assert_eq!(*expected.id(), ids[i], "failed on query {q} for result {i}");
-                assert_abs_diff_eq!(*expected.distance(), distances[i], epsilon = 1.0e-5);
-            }
-        }
-    }
-
     async fn check_graph_for_self_loops_or_duplicates<NA, Itr>(accessor: &mut NA, itr: Itr)
     where
         NA: NeighborAccessor<Id = u32>,
@@ -2164,7 +1900,7 @@ pub(crate) mod tests {
         for id in itr {
             let mut adj_list = AdjacencyList::new();
             accessor
-                .get_neighbors(id, &mut adj_list)
+                .get_neighbors(id, adj_list.as_empty())
                 .await
                 .expect("Error in get_neighbors");
             assert!(!adj_list.contains(id));
@@ -2368,7 +2104,7 @@ pub(crate) mod tests {
         for id in 0..points_to_delete {
             assert!(
                 index
-                    .data_provider
+                    .provider()
                     .status_by_external_id(ctx, &id)
                     .await
                     .unwrap()
@@ -2404,18 +2140,15 @@ pub(crate) mod tests {
         let mut adj_list = AdjacencyList::new();
         for id in 0..points_to_delete {
             neighbor_accessor
-                .get_neighbors(id, &mut adj_list)
+                .get_neighbors(id, adj_list.as_empty())
                 .await
                 .expect("Error in get_neighbors");
             assert!(adj_list.is_empty());
         }
 
         // check that the graph has no self-loops or repeated vertices
-        check_graph_for_self_loops_or_duplicates(
-            neighbor_accessor,
-            (&index.data_provider).into_iter(),
-        )
-        .await;
+        check_graph_for_self_loops_or_duplicates(neighbor_accessor, index.provider().into_iter())
+            .await;
     }
 
     #[rstest]
@@ -2478,7 +2211,7 @@ pub(crate) mod tests {
         for id in 0..points_to_delete {
             assert!(
                 index
-                    .data_provider
+                    .provider()
                     .status_by_external_id(ctx, &id)
                     .await
                     .unwrap()
@@ -2488,7 +2221,7 @@ pub(crate) mod tests {
 
         // drop deleted neighbors from every point in the index
         let num_start_points = index
-            .data_provider
+            .provider()
             .starting_points()
             .expect("Error in get_starting_point_ids")
             .len();
@@ -2514,18 +2247,15 @@ pub(crate) mod tests {
         let mut adj_list = AdjacencyList::new();
         for id in 0..points_to_delete {
             neighbor_accessor
-                .get_neighbors(id, &mut adj_list)
+                .get_neighbors(id, adj_list.as_empty())
                 .await
                 .expect("Error in get_neighbors");
             assert!(adj_list.is_empty());
         }
 
         // check that the graph has no self-loops or repeated vertices
-        check_graph_for_self_loops_or_duplicates(
-            neighbor_accessor,
-            (&index.data_provider).into_iter(),
-        )
-        .await;
+        check_graph_for_self_loops_or_duplicates(neighbor_accessor, index.provider().into_iter())
+            .await;
     }
 
     #[rstest]
@@ -2555,7 +2285,7 @@ pub(crate) mod tests {
 
         for id in 0..points_to_delete {
             index
-                .data_provider
+                .provider()
                 .delete(ctx, &id)
                 .await
                 .expect("Error in delete");
@@ -2565,7 +2295,7 @@ pub(crate) mod tests {
         for id in 0..points_to_delete {
             assert!(
                 index
-                    .data_provider
+                    .provider()
                     .status_by_external_id(ctx, &id)
                     .await
                     .unwrap()
@@ -2599,11 +2329,8 @@ pub(crate) mod tests {
         }
 
         // check that the graph has no self-loops or repeated vertices
-        check_graph_for_self_loops_or_duplicates(
-            neighbor_accessor,
-            (&index.data_provider).into_iter(),
-        )
-        .await;
+        check_graph_for_self_loops_or_duplicates(neighbor_accessor, index.provider().into_iter())
+            .await;
     }
 
     #[tokio::test]
@@ -2629,24 +2356,17 @@ pub(crate) mod tests {
         )
         .await;
 
-        let neighbor_accessor = &mut index.provider().neighbors();
         // check that we have an unpruned graph
-        let stats = index
-            .get_degree_stats(neighbor_accessor, index.provider().iter())
-            .await
-            .unwrap();
-        assert!(stats.max_degree.into_usize() > max_degree);
+        let stats = index.provider().neighbors().degree_stats();
+        assert!(stats.maximum() > max_degree);
 
         // prune graph and check that max_degree is respected
         index
             .prune_range(&FullPrecision, ctx, 0..256)
             .await
             .unwrap();
-        let stats = index
-            .get_degree_stats(neighbor_accessor, index.provider().iter())
-            .await
-            .unwrap();
-        assert!(stats.max_degree.into_usize() <= max_degree);
+        let stats = index.provider().neighbors().degree_stats();
+        assert!(stats.maximum() <= max_degree);
     }
 
     #[rstest]
@@ -2777,21 +2497,21 @@ pub(crate) mod tests {
         .await;
 
         // Check that the adjacency lists formed for the two indexes are the same.
-        let iter = (&quant_index.data_provider).into_iter();
+        let iter = quant_index.provider().into_iter();
         let mut from_quant = AdjacencyList::new();
         let mut from_full = AdjacencyList::new();
         for id in iter {
             quant_index
-                .data_provider
+                .provider()
                 .neighbors()
-                .get_neighbors(id, &mut from_quant)
+                .get_neighbors(id, from_quant.as_empty())
                 .await
                 .unwrap();
 
             full_index
-                .data_provider
+                .provider()
                 .neighbors()
-                .get_neighbors(id, &mut from_full)
+                .get_neighbors(id, from_full.as_empty())
                 .await
                 .unwrap();
 
@@ -2847,22 +2567,15 @@ pub(crate) mod tests {
         let index_sat = create_retry_saturated_index(NonZeroU32::new(1).unwrap(), true)
             .await
             .unwrap();
-        let mut accessor_sat = index_sat.provider().neighbors();
-        let res_sat = index_sat
-            .get_degree_stats(&mut accessor_sat, index_sat.provider().iter())
-            .await
-            .unwrap();
+        let res_sat = index_sat.provider().neighbors().degree_stats();
 
         let index_unsat = create_retry_saturated_index(NonZeroU32::new(1).unwrap(), false)
             .await
             .unwrap();
-        let mut accessor_unsat = index_unsat.provider().neighbors();
-        let res_unsat = index_unsat
-            .get_degree_stats(&mut accessor_unsat, index_unsat.provider().iter())
-            .await
-            .unwrap();
+        let res_unsat = index_unsat.provider().neighbors().degree_stats();
+
         assert!(
-            res_sat.avg_degree > res_unsat.avg_degree,
+            res_sat.average() > res_unsat.average(),
             "Saturated index should have higher average degree than the unsaturated index"
         );
     }
@@ -2872,22 +2585,14 @@ pub(crate) mod tests {
         let index_sat = create_retry_saturated_index(NonZeroU32::new(3).unwrap(), false)
             .await
             .unwrap();
-        let mut accessor_sat = index_sat.provider().neighbors();
-        let res_sat = index_sat
-            .get_degree_stats(&mut accessor_sat, index_sat.provider().iter())
-            .await
-            .unwrap();
+        let res_sat = index_sat.provider().neighbors().degree_stats();
 
         let index_unsat = create_retry_saturated_index(NonZeroU32::new(1).unwrap(), false)
             .await
             .unwrap();
-        let mut accessor_unsat = index_unsat.provider().neighbors();
-        let res_unsat = index_sat
-            .get_degree_stats(&mut accessor_unsat, index_unsat.provider().iter())
-            .await
-            .unwrap();
+        let res_unsat = index_unsat.provider().neighbors().degree_stats();
         assert!(
-            res_sat.avg_degree > res_unsat.avg_degree,
+            res_sat.average() > res_unsat.average(),
             "Saturated index should have higher average degree than the unsaturated index"
         );
     }
@@ -2914,7 +2619,7 @@ pub(crate) mod tests {
                 self.attributes.insert(id, attribute);
             }
         }
-        impl diskann::provider::HasId for TestAttributeProvider {
+        impl diskann::HasId for TestAttributeProvider {
             type Id = u32;
         }
 

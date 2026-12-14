@@ -3,15 +3,15 @@
  * Licensed under the MIT license.
  */
 
-use std::num::NonZeroUsize;
-
 use super::{StorageReadProvider, StorageWriteProvider};
 use diskann::{
-    ANNError, ANNResult, graph::DiskANNIndex, provider::DataProvider, utils::VectorRepr,
+    ANNError, ANNResult,
+    graph::compat::{DataProvider, DiskANNIndex},
+    utils::VectorRepr,
 };
 use diskann_utils::{future::AsyncFriendly, lazy_format};
 
-use super::{AsyncIndexMetadata, AsyncQuantLoadContext, DiskGraphOnly, LoadWith, SaveWith};
+use super::{AsyncIndexMetadata, AsyncQuantLoadContext, LoadWith, SaveWith};
 use crate::model::{
     configuration::IndexConfiguration,
     graph::provider::async_::{
@@ -34,36 +34,12 @@ where
     where
         P: StorageWriteProvider,
     {
-        let start_id = get_and_validate_single_starting_point(&self.data_provider)?;
+        let start_id = get_and_validate_single_starting_point(self.provider())?;
 
-        self.data_provider
+        self.provider()
             .save_with(provider, &(start_id, ctx_prefix.clone()))
             .await?;
 
-        Ok(())
-    }
-}
-
-// This implementation saves only graph and not the vector/quant data.
-impl<U, V, D> SaveWith<(u32, DiskGraphOnly)> for DiskANNIndex<DefaultProvider<U, V, D>>
-where
-    U: AsyncFriendly,
-    V: AsyncFriendly,
-    D: AsyncFriendly,
-    DefaultProvider<U, V, D>: SaveWith<(u32, u32, DiskGraphOnly), Error = ANNError>,
-{
-    type Ok = ();
-    type Error = ANNError;
-
-    async fn save_with<P>(&self, provider: &P, ctx_prefix: &(u32, DiskGraphOnly)) -> ANNResult<()>
-    where
-        P: StorageWriteProvider,
-    {
-        let start_id = get_and_validate_single_starting_point(&self.data_provider)?;
-
-        self.data_provider
-            .save_with(provider, &(start_id, ctx_prefix.0, ctx_prefix.1.clone()))
-            .await?;
         Ok(())
     }
 }
@@ -72,14 +48,12 @@ where
 pub fn create_load_context(
     path: &str,
     index_config: &IndexConfiguration,
-    is_disk_index: bool,
 ) -> ANNResult<AsyncQuantLoadContext> {
     Ok(AsyncQuantLoadContext {
         metadata: AsyncIndexMetadata::new(path),
         num_frozen_points: index_config.num_frozen_pts,
         metric: index_config.dist_metric,
         prefetch_lookahead: index_config.prefetch_lookahead.map(|x| x.get()),
-        is_disk_index,
         prefetch_cache_line_level: index_config.prefetch_cache_line_level,
     })
 }
@@ -96,15 +70,10 @@ where
     where
         P: StorageReadProvider,
     {
-        let pq_context = create_load_context(path, index_config, false)?;
+        let pq_context = create_load_context(path, index_config)?;
 
         let data_provider = DP::load_with(provider, &pq_context).await?;
-        let num_threads = index_config.num_threads;
-        Ok(Self::new(
-            index_config.config.clone(),
-            data_provider,
-            NonZeroUsize::new(num_threads),
-        ))
+        Ok(Self::new(index_config.config.clone(), data_provider))
     }
 }
 
@@ -219,8 +188,11 @@ mod tests {
 
     use crate::storage::VirtualStorageProvider;
     use diskann::{
-        graph::{AdjacencyList, config, glue::InsertStrategy},
-        provider::SetElement,
+        graph::{
+            AdjacencyList,
+            compat::{InsertStrategy, SetElement},
+            config,
+        },
         utils::{IntoUsize, ONE},
     };
     use diskann_utils::{
@@ -337,7 +309,7 @@ mod tests {
             .unwrap(),
         );
 
-        let id_iter = index.data_provider.iter();
+        let id_iter = index.provider().iter();
 
         // Without Quant, With Delete Set.
         {
@@ -345,7 +317,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(id_iter, reloaded.data_provider.iter());
+            assert_eq!(id_iter, reloaded.provider().iter());
             index
                 .provider()
                 .base_vectors
@@ -364,7 +336,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(id_iter, reloaded.data_provider.iter());
+            assert_eq!(id_iter, reloaded.provider().iter());
             index
                 .provider()
                 .base_vectors
@@ -384,7 +356,7 @@ mod tests {
                     .await
                     .unwrap();
 
-            assert_eq!(id_iter, reloaded.data_provider.iter());
+            assert_eq!(id_iter, reloaded.provider().iter());
             index
                 .provider()
                 .base_vectors
@@ -407,7 +379,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(id_iter, reloaded.data_provider.iter());
+            assert_eq!(id_iter, reloaded.provider().iter());
             index
                 .provider()
                 .base_vectors
@@ -454,14 +426,14 @@ mod tests {
         // Test case 1: Single start point should succeed
         {
             let index = create_test_index(1);
-            let result = get_and_validate_single_starting_point(&index.data_provider);
+            let result = get_and_validate_single_starting_point(index.provider());
             assert!(result.is_ok(), "Failed to validate single start point");
         }
 
         // Test case 2: Multiple start points should fail
         {
             let index = create_test_index(2);
-            let result = get_and_validate_single_starting_point(&index.data_provider);
+            let result = get_and_validate_single_starting_point(index.provider());
             assert!(result.is_err());
             assert!(
                 result

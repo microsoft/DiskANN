@@ -20,19 +20,21 @@ use diskann::{
     graph::{
         SearchOutputBuffer,
         config::{self, defaults::GRAPH_SLACK_FACTOR},
-        search::{self, AdaptiveL},
+        search::{
+            self,
+            filtered::{AdaptiveL, InlineFilterSearch},
+        },
     },
     neighbor::Neighbor,
     utils::VectorRepr,
 };
-use diskann_providers::index::wrapped_async::DiskANNIndex;
 use diskann_quantization::alloc::Poly;
 use diskann_vector::distance::Metric;
 
 use crate::{
     alloc::AlignToEight,
     garnet::{FilterCallback, LogCallback, Term},
-    provider::{GarnetProvider, GarnetProviderError},
+    provider::{GarnetProvider, GarnetProviderError, Runtime},
 };
 use crate::{
     dyn_index::DynIndex,
@@ -265,8 +267,10 @@ fn create_index_impl<T: VectorRepr>(
         metric_type,
         max_degree,
         start_point_id,
+        config,
         callbacks,
         &context,
+        Runtime::new_current_thread(),
     )?;
     let state = if provider.start_points_exist() {
         AtomicUsize::new(IndexState::Ready as usize)
@@ -289,9 +293,7 @@ fn create_index_impl<T: VectorRepr>(
 
     Ok((
         Arc::new(Index {
-            inner: Box::new(DiskANNIndex::new_with_current_thread_runtime(
-                config, provider,
-            )),
+            inner: Box::new(provider),
             quant_type,
             state,
         }),
@@ -954,7 +956,7 @@ pub unsafe extern "C" fn search_vector(
             Ok(al) => al,
             Err(_) => return -1,
         };
-        let params = search::InlineFilterSearch::new(knn_params, Some(adaptive_l));
+        let params = InlineFilterSearch::new(knn_params, Some(adaptive_l));
 
         index
             .inner
@@ -1048,7 +1050,7 @@ pub unsafe extern "C" fn search_element(
             Ok(al) => al,
             Err(_) => return -1,
         };
-        let params = search::InlineFilterSearch::new(knn_params, Some(adaptive_l));
+        let params = InlineFilterSearch::new(knn_params, Some(adaptive_l));
 
         index
             .inner

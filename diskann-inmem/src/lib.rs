@@ -9,20 +9,23 @@
 
 pub mod num;
 
+mod bitvector;
 mod buffer;
 mod counters;
 mod epoch;
 mod freelist;
 mod ids;
 mod neighbors;
+mod poll;
 mod prefetch;
 mod tag;
 
-pub mod provider;
+pub mod index;
+
 pub mod repr;
 pub mod store;
 
-pub use provider::{Context, Provider, Strategy};
+pub use index::Index;
 
 #[cfg(test)]
 mod test;

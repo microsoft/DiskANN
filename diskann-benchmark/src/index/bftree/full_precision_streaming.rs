@@ -5,7 +5,10 @@
 use std::{borrow::Cow, io::Write, num::NonZeroUsize, sync::Arc};
 
 use diskann::{
-    graph::{DiskANNIndex, InplaceDeleteMethod, SampleableForStart},
+    graph::{
+        compat::{DiskANNIndex, InplaceDeleteMethod},
+        SampleableForStart,
+    },
     utils::{VectorRepr, ONE},
 };
 use diskann_benchmark_core::{
@@ -253,7 +256,7 @@ where
         .start_point_strategy()
         .compute(data.as_view())?;
     let provider = BfTreeProvider::new(params, start_points.as_view(), NoStore)?;
-    let index = Arc::new(DiskANNIndex::new(config, provider, None));
+    let index = Arc::new(DiskANNIndex::new(config, provider));
     let index_handle = index.clone();
 
     let num_threads_and_tasks = NonZeroUsize::new(input.build().num_threads()).unwrap();
