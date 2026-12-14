@@ -133,6 +133,7 @@ WARNING
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
 
@@ -419,18 +420,24 @@ mod tests {
 
     #[test]
     fn inmem_integration() {
-        let path = example_directory().join("inmem2.json");
-        let tempdir = tempfile::tempdir().unwrap();
-        let output_path = tempdir.path().join("output.json");
-        assert!(!output_path.exists());
+        let paths = [
+            example_directory().join("inmem2.json"),
+            example_directory().join("inmem2-stream.json"),
+        ];
 
-        let modified_input_path = tempdir.path().join("input.json");
+        for path in paths {
+            let tempdir = tempfile::tempdir().unwrap();
+            let output_path = tempdir.path().join("output.json");
+            assert!(!output_path.exists());
 
-        let mut raw = value_from_file(&path);
-        prefix_search_directories(&mut raw, &root_directory());
-        save_to_file(&modified_input_path, &raw);
+            let modified_input_path = tempdir.path().join("input.json");
 
-        run_inmem_integration(&modified_input_path, &output_path)
+            let mut raw = value_from_file(&path);
+            prefix_search_directories(&mut raw, &root_directory());
+            save_to_file(&modified_input_path, &raw);
+
+            run_inmem_integration(&modified_input_path, &output_path)
+        }
     }
 
     #[cfg(feature = "inmem2")]
@@ -442,13 +449,17 @@ mod tests {
             allow_debug: true,
         };
 
+        let context = || format!("while processing {}", input_path.display());
+
         let cli = Cli::from_commands(command, true);
         let mut output = Memory::new();
 
-        cli.run(&mut output).unwrap();
+        cli.run(&mut output).with_context(context).unwrap();
         println!(
             "output = {}",
-            String::from_utf8(output.into_inner()).unwrap()
+            String::from_utf8(output.into_inner())
+                .with_context(context)
+                .unwrap()
         );
 
         // Check that the results file is generated.
@@ -463,10 +474,12 @@ mod tests {
             dry_run: false,
             allow_debug: true,
         };
+        let context = || format!("while processing {}", input_path.display());
+
         let cli = Cli::from_commands(command, true);
         let mut output = Memory::new();
 
-        let err = cli.run(&mut output).unwrap_err();
+        let err = cli.run(&mut output).with_context(context).unwrap_err();
         let msg = format!("{:?}", err);
         println!("err = {msg}");
         assert!(msg.contains("feature \"inmem2\""));

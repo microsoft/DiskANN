@@ -570,7 +570,7 @@ impl std::fmt::Display for DeleteStats {
         latencies.push("p90", &delete_latencies.p90);
         latencies.push("p99", &delete_latencies.p99);
 
-        kv.push("Insert Latencies", &latencies);
+        kv.push("Deletion Latencies", &latencies);
 
         write!(f, "{}", kv)
     }
