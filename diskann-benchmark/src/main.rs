@@ -422,7 +422,7 @@ mod tests {
     fn inmem_integration() {
         let paths = [
             example_directory().join("inmem2.json"),
-            example_directory().join("inmem2-stream.json"),
+            example_directory().join("inmem2-stream-small.json"),
         ];
 
         for path in paths {
