@@ -3,8 +3,11 @@
  * Licensed under the MIT license.
  */
 
-//! Mini-batch e-means for squared Euclidean clustering, following
-//! [Bessa et al.](https://arxiv.org/abs/2611.09501).
+//! Mini-batch e-means for squared Euclidean clustering.
+//!
+//! Revival uses [v1-style donor splitting](https://arxiv.org/abs/2611.09501v1) from Bessa et al.
+//! Donors are sampled in proportion to their mass. If a split degenerates, we can instead
+//! seed the underused cluster from a batch row with a sufficiently large residual.
 //!
 //! Training runs sequentially with the caller's RNG and accumulates cluster statistics in `f64`.
 //! Strided inputs such as PQ partitions are packed one batch at a time for SIMD assignment.
@@ -44,6 +47,9 @@ mod tests;
 pub use config::{BatchSizePolicy, EmeansConfig};
 pub use train::{EmeansError, EmeansResult, emeans, emeans_from_centers};
 
+// Pseudocount for initial and reseeded centers. We retain 2^-16 (v1 uses 1e-10) to
+// reproduce seeded fits. With alpha = 0.1 and one assigned row, the decayed prior
+// contributes only 0.014% of the updated mass.
 const INITIAL_CLUSTER_MASS: f64 = 1.0 / 65_536.0;
 
 // Two rows with squared norms at most L have squared distance at most 4L.

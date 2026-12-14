@@ -53,7 +53,7 @@ pub struct EmeansConfig {
     pub step_size: Option<f64>,
     /// Policy for the batch scaling law.
     pub batch_size_policy: BatchSizePolicy,
-    /// Enable mass-proportional splitting every five updates (only when d > 2).
+    /// Check for low-mass clusters to revive every five updates when the dimension exceeds two.
     pub revive: bool,
 }
 

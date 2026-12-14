@@ -155,6 +155,8 @@ fn update_centroids(
         let added_mass = alpha * counts[j] as f64;
         masses[j] = old_mass + added_mass;
         if counts[j] != 0 {
+            // Dividing the EMA sum (old_mass * center + alpha * sum) by the updated mass
+            // gives (1 - weight) * center + weight * mean, where weight is the batch's mass share.
             let weight = added_mass / masses[j];
             for (value, &sum) in center.iter_mut().zip(sum) {
                 let mean = sum / counts[j] as f64;
