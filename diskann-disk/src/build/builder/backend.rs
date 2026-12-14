@@ -103,7 +103,7 @@ impl<T> Backend<T> {
         graph: diskann::graph::Config,
         provider: inmem_builder::Config,
         start: inmem_builder::StartPoint<T>,
-    ) -> ANNResult<std::sync::Arc<dyn inmem_builder::InmemIndexBuilder<T>>>
+    ) -> ANNResult<Box<dyn inmem_builder::InmemIndexBuilder<T>>>
     where
         T: 'static,
     {
