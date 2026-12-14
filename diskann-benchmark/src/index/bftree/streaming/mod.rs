@@ -8,11 +8,11 @@ use std::io::Write;
 use diskann_benchmark_core::streaming::{executors::bigann, Executor};
 use diskann_benchmark_runner::output::Output;
 
-use crate::index::streaming::{
-    managed::{self, Managed},
-    stats::StreamStats,
-};
-use crate::inputs::graph_index::DynamicRunbookParams;
+use crate::inputs::bftree::DynamicRunbookParams;
+
+pub(super) mod managed;
+pub(super) mod stats;
+mod tags;
 
 /// Run a streaming benchmark using the given runbook parameters.
 ///
@@ -23,10 +23,13 @@ pub(super) fn run_streaming<T, F>(
     runbook_params: &DynamicRunbookParams,
     make_streamer: F,
     mut output: &mut dyn Output,
-) -> anyhow::Result<Vec<managed::Stats<StreamStats>>>
+) -> anyhow::Result<Vec<managed::Stats<stats::StreamStats>>>
 where
     T: 'static,
-    F: FnOnce(usize) -> anyhow::Result<bigann::WithData<T, u32, Managed<T, StreamStats>>>,
+    F: FnOnce(
+        usize,
+    )
+        -> anyhow::Result<bigann::WithData<T, u32, managed::Managed<T, stats::StreamStats>>>,
 {
     let groundtruth_directory = runbook_params
         .resolved_gt_directory
@@ -49,7 +52,7 @@ where
 
     runbook.run_with(
         &mut streamer,
-        |o: managed::Stats<StreamStats>| -> anyhow::Result<()> {
+        |o: managed::Stats<stats::StreamStats>| -> anyhow::Result<()> {
             if o.inner().is_maintain() {
                 let message = format!("Ran maintenance before stage {}", i);
                 write!(output, "{}", crate::utils::SmallBanner(&message))?;
@@ -73,7 +76,7 @@ where
     writeln!(
         output,
         "{}",
-        crate::index::streaming::stats::Summary::new(results.iter().map(|r| r.inner()))
+        stats::Summary::new(results.iter().map(|r| r.inner()))
     )?;
 
     Ok(results)

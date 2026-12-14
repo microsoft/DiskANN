@@ -14,7 +14,7 @@ use diskann_benchmark_runner::{
 use diskann_utils::views::rowmajor;
 use serde::Serialize;
 
-use crate::{inputs::graph_index::IndexBuild, utils::progress::Progress};
+use crate::{inputs::bftree::IndexBuild, utils::progress::Progress};
 
 ///////////
 // Build //

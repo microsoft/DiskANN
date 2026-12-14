@@ -30,25 +30,21 @@ use diskann_providers::{
 use diskann_utils::views::rowmajor::{self, Matrix};
 
 use crate::{
-    index::{
+    index::bftree::{
         build::{BuildKind, BuildStats},
         search::knn,
         streaming::{
-            managed::{self, Managed},
+            managed::{self, Managed, ManagedStream},
             stats::{GenericStats, StreamStats},
-            ManagedStream,
         },
     },
-    inputs::{
-        bftree::BfTreeDynamicRun,
-        graph_index::{SearchPhase, TopkSearchPhase},
-    },
+    inputs::bftree::{BfTreeDynamicRun, SearchPhase, TopkSearchPhase},
     utils::{self, datafiles},
 };
 
-////////////////////////
+///////////////////////
 // Streaming BfTree  //
-////////////////////////
+///////////////////////
 
 type BfTreeFPIndex<T> = Arc<DiskANNIndex<BfTreeProvider<T, NoStore>>>;
 
@@ -203,7 +199,7 @@ where
 
         let mut index_for_save: Option<BfTreeFPIndex<T>> = None;
 
-        let results = super::streaming_utils::run_streaming::<T, _>(
+        let results = super::streaming::run_streaming::<T, _>(
             input.runbook_params(),
             |max_points| {
                 let (streamer, index) = bftree_streaming::<T>(input, max_points)?;
@@ -239,9 +235,7 @@ fn bftree_streaming<T>(
 where
     T: bytemuck::Pod + VectorRepr + SampleableForStart,
 {
-    let topk = match &input.search_phase() {
-        SearchPhase::Topk(topk) => topk,
-    };
+    let SearchPhase::Topk(topk) = &input.search_phase();
 
     let data = datafiles::load_dataset::<T>(datafiles::BinFile(input.build().data()))?;
     let queries = Arc::new(datafiles::load_dataset::<T>(datafiles::BinFile(

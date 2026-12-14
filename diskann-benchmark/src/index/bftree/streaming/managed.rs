@@ -13,7 +13,7 @@ use diskann_benchmark_core::{
 use diskann_benchmark_runner::{timed, utils::MicroSeconds};
 use diskann_utils::views::rowmajor;
 
-use crate::utils::streaming::TagSlotManager;
+use super::tags::TagSlotManager;
 
 /// Determines how deleted slots are reclaimed.
 ///

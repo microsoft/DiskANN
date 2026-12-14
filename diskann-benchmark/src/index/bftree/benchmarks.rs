@@ -22,8 +22,8 @@ use diskann_utils::{
 
 use super::{build::BuildStats, search};
 use crate::{
-    index::{result::AggregatedSearchResults, search::plugins},
-    inputs::graph_index::{IndexBuild, SearchPhase},
+    index::bftree::{result::AggregatedSearchResults, search::plugins},
+    inputs::bftree::{IndexBuild, SearchPhase},
     utils::datafiles::{self},
 };
 

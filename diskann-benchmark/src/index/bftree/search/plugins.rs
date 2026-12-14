@@ -37,7 +37,7 @@ use std::sync::Arc;
 use diskann::graph::compat::{DataProvider, DiskANNIndex};
 use diskann_benchmark_runner::utils::fmt::{Delimit, Quote};
 
-use crate::{index::result::AggregatedSearchResults, inputs::graph_index::SearchPhase};
+use crate::{index::bftree::result::AggregatedSearchResults, inputs::bftree::SearchPhase};
 
 /// A dyn-compatible search plugin for `DP`.
 ///

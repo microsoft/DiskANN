@@ -139,9 +139,6 @@ mod tests {
     use super::*;
 
     use diskann_benchmark_runner::{app::Commands, output::Memory};
-    use diskann_providers::storage::FileStorageProvider;
-    use diskann_tools::utils::compute_ground_truth_from_datafiles;
-    use diskann_vector::distance::Metric;
 
     fn load_from_file<T>(path: &std::path::Path) -> T
     where
@@ -548,9 +545,7 @@ mod tests {
 
     #[test]
     fn spherical_quantization_intergration() {
-        let input_paths = [
-            example_directory().join("spherical-exhaustive.json"),
-        ];
+        let input_paths = [example_directory().join("spherical-exhaustive.json")];
 
         for input_path in input_paths {
             let tempdir = tempfile::tempdir().unwrap();
@@ -773,9 +768,7 @@ mod tests {
 
     #[test]
     fn product_quantization_intergration() {
-        let input_paths = [
-            example_directory().join("product-exhaustive.json"),
-        ];
+        let input_paths = [example_directory().join("product-exhaustive.json")];
 
         for input_path in input_paths {
             let tempdir = tempfile::tempdir().unwrap();

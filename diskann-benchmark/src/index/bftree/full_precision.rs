@@ -22,13 +22,13 @@ use diskann_providers::{
 use diskann_utils::views::rowmajor::Matrix;
 
 use crate::{
-    index::{
+    index::bftree::{
         benchmarks::{run_build, QueryType, Strategy},
         build::single_or_multi_insert,
         result::BuildResult,
         search::plugins::{Plugin, Plugins},
     },
-    inputs::{bftree::BfTreeFullPrecisionBuild, graph_index::SearchPhase},
+    inputs::bftree::{BfTreeFullPrecisionBuild, SearchPhase},
     utils::{self, tokio},
 };
 
