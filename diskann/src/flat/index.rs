@@ -104,6 +104,8 @@ where
 
 /// Run a flat search with a caller-selected top-k collector. Pass an empty collector
 /// sized for the desired result count, such as a [`Reservoir`](crate::neighbor::topk::Reservoir).
+/// Pass a mutable reference to a heap or reservoir to reuse its allocation. It is empty
+/// after post-processing. Call its `clear()` method before retrying an interrupted scan.
 /// Scanning and post-processing follow [`knn_search`].
 ///
 /// # Errors
@@ -206,11 +208,16 @@ mod tests {
     #[tokio::test]
     async fn explicit_collectors_preserve_post_processing_and_statistics() {
         let (provider, _) = fixture(Grid::One, 256);
-        for query in [&[-1.0][..], &[128.0][..], &[300.0][..]] {
+        let queries = [&[-1.0][..], &[128.0][..], &[300.0][..]];
+        for query in queries {
             assert_collector(&provider, query, NonZeroUsize::MIN, Top1::default()).await;
-            for k in [17, 1000].map(|k| NonZeroUsize::new(k).unwrap()) {
-                assert_collector(&provider, query, k, Heap::new(k)).await;
-                assert_collector(&provider, query, k, Reservoir::new(k)).await;
+        }
+        for k in [17, 1000].map(|k| NonZeroUsize::new(k).unwrap()) {
+            let mut heap = Heap::new(k);
+            let mut reservoir = Reservoir::new(k);
+            for query in queries {
+                assert_collector(&provider, query, k, &mut heap).await;
+                assert_collector(&provider, query, k, &mut reservoir).await;
             }
         }
     }
@@ -222,11 +229,15 @@ mod tests {
         let (provider, _) = fixture(Grid::One, 32);
         let mut visitor = flat_provider::Visitor::flaky(&provider, &[0.0], [3]).unwrap();
         let mut output = Vec::new();
-        let err = knn_search_with_collector(&mut visitor, Top1::default(), CopyIds, &mut output)
+        let k = NonZeroUsize::MIN;
+        let mut reservoir = Reservoir::new(k);
+        let err = knn_search_with_collector(&mut visitor, &mut reservoir, CopyIds, &mut output)
             .await
             .expect_err("partial scans must fail before post-processing");
         assert!(format!("{err}").contains("id 3"));
         assert!(output.is_empty());
+        reservoir.clear();
+        assert_collector(&provider, &[-100.0], k, &mut reservoir).await;
     }
 
     /// `knn_search` returns a `Send` future, and a shared provider can serve

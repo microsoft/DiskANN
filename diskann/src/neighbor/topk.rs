@@ -4,6 +4,8 @@
  */
 
 //! Streaming top-k selection for scored neighbors.
+//! Borrow a heap or reservoir as a collector to reuse its buffer across scans.
+//! Dropping the result iterator leaves it empty, even if some results were skipped.
 //!
 //! ```rust
 //! use std::num::NonZeroUsize;
@@ -41,6 +43,7 @@ impl<I: PartialEq + std::fmt::Debug + Copy + Send + Sync> Collector<I> for &mut 
 }
 
 /// Tracks a single best neighbor without allocating.
+#[derive(Debug, Clone)]
 pub struct Top1<I> {
     best: Option<Neighbor<I>>,
 }
@@ -72,6 +75,7 @@ impl<I: Send> Collector<I> for Top1<I> {
     }
 }
 
+#[derive(Debug, Clone)]
 struct Entry<I> {
     neighbor: Neighbor<I>,
     // Preserve the sorted queue's preference for later arrivals on distance ties.
@@ -99,6 +103,7 @@ impl<I> Ord for Entry<I> {
 
 /// Bounded max-heap. Its root supplies the distance cutoff once the heap is full.
 /// Replacing the root costs O(log k).
+#[derive(Debug, Clone)]
 pub struct Heap<I> {
     entries: BinaryHeap<Entry<I>>,
     k: NonZeroUsize,
@@ -113,6 +118,12 @@ impl<I> Heap<I> {
             k,
             arrival: 0,
         }
+    }
+
+    /// Discard candidates from an unfinished scan and keep the allocation for reuse.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.arrival = 0;
     }
 }
 
@@ -151,9 +162,52 @@ impl<I: Send> Collector<I> for Heap<I> {
     }
 }
 
+impl<I: Send> Collector<I> for &mut Heap<I> {
+    #[inline]
+    fn insert(&mut self, neighbor: Neighbor<I>) {
+        (**self).insert(neighbor);
+    }
+
+    fn finish(self) -> impl Iterator<Item = Neighbor<I>> + Send {
+        let mut sorted = std::mem::take(&mut self.entries).into_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        self.arrival = 0;
+        HeapResults {
+            sorted,
+            heap: &mut self.entries,
+        }
+    }
+}
+
+// Return the allocation even when post-processing stops before consuming all results.
+struct HeapResults<'a, I> {
+    sorted: Vec<Entry<I>>,
+    heap: &'a mut BinaryHeap<Entry<I>>,
+}
+
+impl<I> Iterator for HeapResults<'_, I> {
+    type Item = Neighbor<I>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.sorted.pop().map(|entry| entry.neighbor)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.sorted.iter().size_hint()
+    }
+}
+
+impl<I> Drop for HeapResults<'_, I> {
+    fn drop(&mut self) {
+        self.sorted.clear();
+        *self.heap = std::mem::take(&mut self.sorted).into();
+    }
+}
+
 /// Buffers up to `2 * k` candidates in arbitrary order. When full, a linear-time
 /// partition keeps the best `k` and tightens the distance cutoff. An arrival index
 /// breaks ties at the partition boundary. Only the final survivors are sorted.
+#[derive(Debug, Clone)]
 pub struct Reservoir<I> {
     entries: Vec<Entry<I>>,
     k: NonZeroUsize,
@@ -177,10 +231,31 @@ impl<I> Reservoir<I> {
         }
     }
 
+    /// Discard candidates from an unfinished scan and keep the allocation for reuse.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.arrival = 0;
+        self.threshold = f32::INFINITY;
+    }
+
+    #[cold]
+    fn grow(&mut self, len: usize) {
+        // Double the buffer, capping its final growth at the shrink limit.
+        self.entries.reserve_exact(len.min(self.limit.get() - len));
+    }
+
+    #[cold]
     fn shrink(&mut self) {
         let (_, pivot, _) = self.entries.select_nth_unstable(self.k.get() - 1);
         self.threshold = *pivot.neighbor.distance();
         self.entries.truncate(self.k.get());
+    }
+
+    fn sort_results(&mut self) {
+        if self.entries.len() > self.k.get() {
+            self.shrink();
+        }
+        self.entries.sort_unstable();
     }
 }
 
@@ -193,8 +268,7 @@ impl<I: Send> Collector<I> for Reservoir<I> {
         }
         let len = self.entries.len();
         if len == self.entries.capacity() {
-            // Double the buffer, capping its final growth at the shrink limit.
-            self.entries.reserve_exact(len.min(self.limit.get() - len));
+            self.grow(len);
         }
         self.entries.push(Entry {
             neighbor,
@@ -207,11 +281,22 @@ impl<I: Send> Collector<I> for Reservoir<I> {
     }
 
     fn finish(mut self) -> impl Iterator<Item = Neighbor<I>> + Send {
-        if self.entries.len() > self.k.get() {
-            self.shrink();
-        }
-        self.entries.sort_unstable();
+        self.sort_results();
         self.entries.into_iter().map(|entry| entry.neighbor)
+    }
+}
+
+impl<I: Send> Collector<I> for &mut Reservoir<I> {
+    #[inline]
+    fn insert(&mut self, neighbor: Neighbor<I>) {
+        (**self).insert(neighbor);
+    }
+
+    fn finish(self) -> impl Iterator<Item = Neighbor<I>> + Send {
+        self.sort_results();
+        self.arrival = 0;
+        self.threshold = f32::INFINITY;
+        self.entries.drain(..).map(|entry| entry.neighbor)
     }
 }
 
@@ -259,6 +344,45 @@ mod tests {
         }
         assert_eq!(reservoir.entries.len(), k);
         assert_eq!(reservoir.entries.capacity(), 2 * k);
+    }
+
+    #[test]
+    fn borrowed_collectors_keep_buffers_after_partial_consumption_and_clear() {
+        let k = NonZeroUsize::new(300).unwrap();
+        let mut heap = Heap::new(k);
+        let mut reservoir = Reservoir::new(k);
+        for id in 0..800 {
+            let neighbor = Neighbor::new(id, 0.0);
+            heap.insert(neighbor);
+            reservoir.insert(neighbor);
+        }
+        let heap_capacity = heap.entries.capacity();
+        let reservoir_capacity = reservoir.entries.capacity();
+        assert_eq!(*(&mut heap).finish().next().unwrap().id(), 799);
+        assert_eq!(*(&mut reservoir).finish().next().unwrap().id(), 799);
+        let next = Neighbor::new(1, f32::INFINITY);
+        heap.insert(next);
+        reservoir.insert(next);
+        assert!(
+            (&mut heap)
+                .finish()
+                .map(Neighbor::as_tuple)
+                .eq([next.as_tuple()])
+        );
+        assert!(
+            (&mut reservoir)
+                .finish()
+                .map(Neighbor::as_tuple)
+                .eq([next.as_tuple()])
+        );
+        heap.insert(next);
+        reservoir.insert(next);
+        heap.clear();
+        reservoir.clear();
+        assert_eq!((&mut heap).finish().count(), 0);
+        assert_eq!((&mut reservoir).finish().count(), 0);
+        assert_eq!(heap.entries.capacity(), heap_capacity);
+        assert_eq!(reservoir.entries.capacity(), reservoir_capacity);
     }
 
     fn assert_matches_queue(distances: &[f32], k: usize) {
