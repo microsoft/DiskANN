@@ -21,13 +21,13 @@ use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::SeedableRng;
 
 use crate::{
-    index::{
+    index::bftree::{
         benchmarks::{QueryType, Strategy},
         build::single_or_multi_insert,
         result::BuildResult,
         search::plugins::{Plugin, Plugins},
     },
-    inputs::{bftree::BfTreeSphericalBuild, graph_index::SearchPhase},
+    inputs::bftree::{BfTreeSphericalBuild, SearchPhase},
     utils::{self, datafiles, tokio},
 };
 

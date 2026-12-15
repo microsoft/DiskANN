@@ -56,16 +56,19 @@ impl TagSlotManager {
     }
 
     /// Return the number of deleted elements.
+    #[expect(dead_code, reason = "unused but helpful")]
     pub fn num_deleted(&self) -> usize {
         self.deleted_slots.len()
     }
 
     /// Return the number of active elements (both valid and deleted).
+    #[expect(dead_code, reason = "unused but helpful")]
     pub fn num_active(&self) -> usize {
         self.capacity() - self.empty_slots.len()
     }
 
     /// Return the total number of elements this object can manage.
+    #[expect(dead_code, reason = "unused but helpful")]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -117,6 +120,7 @@ impl TagSlotManager {
     ///
     /// For each tag in the range, finds the corresponding slot and adds it to deleted_slots.
     /// The tag-to-slot mappings remain intact until background cleaning occurs.
+    #[cfg_attr(not(test), expect(dead_code, reason = "unused but helpful"))]
     pub fn mark_tags_deleted(&mut self, tag_range: std::ops::Range<usize>) -> anyhow::Result<()> {
         for tag in tag_range {
             if let Some(&slot) = self.tag_to_slot.get(&tag) {
@@ -135,7 +139,6 @@ impl TagSlotManager {
     ///
     /// Used by hard-delete providers where slots can be reused immediately
     /// without waiting for a consolidation pass.
-    #[cfg(feature = "bftree")]
     pub fn recycle_tags(&mut self, tag_range: std::ops::Range<usize>) -> anyhow::Result<()> {
         for tag in tag_range {
             if let Some(slot) = self.tag_to_slot.remove(&tag) {

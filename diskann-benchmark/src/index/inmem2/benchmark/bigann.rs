@@ -42,12 +42,10 @@ use diskann_benchmark_runner::{
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::{self as dv};
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    index::{
-        inmem2::{self, common::FromRawWith, Index},
-        streaming::stats::GenericStats,
-    },
+    index::inmem2::{self, common::FromRawWith, Index},
     utils::SimilarityMeasure,
 };
 
@@ -387,7 +385,7 @@ pub(in crate::index::inmem2) struct Engine<'a, R> {
 }
 
 impl<R> Engine<'_, R> {
-    fn delete_inner(&mut self, ids: std::ops::Range<u32>) -> anyhow::Result<GenericStats>
+    fn delete_inner(&mut self, ids: std::ops::Range<u32>) -> anyhow::Result<DeleteStats>
     where
         R: di::repr::Insert,
     {
@@ -399,17 +397,16 @@ impl<R> Engine<'_, R> {
         let r = self.build.runtime().install(|| {
             dbc::build::sync::build(
                 &runner,
-                diskann_benchmark_core::build::Parallelism::fixed(
-                    Some(diskann::utils::ONE),
-                    self.num_threads,
-                ),
+                dbc::build::Parallelism::fixed(Some(diskann::utils::ONE), self.num_threads),
             )
         })?;
 
         // TODO: Time reclamation.
+        let start = std::time::Instant::now();
         self.build.index().try_reclaim_all();
+        let delete_time = MicroSeconds::from(start.elapsed());
 
-        GenericStats::new("delete".into(), r)
+        DeleteStats::new(r, delete_time)
     }
 
     fn insert_inner<T>(
@@ -510,6 +507,75 @@ where
 // Stats //
 ///////////
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::index::inmem2) struct DeleteStats {
+    items: usize,
+    delete_time: MicroSeconds,
+    delete_latencies: percentiles::Percentiles<MicroSeconds>,
+    reclaim_time: MicroSeconds,
+}
+
+impl DeleteStats {
+    fn new(
+        delete: dbc::build::BuildResults<()>,
+        reclaim_time: MicroSeconds,
+    ) -> anyhow::Result<Self> {
+        let delete_time = delete.end_to_end_latency();
+
+        let mut latencies = Vec::new();
+        let mut items = 0;
+        delete.take_output().into_iter().for_each(|r| {
+            items += r.batchsize();
+            latencies.push(r.latency);
+        });
+
+        Ok(Self {
+            items,
+            delete_time,
+            delete_latencies: dbr::utils::percentiles::compute_percentiles(&mut latencies)?,
+            reclaim_time,
+        })
+    }
+
+    fn total_time(&self) -> MicroSeconds {
+        self.delete_time + self.reclaim_time
+    }
+
+    fn latencies(&self) -> &percentiles::Percentiles<MicroSeconds> {
+        &self.delete_latencies
+    }
+}
+
+impl std::fmt::Display for DeleteStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            items,
+            delete_time,
+            delete_latencies,
+            reclaim_time,
+        } = self;
+
+        let mut kv = dbr::utils::fmt::KeyValue::new();
+
+        kv.push_eager("Delete time", format_args!("{}s", delete_time.as_seconds()));
+        kv.push_eager(
+            "Reclaim time",
+            format_args!("{}s", reclaim_time.as_seconds()),
+        );
+        kv.push("Vectors Deleted", items);
+
+        let mut latencies = dbr::utils::fmt::KeyValue::new();
+        latencies.push_eager("average", format_args!("{:.3}us", delete_latencies.mean));
+        latencies.push("p90", &delete_latencies.p90);
+        latencies.push("p99", &delete_latencies.p99);
+
+        kv.push("Deletion Latencies", &latencies);
+
+        write!(f, "{}", kv)
+    }
+}
+
 /// Statistics reported for each step in a streaming pipeline.
 #[derive(Debug, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -517,10 +583,10 @@ pub(in crate::index::inmem2) enum Step {
     Search(inmem2::benchmark::knn::Stats),
     Insert(inmem2::benchmark::build::Stats),
     Replace {
-        delete: GenericStats,
+        delete: DeleteStats,
         insert: inmem2::benchmark::build::Stats,
     },
-    Delete(GenericStats),
+    Delete(DeleteStats),
     Maintain,
 }
 

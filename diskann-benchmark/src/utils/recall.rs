@@ -71,21 +71,3 @@ where
     }
     Ok(result)
 }
-
-#[derive(Debug, Clone, Serialize)]
-#[non_exhaustive]
-pub(crate) struct AveragePrecisionMetrics {
-    /// The number of queries.
-    pub(crate) num_queries: usize,
-    /// The average precision
-    pub(crate) average_precision: f64,
-}
-
-impl From<&benchmark_core::recall::AveragePrecisionMetrics> for AveragePrecisionMetrics {
-    fn from(m: &benchmark_core::recall::AveragePrecisionMetrics) -> Self {
-        Self {
-            num_queries: m.num_queries,
-            average_precision: m.average_precision,
-        }
-    }
-}

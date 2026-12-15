@@ -30,19 +30,15 @@ use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::SeedableRng;
 
 use crate::{
-    index::{
+    index::bftree::{
         build::{BuildKind, BuildStats},
         search::knn,
         streaming::{
-            managed::{self, Managed},
+            managed::{self, Managed, ManagedStream},
             stats::{GenericStats, StreamStats},
-            ManagedStream,
         },
     },
-    inputs::{
-        bftree::BfTreeSphericalDynamicRun,
-        graph_index::{SearchPhase, TopkSearchPhase},
-    },
+    inputs::bftree::{BfTreeSphericalDynamicRun, SearchPhase, TopkSearchPhase},
     utils::{self, datafiles},
 };
 
@@ -188,7 +184,7 @@ impl Benchmark for StreamingSpherical {
 
         let mut index_for_save: Option<BfTreeSQIndex> = None;
 
-        let results = super::streaming_utils::run_streaming::<f32, _>(
+        let results = super::streaming::run_streaming::<f32, _>(
             input.runbook_params(),
             |max_points| {
                 let (streamer, index) = bftree_sq_streaming_impl(input, max_points)?;
@@ -221,10 +217,7 @@ fn bftree_sq_streaming_impl(
     input: &BfTreeSphericalDynamicRun,
     max_points: usize,
 ) -> anyhow::Result<BfTreeStreamingPayload> {
-    let topk = match input.search_phase() {
-        SearchPhase::Topk(topk) => topk,
-        _ => anyhow::bail!("Only TopK is currently supported by the streaming index"),
-    };
+    let SearchPhase::Topk(topk) = &input.search_phase();
 
     let data = datafiles::load_dataset::<f32>(datafiles::BinFile(input.build().data()))?;
     let queries = Arc::new(datafiles::load_dataset::<f32>(datafiles::BinFile(
