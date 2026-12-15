@@ -12,8 +12,7 @@ use diskann_inmem::{self as di, repr::quantized};
 use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann_providers::{
     common::MinMaxElement,
-    index::diskann_async::train_pq,
-    model::MAX_PQ_TRAINING_SET_SIZE,
+    model::{MAX_PQ_TRAINING_SET_SIZE, pq::train_pq},
     storage::{PQStorage, SQStorage},
     utils::{BridgeErr, PQPathNames, create_thread_pool, gen_random_slice},
 };

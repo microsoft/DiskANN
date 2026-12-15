@@ -20,8 +20,6 @@ pub mod model;
 
 pub mod common;
 
-pub mod index;
-
 pub mod storage;
 
 #[cfg(any(test, feature = "testing"))]
