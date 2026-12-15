@@ -8,11 +8,12 @@
 use diskann_quantization::{
     integer::{CodeMatrix, GemmError, MAX_K},
     minmax::{MetaParseError, MinMaxCompensation},
+    spherical::{DataMeta, SphericalQuantizer},
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::distance::Metric;
 
-use super::score::MinMax;
+use super::score::{MinMax, Scoring, Spherical};
 use crate::{ANNError, ANNResult, graph::pipnn::DatasetError};
 
 const MINMAX_HEADER: usize = size_of::<MinMaxCompensation>();
@@ -26,7 +27,7 @@ const MINMAX_HEADER: usize = size_of::<MinMaxCompensation>();
 #[derive(Debug)]
 pub struct QuantizedRows<'a> {
     pub(super) codes: CodeMatrix<'a>,
-    pub(super) scoring: MinMax,
+    pub(super) scoring: Scoring,
 }
 
 impl<'a> QuantizedRows<'a> {
@@ -52,7 +53,35 @@ impl<'a> QuantizedRows<'a> {
         let scorer = MinMax::new(metric, codes.bits(), codes.dim(), metadata(&codes)?)?;
         Ok(Self {
             codes,
-            scoring: scorer,
+            scoring: Scoring::MinMax(scorer),
+        })
+    }
+
+    /// Borrow spherical data records, not query records.
+    ///
+    /// Use the quantizer that encoded the points. It determines the encoded
+    /// dimension, distance metric and centroid correction.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty inputs, more than `u32::MAX` rows, widths other than
+    /// 1, 2, 4 or 8, encoded dimensions outside 1..=65,536, short records,
+    /// inconsistent code sums for non-centroids and nonfinite corrections.
+    pub fn from_spherical<const B: usize>(
+        records: rowmajor::Ref<'a, u8>,
+        quantizer: &SphericalQuantizer,
+    ) -> ANNResult<Self> {
+        check_records(records.nrows(), B)?;
+        let header = size_of::<DataMeta>();
+        if records.ncols() < header {
+            return Err(short_record(records.ncols(), header));
+        }
+        let codes =
+            CodeMatrix::new(records, header, quantizer.output_dim(), B).map_err(code_error)?;
+        let scorer = Spherical::new(quantizer, codes.bits(), metadata(&codes)?)?;
+        Ok(Self {
+            codes,
+            scoring: Scoring::Spherical(scorer),
         })
     }
 
@@ -66,9 +95,18 @@ impl<'a> QuantizedRows<'a> {
         self.codes.nrows()
     }
 
-    /// Number of coordinates in each vector, excluding integer kernel padding.
+    /// Dimension after the quantizer transform, before integer kernel padding.
     pub fn dimensions(&self) -> usize {
         self.codes.dim()
+    }
+
+    /// A spherical transform can change the dimension. Source validation
+    /// must compare the input dimension, not the packed payload width.
+    pub(super) fn source_dimensions(&self) -> usize {
+        match &self.scoring {
+            Scoring::Spherical(s) => s.input_dim,
+            Scoring::MinMax(_) => self.dimensions(),
+        }
     }
 }
 
@@ -159,7 +197,14 @@ fn short_record(stride: usize, required: usize) -> ANNError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskann_quantization::{
+        algorithms::transforms::{TargetDim, TransformKind},
+        alloc::{GlobalAllocator, Poly},
+        spherical::SupportedMetric,
+    };
     use diskann_utils::views::rowmajor::MatrixMut;
+    use half::f16;
+    use rand::{SeedableRng, rngs::StdRng};
     use rstest::rstest;
 
     fn minmax_header() -> MinMaxCompensation {
@@ -194,6 +239,7 @@ mod tests {
             (2, 3, 4)
         );
         assert_eq!(rows.metric(), Metric::L2);
+        assert_eq!(rows.source_dimensions(), 3);
         let (_, borrowed) = rows.codes.records().nth(1).unwrap();
         assert_eq!(borrowed, payload);
         assert_eq!(borrowed.as_ptr(), address);
@@ -272,5 +318,51 @@ mod tests {
         let records = minmax_records(bad);
         let error = QuantizedRows::from_minmax::<4>(records.as_view(), Metric::L2).unwrap_err();
         assert!(error.to_string().contains("point 1"), "{error}");
+    }
+
+    fn spherical_quantizer() -> SphericalQuantizer {
+        SphericalQuantizer::generate(
+            Poly::broadcast(0.0, 3, GlobalAllocator).unwrap(),
+            1.0,
+            TransformKind::PaddingHadamard {
+                target_dim: TargetDim::Natural,
+            },
+            SupportedMetric::Cosine,
+            None,
+            &mut StdRng::seed_from_u64(87),
+            GlobalAllocator,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn spherical_uses_output_dimension_and_ignores_extra_bytes() {
+        let mut records = rowmajor::Owned::from_element(1, 13, 0xfe);
+        let header = DataMeta::new(0.25, -0.5, 10).unwrap();
+        records.row_mut(0)[..6].copy_from_slice(bytemuck::bytes_of(&header));
+        records.row_mut(0)[6..10].copy_from_slice(&[1, 2, 3, 4]);
+        let view =
+            QuantizedRows::from_spherical::<8>(records.as_view(), &spherical_quantizer()).unwrap();
+        assert_eq!(
+            (view.nrows(), view.dimensions(), view.metric()),
+            (1, 4, Metric::Cosine)
+        );
+        assert_eq!(view.source_dimensions(), 3);
+        let (_, payload) = view.codes.records().next().unwrap();
+        assert_eq!(payload, &[1, 2, 3, 4]);
+        assert_eq!(payload.as_ptr(), records.row(0)[6..].as_ptr());
+    }
+
+    #[rstest]
+    #[case::short_header(5, DataMeta::default())]
+    #[case::short_payload(9, DataMeta::default())]
+    #[case::bad_sum(10, DataMeta { bit_sum: 1, ..DataMeta::default() })]
+    #[case::correction(10, DataMeta { inner_product_correction: f16::INFINITY, ..DataMeta::default() })]
+    #[case::metric_term(10, DataMeta { metric_specific: f16::NAN, ..DataMeta::default() })]
+    fn invalid_spherical_records_are_rejected(#[case] stride: usize, #[case] meta: DataMeta) {
+        let mut bytes = [0; 10];
+        bytes[..6].copy_from_slice(bytemuck::bytes_of(&meta));
+        let records = rowmajor::Ref::try_from_data(&bytes[..stride], 1, stride).unwrap();
+        assert!(QuantizedRows::from_spherical::<8>(records, &spherical_quantizer()).is_err());
     }
 }

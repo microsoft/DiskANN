@@ -5,9 +5,12 @@
 
 //! Convert logical unsigned inner products to quantized distances.
 
-use diskann_quantization::minmax::MinMaxCompensation;
-use diskann_vector::distance::Metric;
-use diskann_wide::SIMDVector;
+use diskann_quantization::{
+    minmax::MinMaxCompensation,
+    spherical::{DataMeta, SphericalQuantizer, SupportedMetric},
+};
+use diskann_vector::{Norm, distance::Metric, norm::FastL2NormSquared};
+use diskann_wide::{ARCH, SIMDVector};
 
 use crate::{
     ANNError, ANNResult,
@@ -16,6 +19,22 @@ use crate::{
         simd::{LANES, Simd},
     },
 };
+
+/// Select a concrete correction once per build, outside the tile loops.
+#[derive(Debug)]
+pub(super) enum Scoring {
+    Spherical(Spherical),
+    MinMax(MinMax),
+}
+
+impl Scoring {
+    pub(super) fn metric(&self) -> Metric {
+        match self {
+            Self::Spherical(s) => s.metric,
+            Self::MinMax(s) => s.metric,
+        }
+    }
+}
 
 /// Convert a complete integer product to distances before ranking.
 ///
@@ -57,6 +76,191 @@ fn corrections<M, T>(
 }
 
 #[derive(Debug)]
+pub(super) struct Spherical {
+    pub(super) input_dim: usize,
+    metric: Metric,
+    constant: f32,
+    factor: f32,
+    terms: Vec<SphericalPoint>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct SphericalPoint {
+    addend: f32,
+    correction: f32,
+    twice_center: u32,
+    row_offset: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct SphericalTerms<T, O = T> {
+    addend: T,
+    correction: T,
+    offset: O,
+}
+
+/// Both input paths expand the same metadata. Only external records
+/// need an independent check of the unsigned code sum.
+pub(super) struct SphericalSetup {
+    input_dim: usize,
+    metric: Metric,
+    constant: f32,
+    factor: f32,
+    sign: f32,
+    offset: f32,
+    base: f32,
+}
+
+impl SphericalSetup {
+    pub(super) fn new(quantizer: &SphericalQuantizer, bits: usize) -> ANNResult<Self> {
+        // The common shift cancels in L2. Its squared norm can overflow even
+        // when the residual vectors and all their distances are small.
+        let shift = || FastL2NormSquared.evaluate(quantizer.shift());
+        let (metric, constant, factor, sign) = match quantizer.metric() {
+            SupportedMetric::SquaredL2 => (Metric::L2, 0.0, -2.0, 1.0),
+            SupportedMetric::InnerProduct => (Metric::InnerProduct, -shift(), -1.0, -1.0),
+            SupportedMetric::Cosine => (Metric::Cosine, 1.0 - shift(), -1.0, -1.0),
+        };
+        if !constant.is_finite() {
+            return Err(ANNError::message(
+                "nonfinite spherical centroid squared norm",
+            ));
+        }
+        // Center both operands at the same lattice midpoint o. Split
+        // dot - o * (sum(row) + sum(column)) + o² * K between the two
+        // vectors. Keep the two sums separate to preserve rounding order.
+        let offset = ((1 << bits) - 1) as f32 / 2.0;
+        let base = offset * offset * quantizer.output_dim() as f32;
+        Ok(Self {
+            input_dim: quantizer.input_dim(),
+            metric,
+            constant,
+            factor,
+            sign,
+            offset,
+            base,
+        })
+    }
+
+    pub(super) fn point(&self, meta: DataMeta) -> ANNResult<SphericalPoint> {
+        // Express the column center in half units. The largest stored
+        // sum is u16::MAX and the largest code is 255.
+        let twice_center = (2.0 * self.offset) as u32 * u32::from(meta.bit_sum);
+        let meta = meta.to_full(ARCH);
+        if !meta.metric_specific.is_finite() || !meta.inner_product_correction.is_finite() {
+            return Err(ANNError::message("nonfinite spherical coefficient"));
+        }
+        Ok(SphericalPoint {
+            addend: self.sign * meta.metric_specific,
+            correction: meta.inner_product_correction,
+            twice_center,
+            row_offset: self.base - self.offset * meta.bit_sum,
+        })
+    }
+
+    pub(super) fn finish(self, terms: Vec<SphericalPoint>) -> Spherical {
+        Spherical {
+            input_dim: self.input_dim,
+            metric: self.metric,
+            constant: self.constant,
+            factor: self.factor,
+            terms,
+        }
+    }
+}
+
+impl Spherical {
+    pub(super) fn new(
+        quantizer: &SphericalQuantizer,
+        bits: usize,
+        metadata: impl ExactSizeIterator<Item = (DataMeta, u32)>,
+    ) -> ANNResult<Self> {
+        let setup = SphericalSetup::new(quantizer, bits)?;
+        let terms = corrections(metadata, |meta, sum| {
+            let mut point = setup.point(meta)?;
+            if u32::from(meta.bit_sum) != sum {
+                if meta != DataMeta::default() {
+                    return Err(ANNError::message(
+                        "spherical code sum does not match the payload",
+                    ));
+                }
+                // A centroid can retain an old payload under a zero header.
+                // Its correction is zero. Preserve the sign of that zero:
+                // only the integral part of the old center used the payload
+                // sum. The half step used the stored sum, which is zero.
+                point.twice_center = sum << bits;
+            }
+            Ok(point)
+        })?;
+        Ok(setup.finish(terms))
+    }
+}
+
+impl Compensation for Spherical {
+    type Row = SphericalTerms<f32>;
+    type Panel = SphericalTerms<[f32; LANES], [u32; LANES]>;
+    type Loaded<A: Simd> = SphericalTerms<A::Vector, ([u32; LANES], A::Vector)>;
+
+    #[inline]
+    fn row(&self, id: u32) -> Self::Row {
+        let point = self.terms[id as usize];
+        SphericalTerms {
+            addend: self.constant + point.addend,
+            correction: self.factor * point.correction,
+            offset: point.row_offset,
+        }
+    }
+
+    fn panel(&self, ids: &[u32]) -> Self::Panel {
+        let mut panel = Self::Panel::default();
+        for (lane, &id) in ids.iter().enumerate() {
+            let point = self.terms[id as usize];
+            panel.addend[lane] = point.addend;
+            panel.correction[lane] = point.correction;
+            panel.offset[lane] = point.twice_center;
+        }
+        panel
+    }
+
+    #[inline(always)]
+    fn load<A: Simd>(&self, arch: A, panel: &Self::Panel) -> Self::Loaded<A> {
+        SphericalTerms {
+            addend: A::Vector::from_array(arch, panel.addend),
+            correction: A::Vector::from_array(arch, panel.correction),
+            offset: (
+                panel.offset.map(|value| value >> 1),
+                A::Vector::from_array(arch, panel.offset.map(|value| (value & 1) as f32 * 0.5)),
+            ),
+        }
+    }
+
+    #[inline(always)]
+    fn score<A: Simd>(
+        &self,
+        arch: A,
+        acc: A::u32x16,
+        row: Self::Row,
+        panel: Self::Loaded<A>,
+    ) -> A::Vector {
+        // Subtract the whole part before converting to f32. Even a stale
+        // column has centered magnitude at most 128 * 255 * MAX_K. The
+        // unsigned product itself can exceed i32::MAX. Subtract the last
+        // half step before adding the row offset to preserve tie rounding.
+        let (whole, half) = panel.offset;
+        let dots = acc.to_array();
+        let dot = A::Vector::from_array(
+            arch,
+            std::array::from_fn(|i| dots[i].wrapping_sub(whole[i]) as i32 as f32),
+        );
+        A::Vector::splat(arch, row.addend)
+            + panel.addend
+            + A::Vector::splat(arch, row.correction)
+                * panel.correction
+                * (dot - half + A::Vector::splat(arch, row.offset))
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct MinMax {
     metric: Metric,
     dim: f32,
@@ -77,10 +281,6 @@ pub(super) struct Affine<F> {
 }
 
 impl MinMax {
-    pub(super) fn metric(&self) -> Metric {
-        self.metric
-    }
-
     pub(super) fn new(
         metric: Metric,
         bits: usize,
@@ -222,16 +422,22 @@ mod tests {
 
     use diskann_quantization::{
         CompressInto,
-        algorithms::{Transform, transforms::NullTransform},
+        algorithms::{
+            Transform,
+            transforms::{NullTransform, TransformKind},
+        },
+        alloc::{GlobalAllocator, Poly},
         bits::{BitSlice, Representation, Unsigned},
         distances::{self, InnerProduct},
         minmax::{
             self, MinMaxCosine, MinMaxCosineNormalized, MinMaxIP, MinMaxL2Squared, MinMaxQuantizer,
         },
         num::POSITIVE_ONE_F32,
+        spherical,
     };
     use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
     use diskann_vector::PureDistanceFunction;
+    use rand::{SeedableRng, rngs::StdRng};
     use rstest::rstest;
 
     use super::super::input::QuantizedRows;
@@ -269,6 +475,182 @@ mod tests {
         }
     }
 
+    fn quantizer(metric: SupportedMetric, shift: f32) -> SphericalQuantizer {
+        SphericalQuantizer::generate(
+            Poly::from_iter([shift, 0.0, 0.0].into_iter(), GlobalAllocator).unwrap(),
+            1.0,
+            TransformKind::Null,
+            metric,
+            None,
+            &mut StdRng::seed_from_u64(42),
+            GlobalAllocator,
+        )
+        .unwrap()
+    }
+
+    fn spherical_case<const B: usize>(metric: SupportedMetric)
+    where
+        Unsigned: Representation<B>,
+    {
+        // The first two coordinates cancel in the centered product. Only
+        // the third contributes: (1 - midpoint) * (-midpoint).
+        let max = (1_i64 << B) - 1;
+        let mut records =
+            rowmajor::Owned::from_element(2, spherical::DataRef::<B>::canonical_bytes(3), 0xff);
+        let mut fill = |id, codes: [i64; 3], correction, addend| {
+            let mut record =
+                spherical::DataMut::<B>::from_canonical_front_mut(records.row_mut(id), 3).unwrap();
+            for (i, code) in codes.into_iter().enumerate() {
+                record.vector_mut().set(i, code).unwrap();
+            }
+            record.set_meta(
+                DataMeta::new(correction, addend, codes.iter().sum::<i64>() as u32).unwrap(),
+            );
+        };
+        fill(0, [0, max, 0], 1.5, 4.0);
+        fill(1, [max, max, 1], 0.25, 2.0);
+        let input =
+            QuantizedRows::from_spherical::<B>(records.as_view(), &quantizer(metric, 0.5)).unwrap();
+        let Scoring::Spherical(scorer) = &input.scoring else {
+            unreachable!()
+        };
+        let midpoint = max as f32 / 2.0;
+        let dot = 0.375 * midpoint * (midpoint - 1.0);
+        let (reported, expected) = match metric {
+            SupportedMetric::SquaredL2 => (Metric::L2, 6.0 - 2.0 * dot),
+            SupportedMetric::InnerProduct => (Metric::InnerProduct, -(6.25 + dot)),
+            SupportedMetric::Cosine => (Metric::Cosine, 1.0 - (6.25 + dot)),
+        };
+        assert_eq!(input.metric(), reported);
+        let product = max * max;
+        for_each_arch(&Check {
+            scorer,
+            row: 0,
+            lanes: &[(1, product as u32, expected); LANES - 1],
+        });
+    }
+
+    #[rstest]
+    fn spherical_centers_both_operands_at_the_lattice_midpoint(
+        #[values(
+            SupportedMetric::SquaredL2,
+            SupportedMetric::InnerProduct,
+            SupportedMetric::Cosine
+        )]
+        metric: SupportedMetric,
+        #[values(spherical_case::<1>, spherical_case::<2>, spherical_case::<4>, spherical_case::<8>)]
+        check: fn(SupportedMetric),
+    ) {
+        check(metric);
+    }
+
+    #[test]
+    fn spherical_adds_the_row_before_the_panel() {
+        // -4096² - 1 rounds to -4096². The panel then adds 1 exactly.
+        // Adding the two terms together first would return -4096².
+        let q = quantizer(SupportedMetric::InnerProduct, 4096.0);
+        let terms = [1.0, -1.0].map(|a| (DataMeta::new(0.0, a, 0).unwrap(), 0));
+        let scorer = Spherical::new(&q, 4, terms.into_iter()).unwrap();
+        for_each_arch(&Check {
+            scorer: &scorer,
+            row: 0,
+            lanes: &[(1, 0, -16_777_215.0)],
+        });
+    }
+
+    #[test]
+    fn pruning_keeps_operand_order_across_the_matrix_cutoff() {
+        use super::super::pruning::Pruner;
+        use crate::{
+            graph::{config::PruneKind, internal::SortedNeighbors, pipnn::finalization::Distances},
+            neighbor::Neighbor,
+        };
+        use diskann_quantization::integer::CodeMatrix;
+
+        // Row 18 subtracts one from -4096² before column 17 adds one.
+        // Reversing the terms, or reusing the first panel, loses that unit.
+        let q = quantizer(SupportedMetric::InnerProduct, 4096.0);
+        let records = rowmajor::Owned::from_element(513, 2, 0u8);
+        let codes = CodeMatrix::new(records.as_view(), 0, 3, 4).unwrap();
+        let terms = (0..513).map(|i| {
+            let addend = if i == 0 || i == 17 { -1.0 } else { 1.0 };
+            (DataMeta::new(0.0, addend, 0).unwrap(), 0)
+        });
+        let scorer = Spherical::new(&q, 4, terms).unwrap();
+        let mut pruner = Pruner::new(
+            diskann_wide::arch::Scalar::new(),
+            codes,
+            &scorer,
+            PruneKind::from_metric(Metric::InnerProduct),
+        );
+        let mut ranked: Vec<_> = (0..513u32).map(|i| Neighbor::new(i, i as f32)).collect();
+        for limit in [512, 513] {
+            let sorted = SortedNeighbors::new(&mut ranked, limit);
+            let distance = pruner.pairs(sorted).unwrap();
+            for (a, b) in [(18, 17), (17, 18)] {
+                assert_eq!(distance(a, b).to_bits(), (-16_777_215.0f32).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn spherical_centroid_ignores_stale_codes_and_keeps_negative_zero() {
+        use diskann_quantization::{CompressIntoWith, alloc::ScopedAllocator};
+
+        let q = quantizer(SupportedMetric::InnerProduct, 0.0);
+        let mut bytes = vec![0xff; spherical::DataRef::<8>::canonical_bytes(3)];
+        q.compress_into_with(
+            &[0.0; 3][..],
+            spherical::DataMut::<8>::from_canonical_front_mut(&mut bytes, 3).unwrap(),
+            ScopedAllocator::global(),
+        )
+        .unwrap();
+        let records = rowmajor::Ref::try_from_data(bytes.as_slice(), 1, bytes.len()).unwrap();
+        let input = QuantizedRows::from_spherical::<8>(records, &q).unwrap();
+        let Scoring::Spherical(scorer) = &input.scoring else {
+            unreachable!()
+        };
+        assert_eq!(scorer.panel(&[0]).offset[0], 3 * 255 * 256);
+        assert_eq!(scorer.row(0).offset, 127.5 * 127.5 * 3.0);
+        for_each_arch(&Check {
+            scorer,
+            row: 0,
+            lanes: &[(0, 3 * 255 * 255, -0.0)],
+        });
+    }
+
+    #[test]
+    fn borrowed_centroids_preserve_the_zero_sign_in_both_orientations() {
+        // The encoder clears the metadata, not the last payload. A zero
+        // correction cancels the magnitude but not the sign of its term.
+        let q = quantizer(SupportedMetric::InnerProduct, 0.0);
+        let mut bytes =
+            rowmajor::Owned::from_element(2, spherical::DataRef::<8>::canonical_bytes(3), 0);
+        bytes.row_mut(0)[size_of::<DataMeta>()..].fill(255);
+        let input = QuantizedRows::from_spherical::<8>(bytes.as_view(), &q).unwrap();
+        let Scoring::Spherical(scorer) = &input.scoring else {
+            unreachable!()
+        };
+        for (row, col, expected) in [(0, 1, -0.0), (1, 0, 0.0)] {
+            for_each_arch(&Check {
+                scorer,
+                row,
+                lanes: &[(col, 0, expected)],
+            });
+        }
+    }
+
+    #[test]
+    fn only_shift_dependent_metrics_require_a_finite_squared_centroid_norm() {
+        let prepare = |metric| {
+            let q = quantizer(metric, 1.0e20);
+            Spherical::new(&q, 4, [(DataMeta::default(), 0)].into_iter())
+        };
+        assert!(prepare(SupportedMetric::SquaredL2).is_ok());
+        assert!(prepare(SupportedMetric::InnerProduct).is_err());
+        assert!(prepare(SupportedMetric::Cosine).is_err());
+    }
+
     fn minmax_case<const B: usize>(dim: usize, count: usize, metric: Metric)
     where
         Unsigned: Representation<B>,
@@ -297,7 +679,9 @@ mod tests {
             quantizer.compress_into(values.as_slice(), dst).unwrap();
         }
         let input = QuantizedRows::from_minmax::<B>(records.as_view(), metric).unwrap();
-        let scorer = &input.scoring;
+        let Scoring::MinMax(scorer) = &input.scoring else {
+            unreachable!()
+        };
         let view = |id| {
             minmax::DataRef::<B>::from_canonical_front(&records.row(id)[..canonical], dim).unwrap()
         };
@@ -371,7 +755,9 @@ mod tests {
         }
         let input =
             QuantizedRows::from_minmax::<8>(records.as_view(), Metric::InnerProduct).unwrap();
-        let scorer = &input.scoring;
+        let Scoring::MinMax(scorer) = &input.scoring else {
+            unreachable!()
+        };
         // The product against itself exceeds i32::MAX.
         for_each_arch(&Check {
             scorer,

@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Integer ranking for a prepared collection of MinMax codes.
+//! Integer ranking for a prepared collection of MinMax or spherical codes.
 //! Only this module knows which distance estimator belongs to the codes.
 //! All backends use the same split, leaf merge and RobustPrune policies.
 
@@ -14,12 +14,13 @@ mod ranking;
 mod score;
 
 use diskann_quantization::integer::IntegerGemm;
+use diskann_vector::distance::Metric;
 use diskann_wide::{
     SIMDSelect, SIMDVector,
     arch::{self, Target},
 };
 
-use self::ranking::Integer;
+use self::{ranking::Integer, score::Scoring};
 use super::{Backend, Dataset, IntoBackend, dataset::BuildInput, kernels::Kernels, simd::Simd};
 use crate::{ANNError, ANNResult, graph::config::PruneKind};
 
@@ -43,14 +44,19 @@ impl QuantizedRows<'_> {
     pub fn validate_source(&self, data: &dyn Dataset) -> ANNResult<()> {
         let count = data.nrows();
         let dim = data.dimensions();
-        let expected = self.dimensions();
+        let expected = self.source_dimensions();
         if count != self.nrows() || dim != expected {
             return Err(ANNError::message(format!(
                 "quantized rows expect a {} x {expected} source, got {count} x {dim}",
                 self.nrows(),
             )));
         }
-        if data.metric() != self.metric() {
+        // Spherical encoding maps both cosine metrics to the unit sphere.
+        let metric = data.metric();
+        let normalized = matches!(self.scoring, Scoring::Spherical(_))
+            && self.metric() == Metric::Cosine
+            && metric == Metric::CosineNormalized;
+        if metric != self.metric() && !normalized {
             return Err(ANNError::message("source and encoded metrics differ"));
         }
         Ok(())
@@ -90,7 +96,10 @@ impl<'a, A: TileArch> Target<A, Box<dyn Kernels + 'a>> for Select<'a> {
     fn run(self, arch: A) -> Box<dyn Kernels + 'a> {
         let kind = PruneKind::from_metric(self.0.metric());
         let codes = self.0.codes;
-        Box::new(Integer::new(arch, codes, &self.0.scoring, kind))
+        match &self.0.scoring {
+            Scoring::MinMax(terms) => Box::new(Integer::new(arch, codes, terms, kind)),
+            Scoring::Spherical(terms) => Box::new(Integer::new(arch, codes, terms, kind)),
+        }
     }
 }
 

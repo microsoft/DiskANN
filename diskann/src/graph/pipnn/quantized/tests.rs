@@ -142,7 +142,9 @@ fn symmetric_selection_uses_leaf_positions_and_clears_tails(#[case] k: usize) {
 fn candidate_matrix_and_large_list_lookup_use_sorted_positions() {
     let data = records(515);
     let rows = QuantizedRows::from_minmax::<4>(data.as_view(), Metric::L2).unwrap();
-    let scoring = &rows.scoring;
+    let Scoring::MinMax(scoring) = &rows.scoring else {
+        unreachable!()
+    };
     let mut work = pruning::Pruner::new(
         Scalar::new(),
         rows.codes,
