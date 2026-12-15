@@ -42,12 +42,19 @@ impl Delayed {
         // Include unused columns and K padding. The chunk bound prevents
         // saturation in maddubs and wraparound in every partial sum. A zero
         // operand imposes no limit and MAX_K fits in one such chunk.
-        let bound = pair_bound(rows, panels.as_flattened());
-        let chunk = limit / bound.max(1);
+        Self::bounded(arch, pair_bound(rows, panels.as_flattened()))
+    }
+
+    // Either the packer proves the bound for all decoded fields or
+    // plan scans every byte. An underestimate can saturate a pair.
+    #[inline(always)]
+    pub(super) fn bounded(arch: V3, bound: usize) -> Option<Self> {
+        let chunk = i16::MAX as usize / bound.max(1);
         (chunk > 0).then_some(Self { arch, chunk })
     }
 
-    // The plan covers both complete operands. Every tile uses those bytes unchanged.
+    // The plan covers both complete operands. Every tile uses those bytes
+    // unchanged, including the unsigned representation of biased panels.
     #[inline(always)]
     pub(super) fn tile<const R: usize>(
         self,
@@ -127,16 +134,18 @@ mod tests {
 
     fn check(arch: V3, m: usize, n: usize, k: usize, rows: &[[i8; 4]], panels: &[[u8; 64]]) {
         let gemm = Gemm::new(m, n, k, rows, panels).unwrap();
-        let mut expected = vec![0; m * n];
-        gemm.write(Scalar::new(), &mut expected).unwrap();
-        let mut visits = Visits {
-            expected: &expected,
-            m,
-            n,
-            calls: 0,
-        };
-        gemm.run(arch, &mut visits);
-        assert_eq!(visits.calls, m.div_ceil(4) * n.div_ceil(16), "K = {k}");
+        for product in [gemm, gemm.with_signed_panels()] {
+            let mut expected = vec![0; m * n];
+            product.write(Scalar::new(), &mut expected).unwrap();
+            let mut visits = Visits {
+                expected: &expected,
+                m,
+                n,
+                calls: 0,
+            };
+            product.run(arch, &mut visits);
+            assert_eq!(visits.calls, m.div_ceil(4) * n.div_ceil(16), "K = {k}");
+        }
     }
 
     #[test]
@@ -152,13 +161,13 @@ mod tests {
         assert_eq!(chunk(127, 130), None);
         assert_eq!(chunk(-128, 255), None);
         // These pairs fit individually, but two adjacent quads cannot
-        // share an i16 sum. Widen every quad before adding the next one.
+        // share an i16 sum. Widen every quad before the final correction.
         check(arch, 1, 1, 8, &[[-128; 4]; 2], &[[127; 64]; 2]);
         assert!(Delayed::plan(arch, &[], &[]).is_none());
     }
 
     #[test]
-    fn chunk_edges_deliver_complete_dots_at_each_tile_origin() {
+    fn chunk_edges_deliver_complete_dots_and_one_bias_correction_per_tile() {
         let Some(arch) = V3::new_checked() else {
             return;
         };
@@ -222,6 +231,7 @@ mod tests {
         };
         check(arch, 5, 17, 0, &[], &[]);
         check(arch, 1, 1, 8, &[[0; 4]; 2], &[[255; 64]; 2]);
+        // The unsigned product vanishes but signed correction does not.
         check(arch, 1, 1, 8, &[[-128; 4]; 2], &[[0; 64]; 2]);
     }
 }

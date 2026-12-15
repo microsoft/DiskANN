@@ -15,7 +15,8 @@ use crate::multi_vector::BlockTransposed;
 fn check_matrix<A: IntegerGemm>(arch: A, m: usize, n: usize, k: usize) {
     let mut rng = StdRng::seed_from_u64(0x297d_e482_c155_a611);
     let left: Vec<i8> = (0..m * k).map(|_| rng.random()).collect();
-    let unsigned: Vec<u8> = (0..n * k).map(|_| rng.random()).collect();
+    let right: Vec<i8> = (0..n * k).map(|_| rng.random()).collect();
+    let unsigned: Vec<_> = right.iter().map(|&x| (x as u8) ^ 0x80).collect();
 
     let mut rows = vec![[0; 4]; m * k.div_ceil(4)];
     for (src, dst) in left
@@ -28,18 +29,28 @@ fn check_matrix<A: IntegerGemm>(arch: A, m: usize, n: usize, k: usize) {
     let packed = BlockTransposed::<u8, 16, 4>::try_from_matrix_view(columns).unwrap();
     let panels = packed.as_slice().as_chunks::<64>().0;
     let mixed = Gemm::new(m, n, k, &rows, panels).unwrap();
+    let signed = mixed.with_signed_panels();
 
     let mut raw = vec![i32::MIN; m * n];
+    let mut corrected = vec![i32::MIN; m * n];
     mixed.write(arch, &mut raw).unwrap();
+    signed.write(arch, &mut corrected).unwrap();
 
     for (r, a) in left.chunks_exact(k).enumerate() {
         for c in 0..n {
             let mut expected_raw = 0i64;
+            let mut expected_signed = 0i64;
             for (d, &x) in a.iter().enumerate() {
                 expected_raw += i64::from(x) * i64::from(unsigned[c * k + d]);
+                expected_signed += i64::from(x) * i64::from(right[c * k + d]);
             }
             let context = (arch, m, n, k, r, c);
             assert_eq!(i64::from(raw[r * n + c]), expected_raw, "raw {context:?}");
+            assert_eq!(
+                i64::from(corrected[r * n + c]),
+                expected_signed,
+                "signed {context:?}"
+            );
         }
     }
 }
@@ -75,12 +86,13 @@ fn check_backend<A: IntegerGemm>(arch: A) {
     let k = (4 * quads) as i32;
     assert_eq!(products[0][0].to_array(), [-128 * 255 * k; 16], "{arch:?}");
     assert_eq!(products[1][0].to_array(), [127 * 255 * k; 16], "{arch:?}");
-    let mut raw = [0; 2];
+    let mut signed = [0; 2];
     Gemm::new(2, 1, k as usize, &rows, &panels)
         .unwrap()
-        .write(arch, &mut raw)
+        .with_signed_panels()
+        .write(arch, &mut signed)
         .unwrap();
-    assert_eq!(raw, [-128 * 255 * k, 127 * 255 * k], "{arch:?}");
+    assert_eq!(signed, [-128 * 127 * k, 127 * 127 * k], "{arch:?}");
 }
 
 #[test]
@@ -200,7 +212,7 @@ mod gemm_tests {
     use super::*;
 
     #[test]
-    fn mixed_epilogue_reduces_only_valid_columns_in_order() {
+    fn signed_epilogue_reduces_only_valid_columns_in_order() {
         struct Best {
             winners: [(i32, usize); 7],
             next: [usize; 7],
@@ -230,12 +242,12 @@ mod gemm_tests {
             }
         }
 
-        // Columns range from 1 to 65. Padding would win with 255 if the
+        // Columns range from -10 to 54. Padding would win with +127 if the
         // last panel were treated as full. K padding in the rows is zero.
         let rows = [-1, 1, 2, 3, 4, 5, 6].map(|x| [x, 0, 0, 0]);
         let mut panels = [[255; 64]; 5];
         for c in 0..65 {
-            panels[c / 16][4 * (c % 16)] = (1 + c) as u8;
+            panels[c / 16][4 * (c % 16)] = (118 + c) as u8;
         }
         let mut best = Best {
             winners: [(i32::MIN, 0); 7],
@@ -243,18 +255,19 @@ mod gemm_tests {
         };
         Gemm::new(7, 65, 1, &rows, &panels)
             .unwrap()
+            .with_signed_panels()
             .run(Scalar::new(), &mut best);
         assert_eq!(best.next, [65; 7]);
         assert_eq!(
             best.winners,
             [
-                (-1, 0),
-                (65, 64),
-                (130, 64),
-                (195, 64),
-                (260, 64),
-                (325, 64),
-                (390, 64)
+                (10, 0),
+                (54, 64),
+                (108, 64),
+                (162, 64),
+                (216, 64),
+                (270, 64),
+                (324, 64)
             ]
         );
     }
@@ -264,6 +277,7 @@ mod gemm_tests {
         let mut out = [42; 2 * 17];
         Gemm::new(2, 17, 0, &[], &[])
             .unwrap()
+            .with_signed_panels()
             .write(Scalar::new(), &mut out)
             .unwrap();
         assert_eq!(out, [0; 2 * 17]);

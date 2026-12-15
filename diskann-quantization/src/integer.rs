@@ -5,6 +5,29 @@
 
 //! Exact integer matrix products with a caller-defined reduction.
 //!
+//! Gather logical vectors from a [`CodeMatrix`] into reusable [`Rows`] and
+//! [`Columns`]. [`Gemm::from_codes`] multiplies the two selections without
+//! exposing their physical layout. Its epilogue receives unsigned products.
+//!
+//! ```
+//! use diskann_quantization::integer::{CodeMatrix, Columns, Gemm, Rows};
+//! use diskann_utils::views::rowmajor;
+//!
+//! // Three vectors. Each byte holds two unsigned codes, low field first.
+//! let input = rowmajor::Ref::column_vector(&[0x21, 0x43, 0x65]);
+//! let data = CodeMatrix::new(input, 0, 2, 4)?;
+//! let mut rows = Rows::default();
+//! let mut columns = Columns::default();
+//! rows.pack(data, &[0])?;
+//! columns.pack(data, &[2, 1])?;
+//! let mut output = [0; 2];
+//! Gemm::from_codes(&rows, &columns)?.write_unsigned(&mut output)?;
+//! assert_eq!(output, [17, 11]);
+//! # Ok::<(), diskann_quantization::integer::GemmError>(())
+//! ```
+//!
+//! # Prepacked byte operands
+//!
 //! [`Gemm::new`] multiplies signed rows by unsigned columns in groups of 16 (panels). A quad
 //! holds four consecutive coordinates of the contraction dimension K. Store
 //! all quads of a row together. In a panel, store one quad of each column
@@ -34,18 +57,24 @@ use diskann_utils::views::rowmajor;
 
 mod driver;
 mod gemm;
+mod packing;
 #[doc(inline)]
 pub use driver::{Epilogue, Gemm, MAX_BLOCK_ROWS};
 pub(crate) use driver::{Kernel, row_height};
 #[doc(inline)]
-pub use gemm::GemmError;
+pub use gemm::{CodeProduct, GemmError};
+#[doc(inline)]
+pub use packing::{CodeMatrix, CodeMatrixBase, Columns, OwnedCodeMatrix, Rows};
 
+#[cfg(test)]
+mod codes_tests;
 #[cfg(test)]
 mod tests;
 
 /// Maximum physical contraction length. Even `65_536 * 255 * 128` fits in i32.
 pub const MAX_K: usize = 65_536;
 const _: () = assert!(MAX_K as u64 * 255 * 128 <= i32::MAX as u64);
+const _: () = assert!(MAX_K as u64 * 255 * 255 <= u32::MAX as u64);
 
 // A full tile has 24 accumulators. V4 can keep four panels and one row
 // broadcast live with them. The same sizes cover the smaller row and panel tails.
