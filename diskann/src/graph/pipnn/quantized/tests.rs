@@ -138,6 +138,66 @@ fn symmetric_selection_uses_leaf_positions_and_clears_tails(#[case] k: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn fused_top_two_matches_the_buffered_scan_before_merge() {
+    // Reuse each point at different positions. A leader or a graph ID cannot
+    // replace the leaf position in a tie. Odd dimensions need a padded quad.
+    let values = rowmajor::Owned::from_fn(71, 17, |p| {
+        ((p.row * 19 + p.col * 31 + p.row * p.col) % 101) as f32 / 16.0 - 3.0
+    });
+    let source = Rows::new(values.as_view(), Metric::InnerProduct);
+    for rows in [
+        QuantizedRows::encode_minmax::<4>(&source).unwrap(),
+        QuantizedRows::encode_spherical::<4>(&source, 16).unwrap(),
+    ] {
+        match &rows.scoring {
+            Scoring::MinMax(scoring) => compare(&rows, scoring),
+            Scoring::Spherical(scoring) => compare(&rows, scoring),
+        }
+    }
+
+    fn compare<E: score::Compensation>(rows: &QuantizedRows<'_>, scoring: &E) {
+        let kernels = rows.kernels();
+
+        let mut pairs = product::PairBuffers::new();
+        let mut trackers = fused::Top2::default();
+        let mut rank = kernels.leaf_ranker();
+        for n in [129, 1, 6, 7, 15, 16, 17, 63, 64, 65, 67, 68] {
+            let ids: Vec<_> = (0..n).map(|i| (i * 11 % 71) as u32).collect();
+            let mut select = |k| {
+                let mut scores = rowmajor::Owned::from_element(n, k, Candidate::EMPTY);
+                rank(&ids, scores.as_view_mut()).unwrap();
+                scores
+            };
+            // Emulate the register traversal even when dispatch uses the buffered path.
+            let product = pairs
+                .pack(rows.codes.matrix(), scoring, &ids, &ids)
+                .unwrap();
+            let mut emulated = rowmajor::Owned::from_element(n, 2, Candidate::EMPTY);
+            fused::select(
+                Scalar::new(),
+                &product,
+                emulated.as_view_mut(),
+                &mut trackers,
+            );
+            let buffered = select(3);
+            for actual in [emulated, select(2)] {
+                for (two, three) in actual.rows().zip(buffered.rows()) {
+                    for (actual, expected) in two.iter().zip(three) {
+                        assert_eq!(actual.local_idx, expected.local_idx, "n={n}");
+                        assert_eq!(
+                            actual.distance.to_bits(),
+                            expected.distance.to_bits(),
+                            "n={n}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_rounded_negative_l2_between_duplicates_still_occludes_one_copy() {
     // The two copies of (1, 0) map to (15, 0). With a four-bit grid,

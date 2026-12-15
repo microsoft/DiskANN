@@ -8,6 +8,8 @@
 //! All backends use the same split, leaf merge and RobustPrune policies.
 
 mod encode;
+#[cfg(target_arch = "x86_64")]
+mod fused;
 mod input;
 mod product;
 mod pruning;
