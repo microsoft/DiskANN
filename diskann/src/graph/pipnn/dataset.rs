@@ -44,7 +44,8 @@ pub trait Dataset: Debug + Sync {
     /// Number of `f32` values in each row that [`Dataset::gather`] writes.
     fn dimensions(&self) -> usize;
 
-    /// Metric of the search that the graph is built for.
+    /// The metric used by [`Self::distance`] on the gathered coordinates.
+    /// Report `CosineNormalized` only when these coordinates have unit norm.
     fn metric(&self) -> Metric;
 
     /// Write rows `ids` as `f32` values, one row of `output` for each ID.
@@ -190,6 +191,10 @@ pub(super) mod inner {
 /// Non-scalar or compressed representations should implement [`Dataset`]
 /// directly with upfront layout validation.
 pub trait Element: Copy + Debug + DistanceProvider<Self> + Send + Sync + 'static {
+    /// Whether [`DistanceProvider`] uses the unit-norm shortcut for this type.
+    /// For integer coordinates, search computes ordinary cosine instead.
+    const SUPPORTS_NORMALIZED_COSINE: bool = true;
+
     /// Convert rows `ids` from `data` into `f32`, writing one row into `output` for each ID.
     fn gather(data: rowmajor::Ref<'_, Self>, ids: &[u32], output: rowmajor::Mut<'_, f32>);
 }
@@ -217,12 +222,16 @@ impl Element for f32 {
 }
 
 impl Element for u8 {
+    const SUPPORTS_NORMALIZED_COSINE: bool = false;
+
     fn gather(data: rowmajor::Ref<'_, Self>, ids: &[u32], output: rowmajor::Mut<'_, f32>) {
         gather_into(data, ids, output);
     }
 }
 
 impl Element for i8 {
+    const SUPPORTS_NORMALIZED_COSINE: bool = false;
+
     fn gather(data: rowmajor::Ref<'_, Self>, ids: &[u32], output: rowmajor::Mut<'_, f32>) {
         gather_into(data, ids, output);
     }
@@ -272,7 +281,12 @@ pub struct Rows<'a, T: Element> {
 
 impl<'a, T: Element> Rows<'a, T> {
     /// Use `data` as the rows of a build for search under `metric`.
+    /// As in search, `CosineNormalized` means `Cosine` for `u8` and `i8`.
     pub fn new(data: rowmajor::Ref<'a, T>, metric: Metric) -> Self {
+        let metric = match metric {
+            Metric::CosineNormalized if !T::SUPPORTS_NORMALIZED_COSINE => Metric::Cosine,
+            metric => metric,
+        };
         Self {
             data,
             metric,
@@ -310,6 +324,22 @@ impl<T: Element> Dataset for Rows<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_cosine_ranks_by_angle_even_with_the_normalized_hint() {
+        fn check<T: Element>(values: &[T]) {
+            // From (1, 0), (2, 0) has the same angle but (3, 4) has a larger dot.
+            let data = rowmajor::Ref::try_from_data(values, 3, 2).unwrap();
+            let rows = Rows::new(data, Metric::CosineNormalized);
+            assert_eq!(rows.metric(), Metric::Cosine);
+            assert!(rows.distance(0, 1) < rows.distance(0, 2));
+        }
+        check(&[1_u8, 0, 2, 0, 3, 4]);
+        check(&[1_i8, 0, 2, 0, 3, 4]);
+        let unit = rowmajor::Ref::row_vector(&[1.0_f32, 0.0]);
+        let rows = Rows::new(unit, Metric::CosineNormalized);
+        assert_eq!(rows.metric(), Metric::CosineNormalized);
+    }
 
     #[test]
     fn gathered_rows_follow_requested_ids() {

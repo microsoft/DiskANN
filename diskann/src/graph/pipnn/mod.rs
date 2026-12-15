@@ -189,6 +189,8 @@ mod cosine_distance_tests {
 pub enum ConfigError {
     #[error("p_samp ({0}) must be in (0, 1]")]
     SamplingFraction(f64),
+    #[error("RobustPrune alpha ({0}) must be at least 1 and less than f32::MAX")]
+    Alpha(f32),
     #[error("fanout must not be empty")]
     EmptyFanout,
     #[error(
@@ -435,7 +437,7 @@ impl Builder {
     }
 
     /// RobustPrune alpha of final pruning. A larger alpha occludes fewer
-    /// candidates and keeps longer edges.
+    /// candidates and keeps longer edges. Use a value in `[1, f32::MAX)`.
     pub fn alpha(mut self, alpha: f32) -> Self {
         self.alpha = alpha;
         self
@@ -453,6 +455,11 @@ impl Builder {
     pub fn build(self) -> Result<Config, ConfigError> {
         if !(0.0 < self.p_samp && self.p_samp <= 1.0) {
             return Err(ConfigError::SamplingFraction(self.p_samp));
+        }
+        // RobustPrune starts at 1. It marks selected neighbors with f32::MAX.
+        // Reaching that value would make a selected neighbor eligible again.
+        if !(1.0..f32::MAX).contains(&self.alpha) {
+            return Err(ConfigError::Alpha(self.alpha));
         }
         if self.fanout.is_empty() {
             return Err(ConfigError::EmptyFanout);
@@ -920,6 +927,15 @@ mod construction_tests {
                 "p_samp {p_samp}: {error}"
             );
         }
+    }
+
+    #[rstest::rstest]
+    fn pruning_rejects_thresholds_outside_the_alpha_rounds(
+        #[values(1.0_f32.next_down(), f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN)]
+        alpha: f32,
+    ) {
+        let error = partition_policy().alpha(alpha).build().unwrap_err();
+        assert!(matches!(error, ConfigError::Alpha(a) if a.to_bits() == alpha.to_bits()));
     }
 
     #[test]
