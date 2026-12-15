@@ -6,10 +6,10 @@
 use thiserror::Error;
 
 use crate::{
-    ANNError, error,
+    ANNError, Id, error,
     graph::{AdjacencyList, config::PruneKind, internal::SortedNeighbors},
     neighbor::Neighbor,
-    utils::{IntoUsize, VectorId},
+    utils::IntoUsize,
 };
 
 /// Options provided to prune. See the field-level documentation for more details.
@@ -247,11 +247,11 @@ where
 #[error("retrieval of main vector id {} failed during prune aggregation", self.0)]
 pub(crate) struct FailedVectorRetrieval<I>(I)
 where
-    I: VectorId;
+    I: Id;
 
 impl<I> error::TransientError<ANNError> for FailedVectorRetrieval<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn acknowledge<D>(self, _why: D)
     where
@@ -277,7 +277,7 @@ where
 #[derive(Debug)]
 pub(crate) enum ListError<I>
 where
-    I: VectorId,
+    I: Id,
 {
     /// A potentially transient error.
     FailedVectorRetrieval(FailedVectorRetrieval<I>),
@@ -287,7 +287,7 @@ where
 
 impl<I> ListError<I>
 where
-    I: VectorId,
+    I: Id,
 {
     pub(in crate::graph) fn failed_retrieval(id: I) -> Self {
         Self::FailedVectorRetrieval(FailedVectorRetrieval(id))
@@ -296,7 +296,7 @@ where
 
 impl<I> From<ANNError> for ListError<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn from(err: ANNError) -> Self {
         Self::Other(err)
@@ -305,7 +305,7 @@ where
 
 impl<I> error::ToRanked for ListError<I>
 where
-    I: VectorId,
+    I: Id,
 {
     type Transient = FailedVectorRetrieval<I>;
     type Error = ANNError;

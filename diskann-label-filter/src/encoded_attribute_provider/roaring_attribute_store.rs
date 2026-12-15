@@ -11,16 +11,13 @@ use crate::{
     set::{roaring_set_provider::RoaringTreemapSetProvider, SetProvider},
     traits::attribute_store::AttributeStore,
 };
-use diskann::{
-    utils::{IntoUsize, VectorId},
-    ANNError, ANNResult,
-};
+use diskann::{utils::IntoUsize, ANNError, ANNResult, Id};
 use diskann_utils::future::AsyncFriendly;
 use std::sync::{Arc, RwLock};
 
 pub(crate) struct RoaringAttributeStore<IT>
 where
-    IT: VectorId + IntoUsize + AsyncFriendly,
+    IT: Id + IntoUsize + AsyncFriendly,
 {
     attribute_map: Arc<RwLock<AttributeEncoder>>,
     index: Arc<RwLock<RoaringTreemapSetProvider<IT>>>,
@@ -29,7 +26,7 @@ where
 
 impl<IT> RoaringAttributeStore<IT>
 where
-    IT: VectorId + IntoUsize,
+    IT: Id + IntoUsize,
 {
     #[cfg_attr(
         not(test),
@@ -59,7 +56,7 @@ where
 
 impl<IT> AttributeStore<IT> for RoaringAttributeStore<IT>
 where
-    IT: VectorId + IntoUsize,
+    IT: Id + IntoUsize,
 {
     type AT = u64;
     type Accessor = EncodedAttributeAccessor<RoaringTreemapSetProvider<IT>>;
@@ -75,7 +72,7 @@ where
     ///
     fn delete(&self, vec_id: &IT) -> ANNResult<bool>
     where
-        IT: VectorId + IntoUsize,
+        IT: Id + IntoUsize,
     {
         let vec_id_u64 = (*vec_id).into_usize() as u64;
         let mut deleted = true;
@@ -130,7 +127,7 @@ where
 
     fn set_element(&self, vec_id: &IT, attributes: &[Attribute]) -> ANNResult<bool>
     where
-        IT: VectorId + IntoUsize,
+        IT: Id + IntoUsize,
     {
         let id_u64: u64 = (*vec_id).into_usize() as u64;
 

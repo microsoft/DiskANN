@@ -5,9 +5,7 @@
 
 use std::{fmt::Debug, ops::Deref};
 
-use diskann_vector::contains::ContainsSimd;
-
-use crate::graph::AdjacencyList;
+use crate::{graph::AdjacencyList, id::FindIn};
 
 /// A specialized vector-like like data structure for holding unique values, targeting the
 /// "backedge aggregation" phase of `multi-insert`.
@@ -77,7 +75,7 @@ impl<I> BackedgeBuffer<I> {
 
 impl<I> BackedgeBuffer<I>
 where
-    I: Copy + Debug + Default + PartialEq + ContainsSimd,
+    I: Copy + Debug + Default + PartialEq + FindIn,
 {
     /// Append `value` to the buffer if it does not compare equal to any value already in
     /// the buffer. Return `true` if `value` was inserted.
@@ -144,7 +142,7 @@ where
 #[inline(never)]
 fn push_slow<I>(list: &mut AdjacencyList<I>, v: I) -> bool
 where
-    I: ContainsSimd + Copy + Debug,
+    I: FindIn + Copy + Debug,
 {
     list.push(v)
 }
@@ -165,7 +163,7 @@ impl<I> Deref for BackedgeBuffer<I> {
 
 impl<I> FromIterator<I> for BackedgeBuffer<I>
 where
-    I: Copy + Debug + Default + PartialEq + ContainsSimd,
+    I: Copy + Debug + Default + PartialEq + FindIn,
 {
     fn from_iter<T: IntoIterator<Item = I>>(iter: T) -> Self {
         let mut me = Self::default();

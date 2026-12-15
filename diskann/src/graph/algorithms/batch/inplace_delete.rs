@@ -63,14 +63,14 @@ use hashbrown::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    ANNError, ANNResult, HasId,
+    ANNError, ANNResult, HasId, Id,
     graph::{
         Config, algorithms,
         algorithms::inplace_delete::{self, OneHop, TwoHopAndOneHop, VisitedAndTopK},
         glue::{NeighborAccessorMut, PruneAccessor},
         internal::BackedgeBuffer,
     },
-    utils::{VectorId, balancer::Balancer},
+    utils::balancer::Balancer,
 };
 
 //---------//
@@ -127,7 +127,7 @@ impl<I> IntoIterator for Updates<I> {
 
 impl<I> FromIterator<Append<I>> for Updates<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn from_iter<Itr>(iter: Itr) -> Self
     where
@@ -141,7 +141,7 @@ where
 
 impl<I> Extend<Append<I>> for Updates<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn extend<Itr>(&mut self, iter: Itr)
     where
@@ -166,7 +166,7 @@ where
 
 impl<'a, I> FromIterator<AppendRef<'a, I>> for Updates<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn from_iter<Itr>(iter: Itr) -> Self
     where
@@ -180,7 +180,7 @@ where
 
 impl<'a, I> Extend<AppendRef<'a, I>> for Updates<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn extend<Itr>(&mut self, iter: Itr)
     where
@@ -345,14 +345,14 @@ impl<'a, I> From<&'a Append<I>> for AppendRef<'a, I> {
 #[derive(Debug)]
 pub struct Workspace<I>
 where
-    I: VectorId,
+    I: Id,
 {
     scratch: inplace_delete::Workspace<I>,
 }
 
 impl<I> Workspace<I>
 where
-    I: VectorId,
+    I: Id,
 {
     /// Create a new workspace.
     pub fn new() -> Self {
@@ -458,7 +458,7 @@ where
 
 impl<I> Default for Workspace<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn default() -> Self {
         Self::new()
@@ -574,7 +574,7 @@ async fn run_batch_inplace_delete<I>(
     ids: Arc<[I]>,
 ) -> ANNResult<()>
 where
-    I: VectorId,
+    I: Id,
 {
     let result = run_batch_happy(commands, discover_responses, ids).await;
     Ok(crate::tokio::BatchError::join_all(result, tasks).await?)
@@ -586,7 +586,7 @@ async fn run_batch_happy<I>(
     ids: Arc<[I]>,
 ) -> ANNResult<()>
 where
-    I: VectorId,
+    I: Id,
 {
     use futures_util::{StreamExt, stream::FuturesUnordered};
 

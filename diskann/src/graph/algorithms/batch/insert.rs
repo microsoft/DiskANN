@@ -154,17 +154,14 @@ use hashbrown::HashMap;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    ANNError, ANNResult, HasId,
+    ANNError, ANNResult, HasId, Id,
     error::ErrorExt,
     graph::{
         AdjacencyList, Config, algorithms,
         glue::PruneAccessor,
         internal::{BackedgeBuffer, prune},
     },
-    utils::{
-        VectorId,
-        balancer::{Balancer, BatchItem},
-    },
+    utils::balancer::{Balancer, BatchItem},
 };
 
 //--------------//
@@ -364,7 +361,7 @@ impl<I> BackLists<I> {
 
 impl<I> BackLists<I>
 where
-    I: VectorId,
+    I: Id,
 {
     /// Efficiently merge the lists in `self` with those in `other`.
     pub fn merge(&mut self, other: Self) {
@@ -381,7 +378,7 @@ impl<I> Default for BackLists<I> {
 /// Invert forward edges and group the resulting back edges by source.
 impl<'a, I> Extend<&'a ForwardList<I>> for BackLists<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn extend<Itr>(&mut self, iter: Itr)
     where
@@ -406,7 +403,7 @@ where
 
 impl<'a, I> FromIterator<&'a ForwardList<I>> for BackLists<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn from_iter<Itr>(iter: Itr) -> Self
     where
@@ -420,7 +417,7 @@ where
 
 impl<I> Extend<BackList<I>> for BackLists<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn extend<Itr>(&mut self, iter: Itr)
     where
@@ -445,7 +442,7 @@ where
 
 impl<I> FromIterator<BackList<I>> for BackLists<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn from_iter<Itr>(iter: Itr) -> Self
     where
@@ -523,7 +520,7 @@ impl<I> BackList<I> {
 #[derive(Debug)]
 pub struct Workspace<I>
 where
-    I: VectorId,
+    I: Id,
 {
     find: algorithms::insert::Workspace<I>,
     buf: AdjacencyList<I>,
@@ -531,7 +528,7 @@ where
 
 impl<I> Workspace<I>
 where
-    I: VectorId,
+    I: Id,
 {
     /// Construct a new empty workspace.
     pub fn new() -> Self {
@@ -671,7 +668,7 @@ where
 
 impl<I> Default for Workspace<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn default() -> Self {
         Self::new()
@@ -842,7 +839,7 @@ async fn run_batch_insert<I>(
     config: &Config,
 ) -> ANNResult<()>
 where
-    I: VectorId,
+    I: Id,
 {
     let result = run_batch_happy(commands, forward_responses, config).await;
     Ok(crate::tokio::BatchError::join_all(result, tasks).await?)
@@ -854,7 +851,7 @@ async fn run_batch_happy<I>(
     config: &Config,
 ) -> ANNResult<()>
 where
-    I: VectorId,
+    I: Id,
 {
     use futures_util::{StreamExt, stream::FuturesUnordered};
 

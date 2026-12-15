@@ -15,6 +15,3 @@ pub use utils::*;
 
 pub mod vector_repr;
 pub use vector_repr::VectorRepr;
-
-mod vector_id;
-pub use vector_id::VectorId;
