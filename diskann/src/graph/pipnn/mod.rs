@@ -36,8 +36,9 @@
 //! assert_eq!(graph.len(), 32);
 //! ```
 //!
-//! The build links dataset points only. It does not select start points,
-//! quantize, serialize, or search the graph.
+//! With the `pipnn-quantized` feature, pass `QuantizedRows` to rank encoded
+//! points directly. Graph construction does not train an encoder, select
+//! start points, serialize, or search the graph.
 
 // A build selects its numerical operations once. The three steps share point
 // IDs, not coordinates or scratch. Each step consumes the previous output.
@@ -51,6 +52,8 @@ mod leaf_metric;
 mod partition_kernel;
 mod partition_metric;
 mod partitioning;
+#[cfg(feature = "pipnn-quantized")]
+mod quantized;
 mod simd;
 mod topk;
 
@@ -66,6 +69,9 @@ use crate::{
 };
 
 pub use self::dataset::{Backend, Dataset, Element, IntoBackend, Rows};
+#[cfg(feature = "pipnn-quantized")]
+#[doc(inline)]
+pub use self::quantized::QuantizedRows;
 
 /// Squared Euclidean distance.
 pub(super) struct L2;
@@ -488,7 +494,8 @@ impl Builder {
 
 /// Build one adjacency list for each row of `data`.
 ///
-/// `data` is a reference to a [`Dataset`], or a [`Backend`]. Row `i` of the
+/// Pass a [`Dataset`] reference, a [`Backend`], or a reference to prepared
+/// `QuantizedRows` with the `pipnn-quantized` feature. Row `i` of the
 /// result lists the neighbors of row `i`, at most [`Config::degree`] of them.
 ///
 /// The build runs as Rayon jobs in the thread pool of the caller: the pool of

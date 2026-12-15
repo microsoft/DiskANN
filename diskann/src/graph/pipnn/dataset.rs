@@ -73,7 +73,8 @@ pub trait Dataset: Debug + Sync {
 
 /// Types that [`build_graph`](super::build_graph) builds from.
 ///
-/// A reference to any [`Dataset`] implements it, and so does a [`Backend`].
+/// Pass a [`Dataset`] reference, a [`Backend`], or a `QuantizedRows`
+/// reference with the `pipnn-quantized` feature.
 pub trait IntoBackend<'a> {
     /// Prepare the rows for [`build_graph`](super::build_graph).
     fn into_backend(self) -> Backend<'a>;
@@ -96,7 +97,7 @@ impl<'a> IntoBackend<'a> for Backend<'a> {
 
 /// Rows prepared for [`build_graph`](super::build_graph).
 ///
-/// Create this with [`Dataset::backend`].
+/// Create this with [`Dataset::backend`] or from validated quantized rows.
 #[derive(Debug)]
 pub struct Backend<'a> {
     pub(super) input: Box<dyn BuildInput + 'a>,
