@@ -60,16 +60,7 @@ pub(super) fn store_packs<T: Copy, const MR: usize, const PACK: usize>(
 ) {
     debug_assert_eq!(decoded.len(), codes.padded_ncols());
     let packs = decoded.as_chunks::<PACK>().0;
-    let start = (i / MR) * packs.len();
-    let rows = codes
-        .as_mut_slice()
-        .as_chunks_mut::<PACK>()
-        .0
-        .as_chunks_mut::<MR>()
-        .0;
-    for (dst, &pack) in rows[start..].iter_mut().zip(packs) {
-        dst[i % MR] = pack;
-    }
+    super::gemm::store_packs(codes, i, packs.as_flattened(), std::convert::identity);
 }
 
 // The signed byte operand allows at most 7 bits. AVX2 saturates adjacent

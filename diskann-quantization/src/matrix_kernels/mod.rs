@@ -35,6 +35,7 @@ pub(crate) mod blocks;
 pub(crate) mod contraction;
 mod gemm;
 pub(crate) mod plan;
+pub(crate) mod signed;
 pub(crate) mod unsigned;
 
 // private

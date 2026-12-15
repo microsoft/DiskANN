@@ -12,6 +12,34 @@ use crate::{
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_wide::{SIMDVector, arch::Scalar};
 
+// Compare with conversion before transposition. A zero in the logical
+// input must become 128 on the byte path. A padding byte must stay zero.
+#[test]
+fn store_packs_converts_only_live_coordinates() {
+    fn check<T: Copy + Default + Eq + std::fmt::Debug, const MR: usize, const PACK: usize>(
+        convert: impl Fn(i8) -> T,
+    ) {
+        for m in [0, 1, MR - 1, MR, MR + 1] {
+            for k in [0, 1, PACK - 1, PACK, PACK + 1, 2 * PACK - 1] {
+                let input = rowmajor::Owned::from_fn(m, k, |rc| {
+                    [0, -1, i8::MIN, i8::MAX, 1][(rc.row + rc.col) % 5]
+                });
+                let converted = input.try_map(|&x| convert(x)).unwrap();
+                let expected =
+                    BlockTransposed::<T, MR, PACK>::try_from_matrix_view(converted.as_view())
+                        .unwrap();
+                let mut packed = BlockTransposed::<T, MR, PACK>::try_new(m, k).unwrap();
+                for (i, row) in input.rows().enumerate() {
+                    store_packs(&mut packed, i, row, &convert);
+                }
+                assert_eq!(packed.as_slice(), expected.as_slice(), "{m} rows, K={k}");
+            }
+        }
+    }
+    check::<i16, 16, 2>(i16::from);
+    check::<u8, 32, 4>(|x| (x as u8) ^ 0x80);
+}
+
 struct Trace(Vec<(usize, usize)>, Vec<[i32; 16]>);
 
 impl Epilogue<Scalar> for Trace {

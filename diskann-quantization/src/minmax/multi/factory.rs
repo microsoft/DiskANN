@@ -10,7 +10,10 @@ use super::{
 };
 use crate::{
     bits::{Representation, Unsigned},
-    matrix_kernels::{plan, unsigned::max_k},
+    matrix_kernels::{
+        plan::{self, Input},
+        unsigned::max_k,
+    },
     minmax::MinMaxMeta,
     multi_vector::{BuildMaxSimError, MatRef, MaxSimIsa, QueryMatRef, distance::RuntimeArch},
 };
@@ -87,7 +90,7 @@ macro_rules! factory {
                 validate_query::<$a, $b>(query)?;
                 let inner: Box<dyn MinMaxMaxSimKernel<$b>> = plan::select!(
                     RuntimeArch::resolve(isa)?,
-                    plan::Unsigned($b),
+                    Input::Unsigned($b),
                     |tile| Box::new(prepared::Prepared::new(tile, query)?),
                     Box::new(ReferenceKernel::<$a, $b>::new(query)?),
                 );

@@ -54,6 +54,40 @@ impl<T: Copy + Default, const N: usize> Scratch<T, N> {
     }
 }
 
+// Fill one lane across the panel. Convert each full pack as a unit so
+// a signed input needs no intermediate matrix. Keep these stores separate
+// from the bit decoder to share the loop across logical code widths.
+#[inline(always)]
+pub(super) fn store_packs<T: Copy, U: Copy, const MR: usize, const PACK: usize>(
+    codes: &mut BlockTransposed<T, MR, PACK>,
+    i: usize,
+    row: &[U],
+    convert: impl Fn(U) -> T,
+) {
+    debug_assert!(row.len() == codes.ncols() || row.len() == codes.padded_ncols());
+    debug_assert!(i < codes.nrows());
+    let start = (i / MR) * row.len().div_ceil(PACK);
+    let rows = codes
+        .as_mut_slice()
+        .as_chunks_mut::<PACK>()
+        .0
+        .as_chunks_mut::<MR>()
+        .0;
+    let (packs, tail) = row.as_chunks::<PACK>();
+    let lane = i % MR;
+    for (dst, pack) in rows[start..].iter_mut().zip(packs) {
+        dst[lane] = pack.map(&convert);
+    }
+    // Leave padding at its initial zero. The hardware shift for signed
+    // inputs must affect only coordinates that participate in the dot.
+    if !tail.is_empty() {
+        let last = &mut rows[start + packs.len()][lane];
+        for (dst, &value) in last.iter_mut().zip(tail) {
+            *dst = convert(value);
+        }
+    }
+}
+
 // Each panel spans K / PACK groups, rounded up. The last panel has
 // the same physical shape as a full one, including its unused lanes.
 #[inline]
