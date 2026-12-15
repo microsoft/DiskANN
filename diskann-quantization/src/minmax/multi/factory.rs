@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     bits::{Representation, Unsigned},
-    matrix_kernels::maxsim::packed_minmax_x_unpacked_minmax::max_k,
+    matrix_kernels::{plan, unsigned::max_k},
     minmax::MinMaxMeta,
     multi_vector::{BuildMaxSimError, MatRef, MaxSimIsa, QueryMatRef, distance::RuntimeArch},
 };
@@ -77,7 +77,7 @@ pub trait MinMaxKernelFactory<const A_BITS: usize, const B_BITS: usize>:
 
 // Concrete, non-generic implementations keep backend compilation in this crate.
 macro_rules! factory {
-    ($a:literal, $b:literal, $scalar:ident, $v3:ident, $v4:ident) => {
+    ($a:literal, $b:literal) => {
         impl MinMaxKernelFactory<$a, $b> for Unsigned {
             fn build(
                 isa: MaxSimIsa,
@@ -85,32 +85,28 @@ macro_rules! factory {
             ) -> Result<MinMaxMaxSim<$b>, BuildMaxSimError> {
                 let query = query.0;
                 validate_query::<$a, $b>(query)?;
-                let inner: Box<dyn MinMaxMaxSimKernel<$b>> = match RuntimeArch::resolve(isa)? {
-                    RuntimeArch::Scalar(a) => Box::new(prepared::$scalar::<$b>::new(a, query)?),
-                    #[cfg(target_arch = "x86_64")]
-                    RuntimeArch::V3(a) => Box::new(prepared::$v3::<$b>::new(a, query)?),
-                    #[cfg(target_arch = "x86_64")]
-                    RuntimeArch::V4(a) => Box::new(prepared::$v4::<$b>::new(a, query)?),
-                    #[cfg(target_arch = "aarch64")]
-                    RuntimeArch::Neon(a) => Box::new(prepared::NeonBytes::<$b>::new(a, query)?),
-                    RuntimeArch::Reference => Box::new(ReferenceKernel::<$a, $b>::new(query)?),
-                };
+                let inner: Box<dyn MinMaxMaxSimKernel<$b>> = plan::select!(
+                    RuntimeArch::resolve(isa)?,
+                    plan::Unsigned($b),
+                    |tile| Box::new(prepared::Prepared::new(tile, query)?),
+                    Box::new(ReferenceKernel::<$a, $b>::new(query)?),
+                );
                 Ok(MinMaxMaxSim { inner })
             }
         }
     };
 }
-factory!(1, 1, ScalarBytes, V3Bytes, V4Bytes);
-factory!(2, 2, ScalarBytes, V3Bytes, V4Bytes);
-factory!(3, 3, ScalarBytes, V3Bytes, V4Bytes);
-factory!(4, 4, ScalarBytes, V3Bytes, V4Bytes);
-factory!(5, 5, ScalarBytes, V3Bytes, V4Bytes);
-factory!(6, 6, ScalarBytes, V3Bytes, V4Bytes);
-factory!(7, 7, ScalarBytes, V3Words, V4Bytes);
-factory!(8, 8, ScalarWords, V3Words, V4Words);
-factory!(8, 1, ScalarBytes, V3Bytes, V4Bytes);
-factory!(8, 2, ScalarBytes, V3Bytes, V4Bytes);
-factory!(8, 4, ScalarBytes, V3Bytes, V4Bytes);
+factory!(1, 1);
+factory!(2, 2);
+factory!(3, 3);
+factory!(4, 4);
+factory!(5, 5);
+factory!(6, 6);
+factory!(7, 7);
+factory!(8, 8);
+factory!(8, 1);
+factory!(8, 2);
+factory!(8, 4);
 
 fn validate_query<const A_BITS: usize, const B_BITS: usize>(
     query: MatRef<'_, MinMaxMeta<A_BITS>>,
@@ -134,10 +130,6 @@ mod tests {
         minmax::MinMaxCompensation,
         multi_vector::{Defaulted, Mat, MaxSimError},
     };
-    #[cfg(target_arch = "aarch64")]
-    use diskann_wide::arch::aarch64::Neon;
-    #[cfg(target_arch = "x86_64")]
-    use diskann_wide::arch::x86_64::{V3, V4};
 
     fn matrix<const BITS: usize>(rows: usize, dim: usize) -> Mat<MinMaxMeta<BITS>>
     where
@@ -340,42 +332,6 @@ mod tests {
                 .compute_max_sim(document.as_view(), &mut scores)
                 .unwrap();
             assert_eq!(scores, [-6.0; 2], "{isa}");
-        }
-    }
-
-    #[test]
-    fn selects_backend_and_layout() {
-        fn assert_layout<const A_BITS: usize, const B_BITS: usize, K: 'static>(isa: MaxSimIsa)
-        where
-            Unsigned: MinMaxKernelFactory<A_BITS, B_BITS>,
-        {
-            let query = matrix::<A_BITS>(1, 3);
-            assert_eq!(
-                build_minmax_max_sim::<A_BITS, B_BITS>(isa, query.as_view().into())
-                    .unwrap()
-                    .inner
-                    .inner_type_id(),
-                std::any::TypeId::of::<K>(),
-                "{isa}, A_BITS={A_BITS}, B_BITS={B_BITS}",
-            );
-        }
-
-        assert_layout::<7, 7, prepared::ScalarBytes<7>>(MaxSimIsa::Scalar);
-        assert_layout::<8, 8, prepared::ScalarWords<8>>(MaxSimIsa::Scalar);
-        #[cfg(target_arch = "x86_64")]
-        {
-            if V3::new_checked().is_some() {
-                assert_layout::<6, 6, prepared::V3Bytes<6>>(MaxSimIsa::X86_64_V3);
-                assert_layout::<7, 7, prepared::V3Words<7>>(MaxSimIsa::X86_64_V3);
-            }
-            if V4::new_checked().is_some() {
-                assert_layout::<7, 7, prepared::V4Bytes<7>>(MaxSimIsa::X86_64_V4);
-                assert_layout::<8, 8, prepared::V4Words<8>>(MaxSimIsa::X86_64_V4);
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        if Neon::new_checked().is_some() {
-            assert_layout::<8, 8, prepared::NeonBytes<8>>(MaxSimIsa::Neon);
         }
     }
 

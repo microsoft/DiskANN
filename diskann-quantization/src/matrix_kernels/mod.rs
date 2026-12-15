@@ -5,12 +5,9 @@
 
 //! # GEMM-lite Matrix Kernels
 //!
-//! This module is a work in progress. There are many pieces that are still needed:
-//!
-//! * GEMM-like kernels beyond "maxsim".
-//! * Quantization support.
-//! * Blocking along the contraction dimension "k".
-//! * Comprehensive performance tuning.
+//! The integer panel driver visits prepared rows in cache tiles. Its
+//! epilogue can reduce the products without storing the output matrix.
+//! The floating-point drivers use their own packing and reduction kernels.
 //!
 //! For consistency with GEMM terminology, the following conventions are used.
 //!
@@ -33,8 +30,12 @@ use std::num::NonZeroUsize;
 pub(crate) mod maxsim;
 pub(crate) mod topk;
 
-// Arguments
+// Arguments and unreduced products
 pub(crate) mod blocks;
+pub(crate) mod contraction;
+mod gemm;
+pub(crate) mod plan;
+pub(crate) mod unsigned;
 
 // private
 mod blocking;
