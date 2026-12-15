@@ -10,8 +10,8 @@ pub mod neighbor;
 pub mod tracing;
 pub mod utils;
 
-mod id;
-pub use id::HasId;
+pub mod id;
+pub use id::{HasId, Id};
 
 // Runtime
 pub mod tokio;

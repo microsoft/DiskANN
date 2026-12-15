@@ -9,7 +9,7 @@ use diskann_utils::future::SendFuture;
 use thiserror::Error;
 
 use crate::{
-    ANNResult, convert_error,
+    ANNResult, Id, convert_error,
     error::IntoANNResult,
     graph::{
         algorithms::{self, SearchStats},
@@ -22,7 +22,6 @@ use crate::{
         search_output_buffer::SearchOutputBuffer,
     },
     neighbor::{self, Neighbor},
-    utils::VectorId,
 };
 
 /// Error type for [`Knn`] parameter validation.
@@ -106,7 +105,7 @@ impl InlineFilterSearch {
 
 impl<I> FilteredSearch<I> for InlineFilterSearch
 where
-    I: VectorId,
+    I: Id,
 {
     type Output = SearchStats;
 
@@ -186,7 +185,7 @@ pub(crate) async fn inline_filter_search_internal<I, A, SR>(
     adaptive_l: Option<AdaptiveL>,
 ) -> ANNResult<Ret<I>>
 where
-    I: VectorId,
+    I: Id,
     A: FilteredAccessor<Id = I>,
     SR: SearchRecord<I> + ?Sized,
 {

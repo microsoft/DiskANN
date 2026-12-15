@@ -15,7 +15,7 @@ use hashbrown::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::{
-    ANNError, ANNResult, HasId,
+    ANNError, ANNResult, HasId, Id,
     error::{ErrorExt, IntoANNResult, StandardError, ToRanked},
     graph::{
         self, AdjacencyList, SearchOutputBuffer,
@@ -31,7 +31,7 @@ use crate::{
         },
         search::{FilteredSearch, PagedSearch, Search},
     },
-    utils::{Bool, VectorId},
+    utils::Bool,
 };
 
 ///////////
@@ -1211,7 +1211,7 @@ impl ExecutionContext for DefaultContext {}
 /// The identity mapping and operation types of a legacy integration.
 pub trait DataProvider: Sized + Send + Sync + 'static {
     type Context: ExecutionContext;
-    type InternalId: VectorId;
+    type InternalId: Id;
     type ExternalId: PartialEq + Send + Sync + 'static;
     type Error: ToRanked + std::fmt::Debug + Send + Sync + 'static;
 

@@ -117,7 +117,7 @@ use diskann_vector::DistanceFunction;
 use hashbrown::HashSet;
 
 use crate::{
-    ANNResult, HasId,
+    ANNResult, HasId, Id,
     error::ErrorExt,
     graph::{
         AdjacencyList, Config, algorithms,
@@ -132,7 +132,7 @@ use crate::{
     internal,
     neighbor::Neighbor,
     tracked_trace,
-    utils::{IntoUsize, VectorId},
+    utils::IntoUsize,
 };
 
 /// Insert a vector into the index with the given `id`.
@@ -184,7 +184,7 @@ pub trait Access: HasId + Send {
 #[derive(Debug)]
 pub struct Workspace<I>
 where
-    I: VectorId,
+    I: Id,
 {
     search: SearchScratch<I>,
     prune: prune::Scratch<I>,
@@ -193,7 +193,7 @@ where
 
 impl<I> Workspace<I>
 where
-    I: VectorId,
+    I: Id,
 {
     /// Create a new workspace.
     pub fn new() -> Self {
@@ -436,7 +436,7 @@ where
 
 impl<I> Default for Workspace<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn default() -> Self {
         Self::new()
@@ -835,7 +835,7 @@ pub(super) fn occlude_list<M, I, C, F>(
     config: &Config,
 ) where
     M: View<I>,
-    I: VectorId,
+    I: Id,
     C: for<'a, 'b> DistanceFunction<M::ElementRef<'a>, M::ElementRef<'b>, f32>,
     F: Fn(I) -> bool,
 {
