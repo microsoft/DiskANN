@@ -28,14 +28,6 @@ mod full_precision_streaming;
 mod spherical;
 mod spherical_streaming;
 
-// /// Strategy for full-precision operations.
-// #[derive(Debug, Clone, Copy)]
-// pub(super) struct FullPrecision;
-//
-// /// Strategy for quantized operations.
-// #[derive(Debug, Clone, Copy)]
-// pub(super) struct Quantized;
-
 pub(crate) fn register_benchmarks(registry: &mut Registry) -> anyhow::Result<()> {
     registry.register(
         "graph-index-bftree-full-precision-f32",
