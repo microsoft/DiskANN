@@ -4,6 +4,7 @@
  */
 
 pub mod index;
+pub mod provider;
 pub mod region;
 pub mod split;
 pub mod traits;

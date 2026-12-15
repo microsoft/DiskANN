@@ -29,7 +29,7 @@ arc-swap.workspace = true
 tracing.workspace = true
 diskann = { workspace = true }
 diskann-utils = { workspace = true }
-diskann-quantization = { workspace = true, features = ["rayon"] }
+diskann-quantization = { workspace = true, features = ["flatbuffers", "rayon"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 tempfile = { workspace = true, optional = true }
 prost = "0.14.1"
@@ -57,6 +57,7 @@ targets = [
 
 [features]
 default = []
+ivf = ["diskann/ivf", "tokio/sync", "futures-util/alloc"]
 testing = ["dep:tempfile"]
 experimental_diversity_search = ["diskann/experimental_diversity_search"]
 virtual_storage = ["dep:vfs"]

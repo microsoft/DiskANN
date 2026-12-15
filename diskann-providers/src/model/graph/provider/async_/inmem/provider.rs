@@ -3,7 +3,13 @@
  * Licensed under the MIT license.
  */
 
-use std::{fmt::Debug, future::Future, num::NonZeroUsize};
+use std::{
+    fmt::Debug,
+    future::Future,
+    io::{Cursor, Read, Seek, SeekFrom, Write},
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+};
 
 use crate::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann::{
@@ -351,6 +357,99 @@ impl<U, V, D, Ctx> DefaultProvider<U, V, D, Ctx> {
     pub fn total_points(&self) -> usize {
         self.start_points.end().into_usize()
     }
+
+    /// Serializes the graph with the canonical DiskANN graph encoding.
+    pub fn export_graph(&self, start_point: u32) -> ANNResult<Vec<u8>> {
+        let storage = MemoryStorage::default();
+        self.neighbor_provider
+            .save_direct(&storage, start_point, "graph")?;
+        storage.into_bytes().map_err(ANNError::from)
+    }
+
+    /// Imports a canonical graph into this provider and validates its start point.
+    pub fn import_graph(&self, graph: Vec<u8>, expected_start_point: u32) -> ANNResult<()> {
+        let storage = MemoryStorage::from_bytes(graph);
+        self.neighbor_provider
+            .import_checked(&storage, "graph", Some(expected_start_point))?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+struct MemoryStorage(Arc<Mutex<Cursor<Vec<u8>>>>);
+
+impl MemoryStorage {
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(Mutex::new(Cursor::new(bytes))))
+    }
+
+    fn lock(&self) -> std::io::Result<std::sync::MutexGuard<'_, Cursor<Vec<u8>>>> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("in-memory graph writer lock was poisoned"))
+    }
+
+    fn into_bytes(self) -> std::io::Result<Vec<u8>> {
+        Ok(std::mem::take(self.lock()?.get_mut()))
+    }
+}
+
+impl Read for MemoryStorage {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.lock()?.read(buffer)
+    }
+}
+
+impl Write for MemoryStorage {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.lock()?.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.lock()?.flush()
+    }
+}
+
+impl Seek for MemoryStorage {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.lock()?.seek(position)
+    }
+}
+
+impl StorageReadProvider for MemoryStorage {
+    type Reader = Self;
+
+    fn open_reader(&self, _item_identifier: &str) -> std::io::Result<Self::Reader> {
+        self.lock()?.set_position(0);
+        Ok(self.clone())
+    }
+
+    fn get_length(&self, _item_identifier: &str) -> std::io::Result<u64> {
+        Ok(self.lock()?.get_ref().len() as u64)
+    }
+
+    fn exists(&self, _item_identifier: &str) -> bool {
+        true
+    }
+}
+
+impl StorageWriteProvider for MemoryStorage {
+    type Writer = Self;
+
+    fn open_writer(&self, _item_identifier: &str) -> std::io::Result<Self::Writer> {
+        Ok(self.clone())
+    }
+
+    fn create_for_write(&self, _item_identifier: &str) -> std::io::Result<Self::Writer> {
+        let mut cursor = self.lock()?;
+        cursor.set_position(0);
+        cursor.get_mut().clear();
+        Ok(self.clone())
+    }
+
+    fn delete(&self, _item_identifier: &str) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Allow `&DefaultProvider` to implement `IntoIter`.
@@ -687,6 +786,34 @@ mod tests {
         common::{NoStore, TableBasedDeletes},
         inmem::CreateFullPrecision,
     };
+
+    #[test]
+    fn graph_bytes_round_trip() {
+        let create = || {
+            DefaultProvider::<_, _, _, DefaultContext>::new_empty(
+                DefaultProviderParameters::simple(3, 2, Metric::L2, 2),
+                CreateFullPrecision::<f32>::new(2, None),
+                NoStore,
+                TableBasedDeletes,
+            )
+            .unwrap()
+        };
+        let original = create();
+        original.neighbors().set_neighbors_sync(0, &[2, 1]).unwrap();
+        original.neighbors().set_neighbors_sync(3, &[0]).unwrap();
+        let bytes = original.export_graph(3).unwrap();
+        let restored = create();
+        let empty = restored.export_graph(3).unwrap();
+        assert_ne!(empty, bytes);
+        assert!(restored.import_graph(bytes.clone(), 2).is_err());
+        let mut invalid = bytes.clone();
+        invalid[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(restored.import_graph(invalid, 3).is_err());
+        assert!(restored.import_graph(bytes[1..].to_vec(), 3).is_err());
+        assert_eq!(restored.export_graph(3).unwrap(), empty);
+        restored.import_graph(bytes.clone(), 3).unwrap();
+        assert_eq!(restored.export_graph(3).unwrap(), bytes);
+    }
 
     #[tokio::test]
     async fn test_data_provider_and_delete_interface() {

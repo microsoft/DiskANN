@@ -22,6 +22,9 @@ pub mod common;
 
 pub mod index;
 
+#[cfg(feature = "ivf")]
+pub mod ivf;
+
 pub mod storage;
 
 #[cfg(any(test, feature = "testing"))]

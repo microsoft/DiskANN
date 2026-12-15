@@ -74,6 +74,18 @@ pub enum QueryComputerError {
     FullPrecisionConversionErr(#[from] Box<dyn std::error::Error + Send + Sync>),
 }
 
+#[derive(Debug, Clone, Copy, Error)]
+pub enum CodeImportError {
+    #[error("compressed code payload length is not a multiple of {bytes_per_code}")]
+    MisalignedPayload { bytes_per_code: usize },
+    #[error("compressed code range {start}..{end} exceeds provider capacity {capacity}")]
+    CapacityExceeded {
+        start: usize,
+        end: usize,
+        capacity: usize,
+    },
+}
+
 //////////////
 // Provider //
 //////////////
@@ -205,6 +217,60 @@ impl SphericalStore {
 
     pub fn prefetch_lookahead(&self) -> usize {
         self.prefetch_lookahead
+    }
+
+    /// Serializes the spherical quantizer plan using its canonical FlatBuffer encoding.
+    pub fn export_quantizer(&self) -> Result<Vec<u8>, AllocatorError> {
+        Ok(self.plan.serialize(GlobalAllocator)?.to_vec())
+    }
+
+    /// Returns the canonical compressed code for one allocated vector slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `index` is outside [`Self::total`].
+    pub fn code(&self, index: usize) -> &[u8] {
+        // SAFETY: Spherical codes are plain bytes. Export requires exclusive ownership of the
+        // surrounding index, so no writer can race this read.
+        unsafe { self.data.get_slice(index) }
+    }
+
+    /// Imports canonical compressed codes into consecutive slots starting at zero.
+    pub fn import_codes(&mut self, codes: &[u8]) -> Result<usize, CodeImportError> {
+        self.import_codes_at(0, codes)
+    }
+
+    /// Imports canonical compressed codes into consecutive slots starting at `start`.
+    pub fn import_codes_at(
+        &mut self,
+        start: usize,
+        codes: &[u8],
+    ) -> Result<usize, CodeImportError> {
+        let bytes_per_code = self.bytes();
+        if !codes.len().is_multiple_of(bytes_per_code) {
+            return Err(CodeImportError::MisalignedPayload { bytes_per_code });
+        }
+        let code_count = codes.len() / bytes_per_code;
+        let capacity = self.total();
+        let end = start
+            .checked_add(code_count)
+            .ok_or(CodeImportError::CapacityExceeded {
+                start,
+                end: usize::MAX,
+                capacity,
+            })?;
+        if end > capacity {
+            return Err(CodeImportError::CapacityExceeded {
+                start,
+                end,
+                capacity,
+            });
+        }
+        for (index, code) in (start..end).zip(codes.chunks_exact(bytes_per_code)) {
+            // SAFETY: Every index is below capacity and import happens before publication.
+            unsafe { self.data.get_mut_slice(index) }.copy_from_slice(code);
+        }
+        Ok(code_count)
     }
 }
 
@@ -794,6 +860,48 @@ mod tests {
                 v.len(),
             );
         }
+    }
+
+    #[test]
+    fn exports_quantizer_and_canonical_codes() {
+        let mut rng = StdRng::seed_from_u64(0x721e3de995bc908c);
+        let data = dataset(5, 30, &mut rng);
+        let store = make_store::<2>(data.as_view(), SupportedMetric::SquaredL2, &mut rng);
+
+        for index in 0..data.nrows() {
+            store
+                .set_vector(index, data.get_row(index).unwrap())
+                .unwrap();
+        }
+
+        let quantizer = store.export_quantizer().unwrap();
+        let restored =
+            spherical::iface::try_deserialize::<GlobalAllocator, _>(&quantizer, GlobalAllocator)
+                .unwrap();
+        assert_eq!(restored.bytes(), store.bytes());
+        assert_eq!(restored.dim(), store.output_dim());
+        assert_eq!(store.code(0).len(), store.bytes());
+        assert_ne!(store.code(0), store.code(1));
+
+        let mut target = make_store::<2>(data.as_view(), SupportedMetric::SquaredL2, &mut rng);
+        let codes = [store.code(0), store.code(1)].concat();
+        assert_eq!(target.import_codes(&codes).unwrap(), 2);
+        assert_eq!(target.import_codes_at(3, &codes).unwrap(), 2);
+        assert!(matches!(
+            target.import_codes(&codes[1..]),
+            Err(CodeImportError::MisalignedPayload { .. })
+        ));
+        for start in [4, usize::MAX] {
+            assert!(matches!(
+                target.import_codes_at(start, &codes),
+                Err(CodeImportError::CapacityExceeded { .. })
+            ));
+        }
+        for start in [0, 3] {
+            assert_eq!(target.code(start), store.code(0));
+            assert_eq!(target.code(start + 1), store.code(1));
+        }
+        assert!(target.code(2).iter().all(|&byte| byte == 0));
     }
 
     #[test]

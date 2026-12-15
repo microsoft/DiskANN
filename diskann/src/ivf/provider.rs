@@ -3,19 +3,23 @@
  * Licensed under the MIT license.
  */
 
-//! A reference in-memory provider for testing IVF algorithm contracts.
+//! An in-memory IVF provider with squared-L2 centroid selection and scanning.
 
+#[cfg(any(test, feature = "testing"))]
+use std::sync::atomic::AtomicUsize;
 use std::{
     cmp,
     collections::{BTreeMap, BTreeSet},
+    io::Read,
     num::NonZeroUsize,
     ops::Range,
     sync::{
         Arc, PoisonError, RwLock, RwLockReadGuard,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
+use diskann_quantization::Parallelism;
 use diskann_utils::{
     future::SendFuture,
     views::rowmajor::{self, Matrix},
@@ -23,11 +27,13 @@ use diskann_utils::{
 use diskann_vector::{PureDistanceFunction, distance::SquaredL2};
 use thiserror::Error;
 
+#[cfg(any(test, feature = "testing"))]
+use crate::internal::counter::Counter;
 use crate::{
     ANNResult, convert_error,
     error::message,
-    internal::counter::Counter,
     ivf::{
+        Config, insert_batch,
         region::{self, List},
         traits::{self, Accumulator, ScanStats},
     },
@@ -37,7 +43,7 @@ use crate::{
 // Provider //
 //////////////
 
-/// A reference provider for IVF algorithm tests.
+/// An in-memory provider for IVF builds and searches.
 ///
 /// * Only one build can be live; successful finish publishes its changes atomically.
 /// * Each scan reads one published state. Publication waits for active scans.
@@ -45,12 +51,14 @@ use crate::{
 /// Regions enforce filled-list access; see [`Region`] for read/write visibility.
 /// Use [`Snapshot::is_consistent`] to check the final state.
 ///
-/// Counters and one-shot faults support protocol and recovery assertions.
+/// The `testing` feature enables counters and one-shot faults.
 #[derive(Debug)]
 pub struct Provider {
     published: RwLock<Snapshot>,
     building: AtomicBool,
+    #[cfg(any(test, feature = "testing"))]
     counters: Counters,
+    #[cfg(any(test, feature = "testing"))]
     fault: Option<Fault>,
 }
 
@@ -62,7 +70,9 @@ impl Provider {
         Self {
             published: RwLock::new(snapshot),
             building: AtomicBool::new(false),
+            #[cfg(any(test, feature = "testing"))]
             counters: Counters::new(),
+            #[cfg(any(test, feature = "testing"))]
             fault: None,
         }
     }
@@ -79,6 +89,7 @@ impl Provider {
     }
 
     /// Fail the zero-based `nth` subsequent call of kind `call`, once.
+    #[cfg(any(test, feature = "testing"))]
     pub fn with_fault(self, call: Call, nth: usize) -> Self {
         Self {
             fault: Some(Fault::new(call, nth)),
@@ -98,21 +109,126 @@ impl Provider {
         Arc::new(self.with_snapshot(Snapshot::clone))
     }
 
+    /// Export one published state, excluding in-flight builds and runtime instrumentation.
+    /// Build configuration and external row mappings belong to the caller.
+    ///
+    /// Version 1 uses little-endian `u32` and `f32` words. After `IVF\x01`, dimension,
+    /// next list ID and list count, each list stores its ID, member count, centroid,
+    /// then each member's ID and vector in scan order.
+    pub fn export_ivf(&self) -> ANNResult<Vec<u8>> {
+        self.export_ivf_with(|_, _, _| {})
+    }
+
+    /// Export the same bytes as [`Self::export_ivf`], reporting the range of each complete
+    /// list record in graph-node order. The callback runs under the snapshot read lock.
+    pub fn export_ivf_with(
+        &self,
+        visit: impl FnMut(u32, &StoredList, Range<usize>),
+    ) -> ANNResult<Vec<u8>> {
+        self.with_snapshot(|snapshot| snapshot.encode(visit))
+    }
+
+    /// Restore a new provider from [`Self::export_ivf`] bytes. Invalid or incomplete
+    /// payloads fail before any state is published.
+    pub fn import_ivf(bytes: &[u8]) -> ANNResult<Self> {
+        Ok(Self::new(Snapshot::decode(bytes)?))
+    }
+
+    /// Build a new snapshot with point IDs assigned in input order, starting at zero.
+    pub async fn from_vectors<V: AsRef<[f32]>>(
+        config: &Config,
+        vectors: &[V],
+        parallelism: Parallelism,
+    ) -> ANNResult<Self> {
+        let points = vectors
+            .iter()
+            .enumerate()
+            .map(|(index, vector)| {
+                let id = u32::try_from(index).map_err(|_| message!("point IDs are exhausted"))?;
+                Ok((id, vector.as_ref()))
+            })
+            .collect::<ANNResult<Vec<_>>>()?;
+        Self::build_snapshot(Snapshot::new(config.dim()), config, &points, parallelism).await
+    }
+
+    /// Create a new snapshot without modifying the source. Deletes use internal point IDs;
+    /// inserting a deleted ID in the same operation replaces its vector. Surviving IDs are stable.
+    /// Unknown or repeated deletes and conflicting inserts fail the operation.
+    pub async fn consolidate(
+        &self,
+        config: &Config,
+        inserts: &[(u32, &[f32])],
+        deletes: &[u32],
+        parallelism: Parallelism,
+    ) -> ANNResult<Self> {
+        let mut snapshot = self.with_snapshot(Snapshot::clone);
+        if snapshot.dim != config.dim().get() {
+            return Err(message!("IVF configuration dimension mismatch"));
+        }
+        for id in deletes {
+            if snapshot.vectors.remove(id).is_none() {
+                return Err(message!("cannot delete missing point {id}"));
+            }
+        }
+        if !deletes.is_empty() {
+            snapshot.lists.retain(|_, list| {
+                list.members.retain(|id| snapshot.vectors.contains_key(id));
+                !list.members.is_empty()
+            });
+        }
+        Self::build_snapshot(snapshot, config, inserts, parallelism).await
+    }
+
+    async fn build_snapshot(
+        mut snapshot: Snapshot,
+        config: &Config,
+        points: &[(u32, &[f32])],
+        parallelism: Parallelism,
+    ) -> ANNResult<Self> {
+        if snapshot.lists.is_empty()
+            && let Some((_, first)) = points.first()
+        {
+            let id = snapshot.next_id;
+            snapshot.next_id = id
+                .checked_add(1)
+                .ok_or_else(|| message!("list IDs are exhausted"))?;
+            snapshot.lists.insert(
+                id,
+                StoredList {
+                    centroid: first.to_vec(),
+                    members: Vec::new(),
+                },
+            );
+        }
+        let provider = Self::new(snapshot);
+        for batch in points.chunks(config.split_threshold().get()) {
+            insert_batch(config, Build::new(&provider)?, batch, parallelism).await?;
+        }
+        Ok(provider)
+    }
+
     /// Return the calls served so far, including failed ones and those of abandoned builds.
     ///
     /// Each count is read separately, so calls made meanwhile may show in some counts and not
     /// in others.
+    #[cfg(any(test, feature = "testing"))]
     pub fn metrics(&self) -> Metrics {
         self.counters.metrics()
     }
 
     /// Count a call of kind `call`, and fail it if it is the faulty one.
+    #[cfg(any(test, feature = "testing"))]
     fn enter(&self, call: Call) -> ANNResult<()> {
         self.counters.get(call).increment();
         match &self.fault {
             Some(fault) => fault.check(call),
             None => Ok(()),
         }
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    fn enter(&self, _call: Call) -> ANNResult<()> {
+        Ok(())
     }
 
     /// Wait for current readers, then apply the entire build in place.
@@ -194,6 +310,7 @@ impl Call {
 /// Provider calls and point distances accumulated across operations.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
+#[cfg(any(test, feature = "testing"))]
 pub struct Metrics {
     pub route: usize,
     pub find: usize,
@@ -274,6 +391,7 @@ impl Metrics {
 
 /// The calls a provider serves, counted atomically.
 #[derive(Debug)]
+#[cfg(any(test, feature = "testing"))]
 struct Counters {
     route: Counter,
     find: Counter,
@@ -288,6 +406,7 @@ struct Counters {
     distances: Counter,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Counters {
     fn new() -> Self {
         Self {
@@ -343,6 +462,7 @@ impl Counters {
 
 /// A one-shot fault counted independently for one call kind.
 #[derive(Debug)]
+#[cfg(any(test, feature = "testing"))]
 struct Fault {
     call: Call,
     nth: usize,
@@ -350,6 +470,7 @@ struct Fault {
     seen: AtomicUsize,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Fault {
     fn new(call: Call, nth: usize) -> Self {
         Self {
@@ -386,6 +507,86 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    const MAGIC: &[u8; 4] = b"IVF\x01";
+
+    fn encode(&self, mut visit: impl FnMut(u32, &StoredList, Range<usize>)) -> ANNResult<Vec<u8>> {
+        self.is_consistent()?;
+        let mut bytes = Self::MAGIC.to_vec();
+        let word = |value| u32::try_from(value).map_err(|_| message!("IVF size exceeds u32"));
+        bytes.extend(word(self.dim)?.to_le_bytes());
+        bytes.extend(self.next_id.to_le_bytes());
+        bytes.extend(word(self.lists.len())?.to_le_bytes());
+        for (&id, list) in &self.lists {
+            let start = bytes.len();
+            bytes.extend(id.to_le_bytes());
+            bytes.extend(word(list.members.len())?.to_le_bytes());
+            bytes.extend(list.centroid.iter().flat_map(|value| value.to_le_bytes()));
+            for member in &list.members {
+                bytes.extend(member.to_le_bytes());
+                bytes.extend(
+                    self.vectors[member]
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes()),
+                );
+            }
+            visit(id, list, start..bytes.len());
+        }
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> ANNResult<Self> {
+        fn word(input: &mut &[u8]) -> ANNResult<u32> {
+            let mut bytes = [0; 4];
+            input.read_exact(&mut bytes)?;
+            Ok(u32::from_le_bytes(bytes))
+        }
+
+        let mut input = bytes
+            .strip_prefix(Self::MAGIC)
+            .ok_or_else(|| message!("invalid IVF format or version"))?;
+        let dim = NonZeroUsize::new(word(&mut input)? as usize)
+            .ok_or_else(|| message!("zero IVF dimension"))?;
+        let mut snapshot = Self::new(dim);
+        snapshot.next_id = word(&mut input)?;
+        let vector = |input: &mut &[u8]| -> ANNResult<Vec<f32>> {
+            if dim.get() > input.len() / size_of::<f32>() {
+                return Err(message!("truncated IVF vector"));
+            }
+            (0..dim.get())
+                .map(|_| word(input).map(f32::from_bits))
+                .collect()
+        };
+        for _ in 0..word(&mut input)? {
+            let id = word(&mut input)?;
+            let count = word(&mut input)?;
+            let centroid = vector(&mut input)?;
+            let mut members = Vec::new();
+            for _ in 0..count {
+                let member = word(&mut input)?;
+                if snapshot
+                    .vectors
+                    .insert(member, vector(&mut input)?)
+                    .is_some()
+                {
+                    return Err(message!("duplicate IVF point {member}"));
+                }
+                members.push(member);
+            }
+            if snapshot
+                .lists
+                .insert(id, StoredList { centroid, members })
+                .is_some()
+            {
+                return Err(message!("duplicate IVF list {id}"));
+            }
+        }
+        if !input.is_empty() {
+            return Err(message!("trailing IVF bytes"));
+        }
+        snapshot.is_consistent()?;
+        Ok(snapshot)
+    }
+
     /// Construct a snapshot of `dim`-dimensional vectors with no lists.
     pub fn new(dim: NonZeroUsize) -> Self {
         Self {
@@ -769,6 +970,13 @@ impl Changes {
         let mut routed = BTreeMap::<u32, Vec<u32>>::new();
         let mut batch = BTreeSet::new();
         for &(id, vector) in points {
+            if vector.len() != base.dim {
+                return Err(message!(
+                    "point {id} has dimension {}, expected {}",
+                    vector.len(),
+                    base.dim
+                ));
+            }
             if self.vector(base, id).is_some() || !batch.insert(id) {
                 return Err(message!("point {id} already exists"));
             }
@@ -1077,6 +1285,7 @@ impl traits::SearchAccessor for Search<'_> {
                 centroid_cmps,
                 lists_scanned: 0,
             };
+            #[cfg(any(test, feature = "testing"))]
             let mut distances = self.provider.counters.distances.local();
             for (id, _) in nearest(lists, &self.query, nprobe.get(), |_| true) {
                 self.provider.enter(Call::Scan)?;
@@ -1084,6 +1293,7 @@ impl traits::SearchAccessor for Search<'_> {
                 for &member in members {
                     results.push(member, distance(&self.query, &vectors[&member]));
                 }
+                #[cfg(any(test, feature = "testing"))]
                 distances.increment_by(members.len());
                 stats.cmps += members.len();
                 stats.lists_scanned += 1;
@@ -1243,6 +1453,130 @@ mod tests {
     //----------//
     // Snapshot //
     //----------//
+
+    #[tokio::test]
+    async fn build_and_consolidate_saved_snapshots() {
+        let config = Config::new(
+            ONE,
+            NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
+            crate::ivf::ReassignCount::None,
+            ONE,
+        )
+        .unwrap();
+        let mode = Parallelism::Sequential;
+        let built = Provider::from_vectors(&config, &[[0.0], [1.0], [10.0], [11.0]], mode)
+            .await
+            .unwrap();
+        let bytes = built.export_ivf().unwrap();
+        let source = Provider::import_ivf(&bytes).unwrap();
+        assert!(source.snapshot().lists().len() > 1);
+        let updated = source
+            .consolidate(&config, &[(42, &[8.0]), (2, &[9.0])], &[1, 2], mode)
+            .await
+            .unwrap();
+        let restored = Provider::import_ivf(&updated.export_ivf().unwrap()).unwrap();
+        let state = restored.snapshot();
+        assert_eq!(state.vector(1), None);
+        assert_eq!(state.vector(2), Some(&[9.0][..]));
+        assert_eq!(state.vector(3), Some(&[11.0][..]));
+        assert_eq!(state.vector(42), Some(&[8.0][..]));
+        assert!(
+            source
+                .consolidate(&config, &[], &[1, 1], mode)
+                .await
+                .is_err()
+        );
+        assert!(
+            source
+                .consolidate(&config, &[(0, &[7.0])], &[1], mode)
+                .await
+                .is_err()
+        );
+        assert!(
+            source
+                .consolidate(&config, &[(5, &[])], &[], mode)
+                .await
+                .is_err()
+        );
+        assert_eq!(source.export_ivf().unwrap(), bytes);
+        let empty = restored
+            .consolidate(&config, &[], &[0, 2, 3, 42], mode)
+            .await
+            .unwrap();
+        assert!(empty.snapshot().lists().is_empty());
+        let fresh = empty
+            .consolidate(&config, &[(7, &[3.0])], &[], mode)
+            .await
+            .unwrap();
+        assert_eq!(fresh.snapshot().vector(7), Some(&[3.0][..]));
+    }
+
+    #[tokio::test]
+    async fn ivf_round_trip_preserves_published_search_and_build_state() {
+        use crate::ivf::{Config, ReassignCount, insert_batch};
+        use diskann_quantization::Parallelism;
+
+        let original = provider();
+        let config = Config::new(
+            ONE,
+            NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
+            ReassignCount::None,
+            ONE,
+        )
+        .unwrap();
+        let batch = [(77, &[2.0][..])];
+        let stats = insert_batch(
+            &config,
+            Build::new(&original).unwrap(),
+            &batch[..],
+            Parallelism::Sequential,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.splits, 1);
+        let bytes = original.export_ivf().unwrap();
+        let mut pending = Build::new(&original).unwrap();
+        route(&mut pending, &[(88, 10.5)]).await.unwrap();
+        assert_eq!(original.export_ivf().unwrap(), bytes);
+        let restored = Provider::import_ivf(&bytes).unwrap();
+        assert_eq!(restored.snapshot(), original.snapshot());
+        assert_eq!(restored.export_ivf().unwrap(), bytes);
+        assert_eq!(
+            scan(&Search::new(&restored, &[1.5]), 3).await.unwrap(),
+            scan(&Search::new(&original, &[1.5]), 3).await.unwrap()
+        );
+        pending.finish().await.unwrap();
+        let mut resumed = Build::new(&restored).unwrap();
+        route(&mut resumed, &[(88, 10.5)]).await.unwrap();
+        resumed.finish().await.unwrap();
+        assert_eq!(restored.snapshot(), original.snapshot());
+    }
+
+    #[test]
+    fn ivf_rejects_malformed_payloads() {
+        let mut bytes = Provider::line(&[(1.0, &[2.0]), (3.0, &[4.0])])
+            .export_ivf()
+            .unwrap();
+        for end in 0..bytes.len() {
+            assert!(Provider::import_ivf(&bytes[..end]).is_err());
+        }
+        for (offset, value, expected) in [
+            (0, 0u32, "format"),
+            (4, 0, "dimension"),
+            (4, u32::MAX, "truncated"),
+            (8, 1, "next list ID"),
+            (36, 0, "duplicate IVF list"),
+            (48, 0, "duplicate IVF point"),
+        ] {
+            let mut invalid = bytes.clone();
+            invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert_fails(Provider::import_ivf(&invalid), expected);
+        }
+        bytes.push(0);
+        assert_fails(Provider::import_ivf(&bytes), "trailing");
+    }
 
     #[test]
     fn from_lists_populates_prescribed_lists_with_zero_metrics() {

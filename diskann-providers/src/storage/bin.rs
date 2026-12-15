@@ -262,6 +262,9 @@ where
     while position < file_size {
         num_points += 1;
         let num_neighbors: i64 = file.read_u32::<LittleEndian>()?.into();
+        if num_neighbors as usize > max_degree {
+            return Err(ANNError::message("graph adjacency exceeds declared degree"));
+        }
         // Seek forward this amount.
         let seek_amount: i64 = num_neighbors * (std::mem::size_of::<u32>() as i64);
 

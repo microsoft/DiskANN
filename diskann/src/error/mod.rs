@@ -12,12 +12,12 @@ pub use ranked::{ErrorExt, Infallible, NeverTransient, RankedError, ToRanked, Tr
 pub trait StandardError: std::error::Error + Send + Sync + 'static + Into<ANNError> {}
 impl<T> StandardError for T where T: std::error::Error + Send + Sync + 'static + Into<ANNError> {}
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "testing", feature = "ivf"))]
 macro_rules! message {
     ($($args:tt)*) => {
         $crate::ANNError::message(format!($($args)*))
     };
 }
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "testing", feature = "ivf"))]
 pub(crate) use message;
