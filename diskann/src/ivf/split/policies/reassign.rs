@@ -52,7 +52,7 @@ impl<A> Linked<A> {
         I: Copy,
         L: Copy + Debug + Send + Sync + 'static,
         R: Region<I, L>,
-        A: for<'a> Assign<R::VectorsRef<'a>, f32>,
+        A: for<'a> Assign<R::VectorsRef<'a>>,
     {
         let get = |list: L| {
             region
@@ -80,7 +80,7 @@ impl<A> Linked<A> {
                 if dst != i {
                     moves.push((id, dst));
                 }
-            });
+            })?;
 
         Ok(moves)
     }
@@ -91,7 +91,7 @@ where
     I: Copy + Send,
     L: Copy + Debug + Send + Sync + 'static,
     R: Region<I, L>,
-    A: for<'a> Assign<R::VectorsRef<'a>, f32>,
+    A: for<'a> Assign<R::VectorsRef<'a>>,
 {
     type Error = ANNError;
 

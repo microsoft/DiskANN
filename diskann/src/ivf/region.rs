@@ -19,8 +19,8 @@ use crate::ANNResult;
 /// The centroid and members of one filled list.
 #[derive(Debug)]
 pub struct List<'a, I> {
-    /// Floating point representation for the centroid of the list.
-    pub centroid: &'a [f32],
+    /// Canonical MinMax8 code for the centroid of the list.
+    pub centroid: &'a [u8],
     /// Internal IDs of the members, including appends made earlier in the operation.
     pub members: &'a [I],
 }
@@ -55,7 +55,7 @@ pub trait Region<I, L>: Send + Sync {
     fn get_vectors(&self, i: L) -> Option<Self::Vectors<'_>>;
 
     /// Record a new list with its centroid and complete membership, and return its ID.
-    fn create(&mut self, centroid: &[f32], members: &[I]) -> ANNResult<L>;
+    fn create(&mut self, centroid: &[u8], members: &[I]) -> ANNResult<L>;
 
     /// Retire list `i`, superseding earlier changes to its membership.
     fn retire(&mut self, i: L) -> ANNResult<()>;

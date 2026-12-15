@@ -123,9 +123,20 @@ fn assert_insert_transition(
     // Consistency guarantees that each stored vector belongs to exactly one list.
     after.is_consistent().unwrap();
     assert_eq!(after.vectors().len(), before.vectors().len() + points.len());
-    let existing = before.vectors().iter().map(|(&id, v)| (id, v.as_slice()));
-    for (id, vector) in existing.chain(points.iter().copied()) {
-        assert_eq!(after.vector(id), Some(vector), "vector of point {id}");
+    for (&id, code) in before.vectors() {
+        assert_eq!(
+            after.vector_code(id),
+            Some(code.as_slice()),
+            "vector of point {id}"
+        );
+    }
+    let codec = crate::ivf::provider::MinMax8Codec::new(NonZeroUsize::new(after.dim()).unwrap());
+    for &(id, vector) in points {
+        assert_eq!(
+            after.vector_code(id).unwrap(),
+            codec.encode(vector).unwrap(),
+            "vector of point {id}"
+        );
     }
 
     assert_eq!(
@@ -176,7 +187,7 @@ fn assert_protocol(
         for child in linked.clone() {
             linked.extend(nearest_lists(
                 after,
-                after.lists()[&child].centroid(),
+                &after.lists()[&child].centroid(),
                 neighbors,
                 |id| family(id) != family(child),
             ));

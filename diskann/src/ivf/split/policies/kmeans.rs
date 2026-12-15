@@ -7,7 +7,7 @@
 
 use std::{fmt::Debug, num::NonZeroUsize};
 
-use diskann_quantization::{Parallelism, algorithms::kmeans::lloyds::lloyds};
+use diskann_quantization::Parallelism;
 use diskann_utils::{
     Reborrow,
     views::rowmajor::{self, Matrix, MatrixMut},
@@ -18,6 +18,7 @@ use crate::{
     ANNError, ANNResult,
     error::{ErrorContext, IntoANNResult},
     ivf::{
+        provider::MinMax8Codec,
         region::{AsMatRef, Region},
         split::Split,
     },
@@ -54,8 +55,8 @@ pub(crate) trait Seed: Sync {
     /// Fill every row of `centers` with an initial centroid for `points`.
     fn seed(
         &self,
-        points: rowmajor::Ref<'_, f32>,
-        centers: rowmajor::Mut<'_, f32>,
+        points: rowmajor::Ref<'_, u8>,
+        centers: rowmajor::Mut<'_, u8>,
     ) -> Result<(), Self::Error>;
 }
 
@@ -70,8 +71,8 @@ impl Seed for FirstPoints {
 
     fn seed(
         &self,
-        points: rowmajor::Ref<'_, f32>,
-        mut centers: rowmajor::Mut<'_, f32>,
+        points: rowmajor::Ref<'_, u8>,
+        mut centers: rowmajor::Mut<'_, u8>,
     ) -> Result<(), Self::Error> {
         debug_assert!(points.ncols() == centers.ncols());
 
@@ -99,7 +100,7 @@ impl Seed for FirstPoints {
 /// The children fitted to one parent.
 struct Children<I> {
     // Centroids of the children
-    centroids: rowmajor::Owned<f32>,
+    centroids: rowmajor::Owned<u8>,
     // Groups mapping members to centroid index; indexed by `centroid`
     members: Groups<I>,
 }
@@ -152,8 +153,8 @@ impl<A, S: Seed> KMeansSplit<A, S> {
         I: Copy,
         L: Copy + Debug + Send + Sync + 'static,
         R: Region<I, L>,
-        A: for<'a> Assign<R::VectorsRef<'a>, f32>,
-        for<'a> R::VectorsRef<'a>: AsMatRef<'a, f32>,
+        A: for<'a> Assign<R::VectorsRef<'a>>,
+        for<'a> R::VectorsRef<'a>: AsMatRef<'a, u8>,
     {
         let view = region
             .get_list(parent)
@@ -165,12 +166,16 @@ impl<A, S: Seed> KMeansSplit<A, S> {
 
         let points = vectors.reborrow().as_view();
 
-        let mut centroids = rowmajor::Owned::try_from_element(self.k.get(), self.dim.get(), 0.0)?;
+        let codec = MinMax8Codec::new(self.dim);
+        let mut centroids = rowmajor::Owned::try_from_element(self.k.get(), codec.width(), 0u8)?;
 
         if points.ncols() != centroids.ncols() {
             return Err(FitError::DimensionMismatch {
-                expected: centroids.ncols(),
-                got: points.ncols(),
+                expected: self.dim.get(),
+                got: diskann_quantization::minmax::MinMaxCompensation::read_dimension(
+                    view.centroid,
+                )
+                .map_err(|error| ANNError::message(error.to_string()))?,
             }
             .into());
         }
@@ -180,7 +185,33 @@ impl<A, S: Seed> KMeansSplit<A, S> {
             .into_ann_result()
             .with_context(|| format!("while seeding list {parent:?}"))?;
 
-        let _ = lloyds(points, centroids.as_view_mut(), self.iterations.get());
+        let mut sums = rowmajor::Owned::try_from_element(self.k.get(), self.dim.get(), 0.0f32)?;
+        let mut counts = vec![0usize; self.k.get()];
+        for _ in 0..self.iterations.get() {
+            sums.as_mut_slice().fill(0.0);
+            counts.fill(0);
+            let candidates: Vec<_> = centroids.rows().enumerate().collect();
+            for point in points.rows() {
+                let child = NearestCentroid::nearest(&codec, point, &candidates)?;
+                counts[child] += 1;
+                let sum = sums
+                    .get_row_mut(child)
+                    .ok_or_else(|| ANNError::message("invalid cluster index"))?;
+                codec.accumulate(point, sum)?;
+            }
+            let mut changed = false;
+            for ((sum, &count), center) in sums.rows_mut().zip(&counts).zip(centroids.rows_mut()) {
+                for value in sum.iter_mut() {
+                    *value /= count.max(1) as f32;
+                }
+                let code = codec.encode(sum)?;
+                changed |= center != code.as_slice();
+                center.copy_from_slice(&code);
+            }
+            if !changed {
+                break;
+            }
+        }
 
         // Each point moves to one of the parent's own children, chosen by `A`.
         let candidates: Vec<_> = centroids.rows().enumerate().collect();
@@ -190,7 +221,7 @@ impl<A, S: Seed> KMeansSplit<A, S> {
         self.assign
             .assign(view.members, vectors.reborrow(), &candidates, |id, c| {
                 members.push(id, c)
-            });
+            })?;
 
         Ok(Children {
             members: members.group(),
@@ -208,9 +239,9 @@ where
     I: Copy + Send,
     L: Copy + Debug + Send + Sync + 'static,
     R: Region<I, L>,
-    A: for<'a> Assign<R::VectorsRef<'a>, f32>,
+    A: for<'a> Assign<R::VectorsRef<'a>>,
     S: Seed,
-    for<'a> R::VectorsRef<'a>: AsMatRef<'a, f32>,
+    for<'a> R::VectorsRef<'a>: AsMatRef<'a, u8>,
 {
     type Error = ANNError;
 
@@ -257,8 +288,8 @@ where
 mod tests {
     use super::*;
 
-    fn points(nrows: usize) -> rowmajor::Owned<f32> {
-        let data: Vec<f32> = (0..nrows).flat_map(|i| [i as f32, -(i as f32)]).collect();
+    fn points(nrows: usize) -> rowmajor::Owned<u8> {
+        let data: Vec<u8> = (0..nrows).flat_map(|index| [index as u8, 0]).collect();
         rowmajor::Owned::try_from_data(data.into(), nrows, 2).unwrap()
     }
 
@@ -266,7 +297,7 @@ mod tests {
     fn first_points_copies_the_leading_rows() {
         let points = points(3);
         for k in [2, 3] {
-            let mut centers = rowmajor::Owned::try_from_element(k, 2, -1.0).unwrap();
+            let mut centers = rowmajor::Owned::try_from_element(k, 2, u8::MAX).unwrap();
             FirstPoints
                 .seed(points.as_view(), centers.as_view_mut())
                 .unwrap();
@@ -276,13 +307,13 @@ mod tests {
 
     #[test]
     fn first_points_needs_as_many_points_as_centroids() {
-        let mut centers = rowmajor::Owned::try_from_element(3, 2, -1.0).unwrap();
+        let mut centers = rowmajor::Owned::try_from_element(3, 2, u8::MAX).unwrap();
         let err = FirstPoints
             .seed(points(2).as_view(), centers.as_view_mut())
             .unwrap_err();
         assert_eq!(err.to_string(), "Expected at least 3 points to seed, got 2");
         assert!(
-            centers.as_slice().iter().all(|&x| x == -1.0),
+            centers.as_slice().iter().all(|&x| x == u8::MAX),
             "the centroids should be untouched"
         );
     }

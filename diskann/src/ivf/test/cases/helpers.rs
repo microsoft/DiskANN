@@ -12,12 +12,12 @@ use std::{
 };
 
 use diskann_quantization::Parallelism;
-use diskann_vector::{PureDistanceFunction, distance::SquaredL2};
 
 use crate::{
     ANNResult,
     ivf::{
         self, Config, ReassignCount, SearchStats,
+        provider::MinMax8Codec,
         region::Region as _,
         test::{
             assert_fails,
@@ -156,11 +156,13 @@ pub(super) fn nearest_lists(
     nprobe: usize,
     accept: impl Fn(u32) -> bool,
 ) -> Vec<u32> {
+    let codec = MinMax8Codec::new(NonZeroUsize::new(snapshot.dim()).unwrap());
+    let query = codec.encode(query).unwrap();
     let mut lists: Vec<Neighbor<u32>> = snapshot
         .lists()
         .iter()
         .filter(|&(&id, _)| accept(id))
-        .map(|(&id, list)| Neighbor::new(id, SquaredL2::evaluate(query, list.centroid())))
+        .map(|(&id, list)| Neighbor::new(id, codec.distance(&query, list.centroid_code()).unwrap()))
         .collect();
     lists.sort_by(fast_distance_total);
     lists.into_iter().take(nprobe).map(|n| *n.id()).collect()
@@ -168,10 +170,19 @@ pub(super) fn nearest_lists(
 
 /// Rank every member of the `nprobe` nearest lists by distance and then point ID.
 fn scanned_brute_force(snapshot: &Snapshot, query: &[f32], nprobe: usize) -> Vec<Neighbor<u32>> {
+    let codec = MinMax8Codec::new(NonZeroUsize::new(snapshot.dim()).unwrap());
+    let code = codec.encode(query).unwrap();
     let mut neighbors: Vec<_> = nearest_lists(snapshot, query, nprobe, |_| true)
         .into_iter()
         .flat_map(|id| snapshot.lists()[&id].members().iter().copied())
-        .map(|id| Neighbor::new(id, SquaredL2::evaluate(query, snapshot.vector(id).unwrap())))
+        .map(|id| {
+            Neighbor::new(
+                id,
+                codec
+                    .distance(&code, snapshot.vector_code(id).unwrap())
+                    .unwrap(),
+            )
+        })
         .collect();
     neighbors.sort_by(fast_distance_total);
     neighbors

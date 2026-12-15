@@ -2,9 +2,11 @@
 //!
 //! Enable `diskann-providers/ivf`. Publish the two [`Artifacts`] blobs together.
 //! Query servers need only the routing blob and a [`PostingListProvider`] bound to
-//! the matching posting blob. Reads use squared L2; probing all lists is exhaustive.
-//! Consolidation is an offline operation: load the full posting snapshot, apply the
-//! changes and export a new pair. Existing readers can keep using the old pair.
+//! the matching posting blob. Version 2 stores both centroids and postings as MinMax8
+//! codes (one byte per coordinate plus 20 bytes per vector). Queries use squared L2
+//! on codes. Probing all lists scans every member but distances are still approximate.
+//! Offline consolidation loads the full posting snapshot as codes. Splits and
+//! reassignment preserve point codes; only new points and updated means are encoded.
 //!
 //! ```no_run
 //! use diskann::{ANNResult, ivf::{Config, provider::Provider, search}, utils::ONE};
@@ -43,20 +45,19 @@ use diskann::{
     ANNError, ANNResult,
     graph::{DiskANNIndex, config, search::Knn},
     ivf::{
-        provider::Provider,
+        provider::{MinMax8Codec, Provider},
         traits::{Accumulator, HasIds, ScanStats, SearchAccessor},
     },
     neighbor::Neighbor,
     provider::DefaultContext,
+    utils::VectorRepr,
 };
-use diskann_vector::{
-    PureDistanceFunction,
-    distance::{Metric, SquaredL2},
-};
+use diskann_vector::{DistanceFunction, distance::Metric};
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
+use crate::common::MinMax8;
 use crate::model::graph::provider::async_::{
     common::{FullPrecision, NoDeletes, NoStore, SetElementHelper},
     inmem::{
@@ -64,8 +65,8 @@ use crate::model::graph::provider::async_::{
     },
 };
 
-type Router = DiskANNIndex<FullPrecisionProvider<f32>>;
-const VERSION: u32 = 1;
+type Router = DiskANNIndex<FullPrecisionProvider<MinMax8>>;
+const VERSION: u32 = 2;
 const SEARCH_LIST: usize = 64;
 
 /// Store both blobs under the same immutable snapshot identity. `postings` is also a
@@ -92,30 +93,31 @@ struct Location {
 #[derive(Serialize, Deserialize)]
 struct Routing {
     directory: Directory,
-    centroids: Vec<Vec<f32>>,
+    centroids: Vec<Vec<u8>>,
     graph: Vec<u8>,
 }
 
 impl Directory {
-    fn router(&self, centroids: &[Vec<f32>]) -> ANNResult<Router> {
-        let dim = if centroids.is_empty() {
-            1
-        } else {
-            self.dim.get()
-        };
+    fn router(&self, centroids: &[Vec<u8>]) -> ANNResult<Router> {
         if self.version != VERSION
+            || self.dim.get() > u32::MAX as usize
             || self.lists.len() != centroids.len()
             || centroids.len() >= u32::MAX as usize
         {
             return Err(ANNError::message("invalid IVF directory"));
         }
+        let dim = if centroids.is_empty() {
+            NonZeroUsize::MIN
+        } else {
+            self.dim
+        };
+        let codec = MinMax8Codec::new(dim);
         let mut offset = 16;
         for (entry, centroid) in self.lists.iter().zip(centroids) {
-            let bytes = (dim as u64 + 1)
-                .checked_mul(4)
-                .and_then(|width| width.checked_mul(u64::from(entry.count) + 1))
+            let bytes = (codec.width() as u64 + 4)
+                .checked_mul(u64::from(entry.count) + 1)
                 .and_then(|size| size.checked_add(4));
-            if centroid.len() != dim
+            if centroid.len() != codec.width()
                 || entry.range.start != offset
                 || bytes != Some(entry.range.end.saturating_sub(offset))
             {
@@ -130,24 +132,26 @@ impl Directory {
             Metric::L2.into(),
         )
         .build()?;
-        let provider = FullPrecisionProvider::<f32>::new_empty(
+        let provider = FullPrecisionProvider::<MinMax8>::new_empty(
             DefaultProviderParameters::simple(
                 centroids.len(),
-                dim,
+                codec.width(),
                 Metric::L2,
                 config.max_degree_u32().get(),
             ),
-            CreateFullPrecision::new(dim, None),
+            CreateFullPrecision::new(codec.width(), None),
             NoStore,
             NoDeletes,
         )?;
-        let mut start = vec![0.0; dim];
+        let mut start = vec![0.0; dim.get()];
         for centroid in centroids {
-            for (value, coordinate) in start.iter_mut().zip(centroid) {
-                *value += coordinate / centroids.len() as f32;
-            }
+            codec.accumulate(centroid, &mut start)?;
         }
-        provider.set_start_points(std::iter::once(start.as_slice()))?;
+        for coordinate in &mut start {
+            *coordinate /= centroids.len().max(1) as f32;
+        }
+        let start = codec.encode(&start)?;
+        provider.set_start_points(std::iter::once(MinMax8::from_bytes(&start)))?;
         Ok(DiskANNIndex::new(config, provider, None))
     }
 }
@@ -160,13 +164,13 @@ impl Artifacts {
             .ok_or_else(|| ANNError::message("zero IVF dimension"))?;
         let mut lists = Vec::new();
         let mut centroids = Vec::new();
-        let postings = source.export_ivf_with(|id, list, range| {
+        let postings = source.export_ivf_with(|id, list, centroid, range| {
             lists.push(Location {
                 id,
                 count: list.members().len() as u32,
                 range: range.start as u64..range.end as u64,
             });
-            centroids.push(list.centroid().to_vec());
+            centroids.push(centroid.to_vec());
         })?;
         let directory = Directory {
             version: VERSION,
@@ -180,7 +184,7 @@ impl Artifacts {
                     &FullPrecision,
                     &DefaultContext,
                     &(node as u32),
-                    centroid.as_slice(),
+                    MinMax8::from_bytes(centroid),
                 )
                 .await?;
         }
@@ -199,6 +203,7 @@ impl Artifacts {
 struct Resident {
     directory: Directory,
     router: Router,
+    codec: MinMax8Codec,
 }
 
 impl Resident {
@@ -216,18 +221,24 @@ impl Resident {
             router
                 .provider()
                 .base_vectors
-                .set_element(&(node as u32), centroid)?;
+                .set_element(&(node as u32), MinMax8::from_bytes(centroid))?;
         }
         router
             .provider()
             .import_graph(graph, centroids.len() as u32)?;
-        Ok(Self { directory, router })
+        let codec = MinMax8Codec::new(directory.dim);
+        Ok(Self {
+            directory,
+            router,
+            codec,
+        })
     }
 
-    async fn route(&self, query: &[f32], nprobe: NonZeroUsize) -> ANNResult<(Vec<usize>, usize)> {
-        if query.len() != self.directory.dim.get() {
-            return Err(ANNError::message("IVF query dimension mismatch"));
-        }
+    async fn route(
+        &self,
+        query: &[MinMax8],
+        nprobe: NonZeroUsize,
+    ) -> ANNResult<(Vec<usize>, usize)> {
         let count = self.directory.lists.len();
         if nprobe.get() >= count {
             return Ok(((0..count).collect(), 0));
@@ -287,32 +298,35 @@ impl Default for ReadOptions {
 
 struct Posting {
     ids: Vec<u32>,
-    vectors: Vec<f32>,
+    codes: Vec<u8>,
 }
 
 impl Posting {
-    fn decode(entry: &Location, dim: usize, bytes: &[u8]) -> ANNResult<Self> {
-        let (words, remainder) = bytes.as_chunks::<4>();
-        if !remainder.is_empty()
-            || bytes.len() as u64 != entry.range.end - entry.range.start
-            || u32::from_le_bytes(words[0]) != entry.id
-            || u32::from_le_bytes(words[1]) != entry.count
+    fn decode(entry: &Location, codec: &MinMax8Codec, bytes: &[u8]) -> ANNResult<Self> {
+        let width = codec.width();
+        if bytes.len() as u64 != entry.range.end - entry.range.start
+            || bytes[..4] != entry.id.to_le_bytes()
+            || bytes[4..8] != entry.count.to_le_bytes()
         {
             return Err(ANNError::message(
                 "posting record does not match IVF directory",
             ));
         }
         let mut ids = Vec::with_capacity(entry.count as usize);
-        let mut vectors = Vec::with_capacity(entry.count as usize * dim);
-        for row in words[2 + dim..].chunks_exact(dim + 1) {
-            ids.push(u32::from_le_bytes(row[0]));
-            vectors.extend(row[1..].iter().copied().map(f32::from_le_bytes));
+        let mut codes = Vec::with_capacity(entry.count as usize * width);
+        for row in bytes[8 + width..].chunks_exact(4 + width) {
+            let (id, vector) = row
+                .split_first_chunk::<4>()
+                .ok_or_else(|| ANNError::message("missing IVF point ID"))?;
+            ids.push(u32::from_le_bytes(*id));
+            codec.validate(vector)?;
+            codes.extend_from_slice(vector);
         }
-        Ok(Self { ids, vectors })
+        Ok(Self { ids, codes })
     }
 
     fn bytes(&self) -> usize {
-        (self.ids.len() + self.vectors.len()) * 4
+        self.ids.len() * 4 + self.codes.len()
     }
 }
 
@@ -372,8 +386,11 @@ impl<P: PostingListProvider> GraphIvf<P> {
     }
 
     /// Pass the returned accessor to [`diskann::ivf::search`].
-    pub fn accessor<'a>(&'a self, query: &'a [f32]) -> Search<'a, P> {
-        Search { index: self, query }
+    pub fn accessor(&self, query: &[f32]) -> Search<'_, P> {
+        Search {
+            index: self,
+            query: self.resident.codec.encode(query),
+        }
     }
 
     async fn load(&self, group: Range<usize>) -> ANNResult<Vec<Arc<Posting>>> {
@@ -417,7 +434,7 @@ impl<P: PostingListProvider> GraphIvf<P> {
                 let end = (entry.range.end - range.start) as usize;
                 let posting = Arc::new(Posting::decode(
                     entry,
-                    directory.dim.get(),
+                    &self.resident.codec,
                     &bytes[begin..end],
                 )?);
                 *slot = Arc::downgrade(&posting);
@@ -434,7 +451,7 @@ impl<P: PostingListProvider> GraphIvf<P> {
 
 pub struct Search<'a, P> {
     index: &'a GraphIvf<P>,
-    query: &'a [f32],
+    query: ANNResult<Vec<u8>>,
 }
 
 impl<P> HasIds for Search<'_, P> {
@@ -449,7 +466,13 @@ impl<P: PostingListProvider> SearchAccessor for Search<'_, P> {
         results: &mut A,
     ) -> ANNResult<ScanStats> {
         let index = self.index;
-        let (nodes, centroid_cmps) = index.resident.route(self.query, nprobe).await?;
+        let code = self
+            .query
+            .as_deref()
+            .map_err(|error| ANNError::message(error.to_string()))?;
+        let query = MinMax8::from_bytes(code);
+        let (nodes, centroid_cmps) = index.resident.route(query, nprobe).await?;
+        let distance = MinMax8::distance(Metric::L2, Some(index.resident.directory.dim.get()));
         let mut stats = ScanStats {
             centroid_cmps,
             cmps: centroid_cmps,
@@ -476,9 +499,14 @@ impl<P: PostingListProvider> SearchAccessor for Search<'_, P> {
                 for (&id, vector) in posting
                     .ids
                     .iter()
-                    .zip(posting.vectors.chunks_exact(self.query.len()))
+                    .zip(posting.codes.chunks_exact(code.len()))
                 {
-                    results.push(id, SquaredL2::evaluate(self.query, vector));
+                    results.push(
+                        id,
+                        distance
+                            .evaluate_similarity(query, MinMax8::from_bytes(vector))
+                            .max(0.0),
+                    );
                 }
                 stats.cmps += posting.ids.len();
             }
@@ -523,7 +551,7 @@ mod tests {
             &blobs.routing,
             reader,
             ReadOptions {
-                cache_bytes: 40,
+                cache_bytes: 125,
                 ..Default::default()
             },
         )
@@ -542,7 +570,7 @@ mod tests {
         {
             let reads = index.source.reads.lock().unwrap();
             assert_eq!(reads.len(), 1);
-            assert_eq!(reads[0], 76..96);
+            assert_eq!(reads[0], 178..232);
         }
         let mut output = Vec::new();
         search(
@@ -556,7 +584,7 @@ mod tests {
         assert_eq!(*output[0].id(), 1);
         assert_eq!(
             *index.source.reads.lock().unwrap(),
-            [76..96, 16..76, 96..116]
+            [178..232, 16..178, 232..286]
         );
     }
 
@@ -609,6 +637,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn split_and_reassignment_preserve_saved_codes() {
+        let dim = NonZeroUsize::new(3).unwrap();
+        let two = NonZeroUsize::new(2).unwrap();
+        let config = Config::new(dim, two, two, ReassignCount::Count(ONE), two).unwrap();
+        let vector = |offset: f32| vec![offset, offset + 0.123, offset + 1.0];
+        let source = Provider::from_lists(
+            dim,
+            [
+                (vector(0.0), [vector(0.0), vector(1.0)]),
+                (vector(10.0), [vector(10.0), vector(4.0)]),
+            ],
+        )
+        .unwrap();
+        let saved = Artifacts::export(&source).await.unwrap();
+        let restored = Provider::import_ivf(&saved.postings).unwrap();
+        assert_eq!(restored.export_ivf().unwrap(), saved.postings);
+        let before = restored.snapshot();
+        assert_eq!(before.lists()[&1].members(), [2, 3]);
+        let added = vector(0.1);
+        let updated = restored
+            .consolidate(&config, &[(77, &added)], &[], Parallelism::Rayon)
+            .await
+            .unwrap();
+        let saved = Artifacts::export(&updated).await.unwrap();
+        let after = Provider::import_ivf(&saved.postings).unwrap().snapshot();
+        assert_eq!(after.lists().len(), 3);
+        assert_eq!(after.lists()[&1].members(), [2]);
+        for id in 0..4 {
+            assert_eq!(
+                after.vector_code(id).unwrap(),
+                before.vector_code(id).unwrap()
+            );
+        }
+        let index = GraphIvf::open(&saved.routing, saved.postings, ReadOptions::default()).unwrap();
+        let mut found = Vec::new();
+        search(index.accessor(&vector(4.0)), ONE, ONE, &mut found)
+            .await
+            .unwrap();
+        assert_eq!(*found[0].id(), 3);
+    }
+
+    #[tokio::test]
     async fn eviction_and_invalid_reads() {
         let source =
             Provider::from_lists(ONE, [(vec![0.0], [vec![0.0]]), (vec![2.0], [vec![2.0]])])
@@ -622,7 +692,7 @@ mod tests {
             &blobs.routing,
             reader,
             ReadOptions {
-                cache_bytes: 8,
+                cache_bytes: 25,
                 ..Default::default()
             },
         )
@@ -635,10 +705,10 @@ mod tests {
         }
         assert_eq!(
             *index.source.reads.lock().unwrap(),
-            [16..36, 36..56, 16..36]
+            [16..70, 70..124, 16..70]
         );
-        assert_eq!(index.cache.lock().unwrap().bytes, 8);
-        index.source.bytes[36] = 42;
+        assert_eq!(index.cache.lock().unwrap().bytes, 25);
+        index.source.bytes[70] = 42;
         assert!(
             search(index.accessor(&[2.0]), ONE, ONE, &mut found)
                 .await
@@ -660,6 +730,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn minmax8_routing_and_cached_postings() {
+        let dim = NonZeroUsize::new(128).unwrap();
+        let vector = |offset: f32| -> Vec<f32> {
+            (0..128)
+                .map(|index| (index as f32 * 0.25).sin() + offset)
+                .collect()
+        };
+        let lists = [-1.0, 0.0, 1.0]
+            .map(|offset| (vector(offset), [vector(offset - 0.1), vector(offset + 0.1)]));
+        let query = vector(0.08);
+        let reference = lists
+            .iter()
+            .flat_map(|(_, members)| members)
+            .enumerate()
+            .map(|(id, point)| {
+                let distance = query
+                    .iter()
+                    .zip(point)
+                    .map(|(left, right)| (left - right).powi(2))
+                    .sum::<f32>();
+                (id as u32, distance)
+            })
+            .min_by(|left, right| left.1.total_cmp(&right.1))
+            .unwrap();
+        let source = Provider::from_lists(dim, lists).unwrap();
+        let blobs = Artifacts::export(&source).await.unwrap();
+        let routing: Routing = bincode::options().deserialize(&blobs.routing).unwrap();
+        assert_eq!(routing.centroids.len(), 3);
+        for (centroid, location) in routing.centroids.iter().zip(&routing.directory.lists) {
+            let start = location.range.start as usize + 8;
+            assert_eq!(centroid, &blobs.postings[start..start + 148]);
+        }
+        let index = GraphIvf::open(
+            &blobs.routing,
+            blobs.postings,
+            ReadOptions {
+                cache_bytes: 304,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        search(index.accessor(&query), ONE, ONE, &mut found)
+            .await
+            .unwrap();
+        assert_eq!(*found[0].id(), reference.0);
+        assert_eq!(*found[0].id(), 3);
+        assert_eq!(index.cache.lock().unwrap().bytes, 304);
+    }
+
+    #[tokio::test]
     async fn routing_round_trip() {
         let source =
             Provider::from_lists(ONE, (0..5).map(|id| (vec![id as f32], [vec![id as f32]])))
@@ -667,7 +788,11 @@ mod tests {
         let blobs = Artifacts::export(&source).await.unwrap();
         assert_eq!(source.export_ivf().unwrap(), blobs.postings);
         let resident = Resident::open(&blobs.routing).unwrap();
-        let (selected, comparisons) = resident.route(&[3.1], ONE).await.unwrap();
+        let query = resident.codec.encode(&[3.1]).unwrap();
+        let (selected, comparisons) = resident
+            .route(MinMax8::from_bytes(&query), ONE)
+            .await
+            .unwrap();
         assert_eq!(selected, [3]);
         assert!(comparisons > 0);
     }

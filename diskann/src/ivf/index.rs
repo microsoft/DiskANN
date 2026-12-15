@@ -175,7 +175,7 @@ pub fn insert_batch<A, B>(
     parallelism: Parallelism,
 ) -> impl SendFuture<ANNResult<InsertStats>>
 where
-    A: for<'b> BuildAccessor<B, VectorsRef<'b>: AsMatRef<'b, f32>>,
+    A: for<'b> BuildAccessor<B, VectorsRef<'b>: AsMatRef<'b, u8>>,
     B: Send + Sync,
 {
     let config = *config;

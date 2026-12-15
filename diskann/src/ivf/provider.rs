@@ -19,12 +19,17 @@ use std::{
     },
 };
 
-use diskann_quantization::Parallelism;
+use diskann_quantization::{
+    CompressInto, Parallelism,
+    algorithms::{Transform, transforms::NullTransform},
+    minmax::{Data, DataMutRef, DataRef, MinMaxCompensation, MinMaxL2Squared, MinMaxQuantizer},
+    num::POSITIVE_ONE_F32,
+};
 use diskann_utils::{
     future::SendFuture,
     views::rowmajor::{self, Matrix},
 };
-use diskann_vector::{PureDistanceFunction, distance::SquaredL2};
+use diskann_vector::PureDistanceFunction;
 use thiserror::Error;
 
 #[cfg(any(test, feature = "testing"))]
@@ -112,24 +117,23 @@ impl Provider {
     /// Export one published state, excluding in-flight builds and runtime instrumentation.
     /// Build configuration and external row mappings belong to the caller.
     ///
-    /// Version 1 uses little-endian `u32` and `f32` words. After `IVF\x01`, dimension,
-    /// next list ID and list count, each list stores its ID, member count, centroid,
-    /// then each member's ID and vector in scan order.
+    /// After `IVF\x02`, dimension, next list ID and list count, each list stores its ID,
+    /// member count, centroid, then each member's ID and vector in scan order. IDs and
+    /// counts are little-endian `u32`; centroids and vectors are lossy MinMax8 codes.
     pub fn export_ivf(&self) -> ANNResult<Vec<u8>> {
-        self.export_ivf_with(|_, _, _| {})
+        self.export_ivf_with(|_, _, _, _| {})
     }
 
-    /// Export the same bytes as [`Self::export_ivf`], reporting the range of each complete
-    /// list record in graph-node order. The callback runs under the snapshot read lock.
+    /// Report each list's encoded centroid and complete record range in graph-node
+    /// order while writing [`Self::export_ivf`]. The callback holds the snapshot read lock.
     pub fn export_ivf_with(
         &self,
-        visit: impl FnMut(u32, &StoredList, Range<usize>),
+        visit: impl FnMut(u32, &StoredList, &[u8], Range<usize>),
     ) -> ANNResult<Vec<u8>> {
         self.with_snapshot(|snapshot| snapshot.encode(visit))
     }
 
-    /// Restore a new provider from [`Self::export_ivf`] bytes. Invalid or incomplete
-    /// payloads fail before any state is published.
+    /// Restore the original MinMax8 codes without reconstructing or requantizing points.
     pub fn import_ivf(bytes: &[u8]) -> ANNResult<Self> {
         Ok(Self::new(Snapshot::decode(bytes)?))
     }
@@ -185,9 +189,9 @@ impl Provider {
         points: &[(u32, &[f32])],
         parallelism: Parallelism,
     ) -> ANNResult<Self> {
-        if snapshot.lists.is_empty()
-            && let Some((_, first)) = points.first()
-        {
+        let seed = snapshot.lists.is_empty();
+        if seed && let Some(&(point, first)) = points.first() {
+            let code = MinMax8Codec::new(config.dim()).encode(first)?;
             let id = snapshot.next_id;
             snapshot.next_id = id
                 .checked_add(1)
@@ -195,13 +199,22 @@ impl Provider {
             snapshot.lists.insert(
                 id,
                 StoredList {
-                    centroid: first.to_vec(),
-                    members: Vec::new(),
+                    centroid: code.clone(),
+                    members: vec![point],
                 },
             );
+            snapshot.vectors.insert(point, code);
         }
         let provider = Self::new(snapshot);
-        for batch in points.chunks(config.split_threshold().get()) {
+        for (index, batch) in points.chunks(config.split_threshold().get()).enumerate() {
+            let batch = if seed && index == 0 {
+                &batch[1..]
+            } else {
+                batch
+            };
+            if batch.is_empty() {
+                continue;
+            }
             insert_batch(config, Build::new(&provider)?, batch, parallelism).await?;
         }
         Ok(provider)
@@ -501,15 +514,98 @@ impl Fault {
 pub struct Snapshot {
     dim: usize,
     lists: BTreeMap<u32, StoredList>,
-    vectors: BTreeMap<u32, Vec<f32>>,
+    vectors: BTreeMap<u32, Vec<u8>>,
     /// Next list ID; IDs allocated by a published build are not reused.
     next_id: u32,
 }
 
-impl Snapshot {
-    const MAGIC: &[u8; 4] = b"IVF\x01";
+/// Canonical per-vector MinMax8 with no rotation. Its parameters travel with each
+/// code, so the same encoding can be used for routing, scans and offline updates.
+pub struct MinMax8Codec(MinMaxQuantizer);
 
-    fn encode(&self, mut visit: impl FnMut(u32, &StoredList, Range<usize>)) -> ANNResult<Vec<u8>> {
+impl MinMax8Codec {
+    pub(crate) fn from_code(code: &[u8]) -> ANNResult<Self> {
+        let dim = MinMaxCompensation::read_dimension(code)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| message!("invalid MinMax8 dimension"))?;
+        Ok(Self::new(dim))
+    }
+
+    pub fn new(dim: NonZeroUsize) -> Self {
+        Self(MinMaxQuantizer::new(
+            Transform::Null(NullTransform::new(dim)),
+            POSITIVE_ONE_F32,
+        ))
+    }
+
+    pub fn width(&self) -> usize {
+        Data::<8>::canonical_bytes(self.0.dim())
+    }
+
+    pub fn distance(&self, left: &[u8], right: &[u8]) -> ANNResult<f32> {
+        let distance: diskann_quantization::distances::Result<f32> =
+            MinMaxL2Squared::evaluate(self.validate(left)?, self.validate(right)?);
+        distance
+            .map(|value| value.max(0.0))
+            .map_err(|error| message!("MinMax8 distance failed: {error}"))
+    }
+
+    /// Add one code to a centroid sum without materializing a decoded vector.
+    pub fn accumulate(&self, code: &[u8], sum: &mut [f32]) -> ANNResult<()> {
+        if sum.len() != self.0.dim() {
+            return Err(message!("invalid MinMax8 accumulator dimension"));
+        }
+        let data = self.validate(code)?;
+        let meta = data.meta();
+        let values = data.vector();
+        for (index, total) in sum.iter_mut().enumerate() {
+            let value = values
+                .get(index)
+                .map_err(|error| message!("invalid MinMax8 coordinate: {error}"))?;
+            *total += value as f32 * meta.a + meta.b;
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, vector: &[f32]) -> ANNResult<Vec<u8>> {
+        if vector.len() != self.0.dim() || !vector.iter().all(|value| value.is_finite()) {
+            return Err(message!("invalid MinMax8 vector"));
+        }
+        let mut bytes = vec![0; self.width()];
+        let target = DataMutRef::<8>::from_canonical_front_mut(&mut bytes, self.0.dim())
+            .map_err(|error| message!("invalid MinMax8 output: {error}"))?;
+        self.0
+            .compress_into(vector, target)
+            .map_err(|error| message!("MinMax8 compression failed: {error}"))?;
+        self.validate(&bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn validate<'a>(&self, bytes: &'a [u8]) -> ANNResult<DataRef<'a, 8>> {
+        let data = DataRef::<8>::from_canonical_front(bytes, self.0.dim())
+            .map_err(|error| message!("invalid MinMax8 code: {error}"))?;
+        let meta = data.meta();
+        if meta.dim as usize != self.0.dim()
+            || !meta.a.is_finite()
+            || meta.a <= 0.0
+            || !meta.b.is_finite()
+            || !meta.n.is_finite()
+            || !meta.norm_squared.is_finite()
+        {
+            return Err(message!("invalid MinMax8 metadata"));
+        }
+        Ok(data)
+    }
+}
+
+impl Snapshot {
+    const MAGIC: &[u8; 4] = b"IVF\x02";
+
+    fn encode(
+        &self,
+        mut visit: impl FnMut(u32, &StoredList, &[u8], Range<usize>),
+    ) -> ANNResult<Vec<u8>> {
         self.is_consistent()?;
         let mut bytes = Self::MAGIC.to_vec();
         let word = |value| u32::try_from(value).map_err(|_| message!("IVF size exceeds u32"));
@@ -520,16 +616,12 @@ impl Snapshot {
             let start = bytes.len();
             bytes.extend(id.to_le_bytes());
             bytes.extend(word(list.members.len())?.to_le_bytes());
-            bytes.extend(list.centroid.iter().flat_map(|value| value.to_le_bytes()));
+            bytes.extend_from_slice(&list.centroid);
             for member in &list.members {
                 bytes.extend(member.to_le_bytes());
-                bytes.extend(
-                    self.vectors[member]
-                        .iter()
-                        .flat_map(|value| value.to_le_bytes()),
-                );
+                bytes.extend_from_slice(&self.vectors[member]);
             }
-            visit(id, list, start..bytes.len());
+            visit(id, list, &list.centroid, start..bytes.len());
         }
         Ok(bytes)
     }
@@ -548,13 +640,13 @@ impl Snapshot {
             .ok_or_else(|| message!("zero IVF dimension"))?;
         let mut snapshot = Self::new(dim);
         snapshot.next_id = word(&mut input)?;
-        let vector = |input: &mut &[u8]| -> ANNResult<Vec<f32>> {
-            if dim.get() > input.len() / size_of::<f32>() {
-                return Err(message!("truncated IVF vector"));
-            }
-            (0..dim.get())
-                .map(|_| word(input).map(f32::from_bits))
-                .collect()
+        let codec = MinMax8Codec::new(dim);
+        let vector = |input: &mut &[u8]| -> ANNResult<Vec<u8>> {
+            let (code, rest) = input
+                .split_at_checked(codec.width())
+                .ok_or_else(|| message!("truncated MinMax8 vector"))?;
+            *input = rest;
+            Ok(code.to_vec())
         };
         for _ in 0..word(&mut input)? {
             let id = word(&mut input)?;
@@ -612,8 +704,16 @@ impl Snapshot {
         P: IntoIterator<Item = Vec<f32>>,
     {
         let mut snapshot = Self::new(dim);
+        let codec = MinMax8Codec::new(dim);
         for (centroid, points) in lists {
             let list_id = snapshot.next_id;
+            if centroid.len() != dim.get() {
+                return Err(message!(
+                    "list {list_id} has a centroid of {} entries, expected {dim}",
+                    centroid.len()
+                ));
+            }
+            let centroid = codec.encode(&centroid)?;
 
             snapshot.next_id = list_id
                 .checked_add(1)
@@ -624,7 +724,13 @@ impl Snapshot {
             for vector in points {
                 let point_id = u32::try_from(snapshot.vectors.len())
                     .map_err(|_| message!("point IDs are exhausted"))?;
-                snapshot.vectors.insert(point_id, vector);
+                if vector.len() != dim.get() {
+                    return Err(message!(
+                        "point {point_id} has a vector of {} entries, expected {dim}",
+                        vector.len()
+                    ));
+                }
+                snapshot.vectors.insert(point_id, codec.encode(&vector)?);
                 members.push(point_id);
             }
             snapshot
@@ -646,9 +752,15 @@ impl Snapshot {
         &self.lists
     }
 
-    /// Return the vector of point `id`, if it exists.
-    pub fn vector(&self, id: u32) -> Option<&[f32]> {
+    /// Return the canonical MinMax8 code of point `id`, if it exists.
+    pub fn vector_code(&self, id: u32) -> Option<&[u8]> {
         self.vectors.get(&id).map(Vec::as_slice)
+    }
+
+    fn codec(&self) -> ANNResult<MinMax8Codec> {
+        Ok(MinMax8Codec::new(
+            NonZeroUsize::new(self.dim).ok_or_else(|| message!("zero IVF dimension"))?,
+        ))
     }
 
     /// Return the ID of the next list created.
@@ -663,7 +775,7 @@ impl Snapshot {
     ///
     /// Returns the first violation. Not run automatically when a build publishes.
     pub fn is_consistent(&self) -> ANNResult<()> {
-        let dim = self.dim;
+        let codec = self.codec()?;
 
         // The lists holding each member, once per membership.
         let mut lists_of = BTreeMap::<u32, Vec<u32>>::new();
@@ -674,12 +786,7 @@ impl Snapshot {
                     self.next_id
                 ));
             }
-            if list.centroid.len() != dim {
-                return Err(message!(
-                    "list {id} has a centroid of {} entries, expected {dim}",
-                    list.centroid.len()
-                ));
-            }
+            codec.validate(&list.centroid)?;
             for &member in &list.members {
                 if !self.vectors.contains_key(&member) {
                     return Err(message!("member {member} of list {id} has no vector"));
@@ -689,12 +796,7 @@ impl Snapshot {
         }
 
         for (&point, vector) in &self.vectors {
-            if vector.len() != dim {
-                return Err(message!(
-                    "point {point} has a vector of {} entries, expected {dim}",
-                    vector.len()
-                ));
-            }
+            codec.validate(vector)?;
             match lists_of.get(&point).map(Vec::as_slice) {
                 Some([_]) => {}
                 None => return Err(message!("point {point} is in no list")),
@@ -725,8 +827,12 @@ impl Snapshot {
         .unwrap()
     }
 
-    pub(super) fn vectors(&self) -> &BTreeMap<u32, Vec<f32>> {
+    pub(super) fn vectors(&self) -> &BTreeMap<u32, Vec<u8>> {
         &self.vectors
+    }
+
+    pub(super) fn vector(&self, id: u32) -> Option<Vec<f32>> {
+        self.vector_code(id).map(decoded)
     }
 
     /// Return `(list ID, centroid, member coordinates)` without reordering members.
@@ -741,24 +847,45 @@ impl Snapshot {
         self.lists()
             .iter()
             .map(|(&id, list)| {
-                let points = list.members().iter().map(|p| self.vectors[p][0]).collect();
+                let points = list
+                    .members()
+                    .iter()
+                    .map(|&point| self.vector(point).unwrap()[0])
+                    .collect();
                 (id, list.centroid()[0], points)
             })
             .collect()
     }
 }
 
+#[cfg(test)]
+fn decoded(code: &[u8]) -> Vec<f32> {
+    let codec = MinMax8Codec::from_code(code).unwrap();
+    let mut values = vec![0.0; codec.0.dim()];
+    codec
+        .validate(code)
+        .unwrap()
+        .decompress_into(&mut values)
+        .unwrap();
+    values
+}
+
 /// A list: its centroid and its members.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredList {
-    centroid: Vec<f32>,
+    centroid: Vec<u8>,
     members: Vec<u32>,
 }
 
 impl StoredList {
-    /// Return the centroid.
-    pub fn centroid(&self) -> &[f32] {
+    /// Return the canonical MinMax8 centroid code.
+    pub fn centroid_code(&self) -> &[u8] {
         &self.centroid
+    }
+
+    #[cfg(test)]
+    pub(super) fn centroid(&self) -> Vec<f32> {
+        decoded(&self.centroid)
     }
 
     /// Return the members.
@@ -798,7 +925,7 @@ impl traits::HasIds for Build<'_> {
 }
 
 impl<'p, 'b, 'v> traits::BuildAccessor<&'b [(u32, &'v [f32])]> for Build<'p> {
-    type VectorsRef<'a> = rowmajor::Ref<'a, f32>;
+    type VectorsRef<'a> = rowmajor::Ref<'a, u8>;
 
     type Region<'a>
         = Region<'a>
@@ -829,10 +956,11 @@ impl<'p, 'b, 'v> traits::BuildAccessor<&'b [(u32, &'v [f32])]> for Build<'p> {
 
                 nearest(
                     self.changes.lists(&base),
+                    &base.codec()?,
                     &list.centroid,
                     nprobe.get(),
                     pred,
-                )
+                )?
             };
 
             for &(id, distance) in &found {
@@ -921,7 +1049,7 @@ convert_error!(BuildIsLive);
 #[derive(Debug)]
 struct Changes {
     lists: Edits,
-    vectors: BTreeMap<u32, Vec<f32>>,
+    vectors: BTreeMap<u32, Vec<u8>>,
     next_id: u32,
 }
 
@@ -952,7 +1080,7 @@ impl Changes {
         unedited.chain(self.lists.live())
     }
 
-    fn vector<'a>(&'a self, base: &'a Snapshot, id: u32) -> Option<&'a [f32]> {
+    fn vector<'a>(&'a self, base: &'a Snapshot, id: u32) -> Option<&'a [u8]> {
         self.vectors
             .get(&id)
             .or_else(|| base.vectors.get(&id))
@@ -968,7 +1096,8 @@ impl Changes {
         mut emit: impl FnMut(u32, NonZeroUsize),
     ) -> ANNResult<()> {
         let mut routed = BTreeMap::<u32, Vec<u32>>::new();
-        let mut batch = BTreeSet::new();
+        let codec = base.codec()?;
+        let mut batch = BTreeMap::new();
         for &(id, vector) in points {
             if vector.len() != base.dim {
                 return Err(message!(
@@ -977,16 +1106,17 @@ impl Changes {
                     base.dim
                 ));
             }
-            if self.vector(base, id).is_some() || !batch.insert(id) {
+            if self.vector(base, id).is_some() || batch.contains_key(&id) {
                 return Err(message!("point {id} already exists"));
             }
-            let list = closest(self.lists(base), vector)
+            let code = codec.encode(vector)?;
+            let list = closest(self.lists(base), &codec, &code)?
                 .ok_or_else(|| message!("there is no list to route point {id} to"))?;
+            batch.insert(id, code);
             routed.entry(list).or_default().push(id);
         }
 
-        let vectors = points.iter().map(|&(id, vector)| (id, vector.to_vec()));
-        self.vectors.extend(vectors);
+        self.vectors.extend(batch);
 
         for (id, ids) in routed {
             let list = self
@@ -1116,10 +1246,10 @@ impl<'a> Region<'a> {
 }
 
 impl region::Region<u32, u32> for Region<'_> {
-    type VectorsRef<'a> = rowmajor::Ref<'a, f32>;
+    type VectorsRef<'a> = rowmajor::Ref<'a, u8>;
 
     type Vectors<'a>
-        = rowmajor::Ref<'a, f32>
+        = rowmajor::Ref<'a, u8>
     where
         Self: 'a;
 
@@ -1130,12 +1260,13 @@ impl region::Region<u32, u32> for Region<'_> {
         })
     }
 
-    fn get_vectors(&self, id: u32) -> Option<rowmajor::Ref<'_, f32>> {
+    fn get_vectors(&self, id: u32) -> Option<rowmajor::Ref<'_, u8>> {
         self.filled.vectors(id)
     }
 
-    fn create(&mut self, centroid: &[f32], members: &[u32]) -> ANNResult<u32> {
+    fn create(&mut self, centroid: &[u8], members: &[u32]) -> ANNResult<u32> {
         self.provider.enter(Call::Create)?;
+        self.provider.read().codec()?.validate(centroid)?;
         let id = self.changes.next_list_id()?;
         let list = StoredList {
             centroid: centroid.to_vec(),
@@ -1196,7 +1327,7 @@ impl region::Region<u32, u32> for Region<'_> {
 #[derive(Debug)]
 struct Filled {
     lists: BTreeMap<u32, (StoredList, Range<usize>)>,
-    vectors: rowmajor::Owned<f32>,
+    vectors: rowmajor::Owned<u8>,
 }
 
 impl Filled {
@@ -1221,7 +1352,7 @@ impl Filled {
             lists.insert(id, (list.clone(), start..end));
         }
 
-        let vectors = rowmajor::Owned::try_from_data(data.into(), end, base.dim())
+        let vectors = rowmajor::Owned::try_from_data(data.into(), end, base.codec()?.width())
             .map_err(|err| message!("cannot gather the vectors of the filled lists: {err}"))?;
         Ok(Self { lists, vectors })
     }
@@ -1235,7 +1366,7 @@ impl Filled {
             .ok_or_else(|| message!("list {id} was not filled"))
     }
 
-    fn vectors(&self, id: u32) -> Option<rowmajor::Ref<'_, f32>> {
+    fn vectors(&self, id: u32) -> Option<rowmajor::Ref<'_, u8>> {
         let (_, rows) = self.lists.get(&id)?;
         self.vectors.subview(rows.clone())
     }
@@ -1249,16 +1380,16 @@ impl Filled {
 #[derive(Debug)]
 pub struct Search<'p> {
     provider: &'p Provider,
-    query: Vec<f32>,
+    query: ANNResult<Vec<u8>>,
 }
 
 impl<'p> Search<'p> {
-    /// Prepare a search without taking a read lock.
+    /// Encode once without taking a read lock. Scan reports invalid queries.
     pub fn new(provider: &'p Provider, query: &[f32]) -> Self {
-        Self {
-            provider,
-            query: query.to_vec(),
-        }
+        let query = NonZeroUsize::new(query.len())
+            .ok_or_else(|| message!("empty IVF query"))
+            .and_then(|dim| MinMax8Codec::new(dim).encode(query));
+        Self { provider, query }
     }
 }
 
@@ -1279,6 +1410,9 @@ impl traits::SearchAccessor for Search<'_> {
         async move {
             let published = self.provider.read();
             let Snapshot { lists, vectors, .. } = &*published;
+            let codec = published.codec()?;
+            let query = self.query.as_deref().map_err(|error| message!("{error}"))?;
+            codec.validate(query)?;
             let centroid_cmps = lists.len();
             let mut stats = ScanStats {
                 cmps: centroid_cmps,
@@ -1287,11 +1421,11 @@ impl traits::SearchAccessor for Search<'_> {
             };
             #[cfg(any(test, feature = "testing"))]
             let mut distances = self.provider.counters.distances.local();
-            for (id, _) in nearest(lists, &self.query, nprobe.get(), |_| true) {
+            for (id, _) in nearest(lists, &codec, query, nprobe.get(), |_| true)? {
                 self.provider.enter(Call::Scan)?;
                 let members = &lists[&id].members;
                 for &member in members {
-                    results.push(member, distance(&self.query, &vectors[&member]));
+                    results.push(member, codec.distance(query, &vectors[&member])?);
                 }
                 #[cfg(any(test, feature = "testing"))]
                 distances.increment_by(members.len());
@@ -1310,30 +1444,39 @@ impl traits::SearchAccessor for Search<'_> {
 /// Filter before truncating to `n`; order accepted centroids by squared L2, then list ID.
 fn nearest<'a>(
     lists: impl IntoIterator<Item = (&'a u32, &'a StoredList)>,
-    query: &[f32],
+    codec: &MinMax8Codec,
+    query: &[u8],
     n: usize,
     pred: impl Fn(u32) -> bool,
-) -> Vec<(u32, f32)> {
+) -> ANNResult<Vec<(u32, f32)>> {
     let mut found: Vec<_> = lists
         .into_iter()
         .filter(|&(&id, _)| pred(id))
-        .map(|(&id, list)| (id, distance(query, &list.centroid)))
-        .collect();
+        .map(|(&id, list)| Ok((id, codec.distance(query, &list.centroid)?)))
+        .collect::<ANNResult<_>>()?;
 
     found.sort_by(nearer);
     found.truncate(n);
-    found
+    Ok(found)
 }
 
 /// Return the list with the centroid nearest `query`, breaking ties by the lowest ID.
 fn closest<'a>(
     lists: impl IntoIterator<Item = (&'a u32, &'a StoredList)>,
-    query: &[f32],
-) -> Option<u32> {
-    let found = lists
-        .into_iter()
-        .map(|(&id, list)| (id, distance(query, &list.centroid)));
-    found.min_by(nearer).map(|(id, _)| id)
+    codec: &MinMax8Codec,
+    query: &[u8],
+) -> ANNResult<Option<u32>> {
+    let mut best = None;
+    for (&id, list) in lists {
+        let candidate = (id, codec.distance(query, &list.centroid)?);
+        if best
+            .as_ref()
+            .is_none_or(|previous| nearer(&candidate, previous).is_lt())
+        {
+            best = Some(candidate);
+        }
+    }
+    Ok(best.map(|(id, _)| id))
 }
 
 fn nearer(a: &(u32, f32), b: &(u32, f32)) -> cmp::Ordering {
@@ -1349,10 +1492,6 @@ fn distinct(ids: &[u32]) -> ANNResult<BTreeSet<u32>> {
         }
     }
     Ok(set)
-}
-
-fn distance(x: &[f32], y: &[f32]) -> f32 {
-    SquaredL2::evaluate(x, y)
 }
 
 ///////////
@@ -1478,9 +1617,9 @@ mod tests {
         let restored = Provider::import_ivf(&updated.export_ivf().unwrap()).unwrap();
         let state = restored.snapshot();
         assert_eq!(state.vector(1), None);
-        assert_eq!(state.vector(2), Some(&[9.0][..]));
-        assert_eq!(state.vector(3), Some(&[11.0][..]));
-        assert_eq!(state.vector(42), Some(&[8.0][..]));
+        assert_eq!(state.vector(2), Some(vec![9.0]));
+        assert_eq!(state.vector(3), Some(vec![11.0]));
+        assert_eq!(state.vector(42), Some(vec![8.0]));
         assert!(
             source
                 .consolidate(&config, &[], &[1, 1], mode)
@@ -1509,7 +1648,7 @@ mod tests {
             .consolidate(&config, &[(7, &[3.0])], &[], mode)
             .await
             .unwrap();
-        assert_eq!(fresh.snapshot().vector(7), Some(&[3.0][..]));
+        assert_eq!(fresh.snapshot().vector(7), Some(vec![3.0]));
     }
 
     #[tokio::test]
@@ -1555,6 +1694,40 @@ mod tests {
     }
 
     #[test]
+    fn minmax8_distance_and_accumulation_use_each_codes_scale() {
+        let codec = MinMax8Codec::new(NonZeroUsize::new(3).unwrap());
+        let left = codec.encode(&[-2.0, 0.0, 1.0]).unwrap();
+        let right = codec.encode(&[2.0, 2.0, 2.0]).unwrap();
+        let mut sum = [0.0; 3];
+        codec.accumulate(&left, &mut sum).unwrap();
+        codec.accumulate(&right, &mut sum).unwrap();
+        assert_eq!(sum, [0.0, 2.0, 3.0]);
+        assert!((codec.distance(&left, &right).unwrap() - 21.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn minmax8_snapshot_round_trip() {
+        let dim = NonZeroUsize::new(128).unwrap();
+        let vector: Vec<f32> = (0..128).map(|index| index as f32 / 32.0 - 2.0).collect();
+        let source = Provider::from_lists(dim, [(vec![3.0; 128], [vector.clone()])]).unwrap();
+        let mut bytes = source
+            .export_ivf_with(|_, _, code, range| {
+                assert_eq!(code.len(), 128 + 20);
+                assert_eq!(range, 16..324);
+            })
+            .unwrap();
+        assert_eq!(bytes.len(), 324);
+        let restored = Provider::import_ivf(&bytes).unwrap().snapshot();
+        assert_eq!(restored.lists()[&0].centroid(), &[3.0; 128]);
+        for (&actual, expected) in restored.vector(0).unwrap().iter().zip(vector) {
+            assert!((actual - expected).abs() < 0.008);
+        }
+        assert!(Provider::import_ivf(&bytes[..bytes.len() - 1]).is_err());
+        bytes[24..28].copy_from_slice(&100u32.to_le_bytes());
+        assert_fails(Provider::import_ivf(&bytes), "metadata");
+    }
+
+    #[test]
     fn ivf_rejects_malformed_payloads() {
         let mut bytes = Provider::line(&[(1.0, &[2.0]), (3.0, &[4.0])])
             .export_ivf()
@@ -1567,8 +1740,8 @@ mod tests {
             (4, 0, "dimension"),
             (4, u32::MAX, "truncated"),
             (8, 1, "next list ID"),
-            (36, 0, "duplicate IVF list"),
-            (48, 0, "duplicate IVF point"),
+            (70, 0, "duplicate IVF list"),
+            (99, 0, "duplicate IVF point"),
         ] {
             let mut invalid = bytes.clone();
             invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -1595,7 +1768,7 @@ mod tests {
         for (id, x) in [(0, 6.0), (1, -1.0), (2, 1.0)] {
             assert_eq!(
                 snapshot.vector(id),
-                Some(&[x][..]),
+                Some(vec![x]),
                 "points are numbered in order"
             );
         }
@@ -1630,20 +1803,20 @@ mod tests {
         let cases: [(Corrupt, &str); 7] = [
             (|s| s.next_id = 1, "list 1 is not below the next list ID 1"),
             (
-                |s| s.lists.get_mut(&1).unwrap().centroid.push(0.0),
-                "list 1 has a centroid of 2 entries, expected 1",
+                |s| s.lists.get_mut(&1).unwrap().centroid.clear(),
+                "invalid MinMax8 code",
             ),
             (
                 |s| s.lists.get_mut(&1).unwrap().members.push(9),
                 "member 9 of list 1 has no vector",
             ),
             (
-                |s| s.vectors.get_mut(&2).unwrap().push(0.0),
-                "point 2 has a vector of 2 entries, expected 1",
+                |s| s.vectors.get_mut(&2).unwrap().clear(),
+                "invalid MinMax8 code",
             ),
             (
                 |s| {
-                    s.vectors.insert(3, vec![3.0]);
+                    s.vectors.insert(3, code(3.0));
                 },
                 "point 3 is in no list",
             ),
@@ -1746,7 +1919,7 @@ mod tests {
 
         // Error: a member without a vector, which regions take as given.
         let mut region = build.fill(std::iter::empty()).await.unwrap();
-        assert_eq!(region.create(&[30.0], &[9]).unwrap(), 3);
+        assert_eq!(region.create(&code(30.0), &[9]).unwrap(), 3);
         region.finish().await.unwrap();
         assert_fails(build.fill([3].into_iter()).await, "point 9 has no vector");
     }
@@ -1758,6 +1931,10 @@ mod tests {
     /// A write through a region.
     type Write = fn(&mut Region<'_>) -> ANNResult<()>;
 
+    fn code(value: f32) -> Vec<u8> {
+        MinMax8Codec::new(ONE).encode(&[value]).unwrap()
+    }
+
     /// Check the centroid, member IDs and vector rows of a filled one-dimensional list.
     #[track_caller]
     fn assert_filled_list(
@@ -1768,11 +1945,11 @@ mod tests {
         vectors: &[f32],
     ) {
         let list = region.get_list(id).unwrap();
-        assert_eq!(list.centroid, [centroid], "centroid of list {id}");
+        assert_eq!(list.centroid, code(centroid), "centroid of list {id}");
         assert_eq!(list.members, members, "members of list {id}");
         assert_eq!(
             region.get_vectors(id).unwrap().as_slice(),
-            vectors,
+            vectors.iter().copied().flat_map(code).collect::<Vec<_>>(),
             "vectors of list {id}"
         );
     }
@@ -1798,7 +1975,7 @@ mod tests {
 
         region.remove_members(0, &[1]).unwrap();
         region.retire(1).unwrap();
-        let created = region.create(&[30.0], &[1, 2]).unwrap();
+        let created = region.create(&code(30.0), &[1, 2]).unwrap();
 
         // Writes are drafts until the region finishes; created lists are not filled.
         assert_filled_list(&region, 0, 0.0, &[0, 1], &[0.0, 1.0]);
@@ -1822,8 +1999,8 @@ mod tests {
 
         // Created lists take the next IDs.
         region.retire(2).unwrap();
-        assert_eq!(region.create(&[30.0], &[5]).unwrap(), 3);
-        assert_eq!(region.create(&[40.0], &[]).unwrap(), 4);
+        assert_eq!(region.create(&code(30.0), &[5]).unwrap(), 3);
+        assert_eq!(region.create(&code(40.0), &[]).unwrap(), 4);
 
         region.finish().await.unwrap();
         build.finish().await.unwrap();
@@ -1877,7 +2054,7 @@ mod tests {
             ),
             (
                 |r| {
-                    let created = r.create(&[30.0], &[])?;
+                    let created = r.create(&code(30.0), &[])?;
                     r.append_members(created, &[2])
                 },
                 "list 3 was not filled",
@@ -1898,7 +2075,7 @@ mod tests {
         let mut build = Build::new(&provider).unwrap();
         let mut region = build.fill([0].into_iter()).await.unwrap();
         region.retire(0).unwrap();
-        assert_eq!(region.create(&[25.0], &[0, 1]).unwrap(), 3);
+        assert_eq!(region.create(&code(25.0), &[0, 1]).unwrap(), 3);
         region.finish().await.unwrap();
 
         // Later fills see list 3 in place of list 0...
@@ -1934,7 +2111,7 @@ mod tests {
         let mut region = build.fill([0, 1].into_iter()).await.unwrap();
         region.remove_members(0, &[1]).unwrap();
         region.append_members(1, &[1]).unwrap();
-        let created = region.create(&[30.0], &[]).unwrap();
+        let created = region.create(&code(30.0), &[]).unwrap();
         drop(region);
 
         {
@@ -2126,7 +2303,7 @@ mod tests {
         region.remove_members(0, &[3]).unwrap();
         region.append_members(2, &[3]).unwrap();
         region.retire(1).unwrap();
-        region.create(&[30.0], &[2]).unwrap();
+        region.create(&code(30.0), &[2]).unwrap();
         region.finish().await.unwrap();
         drop(build);
 

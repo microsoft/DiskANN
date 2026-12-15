@@ -9,10 +9,12 @@ use std::fmt::Debug;
 
 use diskann_quantization::Parallelism;
 use diskann_utils::views::rowmajor::Matrix;
-use diskann_vector::{PureDistanceFunction, distance::SquaredL2};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-use crate::{ANNError, ivf::region::AsMatRef};
+use crate::{
+    ANNError, ANNResult,
+    ivf::{provider::MinMax8Codec, region::AsMatRef},
+};
 
 pub(crate) mod kmeans;
 pub(crate) mod reassign;
@@ -47,16 +49,17 @@ impl<L: Debug + Send + Sync + 'static> From<SplitError<L>> for ANNError {
 ////////////
 
 /// Chooses a destination for every point in `V`.
-pub(crate) trait Assign<V, T>: Sync {
+pub(crate) trait Assign<V>: Sync {
     /// Call `emit(member, key)` once per member, choosing `key` from the `(key, centroid)`
     /// pairs of `candidates`. With no candidates, nothing is emitted.
     fn assign<I>(
         &self,
         members: &[I],
         points: V,
-        candidates: &[(usize, &[T])],
+        candidates: &[(usize, &[u8])],
         emit: impl FnMut(I, usize),
-    ) where
+    ) -> ANNResult<()>
+    where
         I: Copy;
 }
 
@@ -71,38 +74,45 @@ pub(crate) trait Assign<V, T>: Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct NearestCentroid;
 
-impl<'a, V, T> Assign<V, T> for NearestCentroid
+impl NearestCentroid {
+    fn nearest(
+        codec: &MinMax8Codec,
+        point: &[u8],
+        candidates: &[(usize, &[u8])],
+    ) -> ANNResult<usize> {
+        let mut best = candidates[0].0;
+        let mut min = codec.distance(point, candidates[0].1)?;
+        for &(dst, centroid) in &candidates[1..] {
+            let distance = codec.distance(point, centroid)?;
+            if distance < min {
+                min = distance;
+                best = dst;
+            }
+        }
+        Ok(best)
+    }
+}
+
+impl<'a, V> Assign<V> for NearestCentroid
 where
-    V: AsMatRef<'a, f32>,
-    SquaredL2: for<'c, 'd> PureDistanceFunction<&'c [f32], &'d [T]>,
+    V: AsMatRef<'a, u8>,
 {
     fn assign<I: Copy>(
         &self,
         members: &[I],
         points: V,
-        candidates: &[(usize, &[T])],
+        candidates: &[(usize, &[u8])],
         mut emit: impl FnMut(I, usize),
-    ) {
+    ) -> ANNResult<()> {
         // With no candidates there is nothing to assign to.
-        let Some((&first, rest)) = candidates.split_first() else {
-            return;
+        let Some(first) = candidates.first() else {
+            return Ok(());
         };
-
-        // Naive loop over the members
+        let codec = MinMax8Codec::from_code(first.1)?;
         for (&id, point) in members.iter().zip(points.as_view().rows()) {
-            let mut best = first.0;
-            let mut min: f32 = SquaredL2::evaluate(point, first.1);
-
-            for &(dst, centroid) in rest.iter() {
-                let distance: f32 = SquaredL2::evaluate(point, centroid);
-                if distance < min {
-                    min = distance;
-                    best = dst;
-                }
-            }
-
-            emit(id, best);
+            emit(id, Self::nearest(&codec, point, candidates)?);
         }
+        Ok(())
     }
 }
 
@@ -280,10 +290,27 @@ mod tests {
         points: rowmajor::Ref<'_, f32>,
         candidates: &[(usize, &[f32])],
     ) -> Vec<(u32, usize)> {
+        let codec = MinMax8Codec::new(std::num::NonZeroUsize::new(points.ncols()).unwrap());
+        let rows: Vec<u8> = points
+            .rows()
+            .flat_map(|row| codec.encode(row).unwrap())
+            .collect();
+        let encoded =
+            rowmajor::Owned::try_from_data(rows.into(), points.nrows(), codec.width()).unwrap();
+        let centers: Vec<_> = candidates
+            .iter()
+            .map(|(key, center)| (*key, codec.encode(center).unwrap()))
+            .collect();
+        let candidates: Vec<_> = centers
+            .iter()
+            .map(|(key, center)| (*key, center.as_slice()))
+            .collect();
         let mut emitted = Vec::new();
-        NearestCentroid.assign(members, points, candidates, |member, key| {
-            emitted.push((member, key))
-        });
+        NearestCentroid
+            .assign(members, encoded.as_view(), &candidates, |member, key| {
+                emitted.push((member, key))
+            })
+            .unwrap();
         emitted
     }
 
@@ -311,10 +338,7 @@ mod tests {
     #[test]
     fn nearest_centroid_without_candidates_emits_nothing() {
         let points = matrix(&[&[1.0]]);
-        let candidates: [(usize, &[f32]); 0] = [];
-        NearestCentroid.assign(&[1u32], points.as_view(), &candidates, |_, _| {
-            panic!("there is nothing to emit")
-        });
+        assert!(assign(&[1u32], points.as_view(), &[]).is_empty());
     }
 
     /// Compare assignment with a scalar oracle, including first-candidate tie breaking.
@@ -338,8 +362,22 @@ mod tests {
 
             let emitted = assign(&members, points.as_view(), &candidates);
 
+            let codec = MinMax8Codec::new(std::num::NonZeroUsize::new(dim).unwrap());
+            let reconstructed = |input: &[f32]| {
+                let mut output = vec![0.0; dim];
+                codec
+                    .validate(&codec.encode(input).unwrap())
+                    .unwrap()
+                    .decompress_into(&mut output)
+                    .unwrap();
+                output
+            };
             let squared = |x: &[f32], y: &[f32]| -> f32 {
-                x.iter().zip(y).map(|(a, b)| (a - b) * (a - b)).sum()
+                reconstructed(x)
+                    .iter()
+                    .zip(reconstructed(y))
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum()
             };
             let expected: Vec<(u32, usize)> = members
                 .iter()
