@@ -89,15 +89,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -783,19 +774,15 @@ name = "diskann-providers"
 version = "0.64.0"
 dependencies = [
  "approx",
- "arc-swap",
  "bincode",
  "bytemuck",
  "byteorder",
- "cfg-if",
  "diskann",
  "diskann-quantization",
  "diskann-utils",
  "diskann-vector",
  "diskann-wide",
  "futures-util",
- "half",
- "hashbrown 0.16.1",
  "itertools 0.13.0",
  "num-traits",
  "proptest",

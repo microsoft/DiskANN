@@ -14,8 +14,6 @@ edition = "2024"
 bincode.workspace = true
 bytemuck = { workspace = true, features = ["must_cast"]}
 byteorder.workspace = true
-half = { workspace = true, features = ["bytemuck", "num-traits"] }
-hashbrown.workspace = true
 num-traits.workspace = true
 rand.workspace = true
 rayon.workspace = true
@@ -23,14 +21,11 @@ serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 diskann-vector = { workspace = true }
 rand_distr.workspace = true
-cfg-if.workspace = true
 diskann-wide = { workspace = true }
-arc-swap.workspace = true
 tracing.workspace = true
 diskann = { workspace = true }
 diskann-utils = { workspace = true }
 diskann-quantization = { workspace = true, features = ["rayon"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 tempfile = { workspace = true, optional = true }
 prost = "0.14.6"
 futures-util = { workspace = true, features = ["async-await"] }

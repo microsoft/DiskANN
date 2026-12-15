@@ -378,7 +378,7 @@ where
             ))))
         }
         QuantizationType::Spherical(SphericalBits::One) => {
-            let metric: SupportedMetric = config.metric.try_into().bridge_err()?;
+            let metric: SupportedMetric = config.metric.try_into().map_err(ANNError::new)?;
             let rng = diskann_providers::utils::create_rnd_provider_from_optional_seed(config.seed);
             let mut rnd = rng.create_rnd();
             let (train_data, train_size, train_dim) =

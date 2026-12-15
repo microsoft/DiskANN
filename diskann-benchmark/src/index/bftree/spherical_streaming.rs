@@ -8,7 +8,10 @@
 
 use std::{borrow::Cow, io::Write, num::NonZeroUsize, sync::Arc};
 
-use diskann::graph::compat::{DiskANNIndex, InplaceDeleteMethod};
+use diskann::graph::{
+    compat::{DiskANNIndex, InplaceDeleteMethod},
+    strategy::Quantized,
+};
 use diskann::utils::ONE;
 use diskann_benchmark_core as benchmark_core;
 use diskann_benchmark_core::{
@@ -21,10 +24,7 @@ use diskann_benchmark_runner::{
     Benchmark, Checkpoint,
 };
 use diskann_bftree::{quant::QuantVectorProvider, BfTreeProvider};
-use diskann_providers::{
-    model::graph::provider::async_::common::Quantized,
-    storage::{FileStorageProvider, SaveWith},
-};
+use diskann_providers::storage::{FileStorageProvider, SaveWith};
 use diskann_quantization::alloc::GlobalAllocator;
 use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::SeedableRng;

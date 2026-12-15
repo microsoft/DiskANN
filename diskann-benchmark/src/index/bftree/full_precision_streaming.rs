@@ -7,6 +7,7 @@ use std::{borrow::Cow, io::Write, num::NonZeroUsize, sync::Arc};
 use diskann::{
     graph::{
         compat::{DiskANNIndex, InplaceDeleteMethod},
+        strategy::FullPrecision,
         SampleableForStart,
     },
     utils::{VectorRepr, ONE},
@@ -23,10 +24,7 @@ use diskann_benchmark_runner::{
     Benchmark, Checkpoint,
 };
 use diskann_bftree::{BfTreeProvider, NoStore};
-use diskann_providers::{
-    model::graph::provider::async_::common::FullPrecision,
-    storage::{FileStorageProvider, SaveWith},
-};
+use diskann_providers::storage::{FileStorageProvider, SaveWith};
 use diskann_utils::views::rowmajor::{self, Matrix};
 
 use crate::{
