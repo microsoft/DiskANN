@@ -403,6 +403,103 @@ use_simd_implementation!(CosineNormalized, f32, f32);
 use_simd_implementation!(CosineNormalized, f32, Half);
 use_simd_implementation!(CosineNormalized, Half, Half);
 
+/////////////
+// Batched //
+/////////////
+
+/// The number of vectors scored together by [`Batched`].
+const BATCH_SIZE: usize = 4;
+
+/// Compute the distance functor `F` between one query and many vectors.
+///
+/// Implements [`diskann_wide::arch::FTarget3`] for `(query, vectors, distances)`, writing the
+/// distance between `query` and `vectors[i]` to `distances[i]`. Vectors are processed in
+/// groups of [`BATCH_SIZE`] that share the loads of `query`.
+pub(super) struct Batched<F>(std::marker::PhantomData<F>);
+
+impl<F> Default for Batched<F> {
+    fn default() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+#[inline(never)]
+#[expect(clippy::panic)]
+fn fail_batch_length_check(vectors: usize, distances: usize) -> ! {
+    panic!(
+        "expected {} distances for {} vectors, instead got {}",
+        vectors, vectors, distances
+    );
+}
+
+#[inline(always)]
+fn batch_op<F, S, L, R, A, const UNROLL: usize>(
+    schema: &S,
+    arch: A,
+    query: &[L],
+    vectors: &[&[R]],
+    distances: &mut [f32],
+) where
+    A: Architecture,
+    S: simd::SIMDSchema<L, R, A>,
+    F: PostOp<S::Return, f32>,
+{
+    if vectors.len() != distances.len() {
+        fail_batch_length_check(vectors.len(), distances.len());
+    }
+
+    for (vectors, distances) in vectors
+        .chunks(BATCH_SIZE)
+        .zip(distances.chunks_mut(BATCH_SIZE))
+    {
+        // Pad partial groups with the last vector so only one kernel is instantiated.
+        let group: [&[R]; BATCH_SIZE] = std::array::from_fn(|i| vectors[i.min(vectors.len() - 1)]);
+        let results =
+            simd::simd_op_batch::<L, R, S, A, BATCH_SIZE, UNROLL>(schema, arch, query, group);
+        for (distance, result) in distances.iter_mut().zip(results) {
+            *distance = F::post_op(result);
+        }
+    }
+}
+
+/// Implement [`diskann_wide::arch::Target3`] for [`Batched`] using a [`simd::SIMDSchema`].
+///
+/// `UNROLL` is the number of independent accumulators per vector, chosen to keep
+/// `BATCH_SIZE * UNROLL` accumulators in registers on AVX2.
+macro_rules! batch_hook {
+    ($functor:ty, $impl:path, $unroll:literal) => {
+        impl<A, L, R> diskann_wide::arch::Target3<A, (), &[L], &[&[R]], &mut [f32]>
+            for Batched<$functor>
+        where
+            A: Architecture,
+            $impl: simd::SIMDSchema<L, R, A>,
+            $functor: PostOp<<$impl as simd::SIMDSchema<L, R, A>>::Return, f32>,
+        {
+            #[inline(always)]
+            fn run(self, arch: A, query: &[L], vectors: &[&[R]], distances: &mut [f32]) {
+                batch_op::<$functor, _, _, _, _, $unroll>(&$impl, arch, query, vectors, distances)
+            }
+        }
+    };
+}
+
+batch_hook!(SquaredL2, simd::L2, 2);
+batch_hook!(InnerProduct, simd::IP, 2);
+batch_hook!(Cosine, simd::CosineStateless, 1);
+batch_hook!(CosineNormalized, simd::IP, 2);
+
+impl<'a, 'b, 'c, A, F, L, R>
+    diskann_wide::arch::FTarget3<A, (), &'a [L], &'b [&'b [R]], &'c mut [f32]> for Batched<F>
+where
+    A: Architecture,
+    Self: diskann_wide::arch::Target3<A, (), &'a [L], &'b [&'b [R]], &'c mut [f32]>,
+{
+    #[inline(always)]
+    fn run(arch: A, query: &'a [L], vectors: &'b [&'b [R]], distances: &'c mut [f32]) {
+        arch.run3_inline(Self::default(), query, vectors, distances)
+    }
+}
+
 ////////////
 // L1Norm //
 ////////////

@@ -595,6 +595,16 @@ mod tests {
             (d - dref).abs() <= 1e-6,
             "Distance function doesn't match reference"
         );
+
+        let mut distances = [f32::NAN; 2];
+        MinMaxElement::<N>::query_distances(&query_distance, &[v2, v1], &mut distances);
+        assert_eq!(
+            distances,
+            [
+                query_distance.evaluate_similarity(v2),
+                query_distance.evaluate_similarity(v1)
+            ]
+        );
     }
 
     fn test_mm_distance_fns_happy_bits<const N: usize>()

@@ -37,6 +37,9 @@ use crate::model::graph::provider::async_::{
 };
 use crate::model::graph::provider::{DeterminantDiversityParams, determinant_diversity};
 
+/// The number of neighbors whose distances are computed together during beam expansion.
+const DISTANCE_BATCH_SIZE: usize = 4;
+
 /// A type alias for the DefaultProvider with full-precision as the primary vector store.
 pub type FullPrecisionProvider<T, Q = NoStore, D = NoDeletes, Ctx = DefaultContext> =
     DefaultProvider<FullPrecisionStore<T>, Q, D, Ctx>;
@@ -192,6 +195,10 @@ where
     /// The distance computer.
     computer: T::QueryDistance,
 
+    /// Whether `computer` scores groups of [`DISTANCE_BATCH_SIZE`] vectors with a batched
+    /// kernel.
+    batched: bool,
+
     /// A buffer for resolving iterators given during bulk operations.
     ///
     /// The accessor reuses this allocation to amortize allocation cost over multiple bulk
@@ -207,10 +214,12 @@ where
     Ctx: ExecutionContext,
 {
     pub fn new(provider: &'a FullPrecisionProvider<T, Q, D, Ctx>, query: &'a [T]) -> Self {
+        let computer = T::query_distance(query, provider.metric);
         Self {
             provider,
             query,
-            computer: T::query_distance(query, provider.metric),
+            batched: T::has_batched_query_distances(&computer),
+            computer,
             id_buffer: AdjacencyList::new(),
         }
     }
@@ -298,7 +307,37 @@ where
                     self.provider.base_vectors.prefetch_hint(id.into_usize());
                 }
 
-                for (i, id) in id_buffer.iter().enumerate() {
+                // Score full groups with the batched kernel. Everything else uses the
+                // per-neighbor loop below.
+                let groups = if self.batched {
+                    id_buffer.as_chunks::<DISTANCE_BATCH_SIZE>().0
+                } else {
+                    &[]
+                };
+                for (group, ids) in groups.iter().enumerate() {
+                    for i in group * DISTANCE_BATCH_SIZE..(group + 1) * DISTANCE_BATCH_SIZE {
+                        // Prefetch `lookahead` iterations ahead as long as it is safe.
+                        if lookahead > 0 && i + lookahead < len {
+                            self.provider
+                                .base_vectors
+                                .prefetch_hint(id_buffer[i + lookahead].into_usize());
+                        }
+                    }
+
+                    let vectors = ids.map(|id| {
+                        // SAFETY: We're accepting the consequences of potential unsynchronized,
+                        // concurrent mutation.
+                        unsafe { self.provider.base_vectors.get_vector_sync(id.into_usize()) }
+                    });
+                    let mut distances = [0.0; DISTANCE_BATCH_SIZE];
+                    T::query_distances(&self.computer, &vectors, &mut distances);
+                    for (id, distance) in ids.iter().zip(distances) {
+                        on_neighbors(*id, distance);
+                    }
+                }
+
+                let start = groups.len() * DISTANCE_BATCH_SIZE;
+                for (i, id) in id_buffer.iter().enumerate().skip(start) {
                     // Prefetch `lookahead` iterations ahead as long as it is safe.
                     if lookahead > 0 && i + lookahead < len {
                         self.provider
@@ -657,5 +696,167 @@ where
         id: u32,
     ) -> Result<Self::DeleteElementGuard, Self::DeleteElementError> {
         Ok(unsafe { provider.base_vectors.get_vector_sync(id.into_usize()) }.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use approx::assert_relative_eq;
+    use diskann::graph::glue::{NotInMut, SearchAccessor};
+    use half::f16;
+
+    use super::*;
+    use crate::model::graph::provider::async_::inmem::DefaultProviderParameters;
+
+    const METRICS: [Metric; 4] = [
+        Metric::L2,
+        Metric::InnerProduct,
+        Metric::Cosine,
+        Metric::CosineNormalized,
+    ];
+
+    fn new_provider<T: VectorRepr>(
+        max_points: usize,
+        dim: usize,
+        metric: Metric,
+        max_degree: u32,
+    ) -> FullPrecisionProvider<T> {
+        DefaultProvider::new_empty(
+            DefaultProviderParameters::simple(max_points, dim, metric, max_degree),
+            CreateFullPrecision::new(dim, None),
+            NoStore,
+            NoDeletes,
+        )
+        .unwrap()
+    }
+
+    fn set_vector<T: VectorRepr>(provider: &FullPrecisionProvider<T>, id: usize, vector: &[T]) {
+        // SAFETY: The provider is not accessed concurrently in these tests.
+        unsafe { provider.base_vectors.set_vector_sync(id, vector).unwrap() };
+    }
+
+    async fn expand<T: VectorRepr>(
+        provider: &FullPrecisionProvider<T>,
+        query: &[T],
+        ids: &[u32],
+    ) -> Vec<(u32, f32)> {
+        let mut visited = Default::default();
+        let mut output = Vec::new();
+        let mut accessor = FullAccessor::new(provider, query);
+        accessor
+            .expand_beam(
+                ids.iter().copied(),
+                NotInMut::new(&mut visited),
+                |id, distance| output.push((id, distance)),
+            )
+            .await
+            .unwrap();
+        output
+    }
+
+    #[tokio::test]
+    async fn expand_beam_preserves_order_and_visited_semantics_across_batches() {
+        let provider = new_provider::<f32>(128, 2, Metric::L2, 128);
+        for id in 0..provider.total_points() {
+            set_vector(&provider, id, &[id as f32, 0.0]);
+        }
+
+        let first_neighbors: Vec<_> = (1..=128).collect();
+        provider
+            .neighbor_provider
+            .set_neighbors_sync(0, &first_neighbors)
+            .unwrap();
+        provider
+            .neighbor_provider
+            .set_neighbors_sync(1, &[128, 1, 0])
+            .unwrap();
+
+        let output = expand(&provider, &[0.0, 0.0], &[0, 1]).await;
+
+        let expected_ids: Vec<_> = (1..=128).chain([0]).collect();
+        assert_eq!(
+            output.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            expected_ids
+        );
+        for (id, distance) in output {
+            assert_eq!(distance, (id as f32).powi(2));
+        }
+    }
+
+    /// Check that every metric uses the batched path for `T` exactly when `batched` is set and
+    /// matches the per-vector distances, where `element(id, j)` is the `j`-th element of
+    /// vector `id`.
+    async fn check_expand_distances<T: VectorRepr>(element: fn(usize, usize) -> T, batched: bool) {
+        const DIM: usize = 37;
+        for metric in METRICS {
+            let provider = new_provider::<T>(16, DIM, metric, 16);
+            for id in 0..provider.total_points() {
+                let vector: Vec<T> = (0..DIM).map(|j| element(id, j)).collect();
+                set_vector(&provider, id, &vector);
+            }
+            // Ten neighbors exercise two full batches and a partial one; the second expansion
+            // revisits already visited ids.
+            provider
+                .neighbor_provider
+                .set_neighbors_sync(0, &[3, 1, 4, 15, 9, 2, 6, 5, 16, 8])
+                .unwrap();
+            provider
+                .neighbor_provider
+                .set_neighbors_sync(1, &[9, 7, 3, 11])
+                .unwrap();
+
+            let query: Vec<T> = (0..DIM).map(|j| element(42, j)).collect();
+            assert_eq!(
+                FullAccessor::new(&provider, &query).batched,
+                batched,
+                "{metric:?}"
+            );
+
+            let output = expand(&provider, &query, &[0, 1]).await;
+
+            let expected_ids = [3, 1, 4, 15, 9, 2, 6, 5, 16, 8, 7, 11];
+            assert_eq!(
+                output.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                expected_ids,
+                "{metric:?}"
+            );
+
+            let scalar = T::query_distance(&query, metric);
+            for (id, distance) in output {
+                // SAFETY: The provider is not accessed concurrently in these tests.
+                let vector = unsafe { provider.base_vectors.get_vector_sync(id.into_usize()) };
+                let expected = scalar.evaluate_similarity(vector);
+                assert_relative_eq!(distance, expected, epsilon = 1e-5, max_relative = 1e-5);
+            }
+        }
+    }
+
+    /// A deterministic value in `0..23`.
+    fn pattern(id: usize, j: usize) -> usize {
+        (id * 31 + j * 17) % 23
+    }
+
+    fn float_element(id: usize, j: usize) -> f32 {
+        pattern(id, j) as f32 / 23.0 - 0.5
+    }
+
+    #[tokio::test]
+    async fn expand_beam_batches_f32() {
+        check_expand_distances::<f32>(float_element, true).await;
+    }
+
+    #[tokio::test]
+    async fn expand_beam_batches_f16() {
+        check_expand_distances::<f16>(|id, j| f16::from_f32(float_element(id, j)), true).await;
+    }
+
+    #[tokio::test]
+    async fn expand_beam_does_not_batch_u8() {
+        check_expand_distances::<u8>(|id, j| (pattern(id, j) * 11) as u8, false).await;
+    }
+
+    #[tokio::test]
+    async fn expand_beam_does_not_batch_i8() {
+        check_expand_distances::<i8>(|id, j| (pattern(id, j) as i8 - 11) * 11, false).await;
     }
 }
