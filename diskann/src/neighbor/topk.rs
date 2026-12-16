@@ -125,6 +125,13 @@ impl<I> Heap<I> {
         self.entries.clear();
         self.arrival = 0;
     }
+
+    fn take_worst_first(&mut self) -> Vec<Entry<I>> {
+        let mut sorted = std::mem::take(&mut self.entries).into_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        self.arrival = 0;
+        sorted
+    }
 }
 
 impl<I: Send> Collector<I> for Heap<I> {
@@ -154,10 +161,10 @@ impl<I: Send> Collector<I> for Heap<I> {
         }
     }
 
-    fn finish(self) -> impl Iterator<Item = Neighbor<I>> + Send {
-        self.entries
-            .into_sorted_vec()
+    fn finish(mut self) -> impl Iterator<Item = Neighbor<I>> + Send {
+        self.take_worst_first()
             .into_iter()
+            .rev()
             .map(|entry| entry.neighbor)
     }
 }
@@ -169,11 +176,8 @@ impl<I: Send> Collector<I> for &mut Heap<I> {
     }
 
     fn finish(self) -> impl Iterator<Item = Neighbor<I>> + Send {
-        let mut sorted = std::mem::take(&mut self.entries).into_vec();
-        sorted.sort_unstable_by(|a, b| b.cmp(a));
-        self.arrival = 0;
         HeapResults {
-            sorted,
+            sorted: self.take_worst_first(),
             heap: &mut self.entries,
         }
     }
