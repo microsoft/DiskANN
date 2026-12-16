@@ -44,14 +44,14 @@ mod imp {
         utils::{percentiles, MicroSeconds},
         Benchmark, Output,
     };
-    use diskann_providers::model::graph::provider::async_::distances::UnwrapErr;
     use diskann_quantization::{
         alloc::{GlobalAllocator, ScopedAllocator},
         bits::{Representation, Unsigned},
-        spherical::{DataMut, SphericalQuantizer},
+        spherical::{iface::Opaque, DataMut, SphericalQuantizer},
         CompressIntoWith,
     };
     use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+    use diskann_vector::PreprocessedDistanceFunction;
     use indicatif::{ProgressBar, ProgressStyle};
     use rand::SeedableRng;
     use rayon::iter::{IndexedParallelIterator, ParallelIterator};
@@ -481,10 +481,7 @@ mod imp {
         diskann_quantization::spherical::iface::Impl<NBITS>:
             diskann_quantization::spherical::iface::Quantizer,
     {
-        type Computer<'a> = UnwrapErr<
-            diskann_quantization::spherical::iface::QueryComputer,
-            diskann_quantization::spherical::iface::QueryDistanceError,
-        >;
+        type Computer<'a> = QueryComputer;
 
         fn create_quant_computer<'a>(
             &'a self,
@@ -494,16 +491,22 @@ mod imp {
             use diskann_quantization::spherical::iface::Quantizer;
 
             let allow_rescale = self.measure == SimilarityMeasure::InnerProduct;
-            Ok(store
-                .plan
-                .fused_query_computer(
-                    query,
-                    self.layout.into(),
-                    allow_rescale,
-                    GlobalAllocator,
-                    ScopedAllocator::global(),
-                )
-                .map(UnwrapErr::new)?)
+            Ok(QueryComputer(store.plan.fused_query_computer(
+                query,
+                self.layout.into(),
+                allow_rescale,
+                GlobalAllocator,
+                ScopedAllocator::global(),
+            )?))
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct QueryComputer(diskann_quantization::spherical::iface::QueryComputer);
+
+    impl PreprocessedDistanceFunction<Opaque<'_>> for QueryComputer {
+        fn evaluate_similarity(&self, x: Opaque<'_>) -> f32 {
+            self.0.evaluate_similarity(x).unwrap()
         }
     }
 }

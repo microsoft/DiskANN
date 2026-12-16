@@ -5,7 +5,7 @@
 use std::{io::Write, sync::Arc};
 
 use diskann::{
-    graph::{compat::DiskANNIndex, SampleableForStart},
+    graph::{compat::DiskANNIndex, strategy::FullPrecision, SampleableForStart},
     utils::VectorRepr,
 };
 use diskann_benchmark_runner::{
@@ -15,10 +15,7 @@ use diskann_benchmark_runner::{
     Benchmark, Checkpoint,
 };
 use diskann_bftree::{BfTreeProvider, NoStore};
-use diskann_providers::{
-    model::graph::provider::async_::common::FullPrecision,
-    storage::{FileStorageProvider, SaveWith},
-};
+use diskann_providers::storage::{FileStorageProvider, SaveWith};
 use diskann_utils::views::rowmajor::Matrix;
 
 use crate::{

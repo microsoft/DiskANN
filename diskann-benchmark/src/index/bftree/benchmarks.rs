@@ -14,7 +14,6 @@ use diskann::{
 };
 use diskann_benchmark_core::{self as benchmark_core, recall::GroundTruthMode};
 use diskann_benchmark_runner::output::Output;
-use diskann_providers::model::graph::provider::async_::{common, inmem};
 use diskann_utils::{
     future::AsyncFriendly,
     views::rowmajor::{self, Matrix},
@@ -31,25 +30,11 @@ use crate::{
 // Benchmark Registration //
 ////////////////////////////
 
-type FullPrecisionProvider<T> = inmem::DefaultProvider<
-    inmem::FullPrecisionStore<T>,
-    common::NoStore,
-    common::NoDeletes,
-    DefaultContext,
->;
-
 /// Associate a type (usually a [`diskann::graph::compat::DataProvider`]) with a full-precision
 /// element type. This is used in implementations of [`plugins::Plugin`] to derive the
 /// correct query types to load.
 pub(crate) trait QueryType {
     type Element: VectorRepr;
-}
-
-impl<T> QueryType for FullPrecisionProvider<T>
-where
-    T: VectorRepr,
-{
-    type Element = T;
 }
 
 // Simplify reasoning about this rather hefty type.
