@@ -783,9 +783,10 @@ mod tests {
         }
     }
 
-    /// Check that every metric uses the batched path for `T` and matches the per-vector
-    /// distances, where `element(id, j)` is the `j`-th element of vector `id`.
-    async fn check_batched_distances<T: VectorRepr>(element: fn(usize, usize) -> T) {
+    /// Check that every metric uses the batched path for `T` exactly when `batched` is set and
+    /// matches the per-vector distances, where `element(id, j)` is the `j`-th element of
+    /// vector `id`.
+    async fn check_expand_distances<T: VectorRepr>(element: fn(usize, usize) -> T, batched: bool) {
         const DIM: usize = 37;
         for metric in METRICS {
             let provider = new_provider::<T>(16, DIM, metric, 16);
@@ -805,7 +806,11 @@ mod tests {
                 .unwrap();
 
             let query: Vec<T> = (0..DIM).map(|j| element(42, j)).collect();
-            assert!(FullAccessor::new(&provider, &query).batched, "{metric:?}");
+            assert_eq!(
+                FullAccessor::new(&provider, &query).batched,
+                batched,
+                "{metric:?}"
+            );
 
             let output = expand(&provider, &query, &[0, 1]).await;
 
@@ -837,21 +842,21 @@ mod tests {
 
     #[tokio::test]
     async fn expand_beam_batches_f32() {
-        check_batched_distances::<f32>(float_element).await;
+        check_expand_distances::<f32>(float_element, true).await;
     }
 
     #[tokio::test]
     async fn expand_beam_batches_f16() {
-        check_batched_distances::<f16>(|id, j| f16::from_f32(float_element(id, j))).await;
+        check_expand_distances::<f16>(|id, j| f16::from_f32(float_element(id, j)), true).await;
     }
 
     #[tokio::test]
-    async fn expand_beam_batches_u8() {
-        check_batched_distances::<u8>(|id, j| (pattern(id, j) * 11) as u8).await;
+    async fn expand_beam_does_not_batch_u8() {
+        check_expand_distances::<u8>(|id, j| (pattern(id, j) * 11) as u8, false).await;
     }
 
     #[tokio::test]
-    async fn expand_beam_batches_i8() {
-        check_batched_distances::<i8>(|id, j| (pattern(id, j) as i8 - 11) * 11).await;
+    async fn expand_beam_does_not_batch_i8() {
+        check_expand_distances::<i8>(|id, j| (pattern(id, j) as i8 - 11) * 11, false).await;
     }
 }

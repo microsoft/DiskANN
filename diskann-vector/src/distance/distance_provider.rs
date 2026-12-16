@@ -281,7 +281,7 @@ where
 //    metrics and invokes `Cons:specialize` on the requested metric.
 
 macro_rules! provider {
-    ($T:ty, $U:ty, $cosine_normalized:ty) => {
+    (@impl $T:ty, $U:ty { $($batch:tt)* }) => {
         impl DistanceProvider<$U> for $T {
             fn distance_comparer(metric: Metric, dimension: Option<usize>) -> Distance<$T, $U> {
                 // Use the `no-features` variant because we do not care if the target gets
@@ -295,13 +295,21 @@ macro_rules! provider {
                 )
             }
 
+            $($batch)*
+        }
+    };
+    ($T:ty, $U:ty) => {
+        provider!(@impl $T, $U {});
+    };
+    ($T:ty, $U:ty, batched) => {
+        provider!(@impl $T, $U {
             fn batch_distance_comparer(metric: Metric) -> Option<BatchDistance<$T, $U>> {
                 Some(diskann_wide::arch::dispatch1_no_features(
                     ArgumentTypes::<$T, $U>::new(),
                     metric,
                 ))
             }
-        }
+        });
 
         impl<A> diskann_wide::arch::Target1<A, BatchDistance<$T, $U>, Metric>
             for ArgumentTypes<$T, $U>
@@ -310,7 +318,7 @@ macro_rules! provider {
             Batched<SquaredL2>: BatchTarget<A, $T, $U>,
             Batched<InnerProduct>: BatchTarget<A, $T, $U>,
             Batched<Cosine>: BatchTarget<A, $T, $U>,
-            Batched<$cosine_normalized>: BatchTarget<A, $T, $U>,
+            Batched<CosineNormalized>: BatchTarget<A, $T, $U>,
         {
             fn run(self, arch: A, metric: Metric) -> BatchDistance<$T, $U> {
                 match metric {
@@ -318,7 +326,7 @@ macro_rules! provider {
                     Metric::InnerProduct => BatchDistance::over::<A, Batched<InnerProduct>>(arch),
                     Metric::Cosine => BatchDistance::over::<A, Batched<Cosine>>(arch),
                     Metric::CosineNormalized => {
-                        BatchDistance::over::<A, Batched<$cosine_normalized>>(arch)
+                        BatchDistance::over::<A, Batched<CosineNormalized>>(arch)
                     }
                 }
             }
@@ -341,12 +349,13 @@ where
 {
 }
 
-// Integer types redirect `CosineNormalized` to `Cosine`.
-provider!(f32, f32, CosineNormalized);
-provider!(f16, f16, CosineNormalized);
-provider!(f32, f16, CosineNormalized);
-provider!(i8, i8, Cosine);
-provider!(u8, u8, Cosine);
+// 1-byte types have no batched kernel: their per-vector distances are cheap enough that
+// with prefetching, grouping neighbors only adds overhead.
+provider!(f32, f32, batched);
+provider!(f16, f16, batched);
+provider!(f32, f16, batched);
+provider!(i8, i8);
+provider!(u8, u8);
 
 /////////////////////////
 // Specialization List //
@@ -803,7 +812,7 @@ mod test_unaligned_distance_provider {
                 check(&query, &random[..len]);
             }
 
-            // Constant vectors cover zero norms and the extremes of integer types.
+            // Constant vectors cover zero norms.
             let corners: Vec<Vec<U>> = U::corner_cases()
                 .into_iter()
                 .map(|c| vec![c; dim])
@@ -876,20 +885,6 @@ mod test_unaligned_distance_provider {
         f16,
         get_float_bounds,
         rand_distr::Normal::new(0.0, 1.0).unwrap()
-    );
-    test_batch!(
-        test_batch_u8,
-        u8,
-        u8,
-        get_int_bounds,
-        rand::distr::StandardUniform
-    );
-    test_batch!(
-        test_batch_i8,
-        i8,
-        i8,
-        get_int_bounds,
-        rand::distr::StandardUniform
     );
 
     #[test]
