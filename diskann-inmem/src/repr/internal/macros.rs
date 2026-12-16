@@ -22,7 +22,8 @@ macro_rules! representation {
             }
 
             fn retire(&self, i: u32) -> ANNResult<()> {
-                Ok(self.store.retire(i.into_usize())?)
+                let guard = self.write_guard()?;
+                Ok(self.store.try_retire(&guard, i.into_usize())?)
             }
 
             fn id_limit(&self) -> IdLimit {
@@ -59,15 +60,15 @@ macro_rules! representation {
 }
 
 macro_rules! set_guard {
-    ($(#[$doc:meta])* for<$lt:lifetime> $exclusive:ty) => {
+    ($(#[$doc:meta])* $slots:ty) => {
         $(#[$doc])*
         #[derive(Debug)]
-        pub(crate) struct Guard<$lt> {
-            slot: $crate::store::Exclusive<$lt, $exclusive>,
+        pub(crate) struct Guard<'a> {
+            slot: $crate::store::Exclusive<'a, $slots>,
         }
 
-        impl<$lt> Guard<$lt> {
-            fn new(slot: $crate::store::Exclusive<$lt, $exclusive>) -> Self {
+        impl<'a> Guard<'a> {
+            fn new(slot: $crate::store::Exclusive<'a, $slots>) -> Self {
                 Self { slot }
             }
         }

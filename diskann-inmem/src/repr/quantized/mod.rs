@@ -674,7 +674,7 @@ repr::internal::macros::representation!(Quantized);
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Quantized`].
-    for<'a> cons::Exclusive<intrusive::Exclusive<'a>, Option<simple::Exclusive<'a>>>
+    Cons<Intrusive, Optional<Simple>>
 );
 
 impl<'a> repr::private::Search<'a, &'a [f32]> for Quantized {

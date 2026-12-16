@@ -34,6 +34,12 @@ use crate::num::IdLimit;
 /// * [`Tag::PUBLISHED`]: The associated slot has been published and may be freely accessed
 ///   by readers.
 ///
+/// * [`Tag::PROTECTED`]: THe associated slot has been published for reading, but its state
+///   is exclusively owned by some worker for an operation.
+///
+///   The main restriction on `PROTECTED` is that only the owner may move this slot to
+///   `PUBLISHED` or `RETIRED`.
+///
 /// * [`Tag::FROZEN`]: This data is protected and is not expected to be mutated. Readers
 ///   may still freely access this data. `FROZEN` has no defined transitions in this
 ///   protocol; once a slot is frozen it remains so for the lifetime of the structure.
@@ -69,10 +75,26 @@ use crate::num::IdLimit;
 /// * [`Tag::OWNED`] -> [`Tag::PUBLISHED`]: Must be done as an [`Ordering::Release`] store
 ///   and only by the thread that acquired ownership.
 ///
+/// * [`Tag::OWNED`] -> [`Tag::PROTECTED`]: Must be done as an [`Ordering::Release`] store
+///   and only by the thread that acquired ownership. The thread that does this transition
+///   has ownership of the slot in the `PROTECTED` state.
+///
+/// * [`Tag::PROTECTED`] -> [`Tag::PUBLISHED`]: Release exclusive ownership. This must use
+///   [`Ordering::Release`] to so the sequence
+///   ```text
+///   Tag::OWNED -> Tag::PROTECTED -> Tag::PUBLISHED
+///   ```
+///   properly synchronizes when a thread simply performs an acquire load and sees
+///   [`Tag::PUBLISHED`].
+///
 /// * [`Tag::PUBLISHED`] -> [`Tag::RETIRING`]: Must be done while under a
 ///   [`ReadGuard`](super::epoch::ReadGuard) and may be done with relaxed atomics. Writes to
-///   associated data may not be made. Place into [`Retire::retire`](super::epoch::Retire::retire)
-///   for final reclamation.
+///   associated data may not be made. Place into
+///   [`WriteGuard::retire`](super::epoch::WriteGuard::retire) for final reclamation.
+///
+/// * [`Tag::PROTECTED`] -> [`Tag::RETIRING`]: Same semantics as [`Tag::PUBLISHED`] to
+///   [`Tag::RETIRING`] with the additional retriction that only owner of the `PROTECTED`
+///   slot may make the transition.
 ///
 /// * [`Tag::RETIRING`] -> [`Tag::AVAILABLE`]: May only be done if the corresponding slot is
 ///   retrieved from a [`Drain`](super::epoch::Drain). Writes may occur to associated data
@@ -93,8 +115,13 @@ impl Tag {
     /// The slot is permanently readable and never mutated again. See [`Tag`].
     pub(crate) const FROZEN: Self = Self::new(u8::MAX);
 
+    /// The slot is readable, but owned for some operation. See: [`Tag`].
+    ///
+    /// Only the owner may move out of this state.
+    pub(crate) const PROTECTED: Self = Self::new(u8::MAX - 1);
+
     /// The slot has been published and is freely readable. See [`Tag`].
-    pub(crate) const PUBLISHED: Self = Self::new(u8::MAX - 1);
+    pub(crate) const PUBLISHED: Self = Self::new(u8::MAX - 2);
 
     //------------//
     // Low Values //
@@ -112,17 +139,12 @@ impl Tag {
     /// readers. See [`Tag`].
     pub(crate) const RETIRING: Self = Self::new(2);
 
-    /// NOTE: We rely on reserved values being contiguous so `is_reserved` can be
-    /// implemented relatively efficiently.
-    const RESERVED: Self = Self::RETIRING;
-
-    /// Return `true` if `self` is one of the protocol's reserved tag values.
+    /// Return `true` if `self` is safe to retire via traditional means.
     ///
-    /// Reserved tags are part of the protocol's fixed vocabulary and are never delivered
-    /// as retirement payloads.
+    /// This only applies to [`Tag::PUBLISHED`] values.
     #[must_use = "this function has no side-effects"]
-    pub(crate) fn is_reserved(self) -> bool {
-        (self <= Self::RESERVED) || (self == Self::FROZEN)
+    pub(crate) fn can_retire(self) -> bool {
+        self == Self::PUBLISHED
     }
 
     /// Return `true` if `self` is in a state where it is legal to access tagged data.
@@ -158,6 +180,8 @@ impl std::fmt::Display for Tag {
             f.write_str("Tag(RETIRING)")
         } else if me == Self::FROZEN {
             f.write_str("Tag(FROZEN)")
+        } else if me == Self::PROTECTED {
+            f.write_str("Tag(PROTECTED)")
         } else if me == Self::PUBLISHED {
             f.write_str("Tag(PUBLISHED)")
         } else {
@@ -380,15 +404,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_is_reserved() {
-        assert!(Tag::FROZEN.is_reserved());
-        assert!(!Tag::PUBLISHED.is_reserved());
+    // #[test]
+    // fn test_is_reserved() {
+    //     assert!(Tag::FROZEN.is_reserved());
+    //     assert!(!Tag::PUBLISHED.is_reserved());
 
-        assert!(Tag::AVAILABLE.is_reserved());
-        assert!(Tag::OWNED.is_reserved());
-        assert!(Tag::RETIRING.is_reserved());
-    }
+    //     assert!(Tag::AVAILABLE.is_reserved());
+    //     assert!(Tag::OWNED.is_reserved());
+    //     assert!(Tag::RETIRING.is_reserved());
+    // }
 
     #[test]
     fn test_can_read() {
@@ -406,11 +430,12 @@ mod tests {
         assert_eq!(Tag::OWNED.to_string(), "Tag(OWNED)");
         assert_eq!(Tag::RETIRING.to_string(), "Tag(RETIRING)");
         assert_eq!(Tag::FROZEN.to_string(), "Tag(FROZEN)");
+        assert_eq!(Tag::PROTECTED.to_string(), "Tag(PROTECTED)");
         assert_eq!(Tag::PUBLISHED.to_string(), "Tag(PUBLISHED)");
 
         // Guard against future changes.
         assert_eq!(Tag::new(Tag::RETIRING.value() + 1).to_string(), "Tag(3)");
-        assert_eq!(Tag::new(Tag::PUBLISHED.value() - 1).to_string(), "Tag(253)");
+        assert_eq!(Tag::new(Tag::PUBLISHED.value() - 1).to_string(), "Tag(252)");
     }
 
     #[test]

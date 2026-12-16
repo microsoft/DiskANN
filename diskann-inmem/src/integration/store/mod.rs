@@ -17,7 +17,7 @@ macro_rules! boilerplate {
     (
         $slots:ty => $store:ident,
         for<$read_lt:lifetime> $read:ty => $reader:ident,
-        for<$exclusive_lt:lifetime> $exclusive:ty => $writer:ident,
+        $writer:ident,
     ) => {
         /// A test store wraper.
         #[derive(Debug)]
@@ -51,7 +51,8 @@ macro_rules! boilerplate {
             /// retired.
             #[must_use = "result indicates success or failure"]
             pub fn retire(&self, i: usize) -> bool {
-                self.store.retire(i).is_ok()
+                let guard = self.store.write_guard(|_, guard| guard).unwrap();
+                self.store.try_retire(&guard, i).is_ok()
             }
 
             /// Attain a reader into the store. Returns `None` if all epoch guard slots
@@ -78,12 +79,12 @@ macro_rules! boilerplate {
 
         /// A writer for the test store.
         #[derive(Debug)]
-        pub struct $writer<$exclusive_lt> {
-            slot: $crate::store::Exclusive<$exclusive_lt, $exclusive>,
+        pub struct $writer<'a> {
+            slot: $crate::store::Exclusive<'a, $slots>,
         }
 
-        impl<$exclusive_lt> $writer<$exclusive_lt> {
-            fn new(slot: $crate::store::Exclusive<$exclusive_lt, $exclusive>) -> Self {
+        impl<'a> $writer<'a> {
+            fn new(slot: $crate::store::Exclusive<'a, $slots>) -> Self {
                 Self { slot }
             }
 

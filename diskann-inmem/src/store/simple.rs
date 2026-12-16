@@ -428,24 +428,32 @@ mod tests {
     #[test]
     fn retire_out_of_bounds() {
         let s = store(4, 8, 1).unwrap();
-        assert_matches!(s.retire(999), Err(store::RetireError::OutOfBounds));
+        let write_guard = s.write_guard(|_, guard| guard).unwrap();
+        assert_matches!(
+            s.try_retire(&write_guard, 999),
+            Err(store::RetireError::OutOfBounds)
+        );
     }
 
     #[test]
     fn retire_rejects_reserved_slots() {
         let s = store(4, 8, 1).unwrap();
+        let write_guard = s.write_guard(|_, guard| guard).unwrap();
         // An untouched writable slot is AVAILABLE, which is a reserved state.
-        assert_matches!(s.retire(0), Err(store::RetireError::SlotIsReserved { .. }));
+        assert_matches!(
+            s.try_retire(&write_guard, 0),
+            Err(store::RetireError::SlotIsReserved { .. })
+        );
         // A frozen slot is likewise reserved.
         let frozen = 4;
         assert_matches!(
-            s.retire(frozen),
+            s.try_retire(&write_guard, frozen),
             Err(store::RetireError::SlotIsReserved { .. })
         );
         // An owned slot is not retirable.
         let slot = s.acquire().unwrap();
         assert_matches!(
-            s.retire(slot.slot() as usize),
+            s.try_retire(&write_guard, slot.slot() as usize),
             Err(store::RetireError::SlotIsReserved { .. })
         );
     }
@@ -459,7 +467,10 @@ mod tests {
             slot.publish() as usize
         };
 
-        assert!(s.retire(idx).is_ok());
+        {
+            let write_guard = s.write_guard(|_, guard| guard).unwrap();
+            assert!(s.try_retire(&write_guard, idx).is_ok());
+        }
 
         // A reader opened after retirement must not observe the retired slot.
         let reader = s
@@ -469,8 +480,9 @@ mod tests {
         assert_eq!(reader.read(idx), None);
 
         // The slot can also not be retired again.
+        let write_guard = s.write_guard(|_, guard| guard).unwrap();
         assert_matches!(
-            s.retire(idx),
+            s.try_retire(&write_guard, idx),
             Err(store::RetireError::SlotIsReserved { .. })
         );
     }
@@ -495,8 +507,11 @@ mod tests {
         assert_eq!(count, entries);
 
         // Now that all slots are claimed - retire all slots.
-        for i in 0..entries {
-            s.retire(i.into_usize()).unwrap();
+        {
+            let write_guard = s.write_guard(|_, guard| guard).unwrap();
+            for i in 0..entries {
+                s.try_retire(&write_guard, i.into_usize()).unwrap();
+            }
         }
 
         // Verify that we can claim all slots again.

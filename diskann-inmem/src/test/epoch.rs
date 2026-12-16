@@ -168,7 +168,7 @@ fn read_job(
 
     loop {
         let mut reads = Vec::<&Data>::new();
-        let guard = registry.retire().unwrap();
+        let guard = registry.write_guard().unwrap();
         if guard.test_epoch() >= stop_at {
             break;
         }

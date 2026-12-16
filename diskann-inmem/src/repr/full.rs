@@ -467,7 +467,7 @@ repr::internal::macros::representation!(
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Full`].
-    for<'a> packed::Exclusive<'a>
+    packed::Packed
 );
 
 impl<'a, T> repr::private::Search<'a, &'a [T]> for Full<T>

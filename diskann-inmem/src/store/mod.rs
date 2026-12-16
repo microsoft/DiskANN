@@ -409,7 +409,7 @@ where
     ///
     /// This method first consults the freelist and falls back to scanning the tags list
     /// if no ID is available from the fast path.
-    pub(crate) fn acquire(&self) -> Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> {
+    pub(crate) fn acquire(&self) -> Option<Exclusive<'_, T>> {
         for _ in 0..SCAN_ADVANCE_RETRY_LIMIT {
             match self.freelist.pop() {
                 freelist::Id::Found(id) => {
@@ -441,22 +441,24 @@ where
     /// * The slot index `i` is out-of-bounds.
     /// * The slot is not in a state that can be retired (e.g., it is already retired or
     ///   is owned by a different thread).
-    /// * An [`epoch::ReadGuard`] could not be obtained due to registration slot exhaustion.
-    /// * An attempt to acquire the slot after these checks races with another thread and
-    ///   the race was lost.
-    pub(crate) fn retire(&self, i: usize) -> Result<(), RetireError> {
-        let tag = self.tags.get(i).ok_or(RetireError::OutOfBounds)?;
+    ///
+    /// # Panics
+    ///
+    /// Panics if `guard` was not obtained from `self`.
+    pub(crate) fn try_retire(
+        &self,
+        guard: &epoch::WriteGuard<'_>,
+        slot: usize,
+    ) -> Result<(), RetireError> {
+        self.registry.assert_guard_belongs(guard.read_guard());
+
+        let tag = self.tags.get(slot).ok_or(RetireError::OutOfBounds)?;
         let current = tag.load(Ordering::Relaxed);
 
         // We can only perform a deletion if the generation is not in a reserved state.
-        if current.is_reserved() {
-            return Err(RetireError::SlotIsReserved { tag: current });
+        if !current.can_retire() {
+            return Err(RetireError::SlotNotPublished { tag: current });
         }
-
-        let guard = self
-            .registry
-            .retire()
-            .map_err(RetireError::GuardUnavailable)?;
 
         let retiring = Tag::RETIRING;
 
@@ -469,11 +471,47 @@ where
                 // SAFETY: The above compare-exchange ensures that we transitioned the
                 // authoritative state from "published" to "retired" and prevents other
                 // threads from attempting the same transition.
-                unsafe { slots::Slots::retire(self.slots(), i as u32, Lifecycle::new()) };
-                guard.retire(i as u32);
+                unsafe { slots::Slots::retire(self.slots(), slot as u32, Lifecycle::new()) };
+                guard.retire(slot as u32);
                 Ok(())
             }
             Err(_) => Err(RetireError::CouldNotClaimSlot),
+        }
+    }
+
+    /// Retire a slot in the [`Tag::PROTECTED`] state.
+    ///
+    /// Panics if any of the following do not hold:
+    ///
+    /// * `guard` was not obtained from `self`.
+    /// * `slot` does not point to a slot in the [`Tag::PROTECTED`] state.
+    /// * Any race occurs when switching the slot to [`Tag::RETIRING`].
+    fn retire_protected(&self, guard: &epoch::WriteGuard<'_>, slot: usize) {
+        self.registry.assert_guard_belongs(guard.read_guard());
+        let tag = &self.tags[slot];
+
+        // Even if we make this change, we can't access any data until we wait for the
+        // epoch to be bumped. As such, relaxed semantics are fine.
+        match tag.compare_exchange(
+            Tag::PROTECTED,
+            Tag::RETIRING,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                // Set the metadata in the mirror as well.
+                //
+                // SAFETY: The above compare-exchange ensures that we transitioned the
+                // authoritative state from "published" to "retired" and prevents other
+                // threads from attempting the same transition.
+                unsafe { slots::Slots::retire(self.slots(), slot as u32, Lifecycle::new()) };
+                guard.retire(slot as u32);
+            }
+            Err(actual) => panic!(
+                "CONCURRCY VIOLATION: Expected {} but got {}",
+                Tag::PROTECTED,
+                actual
+            ),
         }
     }
 
@@ -488,7 +526,7 @@ where
     ///
     /// Periodically, the freelist is checked to see if another thread has found an available
     /// slot for us.
-    fn scan_acquire(&self) -> Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> {
+    fn scan_acquire(&self) -> Option<Exclusive<'_, T>> {
         // This is potentially quite slow, so scan approximately `1 / SCAN_ADVANCE_RETRY_LIMIT`
         // of the writable range. The outer retry loop provides broader coverage.
         let mut remaining = self
@@ -497,7 +535,7 @@ where
             .into_usize()
             .div_ceil(SCAN_ADVANCE_RETRY_LIMIT);
         let mut chunks_since_freelist_check = 0;
-        let mut acquired: Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> = None;
+        let mut acquired: Option<Exclusive<'_, T>> = None;
 
         while remaining != 0 {
             let chunk = self.freelist.scan();
@@ -547,7 +585,7 @@ where
     ///
     /// Returns `None` if `i` is not within [`Self::id_limit`] or if the slot is not currently
     /// acquirable.
-    pub(crate) fn slot(&self, i: u32) -> Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> {
+    pub(crate) fn slot(&self, i: u32) -> Option<Exclusive<'_, T>> {
         let tag = &self.tags.get(i.into_usize())?;
 
         // SAFETY: We've guaranteed that `tag` belongs to `slot`.
@@ -564,7 +602,7 @@ where
         &'a self,
         tag: &'a AtomicTag,
         slot: u32,
-    ) -> Option<Exclusive<'a, <T as slots::Slots>::Exclusive<'a>>> {
+    ) -> Option<Exclusive<'a, T>> {
         if tag.load(Ordering::Relaxed) != Tag::AVAILABLE {
             return None;
         }
@@ -671,16 +709,17 @@ pub(crate) enum RetireError {
     OutOfBounds,
     /// The slot cannot be retired because it is in a reserved state.
     #[error("slot is reserved: {}", tag)]
-    SlotIsReserved { tag: Tag },
-    /// An [`epoch::ReadGuard`] could not be acquired.
-    #[error(transparent)]
-    GuardUnavailable(epoch::Unavailable),
+    SlotNotPublished { tag: Tag },
     /// Another thread won the retirement race.
     #[error("could not claim slot")]
     CouldNotClaimSlot,
 }
 
 diskann::convert_error!(RetireError);
+
+//-----------//
+// Exclusive //
+//-----------//
 
 /// A writable buffer into the data managed by a [`Store`], obtained from [`Store::acquire`].
 ///
@@ -689,21 +728,21 @@ diskann::convert_error!(RetireError);
 /// [`Exclusive::publish`] or [`Exclusive::freeze`] automatically invokes
 /// [`slots::Exclusive::abort`].
 #[derive(Debug)]
-pub(crate) struct Exclusive<'a, E>
+pub(crate) struct Exclusive<'a, T>
 where
-    E: slots::Exclusive,
+    T: slots::Slots,
 {
     tag: &'a AtomicTag,
-    data: ManuallyDrop<E>,
+    data: ManuallyDrop<<T as slots::Slots>::Exclusive<'a>>,
     slot: u32,
 }
 
-impl<'a, E> Exclusive<'a, E>
+impl<'a, T> Exclusive<'a, T>
 where
-    E: slots::Exclusive,
+    T: slots::Slots,
 {
     /// View the raw inner slot.
-    pub(crate) fn data(&mut self) -> &mut E {
+    pub(crate) fn data(&mut self) -> &mut <T as slots::Slots>::Exclusive<'a> {
         &mut self.data
     }
 
@@ -749,9 +788,9 @@ where
     }
 }
 
-impl<E> Drop for Exclusive<'_, E>
+impl<T> Drop for Exclusive<'_, T>
 where
-    E: slots::Exclusive,
+    T: slots::Slots,
 {
     fn drop(&mut self) {
         slots::Exclusive::abort(
@@ -760,6 +799,59 @@ where
             Lifecycle::new(),
         );
         self.tag.store(Tag::AVAILABLE, Ordering::Release);
+    }
+}
+
+//-----------//
+// Protected //
+//-----------//
+
+#[derive(Debug)]
+pub(crate) struct Protected<'a, T>
+where
+    T: slots::Slots,
+{
+    guard: &'a epoch::WriteGuard<'a>,
+    store: &'a Store<T>,
+    slot: u32,
+}
+
+impl<'a, T> Protected<'a, T>
+where
+    T: slots::Slots,
+{
+    /// Release protection over the contained slot, transitioning it back to the usual
+    /// published state.
+    fn release(self) {
+        // Suppress `Drop`.
+        let me = ManuallyDrop::new(self);
+
+        if let Err(actual) = me.store.tags[me.slot.into_usize()].compare_exchange(
+            Tag::PROTECTED,
+            Tag::PUBLISHED,
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            panic!(
+                "CONCURRCY VIOLATION: Expected {} but got {}",
+                Tag::PROTECTED,
+                actual
+            );
+        }
+    }
+
+    /// Abort the protection, marking the associated slot as retiring.
+    fn abort(self) {
+        // Let the normal `Drop` logic run.
+    }
+}
+
+impl<T> Drop for Protected<'_, T>
+where
+    T: slots::Slots,
+{
+    fn drop(&mut self) {
+        self.store.retire_protected(self.guard, self.slot.into_usize())
     }
 }
 
@@ -939,29 +1031,35 @@ mod tests {
     #[test]
     fn retire_out_of_bounds() {
         let s = store(4, 1).unwrap();
-        assert!(matches!(s.retire(999), Err(RetireError::OutOfBounds)));
+        let write_guard = s.write_guard(|_, guard| guard).unwrap();
+        assert_matches!(
+            s.try_retire(&write_guard, 999),
+            Err(RetireError::OutOfBounds)
+        );
     }
 
     #[test]
     fn retire_rejects_reserved_slots() {
         let s = store(4, 1).unwrap();
+        let write_guard = s.write_guard(|_, guard| guard).unwrap();
+
         // An untouched writable slot is AVAILABLE, which is a reserved state.
-        assert!(matches!(
-            s.retire(0),
-            Err(RetireError::SlotIsReserved { .. })
-        ));
+        assert_matches!(
+            s.try_retire(&write_guard, 0),
+            Err(RetireError::SlotNotPublished { .. })
+        );
         // A frozen slot is likewise reserved.
         let frozen = 4;
-        assert!(matches!(
-            s.retire(frozen),
-            Err(RetireError::SlotIsReserved { .. })
-        ));
+        assert_matches!(
+            s.try_retire(&write_guard, frozen),
+            Err(RetireError::SlotNotPublished { .. })
+        );
         // An owned slot is not retirable.
         let slot = s.acquire().unwrap();
-        assert!(matches!(
-            s.retire(slot.slot() as usize),
-            Err(RetireError::SlotIsReserved { .. })
-        ));
+        assert_matches!(
+            s.try_retire(&write_guard, slot.slot() as usize),
+            Err(RetireError::SlotNotPublished { .. })
+        );
     }
 
     #[test]
@@ -974,17 +1072,21 @@ mod tests {
             slot.publish()
         };
 
-        assert!(s.retire(idx.into_usize()).is_ok());
+        {
+            let write_guard = s.write_guard(|_, guard| guard).unwrap();
+            assert!(s.try_retire(&write_guard, idx.into_usize()).is_ok());
+        }
 
         // A reader opened after retirement must not observe the retired slot.
         let reader = reader(&s);
         assert_matches!(reader.read(idx), None);
 
         // The slot can also not be retired again.
-        assert!(matches!(
-            s.retire(idx.into_usize()),
-            Err(RetireError::SlotIsReserved { .. })
-        ));
+        let write_guard = s.write_guard(|_, guard| guard).unwrap();
+        assert_matches!(
+            s.try_retire(&write_guard, idx.into_usize()),
+            Err(RetireError::SlotNotPublished { .. })
+        );
     }
 
     //---------//
@@ -1017,8 +1119,11 @@ mod tests {
         }
 
         // Now that all slots are claimed - retire all slots.
-        for i in 0..entries {
-            s.retire(i.into_usize()).unwrap();
+        {
+            let write_guard = s.write_guard(|_, guard| guard).unwrap();
+            for i in 0..entries {
+                s.try_retire(&write_guard, i.into_usize()).unwrap();
+            }
         }
 
         // Verify that we can claim all slots again.

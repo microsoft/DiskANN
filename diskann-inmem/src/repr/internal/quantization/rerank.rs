@@ -330,27 +330,39 @@ mod tests {
                 exclusive.publish();
             }
 
+            let write_guard = store.write_guard(|_, guard| guard).unwrap();
+
             // Delete
             store
-                .retire(map.slot_id_for(LogicalId(3)).value().into_usize())
+                .try_retire(
+                    &write_guard,
+                    map.slot_id_for(LogicalId(3)).value().into_usize(),
+                )
                 .unwrap();
             store
-                .retire(map.slot_id_for(LogicalId(2)).value().into_usize())
+                .try_retire(
+                    &write_guard,
+                    map.slot_id_for(LogicalId(2)).value().into_usize(),
+                )
                 .unwrap();
             store
-                .retire(map.slot_id_for(LogicalId(0)).value().into_usize())
+                .try_retire(
+                    &write_guard,
+                    map.slot_id_for(LogicalId(0)).value().into_usize(),
+                )
                 .unwrap();
 
             let counters = Counters::new();
             let query = std::slice::from_ref(&-1.0);
 
             // Create the post-processor.
-            let mut post_process = store
-                .read_guard(|slots, guard| {
-                    reranker
-                        .post_process(query, &guard, slots, &counters.local())
-                        .unwrap()
-                })
+            let mut post_process = reranker
+                .post_process(
+                    query,
+                    write_guard.read_guard(),
+                    store.slots(),
+                    &counters.local(),
+                )
                 .unwrap();
 
             let expected: hashbrown::HashMap<_, _> = distances

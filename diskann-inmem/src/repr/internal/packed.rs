@@ -473,16 +473,18 @@ mod tests {
                 );
 
                 // Do the submit + retire loop.
+                let write_guard = store.write_guard(|_, guard| guard).unwrap();
+
                 {
                     let g0_id = g0.slot();
                     g0.publish();
-                    store.retire(g0_id.into_usize()).unwrap();
+                    store.try_retire(&write_guard, g0_id.into_usize()).unwrap();
                 }
 
                 {
                     let g1_id = g1.slot();
                     g1.publish();
-                    store.retire(g1_id.into_usize()).unwrap();
+                    store.try_retire(&write_guard, g1_id.into_usize()).unwrap();
                 }
 
                 // Abort
@@ -490,9 +492,7 @@ mod tests {
                 std::mem::drop(g3);
 
                 let expand = ExpandBeam::new(
-                    store
-                        .read_guard(|packed, guard| packed.reader(guard))
-                        .unwrap(),
+                    store.slots().reader(write_guard.into_read_guard()),
                     TestQueryDistance::new(&query),
                     prefetch::Loop::new(),
                     *tag_lookahead,
@@ -589,22 +589,22 @@ mod tests {
         candidates.extend((id_limit.value()..=(id_limit.value() + 5)).map(SlotId));
         candidates.shuffle(&mut rng);
 
+        let write_guard = store.write_guard(|_, guard| guard).unwrap();
+
         {
             let g0_id = g0.slot();
             g0.publish();
-            store.retire(g0_id.into_usize()).unwrap();
+            store.try_retire(&write_guard, g0_id.into_usize()).unwrap();
         }
 
         {
             let g1_id = g1.slot();
             g1.publish();
-            store.retire(g1_id.into_usize()).unwrap();
+            store.try_retire(&write_guard, g1_id.into_usize()).unwrap();
         }
 
         let mut prune = Prune::new(
-            store
-                .read_guard(|packed, guard| packed.reader(guard))
-                .unwrap(),
+            store.slots().reader(write_guard.into_read_guard()),
             TestDistance,
         );
 

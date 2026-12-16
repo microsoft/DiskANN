@@ -717,22 +717,24 @@ mod tests {
                 "this slot should be previously acquired - it cannot be acquired again"
             );
 
+            let write = s.write_guard(|_, guard| guard).unwrap();
+
             // If a point is not frozen, we should be able to retire it.
             if is_frozen(i) {
                 assert_matches!(
-                    s.retire(i.into_usize()),
+                    s.try_retire(&write, i.into_usize()),
                     Err(store::RetireError::SlotIsReserved { .. }),
                     "frozen points cannot be retired",
                 );
             } else {
-                s.retire(i.into_usize()).unwrap();
+                s.try_retire(&write, i.into_usize()).unwrap();
                 assert!(
                     reader.read(i).is_none(),
                     "readers should observe the retirement of a slot",
                 );
 
                 assert_matches!(
-                    s.retire(i.into_usize()),
+                    s.try_retire(&write, i.into_usize()),
                     Err(store::RetireError::SlotIsReserved { .. }),
                     "the slot has not been reclaimed - we cannot retire it again",
                 );
@@ -753,12 +755,14 @@ mod tests {
             }
         }
 
+        let write_guard = s.write_guard(|_, guard| guard).unwrap();
+
         // Ensure that trying to retire a free slot doesn't work.
         {
             let free_slot = 2;
             assert!(!BOUNDARIES.contains(&free_slot));
             assert_matches!(
-                s.retire(free_slot.into_usize()),
+                s.try_retire(&write_guard, free_slot.into_usize()),
                 Err(store::RetireError::SlotIsReserved { .. })
             );
         }
@@ -770,7 +774,7 @@ mod tests {
 
             let owned = s.slot(exclusive).unwrap();
             assert_matches!(
-                s.retire(owned.slot() as usize),
+                s.try_retire(&write_guard, owned.slot() as usize),
                 Err(store::RetireError::SlotIsReserved { .. }),
                 "a slot in the exclusive state cannot be retired",
             );
@@ -779,7 +783,7 @@ mod tests {
         // Out-of-bounds slots cannot be retired.
         for i in [ENTRIES, u32::MAX] {
             assert_matches!(
-                s.retire(i.into_usize()),
+                s.try_retire(&write_guard, i.into_usize()),
                 Err(store::RetireError::OutOfBounds),
                 "out-of-bounds slots cannot be retired",
             );
@@ -829,9 +833,12 @@ mod tests {
                 .map(|&i| reader.read(i).unwrap())
                 .collect();
 
-            for &i in BOUNDARIES {
-                s.retire(i.into_usize()).unwrap();
-                assert!(reader.read(i).is_none());
+            {
+                let write_guard = s.write_guard(|_, guard| guard).unwrap();
+                for &i in BOUNDARIES {
+                    s.try_retire(&write_guard, i.into_usize()).unwrap();
+                    assert!(reader.read(i).is_none());
+                }
             }
 
             // One epoch advancement is possible while this reader is active; further
@@ -917,8 +924,9 @@ mod tests {
             }
 
             if generation == 0 {
+                let write_guard = s.write_guard(|_, guard| guard).unwrap();
                 for i in 0..frozen {
-                    s.retire(i.into_usize()).unwrap();
+                    s.try_retire(&write_guard, i.into_usize()).unwrap();
                 }
                 let reader = reader(&s);
                 for i in 0..frozen {
@@ -988,9 +996,10 @@ mod tests {
             for worker in 0..WORKERS {
                 scope.spawn(move || {
                     barrier.wait();
+                    let write_guard = s.write_guard(|_, guard| guard).unwrap();
                     for i in (worker..frozen).step_by(WORKERS.into_usize()) {
                         if retired_gen0(i) {
-                            s.retire(i.into_usize()).unwrap();
+                            s.try_retire(&write_guard, i.into_usize()).unwrap();
                         } else if published_gen1(i) {
                             publish(s, i, 1);
                         }

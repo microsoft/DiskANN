@@ -110,14 +110,28 @@ pub trait Insert: Search + for<'a> private::Insert<'a, Self::Vector<'a>> {
 /// Guards provide several services:
 ///
 /// * [`Guard::id`] returns the associated internal ID.
-/// * [`Guard::publish`] commits the change, making the data at the slot publicly visible.
+/// * [`Guard::pending`] make the data protected by the guard as readable but keep it in a
+///   "pending" state. This protects the slot from concurrent operations until the resulting
+///   [`Pending`] is published or dropped.
 ///
-/// Dropping a guard without calling [`Guard::publish`] indicates a failed insert and
+/// Dropping a guard without calling [`Guard::pending`] indicates a failed insert and
 /// implementations should abort the write and leave the data unpublished.
 pub(crate) trait Guard {
     fn id(&self) -> u32;
     fn publish(self);
 }
+
+// pub(crate) trait Guard {
+//     type Pending: Pending;
+//
+//     fn id(&self) -> u32;
+//     fn pending(self) -> Self::Pending;
+// }
+
+// pub(crate) trait Pending {
+//     fn id(&self) -> u32;
+//     fn publish(self);
+// }
 
 pub(crate) mod private {
     use super::*;

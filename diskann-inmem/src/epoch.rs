@@ -1011,6 +1011,18 @@ impl Registry {
         }
     }
 
+    /// Assert that [`ReadGuard`] belongs to the [`Registry`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`ReadGuard`] belongs to a different registry.
+    #[inline]
+    pub(crate) fn assert_guard_belongs(&self, guard: &ReadGuard<'_>) {
+        if !self.inner.guard_belongs(guard) {
+            guard_does_not_belong(guard)
+        }
+    }
+
     /// Register the caller with `self`.
     ///
     /// Any items retired while [`ReadGuard`] is held will be protected.
@@ -1036,20 +1048,6 @@ impl Registry {
     pub(crate) fn write_guard(&self) -> Result<WriteGuard<'_>, Unavailable> {
         let inner = self.register(Worker::Writer, NoDelay)?;
         Ok(WriteGuard { inner })
-    }
-
-    /// Register the caller with `self` to construct a [`Retire`].
-    ///
-    /// Items passed to the returned [`Retire`] will be queued and held until any registry
-    /// guard that would have observed the retirement has been dropped.
-    ///
-    /// # Errors
-    ///
-    /// Return an error if a guard cannot be acquired or if writers are currently being
-    /// excluded from the registry.
-    pub(crate) fn retire(&self) -> Result<Retire<'_>, Unavailable> {
-        let guard = self.write_guard()?;
-        Ok(Retire { guard })
     }
 
     #[inline]
@@ -1384,14 +1382,14 @@ impl RegistryHandle {
     #[inline]
     pub(crate) fn assert_guard_belongs(&self, guard: &ReadGuard<'_>) {
         if !self.inner.guard_belongs(guard) {
-            guard_does_not_belong(self, guard)
+            guard_does_not_belong(guard)
         }
     }
 }
 
 #[cold]
 #[expect(clippy::panic, reason = "internals should not provide invalid guards")]
-fn guard_does_not_belong(_handle: &RegistryHandle, _guard: &ReadGuard<'_>) -> ! {
+fn guard_does_not_belong(_guard: &ReadGuard<'_>) -> ! {
     panic!("invalid epoch guard");
 }
 
@@ -1511,38 +1509,6 @@ impl<'a> WriteGuard<'a> {
         self.inner
     }
 
-    fn epoch(&self) -> U62 {
-        self.inner.epoch()
-    }
-
-    fn registry(&self) -> &Inner {
-        self.inner.registry()
-    }
-
-    #[cfg(test)]
-    fn test_epoch(&self) -> U62 {
-        self.inner.test_epoch()
-    }
-}
-
-//--------//
-// Retire //
-//--------//
-
-/// A handle registering the caller as a reader at a particular epoch.
-///
-/// While this guard is held, the [`Registry`] will ensure that any item that the guard can
-/// observe being retired by `self` is not reclaimed.
-///
-/// Obtained via [`Registry::retire`].
-///
-/// See also: [`Retire`]
-#[derive(Debug)]
-pub(crate) struct Retire<'a> {
-    guard: WriteGuard<'a>,
-}
-
-impl<'a> Retire<'a> {
     /// Retire the id `i` at this guard's epoch.
     ///
     /// `i` is a caller-defined id (typically an index into external storage). It will be
@@ -1553,13 +1519,21 @@ impl<'a> Retire<'a> {
         self.queue().push(i)
     }
 
+    fn epoch(&self) -> U62 {
+        self.inner.epoch()
+    }
+
+    fn registry(&self) -> &Inner {
+        self.inner.registry()
+    }
+
     fn queue(&self) -> &SegQueue<u32> {
-        &self.guard.registry().retiring[queue(self.guard.epoch().value())]
+        &self.registry().retiring[queue(self.epoch().value())]
     }
 
     #[cfg(test)]
-    pub(super) fn test_epoch(&self) -> U62 {
-        self.guard.test_epoch()
+    pub(crate) fn test_epoch(&self) -> U62 {
+        self.inner.test_epoch()
     }
 }
 
@@ -2158,7 +2132,7 @@ mod tests {
         //
         // This should be prevented from being released until all clones get dropped.
         {
-            let retire = registry.retire().unwrap();
+            let retire = registry.write_guard().unwrap();
             retire.retire(10);
         }
 
@@ -2172,7 +2146,7 @@ mod tests {
         //
         // This should be prevented from being released until all clones get dropped.
         {
-            let retire = registry.retire().unwrap();
+            let retire = registry.write_guard().unwrap();
             retire.retire(20);
         }
 
@@ -2286,9 +2260,7 @@ mod tests {
         std::thread::scope(|s| {
             let handle = s.spawn(|| {
                 let guard = registry.register(Worker::Writer, delay).unwrap();
-                let guard = Retire {
-                    guard: WriteGuard { inner: guard },
-                };
+                let guard = WriteGuard { inner: guard };
 
                 // Since we hit the CAS loop - this serves as a sanity check that we have
                 // the correct drain buffer.
@@ -2340,7 +2312,7 @@ mod tests {
             // The generation should be the last set one - even though this thread was
             // parked during the transition.
             let r = handle.join().unwrap();
-            assert_eq!(r.guard.test_epoch(), expected);
+            assert_eq!(r.test_epoch(), expected);
             assert_eq!(registry.waiting(), expected);
         });
 
@@ -2507,8 +2479,8 @@ mod tests {
 
         // Helper: register, retire one item, drop. Returns the generation we retired at.
         let retire_at = |id: u32| {
-            let g = registry.retire().unwrap();
-            let epoch = g.guard.test_epoch();
+            let g = registry.write_guard().unwrap();
+            let epoch = g.test_epoch();
             g.retire(id);
             epoch
         };

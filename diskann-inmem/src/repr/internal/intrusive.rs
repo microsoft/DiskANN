@@ -372,17 +372,19 @@ mod tests {
             let g4 = store.acquire().unwrap();
             let g5 = store.acquire().unwrap();
 
+            let write_guard = store.write_guard(|_, guard| guard).unwrap();
+
             // Do the submit + retire loop.
             {
                 let g0_id = g0.slot();
                 g0.publish();
-                store.retire(g0_id.into_usize()).unwrap();
+                store.try_retire(&write_guard, g0_id.into_usize()).unwrap();
             }
 
             {
                 let g1_id = g1.slot();
                 g1.publish();
-                store.retire(g1_id.into_usize()).unwrap();
+                store.try_retire(&write_guard, g1_id.into_usize()).unwrap();
             }
 
             // Abort
@@ -390,9 +392,7 @@ mod tests {
             std::mem::drop(g3);
 
             let expand = ExpandBeam::new(
-                store
-                    .read_guard(|intrusive, guard| intrusive.reader(guard))
-                    .unwrap(),
+                store.slots().reader(write_guard.into_read_guard()),
                 TestQueryDistance::new(&query),
                 prefetch::Loop::new(),
                 *lookahead,
@@ -510,22 +510,22 @@ mod tests {
         let g2 = store.acquire().unwrap();
         let g3 = store.acquire().unwrap();
 
+        let write_guard = store.write_guard(|_, guard| guard).unwrap();
+
         {
             let g0_id = g0.slot();
             g0.publish();
-            store.retire(g0_id.into_usize()).unwrap();
+            store.try_retire(&write_guard, g0_id.into_usize()).unwrap();
         }
 
         {
             let g1_id = g1.slot();
             g1.publish();
-            store.retire(g1_id.into_usize()).unwrap();
+            store.try_retire(&write_guard, g1_id.into_usize()).unwrap();
         }
 
         let mut prune = Prune::new(
-            store
-                .read_guard(|intrusive, guard| intrusive.reader(guard))
-                .unwrap(),
+            store.slots().reader(write_guard.into_read_guard()),
             TestDistance,
         );
 

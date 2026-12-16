@@ -164,9 +164,10 @@ mod tests {
         // is happening. Not a perfect test: `thread::scope` already synchronizes.
         std::thread::scope(|s| {
             s.spawn(|| {
+                let guard = store.write_guard(|_, guard| guard).unwrap();
                 for id in (0..10).step_by(2) {
                     store
-                        .retire(map.slot_id_for(LogicalId(id)).value().into_usize())
+                        .try_retire(&guard, map.slot_id_for(LogicalId(id)).value().into_usize())
                         .unwrap()
                 }
             });
