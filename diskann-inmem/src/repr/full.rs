@@ -365,20 +365,27 @@ where
         let packed = Packed::config(bytes);
         let store = Store::new(layout, store, packed)?;
 
-        // Initialize start points.
-        for (i, row) in std::iter::zip(start_point_ids, start_points.rows()) {
-            #[expect(
-                clippy::expect_used,
-                reason = "failing this is an internal, unrecoverable bug"
-            )]
-            let mut slot = store
-                .slot(i)
-                .expect("internal store should leave frozen-points available for writing");
-            slot.data()
-                .as_mut_slice()
-                .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(row));
+        {
+            let guard = store
+                .write_guard(|_, guard| guard)
+                .expect("at least one guard slot should be available");
 
-            slot.freeze();
+            // Initialize start points.
+            for (i, row) in std::iter::zip(start_point_ids, start_points.rows()) {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "failing this is an internal, unrecoverable bug"
+                )]
+                let mut slot = store
+                    .slot(i, &guard)
+                    .expect("internal store should leave frozen-points available for writing");
+
+                slot.data()
+                    .as_mut_slice()
+                    .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(row));
+
+                slot.freeze();
+            }
         }
 
         Ok(Self {
@@ -496,13 +503,14 @@ where
     T: FullPrecision,
 {
     type Guard = Guard<'a>;
+    type Protected = Protected<'a>;
 
-    fn set(&'a self, v: &'a [T]) -> ANNResult<Guard<'a>> {
+    fn set(&'a self, v: &'a [T], write_guard: &'a epoch::WriteGuard<'a>) -> ANNResult<Guard<'a>> {
         self.check_dim(v.len())?;
 
         let mut slot = self
             .store
-            .acquire()
+            .acquire(write_guard)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         slot.data()
@@ -512,12 +520,17 @@ where
         Ok(Guard::new(slot))
     }
 
-    fn set_at(&self, v: &[T], id: u32) -> ANNResult<Guard<'_>> {
+    fn set_at(
+        &'a self,
+        v: &[T],
+        id: u32,
+        write_guard: &'a epoch::WriteGuard<'a>,
+    ) -> ANNResult<Guard<'_>> {
         self.check_dim(v.len())?;
 
         let mut slot = self
             .store
-            .slot(id)
+            .slot(id, write_guard)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         slot.data()

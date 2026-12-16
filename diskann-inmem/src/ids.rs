@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-use std::hash::Hash;
+use std::{hash::Hash, mem::ManuallyDrop};
 
 use crossbeam_utils::CachePadded;
 use dashmap::{
@@ -60,12 +60,15 @@ where
 
     /// Establish a mapping between `external` and `internal`.
     ///
+    /// Returns an [`Insert`] that must be explicitly dismissed for the insertion to be
+    /// completed with [`Insert::complete`]. Dropping an [`Insert`] will undo the mapping.
+    ///
     /// # Errors
     ///
     /// Returns [`InsertError::OutOfBounds`] if `internal` is outside the table's `id_limit`.
     /// Returns [`InsertError::ExternalExists`] if `external` is already mapped.
     /// Returns [`InsertError::InternalExists`] if `internal` is already mapped.
-    pub(crate) fn insert(&self, external: I, internal: u32) -> Result<(), InsertError>
+    pub(crate) fn insert(&self, external: I, internal: u32) -> Result<Insert<'_, I>, InsertError>
     where
         I: Eq + Hash + Clone,
     {
@@ -90,9 +93,9 @@ where
             // Forward entry drops as vacant — no insertion happened.
             return Err(InsertError::InternalExists);
         }
-        shard[inner] = Some(external);
+        shard[inner] = Some(external.clone());
         forward.insert(internal);
-        Ok(())
+        Ok(Insert::new(self, external))
     }
 
     /// Look up the external id for an internal id.
@@ -168,6 +171,54 @@ pub(crate) enum InsertError {
 }
 
 diskann::convert_error!(InsertError);
+
+//--------//
+// Insert //
+//--------//
+
+pub(crate) struct Insert<'a, I>
+where
+    I: Hash + Eq,
+{
+    mapping: &'a IdMap<I>,
+    external: ManuallyDrop<I>,
+}
+
+impl<'a, I> Insert<'a, I>
+where
+    I: Hash + Eq,
+{
+    fn new(mapping: &'a IdMap<I>, external: I) -> Self {
+        Self {
+            mapping,
+            external: ManuallyDrop::new(external),
+        }
+    }
+
+    /// Complete the insertion.
+    pub(crate) fn complete(self) {
+        let mut me = ManuallyDrop::new(self);
+        unsafe { ManuallyDrop::drop(&mut me.external) }
+    }
+}
+
+impl<I> Drop for Insert<'_, I>
+where
+    I: Hash + Eq,
+{
+    fn drop(&mut self) {
+        if let Some(entry) = self
+            .mapping
+            .occupied_entry(unsafe { ManuallyDrop::take(&mut self.external) })
+        {
+            entry.delete()
+        }
+    }
+}
+
+//-------//
+// Entry //
+//-------//
 
 /// A handle to a valid entry in a [`IdMap`].
 ///

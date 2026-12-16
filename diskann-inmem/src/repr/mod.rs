@@ -117,21 +117,16 @@ pub trait Insert: Search + for<'a> private::Insert<'a, Self::Vector<'a>> {
 /// Dropping a guard without calling [`Guard::pending`] indicates a failed insert and
 /// implementations should abort the write and leave the data unpublished.
 pub(crate) trait Guard {
+    type Protected: Protected;
+
     fn id(&self) -> u32;
-    fn publish(self);
+    fn protect(self) -> Self::Protected;
 }
 
-// pub(crate) trait Guard {
-//     type Pending: Pending;
-//
-//     fn id(&self) -> u32;
-//     fn pending(self) -> Self::Pending;
-// }
-
-// pub(crate) trait Pending {
-//     fn id(&self) -> u32;
-//     fn publish(self);
-// }
+pub(crate) trait Protected {
+    fn id(&self) -> u32;
+    fn release(self);
+}
 
 pub(crate) mod private {
     use super::*;
@@ -183,7 +178,8 @@ pub(crate) mod private {
     }
 
     pub(crate) trait Insert<'a, T>: Search<'a, T> {
-        type Guard: Guard;
+        type Guard: Guard<Protected = Self::Protected>;
+        type Protected: Protected;
 
         /// Attempt to write the data in `element` into the [`Representation`].
         ///
@@ -191,13 +187,26 @@ pub(crate) mod private {
         /// defer commitment of the write until external code is ready.
         ///
         /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
-        fn set(&'a self, element: T) -> ANNResult<Self::Guard>;
+        ///
+        /// Callers may assume that `write_guard` came from [`Representation::write_guard`].
+        fn set(
+            &'a self,
+            element: T,
+            write_guard: &'a epoch::WriteGuard<'a>,
+        ) -> ANNResult<Self::Guard>;
 
         /// Attempt to write the data in `element` into the [`Representation`] at the specified
         /// slot.
         ///
         /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
-        fn set_at(&'a self, element: T, slot: u32) -> ANNResult<Self::Guard>;
+        ///
+        /// Callers may assume that `write_guard` came from [`Representation::write_guard`].
+        fn set_at(
+            &'a self,
+            element: T,
+            slot: u32,
+            write_guard: &'a epoch::WriteGuard<'a>,
+        ) -> ANNResult<Self::Guard>;
 
         /// # Panics
         ///

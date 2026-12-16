@@ -551,24 +551,30 @@ impl Quantized {
         };
 
         // Initialize start points.
-        let num_start_points = start_points.nrows();
-        for (i, (slot_index, row)) in
-            std::iter::zip(start_point_ids, start_points.rows()).enumerate()
         {
-            #[expect(
-                clippy::expect_used,
-                reason = "failing this is an internal, unrecoverable bug"
-            )]
-            let mut slot = this
-                .store
-                .slot(slot_index)
-                .expect("internal store should leave frozen points available for writing");
+            let write_guard = store
+                .write_guard(|_, guard| guard)
+                .expect("there should be at least one guard slot available");
 
-            this.set(row, slot.data()).with_context(|| {
-                lazy_format!(move, "on start point {} of {}", i + 1, num_start_points)
-            })?;
+            let num_start_points = start_points.nrows();
+            for (i, (slot_index, row)) in
+                std::iter::zip(start_point_ids, start_points.rows()).enumerate()
+            {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "failing this is an internal, unrecoverable bug"
+                )]
+                let mut slot = this
+                    .store
+                    .slot(slot_index, &write_guard)
+                    .expect("internal store should leave frozen points available for writing");
 
-            slot.freeze();
+                this.set(row, slot.data()).with_context(|| {
+                    lazy_format!(move, "on start point {} of {}", i + 1, num_start_points)
+                })?;
+
+                slot.freeze();
+            }
         }
 
         Ok(this)
@@ -694,8 +700,9 @@ impl repr::Search for Quantized {
 
 impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
     type Guard = Guard<'a>;
+    type Protected = Protected<'a>;
 
-    fn set(&self, v: &[f32]) -> ANNResult<Guard<'_>> {
+    fn set(&'a self, v: &'a [f32], write_guard: &'a epoch::WriteGuard<'a>) -> ANNResult<Guard<'a>> {
         // Easy check to reject invalid vectors before acquiring an epoch guard.
         let vlen = v.len();
         let dim = self.dim();
@@ -710,14 +717,19 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
 
         let mut slot = self
             .store
-            .acquire()
+            .acquire(write_guard)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, slot.data())?;
         Ok(Guard::new(slot))
     }
 
-    fn set_at(&self, v: &[f32], id: u32) -> ANNResult<Guard<'_>> {
+    fn set_at(
+        &'a self,
+        v: &'a [f32],
+        id: u32,
+        write_guard: &'a epoch::WriteGuard<'a>,
+    ) -> ANNResult<Guard<'a>> {
         // Easy check to reject invalid vectors before acquiring an epoch guard.
         let vlen = v.len();
         let dim = self.dim();
@@ -732,7 +744,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
 
         let mut slot = self
             .store
-            .slot(id)
+            .slot(id, write_guard)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, slot.data())?;

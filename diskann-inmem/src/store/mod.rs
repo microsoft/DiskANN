@@ -409,15 +409,24 @@ where
     ///
     /// This method first consults the freelist and falls back to scanning the tags list
     /// if no ID is available from the fast path.
-    pub(crate) fn acquire(&self) -> Option<Exclusive<'_, T>> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if `guard` did not come from `self`.
+    pub(crate) fn acquire<'a>(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+    ) -> Option<Exclusive<'a, T>> {
+        self.registry.assert_guard_belongs(guard.read_guard());
+
         for _ in 0..SCAN_ADVANCE_RETRY_LIMIT {
             match self.freelist.pop() {
                 freelist::Id::Found(id) => {
-                    if let Some(slot) = self.slot(id) {
+                    if let Some(slot) = self.slot(id, guard) {
                         return Some(slot);
                     }
                 }
-                freelist::Id::Scan => match self.scan_acquire() {
+                freelist::Id::Scan => match self.scan_acquire(guard) {
                     Some(slot) => return Some(slot),
                     None => {
                         self.try_drain();
@@ -526,7 +535,7 @@ where
     ///
     /// Periodically, the freelist is checked to see if another thread has found an available
     /// slot for us.
-    fn scan_acquire(&self) -> Option<Exclusive<'_, T>> {
+    fn scan_acquire<'a>(&'a self, guard: &'a epoch::WriteGuard<'a>) -> Option<Exclusive<'a, T>> {
         // This is potentially quite slow, so scan approximately `1 / SCAN_ADVANCE_RETRY_LIMIT`
         // of the writable range. The outer retry loop provides broader coverage.
         let mut remaining = self
@@ -557,7 +566,7 @@ where
                 if tag.load(Ordering::Relaxed) == Tag::AVAILABLE {
                     if acquired.is_none() {
                         // SAFETY: We're guaranteed that `tag` belongs to `slot`.
-                        acquired = unsafe { self.try_acquire(tag, slot) };
+                        acquired = unsafe { self.try_acquire(tag, slot, guard) };
                     } else {
                         self.freelist.push(slot);
                     }
@@ -571,7 +580,7 @@ where
             chunks_since_freelist_check += 1;
             if chunks_since_freelist_check == CHECK_FREELIST_EVERY {
                 if let Some(id) = self.freelist.pop_recycled()
-                    && let Some(slot) = self.slot(id)
+                    && let Some(slot) = self.slot(id, guard)
                 {
                     return Some(slot);
                 }
@@ -585,11 +594,19 @@ where
     ///
     /// Returns `None` if `i` is not within [`Self::id_limit`] or if the slot is not currently
     /// acquirable.
-    pub(crate) fn slot(&self, i: u32) -> Option<Exclusive<'_, T>> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if `guard` did not come from `self`.
+    pub(crate) fn slot<'a>(
+        &'a self,
+        i: u32,
+        guard: &'a epoch::WriteGuard<'a>,
+    ) -> Option<Exclusive<'a, T>> {
         let tag = &self.tags.get(i.into_usize())?;
 
         // SAFETY: We've guaranteed that `tag` belongs to `slot`.
-        unsafe { self.try_acquire(tag, i) }
+        unsafe { self.try_acquire(tag, i, guard) }
     }
 
     /// Try to acquire `slot` with the associated `tag`.
@@ -602,7 +619,10 @@ where
         &'a self,
         tag: &'a AtomicTag,
         slot: u32,
+        guard: &'a epoch::WriteGuard<'a>,
     ) -> Option<Exclusive<'a, T>> {
+        self.registry.assert_guard_belongs(guard.read_guard());
+
         if tag.load(Ordering::Relaxed) != Tag::AVAILABLE {
             return None;
         }
@@ -625,7 +645,8 @@ where
                 let data = unsafe { slots::Slots::acquire(self.slots(), slot, Lifecycle::new()) };
 
                 Some(Exclusive {
-                    tag,
+                    guard,
+                    store: self,
                     data: ManuallyDrop::new(data),
                     slot,
                 })
@@ -732,9 +753,10 @@ pub(crate) struct Exclusive<'a, T>
 where
     T: slots::Slots,
 {
-    tag: &'a AtomicTag,
-    data: ManuallyDrop<<T as slots::Slots>::Exclusive<'a>>,
+    guard: &'a epoch::WriteGuard<'a>,
+    store: &'a Store<T>,
     slot: u32,
+    data: ManuallyDrop<<T as slots::Slots>::Exclusive<'a>>,
 }
 
 impl<'a, T> Exclusive<'a, T>
@@ -763,13 +785,13 @@ where
         );
 
         // Update the authoritative store.
-        me.tag.store(Tag::FROZEN, Ordering::Release);
+        me.store.tags[me.slot.into_usize()].store(Tag::FROZEN, Ordering::Release);
     }
 
     /// Consume the slot and publish the written data for all readers.
     ///
     /// Return the internal slot ID.
-    pub(crate) fn publish(self) -> u32 {
+    pub(crate) fn protect(self) -> Protected<'a, T> {
         let id = self.slot();
 
         // Suppress normal `Drop`.
@@ -783,8 +805,13 @@ where
         );
 
         // Update the authoritative store.
-        me.tag.store(Tag::PUBLISHED, Ordering::Release);
-        id
+        me.store.tags[me.slot.into_usize()].store(Tag::PROTECTED, Ordering::Release);
+
+        Protected {
+            guard: me.guard,
+            store: me.store,
+            slot: me.slot,
+        }
     }
 }
 
@@ -798,7 +825,7 @@ where
             unsafe { ManuallyDrop::take(&mut self.data) },
             Lifecycle::new(),
         );
-        self.tag.store(Tag::AVAILABLE, Ordering::Release);
+        self.store.tags[self.slot.into_usize()].store(Tag::AVAILABLE, Ordering::Release);
     }
 }
 
@@ -820,9 +847,14 @@ impl<'a, T> Protected<'a, T>
 where
     T: slots::Slots,
 {
+    /// Return the slot ID being protected.
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot
+    }
+
     /// Release protection over the contained slot, transitioning it back to the usual
     /// published state.
-    fn release(self) {
+    pub(crate) fn release(self) {
         // Suppress `Drop`.
         let me = ManuallyDrop::new(self);
 
@@ -851,7 +883,8 @@ where
     T: slots::Slots,
 {
     fn drop(&mut self) {
-        self.store.retire_protected(self.guard, self.slot.into_usize())
+        self.store
+            .retire_protected(self.guard, self.slot.into_usize())
     }
 }
 

@@ -73,12 +73,32 @@ macro_rules! set_guard {
             }
         }
 
-        impl $crate::repr::Guard for Guard<'_> {
-            fn publish(self) {
-                self.slot.publish();
-            }
+        impl<'a> $crate::repr::Guard for Guard<'a> {
+            type Protected = Protected<'a>;
+
             fn id(&self) -> u32 {
                 self.slot.slot()
+            }
+
+            fn protect(self) -> Protected<'a> {
+                Protected {
+                    protected: self.slot.protect(),
+                }
+            }
+        }
+
+        #[derive(Debug)]
+        pub(crate) struct Protected<'a> {
+            protected: $crate::store::Protected<'a, $slots>,
+        }
+
+        impl $crate::repr::Protected for Protected<'_> {
+            fn id(&self) -> u32 {
+                self.protected.slot()
+            }
+
+            fn release(self) {
+                self.protected.release()
             }
         }
     }

@@ -151,7 +151,7 @@ use diskann::{
 use crate::{
     bitvector::BitVector,
     counters::{Counters, LocalCounters},
-    epoch,
+    epoch, ids,
     ids::IdMap,
     num::{Capacity, IdLimit, MaxDegree},
     poll::{poll, ready},
@@ -165,8 +165,8 @@ use crate::{
 pub(crate) mod accessors;
 mod algorithms;
 
-#[doc(hidden)]
-pub mod buildonly;
+// #[doc(hidden)]
+// pub mod buildonly;
 
 #[cfg(feature = "diskann-builtins")]
 mod builtins;
@@ -313,43 +313,43 @@ where
         Ok(internal)
     }
 
-    //------------------//
-    // diskann-builtins //
-    //------------------//
+    // //------------------//
+    // // diskann-builtins //
+    // //------------------//
 
-    /// This is meant as a test of the built-in implementation in `diskann` in a non-trivial
-    /// context. It should not be used outside of that context.
-    #[doc(hidden)]
-    #[cfg(feature = "diskann-builtins")]
-    pub fn batch_insert_builtin<'a, T>(
-        self: &'a std::sync::Arc<Self>,
-        data: rowmajor::Owned<T>,
-        ids: &'a [M],
-        handle: &'a tokio::runtime::Handle,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ANNResult<()>> + Send + 'a>>
-    where
-        R: for<'q> repr::Insert<Vector<'q> = &'q [T]>,
-        T: std::fmt::Debug + Send + Sync + 'static,
-    {
-        use diskann_utils::views::rowmajor::Matrix;
+    // /// This is meant as a test of the built-in implementation in `diskann` in a non-trivial
+    // /// context. It should not be used outside of that context.
+    // #[doc(hidden)]
+    // #[cfg(feature = "diskann-builtins")]
+    // pub fn batch_insert_builtin<'a, T>(
+    //     self: &'a std::sync::Arc<Self>,
+    //     data: rowmajor::Owned<T>,
+    //     ids: &'a [M],
+    //     handle: &'a tokio::runtime::Handle,
+    // ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ANNResult<()>> + Send + 'a>>
+    // where
+    //     R: for<'q> repr::Insert<Vector<'q> = &'q [T]>,
+    //     T: std::fmt::Debug + Send + Sync + 'static,
+    // {
+    //     use diskann_utils::views::rowmajor::Matrix;
 
-        Box::pin(async move {
-            // Acquire a write guard and hold onto it for the duration of the batch insert.
-            let write = self.write()?;
+    //     Box::pin(async move {
+    //         // Acquire a write guard and hold onto it for the duration of the batch insert.
+    //         let write = self.write()?;
 
-            // FIXME: allow all IDs to be rolled-back.
-            // FIXME: assert lengths are the same.
-            let ids: Vec<u32> = std::iter::zip(data.rows(), ids.iter())
-                .map(|(v, id)| write.set(v, id.clone()))
-                .collect::<ANNResult<_>>()?;
+    //         // FIXME: allow all IDs to be rolled-back.
+    //         // FIXME: assert lengths are the same.
+    //         let ids: Vec<u32> = std::iter::zip(data.rows(), ids.iter())
+    //             .map(|(v, id)| write.set(v, id.clone()))
+    //             .collect::<ANNResult<_>>()?;
 
-            let batch_insert = builtins::BatchInsert::new(self.clone(), data, &ids)?;
-            diskann::graph::algorithms::batch::insert::standard(handle, &self.graph, ids, || {
-                batch_insert.clone()
-            })
-            .await
-        })
-    }
+    //         let batch_insert = builtins::BatchInsert::new(self.clone(), data, &ids)?;
+    //         diskann::graph::algorithms::batch::insert::standard(handle, &self.graph, ids, || {
+    //             batch_insert.clone()
+    //         })
+    //         .await
+    //     })
+    // }
 }
 
 impl<R, M> Index<R, M>
@@ -633,31 +633,44 @@ impl<'a, R, M> Write<'a, R, M>
 where
     M: Id,
 {
-    // FIXME: Add a proper roll-back guard.
-    fn set<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<u32>
+    /// Publication happens in multiple steps.
+    ///
+    /// First, [`repr::Insert`] is used to obtain a [`repr::Guard`]. This guard holds data
+    /// ready to be made available for reading, but defers the actual publication until we've
+    /// established that our external to internal ID mapping will succeed.
+    ///
+    /// The next stage is to use [`repr::Guard::protect`] to obtain a [`repr::Protected`].
+    /// This makes the data available for reading, but still protects the internal slot from
+    /// concurrent modification and allows the slot to be recovered if an error occurs during
+    /// insert.
+    ///
+    /// The [`repr::Protected`] is bundled with a reference to the internal ID mapping so
+    /// errors during insert unbind the ID translation.
+    fn set<'q>(
+        &'q self,
+        vector: R::Vector<'q>,
+        id: M,
+    ) -> ANNResult<Protected<'_, <R as repr::private::Insert<'q, R::Vector<'q>>>::Protected, M>>
     where
         R: repr::Insert,
         'a: 'q,
     {
-        // TODO: Proper cleanup via `Guard` or some other mechanism on the event of
-        // insert failure after `set_element` returns.
-        //
         // The internal `Guard` is sufficient for local rollback, but not after
         // `set_element` returns.
-        let guard = repr::private::Insert::set(&self.index.representation, vector)?;
+        let guard = repr::private::Insert::set(&self.index.representation, vector, &self.guard)?;
         let internal = <_ as repr::Guard>::id(&guard);
-        self.index.mapping().insert(id.clone(), internal)?;
+        let insert = self.index.mapping().insert(id.clone(), internal)?;
 
         // Now that insert has succeeded - publish the slot. This method cannot fail, so
         // we do not need to worry about potentially unwinding the ID mapping.
-        <_ as repr::Guard>::publish(guard);
+        let protected = <_ as repr::Guard>::protect(guard);
 
         // This is a rather expensive update.
         //
         // However, counters are only active with the `integration-test` feature, which
         // is not expected to be enabled for general use.
         self.index.local_counters().set_vector(1);
-        Ok(internal)
+        Ok(Protected::new(protected, insert))
     }
 
     /// Insert `vector` into the index and associate it with `id`.
@@ -668,7 +681,7 @@ where
     ///
     /// Currently, there is no protection against concurrent deletion and reinsertion for
     /// the same `id`. This will be addressed in the near future.
-    pub fn insert<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<()>
+    pub fn insert<'q>(&'q self, vector: R::Vector<'q>, id: M) -> ANNResult<()>
     where
         R: repr::Insert,
         'a: 'q,
@@ -676,12 +689,14 @@ where
         // TODO: It would be great to fuse setting with creation of the search accessor.
         //
         // For some quantization schemes, it could avoid compressing the vector twice.
-        let internal = self.set(vector, id)?;
+        let protected = self.set(vector, id)?;
+        let id = protected.id();
         let mut access = self.insert_access(vector)?;
-        let fut =
-            diskann::graph::algorithms::insert::insert(&mut access, &self.index.graph, internal);
+        let fut = diskann::graph::algorithms::insert::insert(&mut access, &self.index.graph, id);
 
-        poll(fut)
+        let result = poll(fut);
+        protected.complete();
+        result
     }
 
     /// Delete the `id` from the index and fix-up the graph around it.
@@ -747,6 +762,46 @@ where
             &self.index.representation,
             self.index.local_counters(),
         )
+    }
+}
+
+//-----------//
+// Protected //
+//-----------//
+
+struct Protected<'a, P, M>
+where
+    P: repr::Protected,
+    M: Id,
+{
+    protected: P,
+    insert: ids::Insert<'a, M>,
+}
+
+impl<'a, P, M> Protected<'a, P, M>
+where
+    P: repr::Protected,
+    M: Id,
+{
+    fn new(protected: P, insert: ids::Insert<'a, M>) -> Self {
+        Self { protected, insert }
+    }
+
+    fn id(&self) -> u32 {
+        <_ as repr::Protected>::id(&self.protected)
+    }
+}
+
+impl<'a, P, M> Protected<'a, P, M>
+where
+    P: repr::Protected,
+    M: Id,
+{
+    fn complete(self) {
+        let Self { protected, insert } = self;
+
+        insert.complete();
+        <_ as repr::Protected>::release(protected)
     }
 }
 

@@ -44,14 +44,15 @@ macro_rules! boilerplate {
             /// Acquire a slot, returning a [`Writer`]. Returns `None` if no slot is
             /// available for writing.
             pub fn acquire(&self) -> Option<$writer<'_>> {
-                self.store.acquire().map(Writer::new)
+                let write_guard = self.store.write_guard(|_, guard| guard).ok()?;
+                self.store.acquire(&write_guard).map(Writer::new)
             }
 
             /// Attempt to retire slot `i`. Returns `true` only if the slot was successfully
             /// retired.
             #[must_use = "result indicates success or failure"]
             pub fn retire(&self, i: usize) -> bool {
-                let guard = self.store.write_guard(|_, guard| guard).unwrap();
+                let Ok(guard) = self.store.write_guard(|_, guard| guard) else { return false; };
                 self.store.try_retire(&guard, i).is_ok()
             }
 
@@ -90,7 +91,7 @@ macro_rules! boilerplate {
 
             /// Publish the slot - making it accessible to readers.
             pub fn publish(self) {
-                self.slot.publish();
+                self.slot.protect().release();
             }
         }
     };
