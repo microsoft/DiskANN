@@ -29,16 +29,13 @@
 //! * As of writing, [`QueryLabelProvider`] does not have batched accesses.
 
 use crate::{
-    ANNResult, HasId, Id,
+    ANNResult, HasId,
     graph::glue::{self, Accept, Decision},
     neighbor::Neighbor,
 };
 
 /// Decide whether or not a vector ID is accepted or rejected for a filtered search.
-pub trait QueryLabelProvider<I>: std::fmt::Debug + Send + Sync
-where
-    I: Id,
-{
+pub trait QueryLabelProvider<I>: std::fmt::Debug + Send + Sync {
     /// Return `true` if `i` should be accepted. Otherwise, return `false`.
     fn is_match(&self, i: I) -> bool;
 }
@@ -47,7 +44,7 @@ where
 // simpler signature. Does it matter? Probably not.
 fn decide<T, I>(provider: &T, i: I) -> Decision<I>
 where
-    I: Id,
+    I: Copy,
     T: QueryLabelProvider<I> + ?Sized,
 {
     if provider.is_match(i) {
@@ -199,18 +196,12 @@ where
 /// A [`glue::HybridPredicate`] that uses an additional [`QueryLabelProvider`] to skip
 /// computing distances to items that do not satisfy the predicate.
 #[derive(Debug)]
-struct EvalFiltered<'a, P, I>
-where
-    I: Id,
-{
+struct EvalFiltered<'a, P, I> {
     inner: P,
     labels: &'a dyn QueryLabelProvider<I>,
 }
 
-impl<'a, P, I> EvalFiltered<'a, P, I>
-where
-    I: Id,
-{
+impl<'a, P, I> EvalFiltered<'a, P, I> {
     fn new(inner: P, labels: &'a dyn QueryLabelProvider<I>) -> Self {
         Self { inner, labels }
     }
@@ -219,7 +210,7 @@ where
 impl<P, I> glue::Predicate<I> for EvalFiltered<'_, P, I>
 where
     P: glue::Predicate<I>,
-    I: Id,
+    I: Copy,
 {
     fn eval(&self, item: &I) -> bool {
         self.inner.eval(item) && self.labels.is_match(*item)
@@ -229,7 +220,7 @@ where
 impl<P, I> glue::PredicateMut<I> for EvalFiltered<'_, P, I>
 where
     P: glue::PredicateMut<Accept<I>>,
-    I: Id,
+    I: Copy,
 {
     fn eval_mut(&mut self, item: &I) -> bool {
         // Order must be `label` -> `inner` because we have to know an ID is accepted before
@@ -241,7 +232,7 @@ where
 impl<P, I> glue::HybridPredicate<I> for EvalFiltered<'_, P, I>
 where
     P: glue::Predicate<I> + glue::PredicateMut<Accept<I>>,
-    I: Id,
+    I: Copy,
 {
 }
 

@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use diskann_utils::future::SendFuture;
 
 use crate::{
-    ANNError, ANNResult, Id,
+    ANNError, ANNResult, HasId, Id,
     graph::{
         algorithms,
         glue::{self, SearchAccessor},
@@ -27,7 +27,7 @@ use crate::{
 #[derive(Debug)]
 pub struct PagedSearch<A>
 where
-    A: SearchAccessor,
+    A: HasId,
 {
     pub(in crate::graph) scratch: SearchScratch<A::Id>,
     pub(in crate::graph) computed_result: Vec<Neighbor<A::Id>>,
@@ -38,7 +38,7 @@ where
 
 impl<A> PagedSearch<A>
 where
-    A: SearchAccessor,
+    A: HasId,
 {
     /// Return the contained [`SearchAccessor`].
     ///

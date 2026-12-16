@@ -518,18 +518,12 @@ impl<I> BackList<I> {
 
 /// Workspace for batch insert.
 #[derive(Debug)]
-pub struct Workspace<I>
-where
-    I: Id,
-{
+pub struct Workspace<I> {
     find: algorithms::insert::Workspace<I>,
     buf: AdjacencyList<I>,
 }
 
-impl<I> Workspace<I>
-where
-    I: Id,
-{
+impl<I> Workspace<I> {
     /// Construct a new empty workspace.
     pub fn new() -> Self {
         Self {
@@ -537,7 +531,12 @@ where
             buf: AdjacencyList::new(),
         }
     }
+}
 
+impl<I> Workspace<I>
+where
+    I: Id,
+{
     /// Discover the forward list for `batch.current()`.
     ///
     /// This runs graph search to generate candidates and prunes the resulting candidate list.
@@ -666,10 +665,7 @@ where
     }
 }
 
-impl<I> Default for Workspace<I>
-where
-    I: Id,
-{
+impl<I> Default for Workspace<I> {
     fn default() -> Self {
         Self::new()
     }

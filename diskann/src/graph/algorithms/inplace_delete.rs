@@ -180,10 +180,7 @@ pub trait TopKAccess: Access {
 
 /// Scratch space for [`inplace_delete`](self).
 #[derive(Debug)]
-pub struct Workspace<I>
-where
-    I: Id,
-{
+pub struct Workspace<I> {
     /// Output: The delta to apply as a result of running the algorithm.
     edges: HashMap<I, BackedgeBuffer<I>>,
     prune: prune::Scratch<I>,
@@ -195,10 +192,7 @@ where
     set: HashSet<I>,
 }
 
-impl<I> Workspace<I>
-where
-    I: Id,
-{
+impl<I> Workspace<I> {
     /// Create a new workspace.
     pub fn new() -> Self {
         Self {
@@ -212,6 +206,19 @@ where
         }
     }
 
+    pub(crate) fn delta(&self) -> &HashMap<I, BackedgeBuffer<I>> {
+        &self.edges
+    }
+
+    pub(crate) fn prune(&mut self) -> &mut prune::Scratch<I> {
+        &mut self.prune
+    }
+}
+
+impl<I> Workspace<I>
+where
+    I: Id,
+{
     /// Run [`inplace delete`](self) using the [`OneHop`] method.
     pub fn one_hop<A>(
         &mut self,
@@ -294,20 +301,9 @@ where
             Ok(())
         }
     }
-
-    pub(crate) fn delta(&self) -> &HashMap<I, BackedgeBuffer<I>> {
-        &self.edges
-    }
-
-    pub(crate) fn prune(&mut self) -> &mut prune::Scratch<I> {
-        &mut self.prune
-    }
 }
 
-impl<I> Default for Workspace<I>
-where
-    I: Id,
-{
+impl<I> Default for Workspace<I> {
     fn default() -> Self {
         Self::new()
     }

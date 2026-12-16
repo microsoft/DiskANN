@@ -343,24 +343,23 @@ impl<'a, I> From<&'a Append<I>> for AppendRef<'a, I> {
 /// Note that no additional access trait is needed for batch inplace delete. The existing
 /// [`inplace_delete::Access`] and [`inplace_delete::TopKAccess`] are sufficient.
 #[derive(Debug)]
-pub struct Workspace<I>
-where
-    I: Id,
-{
+pub struct Workspace<I> {
     scratch: inplace_delete::Workspace<I>,
 }
 
-impl<I> Workspace<I>
-where
-    I: Id,
-{
+impl<I> Workspace<I> {
     /// Create a new workspace.
     pub fn new() -> Self {
         Self {
             scratch: inplace_delete::Workspace::new(),
         }
     }
+}
 
+impl<I> Workspace<I>
+where
+    I: Id,
+{
     /// Compute a graph update to patch around `id` using [`OneHop`].
     ///
     /// No changes to the graph are made.
@@ -456,10 +455,7 @@ where
     }
 }
 
-impl<I> Default for Workspace<I>
-where
-    I: Id,
-{
+impl<I> Default for Workspace<I> {
     fn default() -> Self {
         Self::new()
     }

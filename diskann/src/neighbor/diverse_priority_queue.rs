@@ -13,9 +13,7 @@ use std::{
 
 use crate::neighbor::{
     Neighbor,
-    queue::{
-        BestCandidatesIterator, NeighborPriorityQueue, NeighborPriorityQueueIdType, NeighborQueue,
-    },
+    queue::{BestCandidatesIterator, NeighborPriorityQueue, NeighborQueue},
 };
 
 /// Trait combining all required bounds for attribute value types.
@@ -27,20 +25,12 @@ impl<T> Attribute for T where T: Hash + Eq + Copy + Default + Debug + Display + 
 
 /// A wrapper type for (VectorIdType, attribute) tuples to implement required traits
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct VectorIdWithAttribute<I, A>
-where
-    I: NeighborPriorityQueueIdType,
-    A: Attribute,
-{
+pub struct VectorIdWithAttribute<I, A> {
     pub id: I,
     pub attribute: A,
 }
 
-impl<I, A> VectorIdWithAttribute<I, A>
-where
-    I: NeighborPriorityQueueIdType,
-    A: Attribute,
-{
+impl<I, A> VectorIdWithAttribute<I, A> {
     fn new(id: I, attribute: A) -> Self {
         Self { id, attribute }
     }
@@ -48,8 +38,8 @@ where
 
 impl<I, A> Display for VectorIdWithAttribute<I, A>
 where
-    I: NeighborPriorityQueueIdType,
-    A: Attribute,
+    I: Display,
+    A: Display,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "({}, {})", self.id, self.attribute)

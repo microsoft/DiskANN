@@ -6,7 +6,7 @@
 use thiserror::Error;
 
 use crate::{
-    ANNError, Id, error,
+    ANNError, error,
     graph::{AdjacencyList, config::PruneKind, internal::SortedNeighbors},
     neighbor::Neighbor,
     utils::IntoUsize,
@@ -244,14 +244,12 @@ where
 }
 
 #[derive(Debug, Clone, Copy, Error)]
-#[error("retrieval of main vector id {} failed during prune aggregation", self.0)]
-pub(crate) struct FailedVectorRetrieval<I>(I)
-where
-    I: Id;
+#[error("retrieval of main vector id {0:?} failed during prune aggregation")]
+pub(crate) struct FailedVectorRetrieval<I>(I);
 
 impl<I> error::TransientError<ANNError> for FailedVectorRetrieval<I>
 where
-    I: Id,
+    I: std::fmt::Debug + Send + Sync + 'static,
 {
     fn acknowledge<D>(self, _why: D)
     where
@@ -275,29 +273,20 @@ where
 /// error. We do not always want to escalate this as a hard error, and thus provide an
 /// option for transient error handling.
 #[derive(Debug)]
-pub(crate) enum ListError<I>
-where
-    I: Id,
-{
+pub(crate) enum ListError<I> {
     /// A potentially transient error.
     FailedVectorRetrieval(FailedVectorRetrieval<I>),
     /// A critical error.
     Other(ANNError),
 }
 
-impl<I> ListError<I>
-where
-    I: Id,
-{
+impl<I> ListError<I> {
     pub(in crate::graph) fn failed_retrieval(id: I) -> Self {
         Self::FailedVectorRetrieval(FailedVectorRetrieval(id))
     }
 }
 
-impl<I> From<ANNError> for ListError<I>
-where
-    I: Id,
-{
+impl<I> From<ANNError> for ListError<I> {
     fn from(err: ANNError) -> Self {
         Self::Other(err)
     }
@@ -305,7 +294,7 @@ where
 
 impl<I> error::ToRanked for ListError<I>
 where
-    I: Id,
+    I: std::fmt::Debug + Send + Sync + 'static,
 {
     type Transient = FailedVectorRetrieval<I>;
     type Error = ANNError;
