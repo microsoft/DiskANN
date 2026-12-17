@@ -13,7 +13,7 @@ use crate::{
     error::{ErrorExt, IntoANNResult},
     flat::DistancesUnordered,
     graph::{SearchOutputBuffer, glue::SearchPostProcess},
-    neighbor::{Neighbor, NeighborPriorityQueue, topk::Collector},
+    neighbor::{Neighbor, NeighborPriorityQueue},
 };
 
 /// Statistics collected during a flat search.
@@ -45,16 +45,11 @@ const MAX_BATCH_SIZE: usize = 4096;
 /// Brute-force k-nearest-neighbor search over an initialized visitor.
 ///
 /// Borrows `visitor` for the duration of the search, streams every distance it produces,
-/// keeps the best `k` candidates, then runs `processor` over the same visitor and
-/// the surviving candidates in ascending distance order to populate `output`.
-/// NaN distances are ignored. Equal distances retain the most recently encountered
-/// candidates first, including when choosing which candidates survive the top-k boundary.
+/// keeps the best `k` candidates in a [`NeighborPriorityQueue`], then runs `processor`
+/// over the same visitor and the surviving candidates to populate `output`.
 ///
 /// The visitor remains owned by the caller and becomes available again after the returned
 /// future completes. Whether it supports another scan is determined by its implementation.
-///
-/// Uses batched insertion into a [`NeighborPriorityQueue`]. To select a different collector, see
-/// [`knn_search_with_collector`].
 ///
 /// # Errors
 ///
@@ -102,142 +97,22 @@ where
     }
 }
 
-/// Run a flat search with a caller-selected top-k collector. Pass an empty collector
-/// sized for the desired result count, such as a [`Reservoir`](crate::neighbor::topk::Reservoir).
-/// Pass a mutable reference to a heap or reservoir to reuse its allocation. It is empty
-/// after post-processing. Call its `clear()` method before retrying an interrupted scan.
-/// Scanning and post-processing follow [`knn_search`].
-///
-/// # Errors
-///
-/// Returns an error if distance scanning or result post-processing fails.
-/// A scan error is escalated before post-processing. A borrowed collector may still
-/// contain the candidates visited before the error.
-pub fn knn_search_with_collector<V, O, PP, OB>(
-    visitor: &mut V,
-    mut collector: impl Collector<V::Id> + Send,
-    processor: PP,
-    output: &mut OB,
-) -> impl SendFuture<ANNResult<SearchStats>>
-where
-    V: DistancesUnordered,
-    O: Send,
-    PP: SearchPostProcess<V, O> + Send + Sync,
-    OB: SearchOutputBuffer<O> + Send + ?Sized,
-{
-    async move {
-        let mut cmps = 0;
-        visitor
-            .distances_unordered(|id, distance| {
-                cmps += 1;
-                collector.insert(Neighbor::new(id, distance));
-            })
-            .await
-            .escalate("flat scan must complete to produce correct k-NN results")?;
-
-        let result_count = processor
-            .post_process(visitor, collector.finish(), output)
-            .await
-            .into_ann_result()? as u32;
-
-        Ok(SearchStats { cmps, result_count })
-    }
-}
-
 ///////////
 // Tests //
 ///////////
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
-    use super::{knn_search, knn_search_with_collector};
     use crate::flat::test::{
         harness::{CopyIdsOracle, EvenIdsOnlyOracle, KnnOracleRun, OracleProcessor},
         provider::{self as flat_provider},
     };
     use crate::graph::test::synthetic::Grid;
-    use crate::neighbor::{
-        Neighbor,
-        topk::{Collector, Heap, Reservoir, Top1},
-    };
 
     fn fixture(grid: Grid, size: usize) -> (flat_provider::Provider, usize) {
         let provider = flat_provider::Provider::grid(grid, size).unwrap();
         let len = provider.len();
         (provider, len)
-    }
-
-    async fn assert_collector(
-        provider: &flat_provider::Provider,
-        query: &[f32],
-        k: NonZeroUsize,
-        collector: impl Collector<u32> + Send,
-    ) {
-        let mut visitor = flat_provider::Visitor::new(provider, query).unwrap();
-        let mut expected = Vec::new();
-        let stats = knn_search(
-            &mut visitor,
-            k,
-            EvenIdsOnlyOracle.processor(),
-            &mut expected,
-        )
-        .await
-        .unwrap();
-        let mut visitor = flat_provider::Visitor::new(provider, query).unwrap();
-        let mut output = Vec::new();
-        let actual_stats = knn_search_with_collector(
-            &mut visitor,
-            collector,
-            EvenIdsOnlyOracle.processor(),
-            &mut output,
-        )
-        .await
-        .unwrap();
-        let bits = |n: Neighbor<u32>| (*n.id(), n.distance().to_bits());
-        assert_eq!(actual_stats, stats);
-        assert!(
-            output
-                .into_iter()
-                .map(bits)
-                .eq(expected.into_iter().map(bits))
-        );
-    }
-
-    #[tokio::test]
-    async fn explicit_collectors_preserve_post_processing_and_statistics() {
-        let (provider, _) = fixture(Grid::One, 256);
-        let queries = [&[-1.0][..], &[128.0][..], &[300.0][..]];
-        for query in queries {
-            assert_collector(&provider, query, NonZeroUsize::MIN, Top1::default()).await;
-        }
-        for k in [17, 1000].map(|k| NonZeroUsize::new(k).unwrap()) {
-            let mut heap = Heap::new(k);
-            let mut reservoir = Reservoir::new(k);
-            for query in queries {
-                assert_collector(&provider, query, k, &mut heap).await;
-                assert_collector(&provider, query, k, &mut reservoir).await;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn partial_scan_skips_post_processing() {
-        use crate::graph::glue::CopyIds;
-
-        let (provider, _) = fixture(Grid::One, 32);
-        let mut visitor = flat_provider::Visitor::flaky(&provider, &[0.0], [3]).unwrap();
-        let mut output = Vec::new();
-        let k = NonZeroUsize::MIN;
-        let mut reservoir = Reservoir::new(k);
-        let err = knn_search_with_collector(&mut visitor, &mut reservoir, CopyIds, &mut output)
-            .await
-            .expect_err("partial scans must fail before post-processing");
-        assert!(format!("{err}").contains("id 3"));
-        assert!(output.is_empty());
-        reservoir.clear();
-        assert_collector(&provider, &[-100.0], k, &mut reservoir).await;
     }
 
     /// `knn_search` returns a `Send` future, and a shared provider can serve
@@ -310,14 +185,14 @@ mod tests {
     #[test]
     fn transient_scan_error() {
         // The flat scan touches every id, so any transient id is guaranteed to be hit.
-        for (transient_ids, k) in [(&[0u32][..], 4), (&[3][..], 100), (&[1, 2, 5][..], 101)] {
+        for transient_ids in [&[0u32][..], &[3][..], &[1, 2, 5][..]] {
             let (provider, _) = fixture(Grid::Two, 3);
             let query = &[1.0, 0.0];
             let visitor =
                 flat_provider::Visitor::flaky(&provider, query, transient_ids.iter().copied())
                     .unwrap();
             let err =
-                KnnOracleRun::run_sync_with_visitor(&provider, visitor, &CopyIdsOracle, query, k)
+                KnnOracleRun::run_sync_with_visitor(&provider, visitor, &CopyIdsOracle, query, 4)
                     .expect_err("transient error during full scan must escalate");
 
             let msg = format!("{err}");

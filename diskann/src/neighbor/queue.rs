@@ -193,7 +193,10 @@ impl<I> NeighborPriorityQueue<I> {
                 self.reserve(1.max(self.capacity >> 1)); // 1.5x capacity
             }
         } else if self.size == self.capacity
-            && (self.size == 0 || self.get_unchecked(self.size - 1).distance() < nbr.distance())
+            && self
+                .distances
+                .last()
+                .is_none_or(|worst| worst < nbr.distance())
         {
             return;
         }
@@ -871,6 +874,19 @@ mod neighbor_priority_queue_test {
             .enumerate()
             .map(|(i, &distance)| Neighbor::new(first_id + i, distance))
             .collect()
+    }
+
+    #[test]
+    fn insert_into_zero_capacity_queue() {
+        let neighbor = Neighbor::new(1, 0.0);
+        let mut fixed = NeighborPriorityQueue::new(0);
+        fixed.insert(neighbor);
+        assert_eq!(fixed.size(), 0);
+
+        let mut growing = NeighborPriorityQueue::auto_resizable_with_search_param_l(0);
+        growing.insert(neighbor);
+        assert_eq!(growing.size(), 1);
+        assert_eq!(growing.get(0).as_tuple(), neighbor.as_tuple());
     }
 
     #[test]
