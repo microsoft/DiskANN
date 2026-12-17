@@ -409,7 +409,7 @@ where
     ///
     /// This method first consults the freelist and falls back to scanning the tags list
     /// if no ID is available from the fast path.
-    pub(crate) fn acquire(&self) -> Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> {
+    pub(crate) fn acquire(&self) -> Option<Exclusive<'_, T>> {
         for _ in 0..SCAN_ADVANCE_RETRY_LIMIT {
             match self.freelist.pop() {
                 freelist::Id::Found(id) => {
@@ -488,7 +488,7 @@ where
     ///
     /// Periodically, the freelist is checked to see if another thread has found an available
     /// slot for us.
-    fn scan_acquire(&self) -> Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> {
+    fn scan_acquire(&self) -> Option<Exclusive<'_, T>> {
         // This is potentially quite slow, so scan approximately `1 / SCAN_ADVANCE_RETRY_LIMIT`
         // of the writable range. The outer retry loop provides broader coverage.
         let mut remaining = self
@@ -497,7 +497,7 @@ where
             .into_usize()
             .div_ceil(SCAN_ADVANCE_RETRY_LIMIT);
         let mut chunks_since_freelist_check = 0;
-        let mut acquired: Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> = None;
+        let mut acquired = None;
 
         while remaining != 0 {
             let chunk = self.freelist.scan();
@@ -547,7 +547,7 @@ where
     ///
     /// Returns `None` if `i` is not within [`Self::id_limit`] or if the slot is not currently
     /// acquirable.
-    pub(crate) fn slot(&self, i: u32) -> Option<Exclusive<'_, <T as slots::Slots>::Exclusive<'_>>> {
+    pub(crate) fn slot(&self, i: u32) -> Option<Exclusive<'_, T>> {
         let tag = &self.tags.get(i.into_usize())?;
 
         // SAFETY: We've guaranteed that `tag` belongs to `slot`.
@@ -560,11 +560,7 @@ where
     ///
     /// Caller asserts that `tag` was obtained from `self.tags[slot]`. This is meant as
     /// a performance optimization where `tag` is first queried for potential availability.
-    unsafe fn try_acquire<'a>(
-        &'a self,
-        tag: &'a AtomicTag,
-        slot: u32,
-    ) -> Option<Exclusive<'a, <T as slots::Slots>::Exclusive<'a>>> {
+    unsafe fn try_acquire<'a>(&'a self, tag: &'a AtomicTag, slot: u32) -> Option<Exclusive<'a, T>> {
         if tag.load(Ordering::Relaxed) != Tag::AVAILABLE {
             return None;
         }
@@ -689,21 +685,21 @@ diskann::convert_error!(RetireError);
 /// [`Exclusive::publish`] or [`Exclusive::freeze`] automatically invokes
 /// [`slots::Exclusive::abort`].
 #[derive(Debug)]
-pub(crate) struct Exclusive<'a, E>
+pub(crate) struct Exclusive<'a, T>
 where
-    E: slots::Exclusive,
+    T: slots::Slots,
 {
     tag: &'a AtomicTag,
-    data: ManuallyDrop<E>,
+    data: ManuallyDrop<T::Exclusive<'a>>,
     slot: u32,
 }
 
-impl<'a, E> Exclusive<'a, E>
+impl<'a, T> Exclusive<'a, T>
 where
-    E: slots::Exclusive,
+    T: slots::Slots,
 {
     /// View the raw inner slot.
-    pub(crate) fn data(&mut self) -> &mut E {
+    pub(crate) fn data(&mut self) -> &mut T::Exclusive<'a> {
         &mut self.data
     }
 
@@ -749,9 +745,9 @@ where
     }
 }
 
-impl<E> Drop for Exclusive<'_, E>
+impl<T> Drop for Exclusive<'_, T>
 where
-    E: slots::Exclusive,
+    T: slots::Slots,
 {
     fn drop(&mut self) {
         slots::Exclusive::abort(

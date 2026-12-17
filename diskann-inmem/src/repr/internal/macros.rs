@@ -59,15 +59,15 @@ macro_rules! representation {
 }
 
 macro_rules! set_guard {
-    ($(#[$doc:meta])* for<$lt:lifetime> $exclusive:ty) => {
+    ($(#[$doc:meta])* $slots:ty) => {
         $(#[$doc])*
         #[derive(Debug)]
-        pub(crate) struct Guard<$lt> {
-            slot: $crate::store::Exclusive<$lt, $exclusive>,
+        pub(crate) struct Guard<'a> {
+            slot: $crate::store::Exclusive<'a, $slots>,
         }
 
-        impl<$lt> Guard<$lt> {
-            fn new(slot: $crate::store::Exclusive<$lt, $exclusive>) -> Self {
+        impl<'a> Guard<'a> {
+            fn new(slot: $crate::store::Exclusive<'a, $slots>) -> Self {
                 Self { slot }
             }
         }
