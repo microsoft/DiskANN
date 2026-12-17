@@ -541,7 +541,8 @@ mod tests {
     }
 
     fn reader(s: &Store<Packed>) -> Reader<'_> {
-        s.read_guard(|packed, guard| packed.reader(guard)).unwrap()
+        s.with_read_guard(|packed, guard| packed.reader(guard))
+            .unwrap()
     }
 
     fn payload(i: u32, tag: u32) -> [u8; 8] {

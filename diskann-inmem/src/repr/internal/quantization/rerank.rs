@@ -263,7 +263,7 @@ mod tests {
         let counters = Counters::new();
 
         let post_processor = store
-            .read_guard(|slots, guard| {
+            .with_read_guard(|slots, guard| {
                 reranker.post_process(query, &guard, slots, &counters.local())
             })
             .unwrap();
@@ -346,7 +346,7 @@ mod tests {
 
             // Create the post-processor.
             let mut post_process = store
-                .read_guard(|slots, guard| {
+                .with_read_guard(|slots, guard| {
                     reranker
                         .post_process(query, &guard, slots, &counters.local())
                         .unwrap()

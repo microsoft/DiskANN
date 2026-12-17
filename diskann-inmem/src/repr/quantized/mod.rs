@@ -652,7 +652,7 @@ impl Quantized {
         // Use the provided guard if present.
         let (expand_beam, post_process) = match guard {
             Some(guard) => make_objects(self.store.slots(), guard)?,
-            None => self.store.read_guard(make_objects)??,
+            None => self.store.with_read_guard(make_objects)??,
         };
 
         Ok(crate::index::accessors::Search::new(
@@ -754,7 +754,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
         let reader = self
             .store
-            .write_guard(|slots, guard| slots.first().reader(guard.into_read_guard()))?;
+            .with_write_guard(|slots, guard| slots.first().reader(guard.into_read_guard()))?;
 
         let prune = self.quantizer.prune(reader);
 
@@ -1212,7 +1212,7 @@ mod tests {
                 .unwrap();
             let reader = quantized
                 .store
-                .read_guard(|slots, guard| slots.first().reader(guard))
+                .with_read_guard(|slots, guard| slots.first().reader(guard))
                 .unwrap();
             for (id, point) in std::iter::zip(at, start_points.rows()) {
                 let mut expected = [0u8; 2];

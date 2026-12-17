@@ -335,7 +335,7 @@ mod tests {
 
         assert_eq!(s.id_limit().value(), 6);
         let reader = s
-            .read_guard(|intrusive, guard| intrusive.reader(guard))
+            .with_read_guard(|intrusive, guard| intrusive.reader(guard))
             .unwrap();
         for i in 0..4 {
             assert!(!s.can_read_approximate(i).unwrap());
@@ -361,7 +361,7 @@ mod tests {
         let s = store(4, 8, 1).unwrap();
 
         let reader = s
-            .read_guard(|simple, guard| simple.reader(guard))
+            .with_read_guard(|simple, guard| simple.reader(guard))
             .expect("reader guard available");
 
         let idx = {
@@ -387,7 +387,7 @@ mod tests {
         let s = store(4, 8, 1).unwrap();
 
         let reader = s
-            .read_guard(|simple, guard| simple.reader(guard))
+            .with_read_guard(|simple, guard| simple.reader(guard))
             .expect("reader guard available");
 
         let idx = {
@@ -463,7 +463,7 @@ mod tests {
 
         // A reader opened after retirement must not observe the retired slot.
         let reader = s
-            .read_guard(|simple, guard| simple.reader(guard))
+            .with_read_guard(|simple, guard| simple.reader(guard))
             .expect("reader guard available");
 
         assert_eq!(reader.read(idx), None);

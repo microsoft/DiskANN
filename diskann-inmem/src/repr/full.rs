@@ -430,13 +430,15 @@ where
     ) -> Result<packed::Reader<'a>, epoch::Unavailable> {
         match guard {
             Some(guard) => Ok(self.store.slots().reader(guard)),
-            None => self.store.read_guard(|packed, guard| packed.reader(guard)),
+            None => self
+                .store
+                .with_read_guard(|packed, guard| packed.reader(guard)),
         }
     }
 
     fn writer(&self) -> Result<packed::Reader<'_>, epoch::Unavailable> {
         self.store
-            .write_guard(|packed, guard| packed.reader(guard.into_read_guard()))
+            .with_write_guard(|packed, guard| packed.reader(guard.into_read_guard()))
     }
 }
 

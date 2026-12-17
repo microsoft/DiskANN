@@ -41,14 +41,14 @@ macro_rules! representation {
                 $crate::epoch::ReadGuard<'_>,
                 $crate::epoch::Unavailable,
             > {
-                self.store.read_guard(|_, g| g)
+                self.store.read_guard()
             }
 
             fn write_guard(&self) -> Result<
                 $crate::epoch::WriteGuard<'_>,
                 $crate::epoch::Unavailable,
             > {
-                self.store.write_guard(|_, g| g)
+                self.store.write_guard()
             }
 
             fn inspect_neighbors(&mut self) -> $crate::repr::NeighborSnapshot<'_> {

@@ -14,8 +14,8 @@ mod internal_docs {
     //!
     //! A [`Store`] provides no direct way of reading data. Instead, the [`slots::Slots`] is
     //! responsible for exposing an appropriate reader (e.g., [`packed::Packed::reader`])
-    //! in accordance with its lifecycle implementation. [`Store::read_guard`] can be used
-    //! for this purpose by acquiring an [`epoch::ReadGuard`] for a [`Store`].
+    //! in accordance with its lifecycle implementation. [`Store::with_read_guard`] provides
+    //! both the slots and an [`epoch::ReadGuard`] from the same store.
     //!
     //! ## Writing
     //!
@@ -365,29 +365,45 @@ where
         Some(items)
     }
 
-    /// Create an [`epoch::ReadGuard`] for the [`epoch::Registry`] within `self` and invoke
-    /// `f` with that guard, returning the result.
+    /// Acquire a read guard from this store's registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`epoch::Unavailable`] if no guard slot is available or workers are excluded.
+    pub(crate) fn read_guard(&self) -> Result<epoch::ReadGuard<'_>, epoch::Unavailable> {
+        self.registry.read_guard()
+    }
+
+    /// Acquire a write guard from this store's registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`epoch::Unavailable`] if no guard slot is available or writers are excluded.
+    pub(crate) fn write_guard(&self) -> Result<epoch::WriteGuard<'_>, epoch::Unavailable> {
+        self.registry.write_guard()
+    }
+
+    /// Pass this store's slots and a newly acquired read guard to `f`, returning its result.
     ///
     /// This can be used by [`slots::Slots`] readers to establish a verifiable chain of
     /// custody for an [`epoch::ReadGuard`] over the slots.
-    pub(crate) fn read_guard<'a, F, R>(&'a self, f: F) -> Result<R, epoch::Unavailable>
+    pub(crate) fn with_read_guard<'a, F, R>(&'a self, f: F) -> Result<R, epoch::Unavailable>
     where
         F: FnOnce(&'a T, epoch::ReadGuard<'a>) -> R,
     {
-        let guard = self.registry.read_guard()?;
+        let guard = self.read_guard()?;
         Ok(f(self.slots(), guard))
     }
 
-    /// Create an [`epoch::WriteGuard`] for the [`epoch::Registry`] within `self` and invoke
-    /// `f` with that guard, returning the result.
+    /// Pass this store's slots and a newly acquired write guard to `f`, returning its result.
     ///
     /// This can be used by [`slots::Slots`] readers to establish a verifiable chain of
     /// custody for an [`epoch::WriteGuard`] over the slots.
-    pub(crate) fn write_guard<'a, F, R>(&'a self, f: F) -> Result<R, epoch::Unavailable>
+    pub(crate) fn with_write_guard<'a, F, R>(&'a self, f: F) -> Result<R, epoch::Unavailable>
     where
         F: FnOnce(&'a T, epoch::WriteGuard<'a>) -> R,
     {
-        let guard = self.registry.write_guard()?;
+        let guard = self.write_guard()?;
         Ok(f(self.slots(), guard))
     }
 
@@ -811,7 +827,7 @@ mod tests {
 
     fn reader(store: &Store<Checked>) -> checked::Reader<'_> {
         store
-            .read_guard(|checked, guard| checked.reader(guard))
+            .with_read_guard(|checked, guard| checked.reader(guard))
             .unwrap()
     }
 

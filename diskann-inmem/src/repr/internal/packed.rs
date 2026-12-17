@@ -491,7 +491,7 @@ mod tests {
 
                 let expand = ExpandBeam::new(
                     store
-                        .read_guard(|packed, guard| packed.reader(guard))
+                        .with_read_guard(|packed, guard| packed.reader(guard))
                         .unwrap(),
                     TestQueryDistance::new(&query),
                     prefetch::Loop::new(),
@@ -603,7 +603,7 @@ mod tests {
 
         let mut prune = Prune::new(
             store
-                .read_guard(|packed, guard| packed.reader(guard))
+                .with_read_guard(|packed, guard| packed.reader(guard))
                 .unwrap(),
             TestDistance,
         );
