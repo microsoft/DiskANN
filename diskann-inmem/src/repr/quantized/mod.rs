@@ -600,7 +600,7 @@ impl Quantized {
     fn create_accessor<'a>(
         &'a self,
         query: &'a [f32],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
         args: AccessorArgs,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
@@ -620,40 +620,27 @@ impl Quantized {
             )));
         }
 
-        let make_objects = |cons: &'a Cons<Intrusive, Optional<Simple>>,
-                            guard: epoch::ReadGuard<'a>|
-         -> ANNResult<_> {
-            // This will result in some wasted work if `expand_beam` errors, but that should
-            // be a relatively rare occurrence.
-            let rerank_if_enabled = !insert;
-            let post_process = rerank_if_enabled
-                .then(|| {
-                    self.reranker
-                        .post_process(query, &guard, cons.second(), &counters)
-                })
-                .flatten();
+        let cons = self.store.slots();
 
-            let kind = if insert {
-                inner::ExpandBeamKind::Insert
-            } else {
-                inner::ExpandBeamKind::Query
-            };
+        // This will result in some wasted work if `expand_beam` errors, but that should
+        // be a relatively rare occurrence.
+        let rerank_if_enabled = !insert;
+        let post_process = rerank_if_enabled
+            .then(|| {
+                self.reranker
+                    .post_process(query, &guard, cons.second(), &counters)
+            })
+            .flatten();
 
-            let expand_beam = self.quantizer.expand_beam(
-                query,
-                cons.first().reader(guard),
-                self.lookahead,
-                kind,
-            )?;
-
-            Ok((expand_beam, post_process))
+        let kind = if insert {
+            inner::ExpandBeamKind::Insert
+        } else {
+            inner::ExpandBeamKind::Query
         };
 
-        // Use the provided guard if present.
-        let (expand_beam, post_process) = match guard {
-            Some(guard) => make_objects(self.store.slots(), guard)?,
-            None => self.store.with_read_guard(make_objects)??,
-        };
+        let expand_beam =
+            self.quantizer
+                .expand_beam(query, cons.first().reader(guard), self.lookahead, kind)?;
 
         Ok(crate::index::accessors::Search::new(
             self.store.neighbors(),
@@ -681,7 +668,7 @@ impl<'a> repr::private::Search<'a, &'a [f32]> for Quantized {
     fn search_accessor(
         &'a self,
         query: &'a [f32],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
         self.create_accessor(query, guard, counters, AccessorArgs { insert: false })
@@ -742,10 +729,15 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
     fn insert_search_accessor(
         &'a self,
         query: &'a [f32],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
-        self.create_accessor(query, guard, counters, AccessorArgs { insert: true })
+        self.create_accessor(
+            query,
+            guard.read_guard().share(),
+            counters,
+            AccessorArgs { insert: true },
+        )
     }
 
     fn prune_accessor(
@@ -1383,10 +1375,11 @@ mod tests {
         // Insert
         {
             let counters = Counters::new();
+            let guard = repr::private::Representation::write_guard(quantized).unwrap();
             let mut sa = repr::private::Insert::insert_search_accessor(
                 quantized,
                 insert_vector.as_slice(),
-                None,
+                &guard,
                 counters.local(),
             )
             .unwrap();
@@ -1412,7 +1405,7 @@ mod tests {
             let mut sa = repr::private::Search::search_accessor(
                 quantized,
                 query_vector.as_slice(),
-                None,
+                repr::private::Representation::read_guard(quantized).unwrap(),
                 counters.local(),
             )
             .unwrap();
@@ -1656,9 +1649,13 @@ mod tests {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
 
         let counters = Counters::new();
-        let err =
-            repr::private::Search::search_accessor(&quantized, &[1.0], None, counters.local())
-                .unwrap_err();
+        let err = repr::private::Search::search_accessor(
+            &quantized,
+            &[1.0],
+            repr::private::Representation::read_guard(&quantized).unwrap(),
+            counters.local(),
+        )
+        .unwrap_err();
 
         assert_contains!(
             err.to_string(),

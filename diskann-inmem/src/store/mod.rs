@@ -387,6 +387,7 @@ where
     ///
     /// This can be used by [`slots::Slots`] readers to establish a verifiable chain of
     /// custody for an [`epoch::ReadGuard`] over the slots.
+    #[cfg(any(test, feature = "integration-test"))]
     pub(crate) fn with_read_guard<'a, F, R>(&'a self, f: F) -> Result<R, epoch::Unavailable>
     where
         F: FnOnce(&'a T, epoch::ReadGuard<'a>) -> R,

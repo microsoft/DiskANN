@@ -300,7 +300,7 @@ trait FullPrecisionImpl: bytemuck::Pod + std::fmt::Debug + Send + Sync {
     fn make_search_accessor<'a>(
         representation: &'a Full<Self>,
         query: &'a [Self],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>>;
 
@@ -420,21 +420,11 @@ where
 
     /// Construct a reader into `self`'s data.
     ///
-    /// If an [`epoch::ReadGuard`] is supplied, it will be used instead of acquiring a new one.
-    ///
     /// # Panics
     ///
     /// Panics if `guard` is provided and was not obtained from `self.store`.
-    fn reader<'a>(
-        &'a self,
-        guard: Option<epoch::ReadGuard<'a>>,
-    ) -> Result<packed::Reader<'a>, epoch::Unavailable> {
-        match guard {
-            Some(guard) => Ok(self.store.slots().reader(guard)),
-            None => self
-                .store
-                .with_read_guard(|packed, guard| packed.reader(guard)),
-        }
+    fn reader<'a>(&'a self, guard: epoch::ReadGuard<'a>) -> packed::Reader<'a> {
+        self.store.slots().reader(guard)
     }
 }
 
@@ -475,7 +465,7 @@ where
     fn search_accessor(
         &'a self,
         query: &'a [T],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
         T::make_search_accessor(self, query, guard, counters)
@@ -675,10 +665,10 @@ impl<'a, T, U> IntoExpandBeam<'a, T, U> {
     fn new(
         full: &'a Full<U>,
         query: Calf<'a, [T]>,
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
     ) -> ANNResult<Self> {
         full.check_dim(query.len())?;
-        let reader = full.reader(guard)?;
+        let reader = full.reader(guard);
         let lookahead = full.lookahead;
         Ok(Self {
             query,
@@ -756,7 +746,7 @@ impl FullPrecisionImpl for f32 {
     fn make_search_accessor<'a>(
         full: &'a Full<Self>,
         query: &'a [Self],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
         let into = IntoExpandBeam::new(full, Calf::Borrowed(query), guard)?;
@@ -788,7 +778,7 @@ impl FullPrecisionImpl for f32 {
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
-        let reader = full.reader(Some(guard.read_guard().share()))?;
+        let reader = full.reader(guard.read_guard().share());
 
         let prune: Box<dyn repr::Prune> = match full.metric {
             Metric::L2 => prune!(Self, reader, SquaredL2),
@@ -809,7 +799,7 @@ impl FullPrecisionImpl for f16 {
     fn make_search_accessor<'a>(
         full: &'a Full<Self>,
         query: &'a [Self],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
         full.check_dim(query.len())?;
@@ -847,7 +837,7 @@ impl FullPrecisionImpl for f16 {
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
-        let reader = full.reader(Some(guard.read_guard().share()))?;
+        let reader = full.reader(guard.read_guard().share());
 
         let prune: Box<dyn repr::Prune> = match full.metric {
             Metric::L2 => prune!(Self, reader, SquaredL2),
@@ -868,7 +858,7 @@ impl FullPrecisionImpl for u8 {
     fn make_search_accessor<'a>(
         full: &'a Full<Self>,
         query: &'a [Self],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
         let into = IntoExpandBeam::new(full, Calf::Borrowed(query), guard)?;
@@ -899,7 +889,7 @@ impl FullPrecisionImpl for u8 {
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
-        let reader = full.reader(Some(guard.read_guard().share()))?;
+        let reader = full.reader(guard.read_guard().share());
 
         let prune: Box<dyn repr::Prune> = match full.metric {
             Metric::L2 => prune!(Self, reader, SquaredL2),
@@ -920,7 +910,7 @@ impl FullPrecisionImpl for i8 {
     fn make_search_accessor<'a>(
         full: &'a Full<Self>,
         query: &'a [Self],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
         let into = IntoExpandBeam::new(full, Calf::Borrowed(query), guard)?;
@@ -945,7 +935,7 @@ impl FullPrecisionImpl for i8 {
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
-        let reader = full.reader(Some(guard.read_guard().share()))?;
+        let reader = full.reader(guard.read_guard().share());
 
         let distance = VDistance::<Self, Self>::new(full.metric(), Some(full.dim()));
 
@@ -1032,7 +1022,8 @@ mod tests {
                 .unwrap()
                 .build()
                 .unwrap();
-            let reader = full.reader(None).unwrap();
+            let guard = repr::private::Representation::read_guard(&full).unwrap();
+            let reader = full.reader(guard);
             for (id, point) in std::iter::zip(at, start_points.rows()) {
                 assert_eq!(
                     reader.read(id).unwrap(),
@@ -1102,7 +1093,8 @@ mod tests {
         let mut reference = Reference::new(grid.dim().into());
 
         {
-            let reader = full.reader(None).unwrap();
+            let guard = repr::private::Representation::read_guard(&full).unwrap();
+            let reader = full.reader(guard);
             for (i, (slot, start)) in
                 std::iter::zip(full.start_point_ids, start_points.rows()).enumerate()
             {
@@ -1193,7 +1185,7 @@ mod tests {
             let sa = repr::private::Search::search_accessor(
                 full,
                 query.as_slice(),
-                Some(guard),
+                guard,
                 counters.local(),
             )
             .unwrap();
@@ -1290,7 +1282,8 @@ mod tests {
         // This reader observes the retirement of `id/slot`. Dropping it should allow the
         // system to progress so we can reuse the slot.
         {
-            let reader = full.reader(None).unwrap();
+            let guard = repr::private::Representation::read_guard(&full).unwrap();
+            let reader = full.reader(guard);
             assert_eq!(
                 reader.read(slot.value()).unwrap(),
                 bytemuck::bytes_of(&[-1.0f32, 1.0])
@@ -1325,14 +1318,16 @@ mod tests {
                 "expected the same slot to be reused because of the tight capacity"
             );
 
-            let reader = full.reader(None).unwrap();
+            let read_guard = repr::private::Representation::read_guard(&full).unwrap();
+            let reader = full.reader(read_guard);
             assert!(reader.read(slot.value()).is_none());
 
             // Dropping means the slot is reclaimed.
         }
 
         {
-            let reader = full.reader(None).unwrap();
+            let read_guard = repr::private::Representation::read_guard(&full).unwrap();
+            let reader = full.reader(read_guard);
             let guard = repr::private::Insert::set(&full, &[-10.0, -10.0]).unwrap();
             assert_eq!(
                 repr::Guard::id(&guard),
@@ -1371,7 +1366,7 @@ mod tests {
             let err = repr::private::Search::search_accessor(
                 &full,
                 query.as_slice(),
-                None,
+                repr::private::Representation::read_guard(&full).unwrap(),
                 counters.local(),
             )
             .unwrap_err();
@@ -1506,7 +1501,7 @@ mod tests {
             let expand_beam = <T as FullPrecisionImpl>::make_search_accessor(
                 &full,
                 &query,
-                None,
+                repr::private::Representation::read_guard(&full).unwrap(),
                 counters.local(),
             )
             .unwrap();
@@ -1529,7 +1524,7 @@ mod tests {
             let err = <T as FullPrecisionImpl>::make_search_accessor(
                 &full,
                 &too_short,
-                None,
+                repr::private::Representation::read_guard(&full).unwrap(),
                 counters.local(),
             )
             .unwrap_err()
@@ -1540,7 +1535,7 @@ mod tests {
             let err = <T as FullPrecisionImpl>::make_search_accessor(
                 &full,
                 &too_long,
-                None,
+                repr::private::Representation::read_guard(&full).unwrap(),
                 counters.local(),
             )
             .unwrap_err()

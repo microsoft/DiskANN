@@ -124,7 +124,7 @@ impl<R> Read<'_, R> {
         let mut accessor = repr::private::Search::search_accessor(
             &self.index.representation,
             query,
-            Some(self.guard.share()),
+            self.guard.share(),
             self.index.local_counters(),
         )?;
 
@@ -271,7 +271,7 @@ impl<'a, R> Write<'a, R> {
             repr::private::Insert::insert_search_accessor(
                 &self.index.representation,
                 vector,
-                Some(self.guard.read_guard().share()),
+                &self.guard,
                 self.index.local_counters(),
             )?,
             self.prune_accessor()?,

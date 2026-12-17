@@ -169,7 +169,7 @@ pub(crate) mod private {
         fn search_accessor(
             &'a self,
             query: T,
-            guard: Option<epoch::ReadGuard<'a>>,
+            guard: epoch::ReadGuard<'a>,
             counters: LocalCounters<'a>,
         ) -> ANNResult<crate::index::accessors::Search<'a>>;
     }
@@ -193,16 +193,19 @@ pub(crate) mod private {
 
         /// # Panics
         ///
-        /// Panics if `ReadGuard` did not come from `self`.
+        /// Panics if `WriteGuard` did not come from `self`.
         fn insert_search_accessor(
             &'a self,
             query: T,
-            guard: Option<epoch::ReadGuard<'a>>,
+            guard: &epoch::WriteGuard<'a>,
             counters: LocalCounters<'a>,
         ) -> ANNResult<crate::index::accessors::Search<'a>> {
-            self.search_accessor(query, guard, counters)
+            self.search_accessor(query, guard.read_guard().share(), counters)
         }
 
+        /// # Panics
+        ///
+        /// Panics if `WriteGuard` did not come from `self`.
         fn prune_accessor(
             &'a self,
             guard: &epoch::WriteGuard<'a>,
