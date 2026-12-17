@@ -1160,14 +1160,16 @@ mod tests {
         let i3_deleted = LogicalId(8);
         let s3_deleted = reference.slot_id_for(i3_deleted);
 
-        repr::private::Representation::retire(full, s3_deleted.value()).unwrap();
-        reference.delete(i3_deleted);
-
         let i4_deleted = LogicalId(4);
         let s4_deleted = reference.slot_id_for(i4_deleted);
 
-        repr::private::Representation::retire(full, s4_deleted.value()).unwrap();
-        reference.delete(i4_deleted);
+        {
+            let guard = full.store.write_guard().unwrap();
+            for (id, slot) in [(i3_deleted, s3_deleted), (i4_deleted, s4_deleted)] {
+                repr::private::Representation::retire(full, &guard, slot.value()).unwrap();
+                reference.delete(id);
+            }
+        }
 
         // Extract values.
         let v0 = &reference[i0];
@@ -1291,7 +1293,12 @@ mod tests {
                 bytemuck::bytes_of(&[-1.0f32, 1.0])
             );
 
-            repr::private::Representation::retire(&full, slot.value()).unwrap();
+            repr::private::Representation::retire(
+                &full,
+                &full.store.write_guard().unwrap(),
+                slot.value(),
+            )
+            .unwrap();
             reference.delete(id);
 
             assert!(reader.read(slot.value()).is_none());

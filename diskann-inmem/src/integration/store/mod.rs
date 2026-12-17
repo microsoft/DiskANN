@@ -51,7 +51,10 @@ macro_rules! boilerplate {
             /// retired.
             #[must_use = "result indicates success or failure"]
             pub fn retire(&self, i: usize) -> bool {
-                self.store.retire(i).is_ok()
+                match self.store.write_guard() {
+                    Ok(guard) => self.store.retire(&guard, i).is_ok(),
+                    Err(crate::epoch::Unavailable) => false,
+                }
             }
 
             /// Attain a reader into the store. Returns `None` if all epoch guard slots

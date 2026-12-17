@@ -133,7 +133,13 @@ pub(crate) mod private {
         fn capacity(&self) -> Capacity;
 
         /// Retire the internal ID `i`. Such IDs will eventually be recycled for reuse.
-        fn retire(&self, i: u32) -> ANNResult<()>;
+        ///
+        /// # Panics
+        ///
+        /// Should panic if `guard` was not obtained from [`Self::write_guard`] (or some
+        /// other internal method that is capable of providing a write guard for the
+        /// contained registry).
+        fn retire(&self, guard: &epoch::WriteGuard<'_>, i: u32) -> ANNResult<()>;
 
         /// Attempt to reclaim internal IDs, returning the number of IDs reclaimed.
         fn reclaim(&self) -> Option<usize>;

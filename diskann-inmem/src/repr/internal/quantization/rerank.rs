@@ -331,15 +331,14 @@ mod tests {
             }
 
             // Delete
-            store
-                .retire(map.slot_id_for(LogicalId(3)).value().into_usize())
-                .unwrap();
-            store
-                .retire(map.slot_id_for(LogicalId(2)).value().into_usize())
-                .unwrap();
-            store
-                .retire(map.slot_id_for(LogicalId(0)).value().into_usize())
-                .unwrap();
+            {
+                let guard = store.write_guard().unwrap();
+                for id in [3, 2, 0] {
+                    store
+                        .retire(&guard, map.slot_id_for(LogicalId(id)).value().into_usize())
+                        .unwrap();
+                }
+            }
 
             let counters = Counters::new();
             let query = std::slice::from_ref(&-1.0);

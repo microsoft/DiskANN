@@ -1341,14 +1341,16 @@ mod tests {
         let i3_deleted = LogicalId(8);
         let s3_deleted = reference.slot_id_for(i3_deleted);
 
-        repr::private::Representation::retire(quantized, s3_deleted.value()).unwrap();
-        reference.delete(i3_deleted);
-
         let i4_deleted = LogicalId(4);
         let s4_deleted = reference.slot_id_for(i4_deleted);
 
-        repr::private::Representation::retire(quantized, s4_deleted.value()).unwrap();
-        reference.delete(i4_deleted);
+        {
+            let guard = quantized.store.write_guard().unwrap();
+            for (id, slot) in [(i3_deleted, s3_deleted), (i4_deleted, s4_deleted)] {
+                repr::private::Representation::retire(quantized, &guard, slot.value()).unwrap();
+                reference.delete(id);
+            }
+        }
 
         // Extract values.
         let v0 = &reference[i0];
@@ -1672,7 +1674,12 @@ mod tests {
 
         // Free up one slot.
         let slot = quantized.start_point_ids.end();
-        repr::private::Representation::retire(&quantized, slot).unwrap();
+        repr::private::Representation::retire(
+            &quantized,
+            &quantized.store.write_guard().unwrap(),
+            slot,
+        )
+        .unwrap();
 
         // Insert something that is incompressible.
         let err =

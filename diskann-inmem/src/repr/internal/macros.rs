@@ -21,8 +21,8 @@ macro_rules! representation {
                 self.store.neighbors().max_degree()
             }
 
-            fn retire(&self, i: u32) -> ANNResult<()> {
-                Ok(self.store.retire(i.into_usize())?)
+            fn retire(&self, guard: &$crate::epoch::WriteGuard<'_>, i: u32) -> ANNResult<()> {
+                Ok(self.store.retire(guard, i.into_usize())?)
             }
 
             fn id_limit(&self) -> IdLimit {

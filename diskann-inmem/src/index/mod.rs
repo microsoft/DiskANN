@@ -289,7 +289,7 @@ where
         self.representation.id_limit()
     }
 
-    fn temp_delete(&self, id: &M) -> ANNResult<u32> {
+    fn temp_delete(&self, guard: &epoch::WriteGuard<'_>, id: &M) -> ANNResult<u32> {
         // This guarantees that we have a valid mapping, but defers the actual deletion until
         // we know it's also safe to retire the internal slot.
         //
@@ -306,7 +306,7 @@ where
 
         // An early return here will cause `entry` to be dropped, which will *not* cause
         // the delete to commit.
-        repr::private::Representation::retire(&self.representation, internal)?;
+        repr::private::Representation::retire(&self.representation, guard, internal)?;
 
         // Successfully retired the internal slot. We can safely release the ID mapping.
         entry.delete();
@@ -704,7 +704,7 @@ where
 
         const THREE: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
-        let id = self.index.temp_delete(id)?;
+        let id = self.index.temp_delete(&self.guard, id)?;
 
         let mut access = algorithms::InplaceDelete::new(self.prune_accessor()?);
         let mut workspace = inplace_delete::Workspace::new();

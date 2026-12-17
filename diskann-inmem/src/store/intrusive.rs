@@ -637,24 +637,29 @@ mod tests {
     #[test]
     fn retire_out_of_bounds() {
         let s = store(4, 8, 1).unwrap();
-        assert_matches!(s.retire(999), Err(store::RetireError::OutOfBounds));
+        let guard = s.write_guard().unwrap();
+        assert_matches!(s.retire(&guard, 999), Err(store::RetireError::OutOfBounds));
     }
 
     #[test]
     fn retire_rejects_reserved_slots() {
         let s = store(4, 8, 1).unwrap();
+        let guard = s.write_guard().unwrap();
         // An untouched writable slot is AVAILABLE, which is a reserved state.
-        assert_matches!(s.retire(0), Err(store::RetireError::SlotIsReserved { .. }));
+        assert_matches!(
+            s.retire(&guard, 0),
+            Err(store::RetireError::SlotIsReserved { .. })
+        );
         // A frozen slot is likewise reserved.
         let frozen = 4;
         assert_matches!(
-            s.retire(frozen),
+            s.retire(&guard, frozen),
             Err(store::RetireError::SlotIsReserved { .. })
         );
         // An owned slot is not retirable.
         let slot = s.acquire().unwrap();
         assert_matches!(
-            s.retire(slot.slot() as usize),
+            s.retire(&guard, slot.slot() as usize),
             Err(store::RetireError::SlotIsReserved { .. })
         );
     }
@@ -668,7 +673,8 @@ mod tests {
             slot.publish() as usize
         };
 
-        assert!(s.retire(idx).is_ok());
+        let guard = s.write_guard().unwrap();
+        assert!(s.retire(&guard, idx).is_ok());
 
         // A reader opened after retirement must not observe the retired slot.
         let reader = s
@@ -680,7 +686,7 @@ mod tests {
 
         // The slot can also not be retired again.
         assert_matches!(
-            s.retire(idx),
+            s.retire(&guard, idx),
             Err(store::RetireError::SlotIsReserved { .. })
         );
     }
@@ -705,8 +711,11 @@ mod tests {
         assert_eq!(count, entries);
 
         // Now that all slots are claimed - retire all slots.
-        for i in 0..entries {
-            s.retire(i).unwrap();
+        {
+            let guard = s.write_guard().unwrap();
+            for i in 0..entries {
+                s.retire(&guard, i).unwrap();
+            }
         }
 
         // Verify that we can claim all slots again.

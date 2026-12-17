@@ -457,10 +457,19 @@ where
     /// * The slot index `i` is out-of-bounds.
     /// * The slot is not in a state that can be retired (e.g., it is already retired or
     ///   is owned by a different thread).
-    /// * An [`epoch::ReadGuard`] could not be obtained due to registration slot exhaustion.
     /// * An attempt to acquire the slot after these checks races with another thread and
     ///   the race was lost.
-    pub(crate) fn retire(&self, i: usize) -> Result<(), RetireError> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if `guard` was not obtained from [`Self::write_guard`] or [`Self::with_write_guard`].
+    pub(crate) fn retire(
+        &self,
+        guard: &epoch::WriteGuard<'_>,
+        i: usize,
+    ) -> Result<(), RetireError> {
+        self.registry.assert_guard_belongs(guard.read_guard());
+
         let tag = self.tags.get(i).ok_or(RetireError::OutOfBounds)?;
         let current = tag.load(Ordering::Relaxed);
 
@@ -469,7 +478,6 @@ where
             return Err(RetireError::SlotIsReserved { tag: current });
         }
 
-        let guard = self.write_guard().map_err(RetireError::GuardUnavailable)?;
         let retiring = Tag::RETIRING;
 
         // Even if we make this change, we can't access any data until we wait for the
@@ -482,7 +490,7 @@ where
                 // authoritative state from "published" to "retired" and prevents other
                 // threads from attempting the same transition.
                 unsafe { slots::Slots::retire(self.slots(), i as u32, Lifecycle::new()) };
-                self.registry.enqueue_retired(&guard, i as u32);
+                self.registry.enqueue_retired(guard, i as u32);
                 Ok(())
             }
             Err(_) => Err(RetireError::CouldNotClaimSlot),
@@ -680,9 +688,6 @@ pub(crate) enum RetireError {
     /// The slot cannot be retired because it is in a reserved state.
     #[error("slot is reserved: {}", tag)]
     SlotIsReserved { tag: Tag },
-    /// An [`epoch::ReadGuard`] could not be acquired.
-    #[error(transparent)]
-    GuardUnavailable(epoch::Unavailable),
     /// Another thread won the retirement race.
     #[error("could not claim slot")]
     CouldNotClaimSlot,
@@ -947,27 +952,32 @@ mod tests {
     #[test]
     fn retire_out_of_bounds() {
         let s = store(4, 1).unwrap();
-        assert!(matches!(s.retire(999), Err(RetireError::OutOfBounds)));
+        let guard = s.write_guard().unwrap();
+        assert!(matches!(
+            s.retire(&guard, 999),
+            Err(RetireError::OutOfBounds)
+        ));
     }
 
     #[test]
     fn retire_rejects_reserved_slots() {
         let s = store(4, 1).unwrap();
+        let guard = s.write_guard().unwrap();
         // An untouched writable slot is AVAILABLE, which is a reserved state.
         assert!(matches!(
-            s.retire(0),
+            s.retire(&guard, 0),
             Err(RetireError::SlotIsReserved { .. })
         ));
         // A frozen slot is likewise reserved.
         let frozen = 4;
         assert!(matches!(
-            s.retire(frozen),
+            s.retire(&guard, frozen),
             Err(RetireError::SlotIsReserved { .. })
         ));
         // An owned slot is not retirable.
         let slot = s.acquire().unwrap();
         assert!(matches!(
-            s.retire(slot.slot() as usize),
+            s.retire(&guard, slot.slot() as usize),
             Err(RetireError::SlotIsReserved { .. })
         ));
     }
@@ -982,7 +992,8 @@ mod tests {
             slot.publish()
         };
 
-        assert!(s.retire(idx.into_usize()).is_ok());
+        let guard = s.write_guard().unwrap();
+        assert!(s.retire(&guard, idx.into_usize()).is_ok());
 
         // A reader opened after retirement must not observe the retired slot.
         let reader = reader(&s);
@@ -990,7 +1001,7 @@ mod tests {
 
         // The slot can also not be retired again.
         assert!(matches!(
-            s.retire(idx.into_usize()),
+            s.retire(&guard, idx.into_usize()),
             Err(RetireError::SlotIsReserved { .. })
         ));
     }
@@ -1025,8 +1036,11 @@ mod tests {
         }
 
         // Now that all slots are claimed - retire all slots.
-        for i in 0..entries {
-            s.retire(i.into_usize()).unwrap();
+        {
+            let guard = s.write_guard().unwrap();
+            for i in 0..entries {
+                s.retire(&guard, i.into_usize()).unwrap();
+            }
         }
 
         // Verify that we can claim all slots again.
