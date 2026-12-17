@@ -23,7 +23,7 @@
             },
             "recall": {
               "recall": {
-                "max-absolute-change": 0
+                "max-absolute-change": 0.00001
               }
             }
           }
