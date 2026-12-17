@@ -56,7 +56,7 @@ use crate::{
             disk_vertex_provider_factory::DiskVertexProviderFactory,
         },
         search_mode::SearchMode,
-        traits::{VertexProvider, VertexProviderFactory},
+        traits::{SubmitOutcome, VertexProvider, VertexProviderFactory},
     },
     storage::{api::AsyncDiskLoadContext, disk_index_reader::DiskIndexReader},
     utils::QueryStatistics,
@@ -981,6 +981,202 @@ where
         }
         Ok(())
     }
+
+    /// Execute fine-grained pipelined disk graph search, overlapping asynchronous vertex
+    /// loads with CPU PQ neighbor evaluation while progressively ramping in-flight width
+    /// from `1` up to `max_width`.
+    fn pipelined_search(
+        &mut self,
+        l_value: usize,
+        max_width: usize,
+    ) -> ANNResult<(
+        graph::index::SearchStats,
+        neighbor::NeighborPriorityQueue<u32>,
+    )> {
+        const MAX_PIPELINE_CONCURRENCY: usize = 128;
+
+        let max_width = max_width.clamp(1, MAX_PIPELINE_CONCURRENCY);
+        let max_degree = self
+            .provider
+            .graph_header
+            .max_degree::<Data::VectorDataType>()
+            .unwrap_or(32);
+
+        self.scratch.vertex_provider.prepare_pipeline(max_width)?;
+
+        let mut best = neighbor::NeighborPriorityQueue::new(l_value + 1);
+        let mut visited =
+            hashbrown::HashSet::with_capacity(max_degree.saturating_mul(l_value).max(64));
+
+        let start_vertex_id = self.provider.graph_header.metadata().medoid as u32;
+        visited.insert(start_vertex_id);
+        let mut cmps: u32 = 0;
+        self.pq_distances(&[start_vertex_id], |dist, id| {
+            best.insert(Neighbor::new(id, dist));
+            cmps += 1;
+        })?;
+
+        let mut hops: u32 = 0;
+        let mut cur_width: usize = 1;
+
+        let mut unvisited_nbrs: Vec<u32> = Vec::with_capacity(max_degree);
+        let mut pq_neighbors: Vec<Neighbor<u32>> = Vec::with_capacity(max_degree);
+        let mut cached_ready: Vec<u32> = Vec::with_capacity(max_width);
+
+        let expand_node = |this: &mut Self,
+                           vid: u32,
+                           visited: &mut hashbrown::HashSet<u32>,
+                           best: &mut neighbor::NeighborPriorityQueue<u32>,
+                           unvisited_nbrs: &mut Vec<u32>,
+                           pq_neighbors: &mut Vec<Neighbor<u32>>,
+                           cmps: &mut u32,
+                           hops: &mut u32,
+                           cur_width: &mut usize|
+         -> ANNResult<()> {
+            let vector = this.scratch.vertex_provider.get_vector(&vid)?;
+            let exact_dist = this
+                .provider
+                .distance_comparer
+                .evaluate_similarity(this.query, vector);
+            let associated_data = *this.scratch.vertex_provider.get_associated_data(&vid)?;
+            let indexed_vector = this.cache_indexed_vectors.then(|| Box::from(vector));
+            this.scratch
+                .distance_cache
+                .insert(vid, (exact_dist, associated_data, indexed_vector));
+
+            unvisited_nbrs.clear();
+            for &nb in this.scratch.vertex_provider.get_adjacency_list(&vid)? {
+                if visited.insert(nb) {
+                    unvisited_nbrs.push(nb);
+                }
+            }
+
+            pq_neighbors.clear();
+            if !unvisited_nbrs.is_empty() {
+                this.pq_distances(unvisited_nbrs, |dist, id| {
+                    pq_neighbors.push(Neighbor::new(id, dist));
+                })?;
+                *cmps += pq_neighbors.len() as u32;
+                for &nbr in pq_neighbors.iter() {
+                    best.insert(nbr);
+                }
+            }
+
+            *hops += 1;
+            *cur_width = (*cur_width).saturating_mul(2).min(max_width);
+            Ok(())
+        };
+
+        let loop_result: ANNResult<()> = (|| {
+            loop {
+                while let Some(vid) = cached_ready.pop() {
+                    expand_node(
+                        self,
+                        vid,
+                        &mut visited,
+                        &mut best,
+                        &mut unvisited_nbrs,
+                        &mut pq_neighbors,
+                        &mut cmps,
+                        &mut hops,
+                        &mut cur_width,
+                    )?;
+                }
+
+                while let Some(vid) = self.scratch.vertex_provider.try_pop_ready_vertex()? {
+                    expand_node(
+                        self,
+                        vid,
+                        &mut visited,
+                        &mut best,
+                        &mut unvisited_nbrs,
+                        &mut pq_neighbors,
+                        &mut cmps,
+                        &mut hops,
+                        &mut cur_width,
+                    )?;
+                }
+
+                let mut submitted_any = false;
+                while self.scratch.vertex_provider.in_flight_count() < cur_width
+                    && self.io_tracker.io_count() < self.provider.search_io_limit
+                {
+                    let Some(next) = best.closest_notvisited() else {
+                        break;
+                    };
+                    let vid = *next.id();
+                    let submit_timer = Instant::now();
+                    let outcome = self.scratch.vertex_provider.submit_vertex(vid)?;
+                    match outcome {
+                        SubmitOutcome::Cached(cached_vid) => {
+                            self.io_tracker.add_io_count(1);
+                            cached_ready.push(cached_vid);
+                            break;
+                        }
+                        SubmitOutcome::Pending => {
+                            IOTracker::add_time(
+                                &self.io_tracker.io_time_us,
+                                submit_timer.elapsed().as_micros() as u64,
+                            );
+                            self.io_tracker.add_io_count(1);
+                            submitted_any = true;
+                        }
+                    }
+                }
+
+                if submitted_any {
+                    let timer = Instant::now();
+                    self.scratch.vertex_provider.flush_pipeline()?;
+                    IOTracker::add_time(
+                        &self.io_tracker.io_time_us,
+                        timer.elapsed().as_micros() as u64,
+                    );
+                }
+
+                if !cached_ready.is_empty() {
+                    continue;
+                }
+
+                if self.scratch.vertex_provider.in_flight_count() == 0 {
+                    break;
+                }
+
+                let timer = Instant::now();
+                let completed_vid = self.scratch.vertex_provider.wait_next_vertex()?;
+                IOTracker::add_time(
+                    &self.io_tracker.io_time_us,
+                    timer.elapsed().as_micros() as u64,
+                );
+
+                expand_node(
+                    self,
+                    completed_vid,
+                    &mut visited,
+                    &mut best,
+                    &mut unvisited_nbrs,
+                    &mut pq_neighbors,
+                    &mut cmps,
+                    &mut hops,
+                    &mut cur_width,
+                )?;
+            }
+            Ok(())
+        })();
+
+        let drain_result = self.scratch.vertex_provider.drain_pipeline();
+        loop_result?;
+        drain_result?;
+
+        Ok((
+            graph::index::SearchStats {
+                cmps,
+                hops,
+                result_count: 0,
+                range_search_second_round: false,
+            },
+            best,
+        ))
+    }
 }
 
 impl<Data, VP> Drop for DiskAccessor<'_, Data, VP>
@@ -1419,6 +1615,24 @@ where
                     )
                     .await?
             }
+            SearchMode::PipelinedGraph { filter } => {
+                let post_config = filter
+                    .as_deref()
+                    .map_or(PostprocessStrategy::AcceptAll, PostprocessStrategy::Apply);
+                let strategy =
+                    self.search_strategy(&io_tracker, post_config, cache_indexed_vectors);
+                let knn_search = Knn::new(l, beam_width)
+                    .map_err(|e| diskann_error!(ErrorKind::IndexError, e))?;
+                let mut accessor = DiskAccessor::new(self.index.provider(), query, &strategy)?;
+                let (mut stats, best) = accessor
+                    .pipelined_search(knn_search.l_value().get(), knn_search.beam_width().get())?;
+                let result_count = RerankAndFilter::new(post_config)
+                    .post_process(&mut accessor, query, best.iter(), &mut result_output_buffer)
+                    .await
+                    .into_ann_result()?;
+                stats.result_count = result_count as u32;
+                stats
+            }
             SearchMode::InlineFilter { filter, adaptive_l } => {
                 // Strategy is passed by value into `filter_search` so that the
                 // `labeled::Filtered` wrapper can own it; `io_tracker` keeps
@@ -1473,9 +1687,10 @@ where
         query_stats.total_vertices_loaded = io_tracker.io_count() as u32;
         query_stats.query_pq_preprocess_time_us =
             IOTracker::time(&io_tracker.preprocess_time_us) as u128;
-        query_stats.cpu_time_us = query_stats.total_execution_time_us
-            - query_stats.io_time_us
-            - query_stats.query_pq_preprocess_time_us;
+        query_stats.cpu_time_us = query_stats
+            .total_execution_time_us
+            .saturating_sub(query_stats.io_time_us)
+            .saturating_sub(query_stats.query_pq_preprocess_time_us);
         Ok(SearchResultStats {
             cmps: query_stats.total_comparisons,
             result_count: stats.result_count,

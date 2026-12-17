@@ -4,7 +4,18 @@
  */
 
 use crate::data_model::GraphDataType;
-use diskann::ANNResult;
+use diskann::{ANNError, ANNResult};
+
+/// Outcome of submitting a vertex to an asynchronous pipelined [`VertexProvider`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome<Id> {
+    /// Vertex was served directly from an in-memory cache; no disk I/O was queued and the
+    /// vertex's vector/adjacency list can be read immediately via `get_*`.
+    Cached(Id),
+    /// An asynchronous disk read was queued; the vertex will be returned by a subsequent
+    /// [`VertexProvider::wait_next_vertex`] call.
+    Pending,
+}
 
 /// `VertexProvider` is a trait that abstracts the access to Vertex data.
 ///
@@ -100,4 +111,60 @@ pub trait VertexProvider<Data: GraphDataType>: Send + Sync {
 
     /// Clears the members of the vertex provider.
     fn clear(&mut self);
+
+    /// Prepare internal slot buffers for up to `max_in_flight` concurrent pipelined reads.
+    ///
+    /// Must be called before [`Self::submit_vertex`]. Any previously in-flight reads are drained
+    /// before reconfiguring buffers.
+    fn prepare_pipeline(&mut self, _max_in_flight: usize) -> ANNResult<()> {
+        Err(ANNError::message(
+            "pipelined search is not supported by this VertexProvider",
+        ))
+    }
+
+    /// Submit a single vertex for asynchronous pipelined loading.
+    ///
+    /// Returns [`SubmitOutcome::Cached`] when the vertex is already present in an in-memory cache
+    /// (consuming zero I/O slots), or [`SubmitOutcome::Pending`] when a disk read was queued.
+    fn submit_vertex(
+        &mut self,
+        _vertex_id: Data::VectorIdType,
+    ) -> ANNResult<SubmitOutcome<Data::VectorIdType>> {
+        Err(ANNError::message(
+            "pipelined search is not supported by this VertexProvider",
+        ))
+    }
+
+    /// Flush queued pipelined reads to the underlying submission queue.
+    fn flush_pipeline(&mut self) -> ANNResult<()> {
+        Ok(())
+    }
+
+    /// Pop a vertex whose data has already completed and is ready in the provider's buffer
+    /// without blocking on I/O, or `None` if no completed vertex is currently buffered.
+    fn try_pop_ready_vertex(&mut self) -> ANNResult<Option<Data::VectorIdType>> {
+        Ok(None)
+    }
+
+    /// Block until any one in-flight pipelined vertex read completes, decode its vector and
+    /// adjacency list so they are immediately accessible via `get_*`, free its I/O slot, and
+    /// return its vertex ID.
+    fn wait_next_vertex(&mut self) -> ANNResult<Data::VectorIdType> {
+        Err(ANNError::message(
+            "pipelined search is not supported by this VertexProvider",
+        ))
+    }
+
+    /// Drain all currently in-flight pipelined reads to completion.
+    ///
+    /// Callers should invoke this on early termination or error paths to guarantee no reads
+    /// remain pending against internal buffers.
+    fn drain_pipeline(&mut self) -> ANNResult<()> {
+        Ok(())
+    }
+
+    /// Return the number of reads currently in flight in the pipeline.
+    fn in_flight_count(&self) -> usize {
+        0
+    }
 }
