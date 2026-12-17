@@ -127,7 +127,8 @@ pub trait Save {
 ///
 /// * Primitive numeric types (signed, unsigned, floats, `NonZero*`).
 /// * [`bool`], [`str`], [`String`], and [`Handle`].
-/// * [`Option<T>`] (serializes `None` as [`Value::Null`]).
+/// * [`Option<T>`] reserves [`Value::Null`] for `None`. A `Some` payload that
+///   also encodes as null returns an error rather than losing its identity.
 /// * `&[T]` and [`Vec<T>`] (serialize as [`Value::Array`]).
 /// * Any `T: Save` (wraps the produced record in [`Value::Object`] with the type's
 ///   [`Save::VERSION`]).
@@ -206,7 +207,10 @@ where
     fn save(&self, context: Context<'_>) -> Result<Value<'_>> {
         match self {
             None => Ok(Value::Null),
-            Some(t) => t.save(context),
+            Some(value) => match value.save(context)? {
+                Value::Null => Err(Error::message("cannot distinguish Some(null) from None")),
+                encoded => Ok(encoded),
+            },
         }
     }
 }

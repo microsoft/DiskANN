@@ -3,28 +3,27 @@
  * Licensed under the MIT license.
  */
 
-//! Persistence mechanics independent of vector storage and quantizer state.
+//! Compose the representation, graph configuration and ID map into an index checkpoint.
 
-use std::{
-    io::{Read, Seek, SeekFrom, Write},
-    marker::PhantomData,
-};
+use std::marker::PhantomData;
 
-use diskann::utils::IntoUsize;
 use diskann_record::{load, save};
 
 use super::{Id, Index};
 use crate::{
-    epoch, ids,
-    num::{Capacity, IdLimit, Range},
+    ids,
+    persist::{PointLayout, WithLayout},
     repr::{Full, FullPrecision, Representation, full},
-    store::{Store, slots::Slots},
 };
 
 const VERSION: diskann_record::Version = diskann_record::Version::new(0, 1);
 
 /// An index loader specialized by its representation loader and external ID type.
 /// Default `I = u32`.
+///
+/// Use the same external ID type when saving and loading. Custom ID codecs must
+/// preserve equality across a round trip. Duplicate decoded IDs are rejected,
+/// but a loader cannot detect an ID changed to a different, unique value.
 ///
 /// # Example
 ///
@@ -70,12 +69,6 @@ impl<T, I> Loader<T, I> {
     }
 }
 
-/// A child loader configured with its parent's validated slot layout.
-pub(crate) struct WithLayout<'p, L> {
-    pub(crate) loader: L,
-    pub(crate) layout: &'p PointLayout,
-}
-
 impl<'a, L, R, I> load::Loader<'a> for Loader<L, I>
 where
     for<'p> WithLayout<'p, L>: load::ValueLoader<'a, Value = R>,
@@ -111,8 +104,8 @@ impl<T: FullPrecision, I: Id + save::Saveable> save::Save for Index<Full<T>, I> 
     fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
         let config = &self.graph;
         let representation = &self.representation.snapshot()?;
-        let layout = representation.layout();
-        let mapping = &self.mapping.compacted(&representation.compaction);
+        let layout = representation.compaction().layout();
+        let mapping = &self.mapping.compacted(representation.compaction());
         Ok(
             diskann_record::save_fields!(context, [config, layout, representation, mapping])
                 .into_owned(),
@@ -120,287 +113,19 @@ impl<T: FullPrecision, I: Id + save::Saveable> save::Save for Index<Full<T>, I> 
     }
 }
 
-/// Keeps writer exclusion alive for both the representation and its ID-map save.
-pub(crate) struct Snapshot<'a, R> {
-    pub(crate) representation: &'a R,
-    pub(crate) compaction: Compaction,
-    _writers: epoch::WriterExclusionGuard<'a>,
-}
-
-impl<'a, R: Representation> Snapshot<'a, R> {
-    pub(crate) fn layout(&self) -> &PointLayout {
-        self.compaction.layout()
-    }
-
-    /// The caller must prevent concurrent insertions until the snapshot is dropped.
-    pub(crate) fn new<S: Slots>(
-        representation: &'a R,
-        frozen_ids: Range,
-        store: &'a Store<S>,
-    ) -> save::Result<Self> {
-        let writers = store
-            .try_exclude_writers()
-            .ok_or_else(|| save::Error::message("could not exclude writers while saving"))?;
-        let compaction = Compaction::new(store, frozen_ids, &writers)?;
-        Ok(Self {
-            representation,
-            compaction,
-            _writers: writers,
-        })
-    }
-}
-
-/// The compacted slots in the snapshot, independent of capacity requested at load time.
-pub(crate) struct PointLayout {
-    pub(crate) live_count: u32,
-    pub(crate) saved_count: u32,
-    pub(crate) frozen_ids: Range,
-}
-
-impl PointLayout {
-    pub(crate) fn with_loader<L>(&self, loader: L) -> WithLayout<'_, L> {
-        WithLayout {
-            loader,
-            layout: self,
-        }
-    }
-
-    pub(crate) fn allocation(
-        &self,
-        capacity: Option<Capacity>,
-    ) -> load::Result<(Capacity, IdLimit)> {
-        let live_count = self.live_count.into_usize();
-        let capacity = capacity.unwrap_or(Capacity::new(live_count));
-        if capacity.value() < live_count {
-            return Err(load::Error::message(
-                "capacity is smaller than the saved live-node count",
-            ));
-        }
-        let id_limit = u32::try_from(capacity.value())
-            .map_err(load::Error::new)?
-            .checked_add(self.saved_count - self.live_count)
-            .ok_or_else(|| load::Error::message("capacity plus frozen points exceeds u32::MAX"))?;
-        Ok((capacity, IdLimit::new(id_limit)))
-    }
-}
-
-impl save::Save for PointLayout {
-    const VERSION: diskann_record::Version = diskann_record::Version::new(0, 1);
-
-    fn save(&self, _: save::Context<'_>) -> save::Result<save::Record<'_>> {
-        let mut record = save::Record::empty();
-        record.insert("live_count", self.live_count)?;
-        record.insert("frozen_start", self.frozen_ids.start())?;
-        record.insert("frozen_count", self.saved_count - self.live_count)?;
-        Ok(record)
-    }
-}
-
-impl load::Load<'_> for PointLayout {
-    const VERSION: diskann_record::Version = <Self as save::Save>::VERSION;
-
-    fn load(object: load::Object<'_>) -> load::Result<Self> {
-        diskann_record::load_fields!(object, [live_count: u32, frozen_start: u32, frozen_count: u32]);
-        let saved_count = frozen_count
-            .checked_add(live_count)
-            .ok_or_else(|| load::Error::message("saved point count exceeds u32::MAX"))?;
-        let frozen_ids = Range::start_plus(frozen_start, frozen_count)
-            .ok_or_else(|| load::Error::message("frozen-point range overflows u32::MAX"))?;
-        if frozen_ids.end() > saved_count {
-            return Err(load::Error::message(
-                "frozen-point range exceeds the saved point count",
-            ));
-        }
-        Ok(Self {
-            live_count,
-            saved_count,
-            frozen_ids,
-        })
-    }
-}
-
-pub(crate) struct Compaction {
-    layout: PointLayout,
-    renaming: Vec<u32>,
-}
-
-impl Compaction {
-    fn new<S: Slots>(
-        store: &Store<S>,
-        original_frozen_ids: Range,
-        _writers: &epoch::WriterExclusionGuard<'_>,
-    ) -> save::Result<Self> {
-        let id_limit = store.id_limit().value();
-        if original_frozen_ids.end() > id_limit {
-            return Err(save::Error::message("invalid frozen-point range"));
-        }
-
-        let mut renaming = Vec::new();
-        renaming
-            .try_reserve_exact(id_limit.into_usize())
-            .map_err(save::Error::new)?;
-        renaming.resize(id_limit.into_usize(), u32::MAX);
-
-        let mut next = 0u32;
-        let mut frozen_start = None;
-        for old in 0..id_limit {
-            if old == original_frozen_ids.start() {
-                frozen_start = Some(next);
-            }
-            if store.can_read_approximate(old.into_usize()) == Some(true) {
-                renaming[old.into_usize()] = next;
-                next = next
-                    .checked_add(1)
-                    .ok_or_else(|| save::Error::message("saved point count exceeds u32::MAX"))?;
-            }
-        }
-        let frozen_start = frozen_start.unwrap_or(next);
-        for old in original_frozen_ids.iter() {
-            if renaming[old.into_usize()] == u32::MAX {
-                return Err(save::Error::message("frozen point is not readable"));
-            }
-        }
-
-        let frozen_count = u32::try_from(original_frozen_ids.len()).map_err(save::Error::new)?;
-        let live_count = next
-            .checked_sub(frozen_count)
-            .ok_or_else(|| save::Error::message("saved point count is inconsistent"))?;
-        let frozen_ids = Range::start_plus(frozen_start, frozen_count)
-            .ok_or_else(|| save::Error::message("compacted frozen-point range overflows"))?;
-        Ok(Self {
-            layout: PointLayout {
-                frozen_ids,
-                live_count,
-                saved_count: next,
-            },
-            renaming,
-        })
-    }
-
-    pub(crate) fn layout(&self) -> &PointLayout {
-        &self.layout
-    }
-
-    pub(crate) fn original_id_limit(&self) -> IdLimit {
-        IdLimit::new(self.renaming.len() as u32)
-    }
-
-    pub(crate) fn saved_id(&self, old: u32) -> Option<u32> {
-        self.renaming
-            .get(old.into_usize())
-            .copied()
-            .filter(|&id| id != u32::MAX)
-    }
-
-    /// Original and compacted slot IDs in saved row order, including frozen rows.
-    pub(crate) fn retained_ids(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        (0..self.original_id_limit().value()).filter_map(|old| Some((old, self.saved_id(old)?)))
-    }
-
-    pub(crate) fn write_graph_row(
-        &self,
-        old: u32,
-        neighbors: &[u32],
-        writer: &mut impl Write,
-    ) -> save::Result<()> {
-        let mut degree = 0usize;
-        for &target in neighbors {
-            let saved = self.renaming.get(target.into_usize()).ok_or_else(|| {
-                save::Error::message(format!("graph edge {old} -> {target} is outside the index"))
-            })?;
-            if *saved != u32::MAX {
-                degree += 1;
-            }
-        }
-        let degree = u32::try_from(degree).map_err(save::Error::new)?;
-        writer.write_all(&degree.to_le_bytes())?;
-        for saved in neighbors.iter().filter_map(|&target| self.saved_id(target)) {
-            writer.write_all(&saved.to_le_bytes())?;
-        }
-        Ok(())
-    }
-}
-
-pub(crate) struct GraphReader<R> {
-    reader: R,
-    bytes: u64,
-    saved_count: u32,
-    max_degree: u32,
-    neighbors: Vec<u32>,
-}
-
-impl<R: Read + Seek> GraphReader<R> {
-    pub(crate) fn new(mut reader: R, saved_count: u32, max_degree: u32) -> load::Result<Self> {
-        let bytes = reader.seek(SeekFrom::End(0))?;
-        reader.rewind()?;
-        let min_bytes = u64::from(saved_count) * size_of::<u32>() as u64;
-        let max_bytes = min_bytes
-            .checked_mul(u64::from(max_degree) + 1)
-            .ok_or_else(|| load::Error::message("graph artifact size overflows u64"))?;
-        if !(min_bytes..=max_bytes).contains(&bytes)
-            || !bytes.is_multiple_of(size_of::<u32>() as u64)
-        {
-            return Err(load::Error::message("invalid graph artifact length"));
-        }
-        Ok(Self {
-            reader,
-            bytes,
-            saved_count,
-            max_degree,
-            neighbors: Vec::new(),
-        })
-    }
-
-    pub(crate) fn read_row(&mut self) -> load::Result<&[u32]> {
-        let degree = read_u32(&mut self.reader)?;
-        if degree > self.max_degree {
-            return Err(load::Error::message(
-                "saved neighbor count exceeds max_degree",
-            ));
-        }
-        self.neighbors.clear();
-        self.neighbors
-            .try_reserve(degree.into_usize())
-            .map_err(load::Error::new)?;
-        for _ in 0..degree {
-            let target = read_u32(&mut self.reader)?;
-            if target >= self.saved_count {
-                return Err(load::Error::message("saved edge targets an unsaved slot"));
-            }
-            self.neighbors.push(target);
-        }
-        Ok(&self.neighbors)
-    }
-
-    pub(crate) fn finish(mut self) -> load::Result<()> {
-        if self.reader.stream_position()? != self.bytes {
-            return Err(load::Error::message(
-                "graph artifact contains extra rows or edges",
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn read_u32(reader: &mut impl Read) -> load::Result<u32> {
-    let mut bytes = [0; size_of::<u32>()];
-    reader.read_exact(&mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{io::Write, path::Path};
+    use std::{fs, path::Path};
 
     use diskann::graph::{self, AdjacencyList};
     use diskann_record::{Version, load, save};
     use diskann_utils::views::rowmajor::{self, MatrixMut};
     use diskann_vector::distance::Metric;
+    use serde_json::{Value, json};
 
     use super::Loader as IndexLoader;
     use super::*;
     use crate::{
-        ids::Compacted,
         num::{Capacity, IdLimit, MaxDegree, Range},
         repr::{
             full::Loader,
@@ -409,95 +134,29 @@ mod tests {
         store,
     };
 
-    const VERSION: Version = <Index<Full<f32>, u32> as save::Save>::VERSION;
-
     fn graph_config(degree: usize) -> graph::Config {
-        graph::config::Builder::new(
+        let mut builder = graph::config::Builder::new(
             2,
             graph::config::MaxDegree::new(degree),
             8,
             Metric::L2.into(),
-        )
-        .build()
-        .unwrap()
+        );
+        builder.alpha(1.21);
+        builder.build().unwrap()
     }
 
-    struct Fixture {
-        config: graph::Config,
-        version: Version,
-        layout_version: Version,
-        representation_version: Version,
-        mapping_version: Version,
-        live_count: u32,
-        frozen_start: u32,
-        frozen_count: u32,
-        dim: usize,
-        max_degree: u32,
-        metric: &'static str,
-        vectors: Vec<u8>,
-        graph: Vec<u8>,
-        external_ids: Vec<u32>,
-    }
-
-    impl Default for Fixture {
-        fn default() -> Self {
-            Self {
-                version: VERSION,
-                config: graph_config(2),
-                layout_version: <PointLayout as save::Save>::VERSION,
-                representation_version: <Snapshot<'_, Full<f32>> as save::Save>::VERSION,
-                mapping_version: <Compacted<'_, u32> as save::Save>::VERSION,
-                live_count: 2,
-                frozen_start: 0,
-                frozen_count: 1,
-                dim: 2,
-                max_degree: 2,
-                metric: "l2",
-                vectors: [0.0f32, 0.0, 1.0, 2.0, 3.0, 4.0]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect(),
-                graph: [1u32, 1, 2, 0, 2, 1, 1]
-                    .into_iter()
-                    .flat_map(u32::to_le_bytes)
-                    .collect(),
-                external_ids: vec![10, 20],
-            }
-        }
-    }
-
-    impl save::Saveable for Fixture {
-        fn save(&self, context: save::Context<'_>) -> save::Result<save::Value<'_>> {
-            let layout = diskann_record::save_fields!(
-                self,
-                context,
-                [live_count, frozen_start, frozen_count]
-            );
-            let mut record = diskann_record::save_fields!(self, context, [dim, max_degree]);
-            record.insert("element_type", "float32")?;
-            record.insert("metric", self.metric)?;
-            let mapping = diskann_record::save_fields!(self, context, [external_ids]);
-            for (key, bytes) in [("vectors", &self.vectors), ("graph", &self.graph)] {
-                let mut writer = context.write(Some(key))?;
-                writer.write_all(bytes).map_err(save::Error::new)?;
-                record.insert(key, writer.finish()?)?;
-            }
-            let mut index = diskann_record::save_fields!(self, context, [config]);
-            index.insert("layout", layout.into_value(self.layout_version))?;
-            index.insert(
-                "representation",
-                record.into_value(self.representation_version),
-            )?;
-            index.insert("mapping", mapping.into_value(self.mapping_version))?;
-            Ok(index.into_value(self.version))
-        }
-    }
-
-    impl Fixture {
-        fn load(&self, loader: Loader) -> load::Result<Index<Full<f32>, u32>> {
-            let memory = save::save_to_memory(self).unwrap();
-            load::load_from_memory_with(&memory, IndexLoader::new(loader))
-        }
+    fn load_modified(
+        index: &Index<Full<f32>, u32>,
+        loader: Loader,
+        modify: impl FnOnce(&mut Value, &Path),
+    ) -> load::Result<Index<Full<f32>, u32>> {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = dir.path().join("metadata.json");
+        save::save_to_disk(index, dir.path(), &metadata).unwrap();
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+        modify(manifest.get_mut("value").unwrap(), dir.path());
+        fs::write(&metadata, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        load::load_from_disk_with(&metadata, dir.path(), IndexLoader::new(loader))
     }
 
     fn index_from_rows<const DIM: usize>(
@@ -706,11 +365,35 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_optional_id_aborts_disk_save() {
+        let config = Full::config(
+            Capacity::new(1),
+            MaxDegree::new(2),
+            Metric::L2,
+            rowmajor::Owned::row_vector(Box::new([0.0f32, 0.0])),
+        )
+        .unwrap();
+        let index = Index::new(config, graph_config(2)).unwrap();
+        index
+            .write()
+            .unwrap()
+            .insert(&[1.0, 2.0], Some(None::<u32>))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = dir.path().join("metadata.json");
+        let err = save::save_to_disk(&index, dir.path(), &metadata).unwrap_err();
+        assert!(err.to_string().contains("Some(null)"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn external_id_string_round_trip() {
-        check_index_round_trip(
-            [[0i8, 0], [1, 2], [3, 4], [5, 6]],
-            ["deleted", "a", "longer-external-id", "new"].map(str::to_owned),
-        );
+        for ids in [
+            ["deleted", "a", "longer-external-id", "new"],
+            ["deleted", "nan", "inf", "neg_inf"],
+        ] {
+            check_index_round_trip([[0i8, 0], [1, 2], [3, 4], [5, 6]], ids.map(str::to_owned));
+        }
     }
 
     struct CheckPersistentFields;
@@ -1037,7 +720,10 @@ mod tests {
         let index = sample_index(4);
         let full = &index.representation;
         for (start, message) in [(3, "not readable"), (5, "invalid frozen-point range")] {
-            let result = Snapshot::new(full, Range::new(start, start + 1).unwrap(), full.store());
+            let result = crate::persist::Compaction::new(
+                full.store(),
+                Range::new(start, start + 1).unwrap(),
+            );
             assert!(result.err().unwrap().to_string().contains(message));
         }
     }
@@ -1078,6 +764,27 @@ mod tests {
                     .prune_accessor(index.local_counters())
                     .is_ok()
             );
+        }
+    }
+
+    #[test]
+    fn public_delete_preserves_search_across_reload() {
+        let index = sample_index(2);
+        index.write().unwrap().delete(&10).unwrap();
+        let restored = round_trip(&index);
+        for current in [&index, &restored] {
+            let mut output = Vec::new();
+            current
+                .read()
+                .unwrap()
+                .search(
+                    &[3.0, 4.0],
+                    graph::search::Knn::new_default(2).unwrap(),
+                    &mut output,
+                )
+                .unwrap();
+            assert_eq!(output.len(), 1);
+            assert_eq!(*output[0].id(), 20);
         }
     }
 
@@ -1230,38 +937,62 @@ mod tests {
     }
 
     #[test]
-    fn rejects_corrupt_metadata_and_artifacts() {
-        Fixture::default().load(Loader::new()).unwrap();
-        let corruptions: &[fn(&mut Fixture)] = &[
-            |fixture| fixture.config = graph_config(3),
-            |fixture| fixture.version = Version::new(2, 0),
-            |fixture| fixture.layout_version = Version::new(2, 0),
-            |fixture| fixture.representation_version = Version::new(2, 0),
-            |fixture| fixture.mapping_version = Version::new(2, 0),
-            |fixture| fixture.metric = "invalid",
-            |fixture| fixture.dim = usize::MAX,
-            |fixture| fixture.frozen_count = u32::MAX,
-            |fixture| fixture.frozen_start = u32::MAX,
-            |fixture| fixture.frozen_start = fixture.live_count + 1,
-            |fixture| fixture.live_count = u32::MAX,
-            |fixture| fixture.vectors.truncate(fixture.vectors.len() - 1),
-            |fixture| fixture.vectors.push(0),
-            |fixture| fixture.external_ids.truncate(1),
-            |fixture| fixture.external_ids.push(30),
-            |fixture| fixture.external_ids[1] = 10,
-            |fixture| fixture.graph.truncate(4),
-            |fixture| fixture.graph.pop().map(|_| ()).unwrap(),
-            |fixture| fixture.graph.extend_from_slice(&0u32.to_le_bytes()),
-            |fixture| fixture.graph[..4].copy_from_slice(&3u32.to_le_bytes()),
-            |fixture| fixture.graph[4..8].copy_from_slice(&3u32.to_le_bytes()),
+    fn rejects_corrupt_metadata() {
+        let index = sample_index(2);
+        load_modified(&index, Loader::new(), |_, _| {}).unwrap();
+        for (path, replacement) in [
+            ("/config/max_degree", json!(3)),
+            ("/$version", json!("2.0")),
+            ("/config/$version", json!("2.0")),
+            ("/layout/$version", json!("2.0")),
+            ("/representation/$version", json!("2.0")),
+            ("/mapping/$version", json!("2.0")),
+            ("/representation/metric", json!("invalid")),
+            ("/representation/dim", json!(usize::MAX)),
+            ("/layout/frozen_count", json!(u32::MAX)),
+            ("/layout/frozen_start", json!(u32::MAX)),
+            ("/layout/frozen_start", json!(3)),
+            ("/layout/live_count", json!(u32::MAX)),
+            ("/mapping/external_ids", json!([10])),
+            ("/mapping/external_ids", json!([10, 20, 30])),
+            ("/mapping/external_ids", json!([10, 10])),
+        ] {
+            let err = load_modified(&index, Loader::new(), |root, _| {
+                *root.pointer_mut(path).unwrap() = replacement;
+            })
+            .unwrap_err();
+            assert!(!err.is_recoverable(), "{path}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_artifacts() {
+        let index = sample_index(2);
+        type Corruption = (&'static str, fn(&mut Vec<u8>));
+        let corruptions: &[Corruption] = &[
+            ("vectors", |bytes| bytes.truncate(bytes.len() - 1)),
+            ("vectors", |bytes| bytes.push(0)),
+            ("graph", |bytes| bytes.truncate(4)),
+            ("graph", |bytes| bytes.truncate(bytes.len() - 1)),
+            ("graph", |bytes| {
+                bytes.extend_from_slice(&0u32.to_le_bytes())
+            }),
+            ("graph", |bytes| {
+                bytes[..4].copy_from_slice(&3u32.to_le_bytes())
+            }),
+            ("graph", |bytes| {
+                bytes[4..8].copy_from_slice(&3u32.to_le_bytes())
+            }),
         ];
-        for (index, corrupt) in corruptions.iter().enumerate() {
-            let mut fixture = Fixture::default();
-            corrupt(&mut fixture);
-            let err = fixture
-                .load(Loader::new().capacity(Capacity::new(8)))
-                .unwrap_err();
-            assert!(!err.is_recoverable(), "corruption {}: {}", index, err);
+        for (case, &(field, corrupt)) in corruptions.iter().enumerate() {
+            let err = load_modified(&index, Loader::new(), |root, dir| {
+                let path = dir.join(root["representation"][field]["$handle"].as_str().unwrap());
+                let mut bytes = fs::read(&path).unwrap();
+                corrupt(&mut bytes);
+                fs::write(path, bytes).unwrap();
+            })
+            .unwrap_err();
+            assert!(!err.is_recoverable(), "{field} case {case}: {err}");
         }
     }
 
@@ -1287,18 +1018,15 @@ mod tests {
 
     #[test]
     fn rejects_allocation_layout_overflow() {
-        let fixture = Fixture {
-            live_count: 0,
-            frozen_count: 0,
-            dim: isize::MAX as usize / size_of::<f32>(),
-            vectors: Vec::new(),
-            graph: Vec::new(),
-            external_ids: Vec::new(),
-            ..Fixture::default()
-        };
-        let err = fixture
-            .load(Loader::new().capacity(Capacity::new(2)))
-            .unwrap_err();
+        let index = index_from_rows::<2>(&[], 0, 0, Metric::L2);
+        let err = load_modified(
+            &index,
+            Loader::new().capacity(Capacity::new(2)),
+            |root, _| {
+                root["representation"]["dim"] = json!(isize::MAX as usize / size_of::<f32>());
+            },
+        )
+        .unwrap_err();
         assert!(!err.is_recoverable());
     }
 

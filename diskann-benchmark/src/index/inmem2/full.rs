@@ -383,12 +383,17 @@ impl<'a> load::Loader<'a> for LoadIndex {
     const VERSION: Version = CHECKPOINT_VERSION;
 
     fn load(self, object: load::Object<'a>) -> load::Result<Self::Value> {
+        const F32: &str = f32::DATA_TYPE.as_str();
+        const F16: &str = half::f16::DATA_TYPE.as_str();
+        const U8: &str = u8::DATA_TYPE.as_str();
+        const I8: &str = i8::DATA_TYPE.as_str();
+
         let (tag, payload) = object.variant()?;
         match tag {
-            "float32" => self.load_typed(payload).map(LoadedIndex::F32),
-            "float16" => self.load_typed(payload).map(LoadedIndex::F16),
-            "uint8" => self.load_typed(payload).map(LoadedIndex::U8),
-            "int8" => self.load_typed(payload).map(LoadedIndex::I8),
+            F32 => self.load_typed(payload).map(LoadedIndex::F32),
+            F16 => self.load_typed(payload).map(LoadedIndex::F16),
+            U8 => self.load_typed(payload).map(LoadedIndex::U8),
+            I8 => self.load_typed(payload).map(LoadedIndex::I8),
             other => Err(load::Error::message(format!(
                 "unsupported checkpoint data_type: {other}"
             ))),

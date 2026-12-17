@@ -16,8 +16,8 @@ use parking_lot::{RwLock, RwLockWriteGuard};
 use thiserror::Error;
 
 use crate::{
-    index::persist::{Compaction, PointLayout},
     num::IdLimit,
+    persist::{Compaction, PointLayout},
 };
 
 const SHARD_SIZE: u32 = 1024;
@@ -165,12 +165,12 @@ where
 
 pub(crate) struct Compacted<'a, I: Hash + Eq> {
     mapping: &'a IdMap<I>,
-    compaction: &'a Compaction,
+    compaction: &'a Compaction<'a>,
 }
 
 impl<I: Hash + Eq> IdMap<I> {
     /// The map must remain unchanged until serialization finishes.
-    pub(crate) fn compacted<'a>(&'a self, compaction: &'a Compaction) -> Compacted<'a, I> {
+    pub(crate) fn compacted<'a>(&'a self, compaction: &'a Compaction<'a>) -> Compacted<'a, I> {
         Compacted {
             mapping: self,
             compaction,

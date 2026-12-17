@@ -164,7 +164,7 @@ use crate::{
 
 pub(crate) mod accessors;
 mod algorithms;
-pub(crate) mod persist;
+mod persist;
 
 pub use persist::Loader;
 

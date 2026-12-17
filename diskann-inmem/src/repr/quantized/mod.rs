@@ -1226,7 +1226,7 @@ mod tests {
     fn shared_persistence_compacts_quantized_slots() {
         use crate::{
             ids,
-            index::persist::{GraphReader, Snapshot},
+            persist::{Compaction, GraphReader},
             repr::{Guard as _, private::Representation as _},
         };
 
@@ -1271,10 +1271,9 @@ mod tests {
                     .unwrap();
             }
 
-            let snapshot =
-                Snapshot::new(representation, frozen_ids, &representation.store).unwrap();
-            let compaction = &snapshot.compaction;
-            let layout = snapshot.layout();
+            let compaction =
+                &Compaction::new(&representation.store, representation.start_point_ids).unwrap();
+            let layout = compaction.layout();
             assert_eq!(layout.live_count, 4);
             assert_eq!((layout.frozen_ids.start(), layout.frozen_ids.end()), (1, 3));
             assert_eq!(

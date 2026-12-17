@@ -468,6 +468,41 @@ mod tests {
     struct TestContext;
 
     #[test]
+    fn load_fields_preserves_error_kind_and_names_the_field() {
+        fn decode(object: Object<'_>) -> crate::load::Result<(u8, u8)> {
+            crate::load_fields!(object, [first: u8, second]);
+            Ok((first, second))
+        }
+
+        let mut record = save::Record::empty();
+        record.insert("first", 256u32).unwrap();
+        let value = record.into_value(crate::Version::new(0, 1));
+        let object = Context::new(&TestContext, &value).as_object().unwrap();
+        let err = decode(object).unwrap_err();
+        assert!(!err.is_recoverable());
+        assert!(
+            err.to_string()
+                .contains("while deserializing field \"first\"")
+        );
+        assert!(
+            err.to_string()
+                .contains(error::Kind::NumberOutOfRange.as_str())
+        );
+
+        let mut record = save::Record::empty();
+        record.insert("first", 1u32).unwrap();
+        let value = record.into_value(crate::Version::new(0, 1));
+        let object = Context::new(&TestContext, &value).as_object().unwrap();
+        let err = decode(object).unwrap_err();
+        assert!(err.is_recoverable());
+        assert!(
+            err.to_string()
+                .contains("while deserializing field \"second\"")
+        );
+        assert!(err.to_string().contains(error::Kind::MissingField.as_str()));
+    }
+
+    #[test]
     fn object_loaders_dispatch_each_node_independently() {
         use crate::load::Loader;
 

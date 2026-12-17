@@ -240,6 +240,18 @@ mod tests {
     }
 
     #[test]
+    fn optional_values_cannot_silently_collapse_to_none() {
+        assert!(save::save_to_memory(&Some(None::<u32>)).is_err());
+        for value in [None, Some(Some(7u32))] {
+            let memory = save::save_to_memory(&value).unwrap();
+            assert_eq!(
+                load::load_from_memory::<Option<Option<u32>>>(&memory).unwrap(),
+                value
+            );
+        }
+    }
+
+    #[test]
     fn round_trips_without_serde_or_disk() {
         let doc = Doc {
             name: "example".to_owned(),

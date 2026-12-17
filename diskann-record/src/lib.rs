@@ -46,7 +46,7 @@
 //!
 //! ## Example
 //!
-//! ```ignore
+//! ```
 //! use diskann_record::{Version, save, load};
 //!
 //! #[derive(Debug, PartialEq)]
@@ -66,6 +66,26 @@
 //!         Ok(Self { dim, label })
 //!     }
 //! }
+//!
+//! struct RequireDim(usize);
+//!
+//! impl<'a> load::ValueLoader<'a> for RequireDim {
+//!     type Value = Config;
+//!     fn load(self, context: load::Context<'a>) -> load::Result<Config> {
+//!         let config: Config = context.load()?;
+//!         if config.dim != self.0 {
+//!             return Err(load::Error::message("unexpected dimension"));
+//!         }
+//!         Ok(config)
+//!     }
+//! }
+//!
+//! let config = Config { dim: 128, label: "test".into() };
+//! let memory = save::save_to_memory(&config)?;
+//! assert_eq!(load::load_from_memory::<Config>(&memory)?, config);
+//! assert_eq!(load::load_from_memory_with(&memory, RequireDim(128))?, config);
+//! assert!(load::load_from_memory_with(&memory, RequireDim(64)).is_err());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! # Wire Format
@@ -664,6 +684,17 @@ mod tests {
         fn load_legacy(_object: load::Object<'_>) -> load::Result<Self> {
             panic!("nope!");
         }
+    }
+
+    #[test]
+    fn disk_preserves_widened_f32_values() -> anyhow::Result<()> {
+        let values = vec![1.04f32, 1.2, 1.21, 1.29, 1.46, f32::MIN_POSITIVE];
+        let dir = tempfile::tempdir()?;
+        let metadata = dir.path().join("metadata.json");
+        save::save_to_disk(&values, dir.path(), &metadata)?;
+        let restored: Vec<f32> = load::load_from_disk(&metadata, dir.path())?;
+        assert_eq!(restored, values);
+        Ok(())
     }
 
     #[test]

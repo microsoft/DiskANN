@@ -67,6 +67,7 @@ use std::{
 };
 
 use diskann::{ANNError, utils::IntoUsize};
+use diskann_record::load;
 use thiserror::Error;
 
 use crate::{
@@ -74,7 +75,7 @@ use crate::{
     epoch::{self, Registry},
     freelist::{self, Freelist},
     neighbors::{Neighbors, NeighborsError},
-    num::{Bytes, IdLimit, MaxDegree},
+    num::{Bytes, IdLimit, MaxDegree, Range},
     tag::{self, AtomicTag, Tag},
 };
 
@@ -250,8 +251,39 @@ const SCAN_ADVANCE_RETRY_LIMIT: usize = 20;
 const CHECK_FREELIST_EVERY: usize = 4;
 
 impl Store<packed::Packed> {
+    /// Populate the saved prefix by ID, leaving only the suffix available for insertion.
+    /// A failed row discards the partially initialized store.
+    pub(crate) fn restore(
+        id_limit: IdLimit,
+        max_degree: u32,
+        config: Config,
+        bytes: Bytes,
+        count: u32,
+        frozen: Range,
+        mut fill: impl FnMut(u32, &mut [u8], &Neighbors) -> load::Result<()>,
+    ) -> load::Result<Self> {
+        if count > id_limit.value() || frozen.end() > count {
+            return Err(load::Error::message("invalid saved slot prefix"));
+        }
+        let mut store =
+            Self::new_for_restore(id_limit, max_degree, config, bytes).map_err(load::Error::new)?;
+        for id in 0..count {
+            let mut slot = store
+                .slot(id)
+                .ok_or_else(|| load::Error::message("could not acquire a restored slot"))?;
+            fill(id, slot.data().as_mut_slice(), store.neighbors())?;
+            if frozen.iter().contains(&id) {
+                slot.freeze();
+            } else {
+                slot.publish();
+            }
+        }
+        store.freelist.reserve_prefix(count);
+        Ok(store)
+    }
+
     /// Validate both data and graph layouts before allocating any part of the store.
-    pub(crate) fn new_for_restore(
+    fn new_for_restore(
         id_limit: IdLimit,
         max_degree: u32,
         config: Config,

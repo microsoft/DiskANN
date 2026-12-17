@@ -271,27 +271,27 @@ impl<'a, T: Load<'a>> Loadable<'a> for T {
 ///
 /// Each name in the list becomes a `let` binding of the same name. An optional `: T`
 /// suffix selects the [`Loadable`] target type; without it, type inference picks the
-/// type from the surrounding context. Errors from individual fields are propagated with
-/// `?`.
+/// type from the surrounding context. Errors include the field name and retain their
+/// original recoverability.
 ///
-/// ```ignore
-/// load_fields!(object, [
+/// ```
+/// # use diskann_record::{load, save};
+/// # fn fields(object: load::Object<'_>) -> load::Result<(usize, String, save::Handle)> {
+/// diskann_record::load_fields!(object, [
 ///     dim: usize,
 ///     label,                       // type inferred
 ///     vectors: save::Handle,
 /// ]);
+/// # Ok((dim, label, vectors))
+/// # }
 /// ```
 #[macro_export]
 macro_rules! load_fields {
-    (@field $object:ident, $field:ident: $T:ty) => {
-        let $field: $T = $object.field(stringify!($field))?;
-    };
-    (@field $object:ident, $field:ident) => {
-        let $field = $object.field(stringify!($field))?;
-    };
     ($object:ident, [$($field:ident $(: $ty:ty)?),+ $(,)?]) => {
         $(
-            $crate::load_fields!(@field $object, $field $(: $ty)?);
+            let $field $(: $ty)? = $object.field(stringify!($field)).map_err(|err| {
+                err.context(concat!("while deserializing field \"", stringify!($field), "\""))
+            })?;
         )+
     };
 }

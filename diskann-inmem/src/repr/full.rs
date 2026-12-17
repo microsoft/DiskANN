@@ -63,8 +63,8 @@ use thiserror::Error;
 use crate::{
     counters::LocalCounters,
     epoch,
-    index::persist::{GraphReader, PointLayout, Snapshot, WithLayout},
     num::{Bytes, Capacity, IdLimit, MaxDegree, Range},
+    persist::{Compaction, GraphReader, PointLayout, WithLayout},
     prefetch::{self, Prefetch},
     repr::{self, internal::Calf},
     store::{
@@ -481,13 +481,27 @@ repr::internal::macros::representation!(
 
 const VERSION: Version = Version::new(0, 1);
 
-impl<T: FullPrecision> Full<T> {
-    pub(crate) fn snapshot(&self) -> save::Result<Snapshot<'_, Self>> {
-        Snapshot::new(self, self.frozen_ids(), &self.store)
+pub(crate) struct Snapshot<'a, T: FullPrecision> {
+    representation: &'a Full<T>,
+    compaction: Compaction<'a>,
+}
+
+impl<T: FullPrecision> Snapshot<'_, T> {
+    pub(crate) fn compaction(&self) -> &Compaction<'_> {
+        &self.compaction
     }
 }
 
-impl<T: FullPrecision> save::Save for Snapshot<'_, Full<T>> {
+impl<T: FullPrecision> Full<T> {
+    pub(crate) fn snapshot(&self) -> save::Result<Snapshot<'_, T>> {
+        Ok(Snapshot {
+            representation: self,
+            compaction: Compaction::new(&self.store, self.frozen_ids())?,
+        })
+    }
+}
+
+impl<T: FullPrecision> save::Save for Snapshot<'_, T> {
     const VERSION: Version = Version::new(0, 1);
 
     fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
@@ -533,7 +547,7 @@ impl<T: FullPrecision> save::Save for Full<T> {
     /// Returns an error if writers cannot be excluded or the snapshot is inconsistent.
     fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
         let representation = &self.snapshot()?;
-        let layout = representation.layout();
+        let layout = representation.compaction.layout();
         Ok(diskann_record::save_fields!(context, [layout, representation]).into_owned())
     }
 }
@@ -590,7 +604,7 @@ impl<'a, T: FullPrecision> load::Loader<'a> for Loader<T> {
 
 impl<'a, T: FullPrecision> load::Loader<'a> for WithLayout<'_, Loader<T>> {
     type Value = Full<T>;
-    const VERSION: Version = <Snapshot<'_, Full<T>> as save::Save>::VERSION;
+    const VERSION: Version = <Snapshot<'_, T> as save::Save>::VERSION;
 
     fn load(self, object: load::Object<'a>) -> load::Result<Self::Value> {
         if object.field::<&str>("element_type")? != T::ELEMENT_TYPE {
@@ -610,30 +624,20 @@ impl<'a, T: FullPrecision> load::Loader<'a> for WithLayout<'_, Loader<T>> {
         let mut graph =
             GraphReader::new(object.read_field("graph")?, points.saved_count, max_degree)?;
 
-        let store =
-            Store::new_for_restore(id_limit, max_degree, self.loader.store, Bytes::new(bytes))
-                .map_err(load::Error::new)?;
-        for id in 0..points.saved_count {
-            let mut slot = store
-                .acquire()
-                .ok_or_else(|| load::Error::message("could not acquire a restored slot"))?;
-            if slot.slot() != id {
-                return Err(load::Error::message(format!(
-                    "expected to restore slot {id}, acquired slot {}",
-                    slot.slot()
-                )));
-            }
-            vectors.read_exact(slot.data().as_mut_slice())?;
-            store
-                .neighbors()
-                .set(id, graph.read_row()?)
-                .map_err(load::Error::new)?;
-            if points.frozen_ids.iter().contains(&id) {
-                slot.freeze();
-            } else {
-                slot.publish();
-            }
-        }
+        let store = Store::restore(
+            id_limit,
+            max_degree,
+            self.loader.store,
+            Bytes::new(bytes),
+            points.saved_count,
+            points.frozen_ids,
+            |id, data, neighbors| {
+                vectors.read_exact(data)?;
+                neighbors
+                    .set(id, graph.read_row()?)
+                    .map_err(load::Error::new)
+            },
+        )?;
         graph.finish()?;
         Ok(Full {
             store,

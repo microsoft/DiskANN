@@ -116,6 +116,9 @@ Standalone `Full` records contain only `layout` and `representation`, using the 
 
 Only the compacted ID map is persisted. Its `external_ids` array has one entry for each saved slot outside the frozen range, in increasing slot order. Loading rejects duplicate external IDs and a count that disagrees with the layout.
 
+The caller must use the same ID type on both sides. For a custom ID, a successful round trip must preserve equality. Rust's trait bounds establish that encoding and decoding exist, not that they are inverses. 
+One case where this might cause an issue: `Some(None)` and `None` both encode as `null`, which means that decoding cannot distinguish between the two. This impl throws an error for `Some(None)` at encoding time to prevent ambiguity.
+
 `capacity: None` is a policy, not a capacity chosen before loading. After reading the saved live-node count `N` and frozen-point count `F`, resolve writable capacity `C` to the supplied value or `N`. Check `C >= N`, that `F + C` fits `IdLimit`, and allocation sizes before allocating the index. Other defaults use `store::Config::default()` and `Full`'s default prefetch settings. Ordinary `Loadable` delegates to this same loader with defaults.
 
 ### Saved ID Layout
@@ -130,7 +133,7 @@ Let `S` be the number of retained live nodes before the original frozen range. T
 | Live nodes | `[0, S)` and `[S + F, F + N)` | `[0, S)` and `[S + F, F + N)` |
 | Spare writable slots | Not saved | `[F + N, F + C)` |
 
-`frozen_start` is required. Increasing capacity only adds empty slots after the dense saved prefix, so saved graph IDs do not need another remap on load.
+`frozen_start` is required. Increasing capacity only adds empty slots after the dense saved prefix, so saved graph IDs do not need another remap on load. The store restores each slot by ID and starts minting new IDs after the populated prefix, independently of the allocator's normal acquisition order.
 
 Compaction and graph-row encoding/validation remain independent of vector layout and are tested against full-precision and quantized stores, including reranking. The ID map owns serialization of a borrowed compacted view; this view reuses the representation's remapping without copying the whole map. There is no separate per-ID codec trait. Quantizer state and vector payload encoding remain representation-specific; this does not define a complete quantized persistence format.
 
@@ -141,7 +144,7 @@ Saving compacts gaps left by deletions. Callers must pause mutations and release
 Consolidation after deletions is optional. Saving drops edges to deleted slots from both live and frozen rows, preserving the order of the surviving neighbors.
 
 1. The snapshot scans readable store slots in physical ID order, verifies that all frozen slots are retained, and assigns each retained slot its dense saved ID. This produces the compacted frozen range and the temporary `old ID -> new ID` map.
-2. The representation's snapshot owns writer exclusion and implements `Save`, writing vectors and graph rows in saved-ID order with remapped edges.
+2. The representation builds its snapshot from its own store and frozen range. The [compaction](../diskann-inmem/src/persist.rs) holds writer exclusion while the snapshot writes vectors and graph rows in saved-ID order with remapped edges.
 3. `IdMap` validates and serializes its compacted view using the same remapping. The index uses `save_fields!` to compose config, layout, representation, and mapping while the snapshot keeps writer exclusion alive.
 
 Writable capacity is not persisted. The ID-map loader sizes the map from the restored representation's runtime limit; the record does not store a second ID limit or per-entry internal IDs.

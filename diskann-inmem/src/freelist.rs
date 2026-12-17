@@ -107,6 +107,12 @@ impl Freelist {
         }
     }
 
+    /// Skip the dense prefix already populated during exclusive store initialization.
+    pub(crate) fn reserve_prefix(&mut self, count: u32) {
+        assert!(count <= self.id_limit.value());
+        *self.next.get_mut() = count;
+    }
+
     /// Try to retrieve an id.
     ///
     /// If successful, return [`Id::Found`]. Otherwise, returns [`Id::Scan`].
