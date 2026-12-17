@@ -26,8 +26,8 @@ use diskann_wide::{
 use crate::{
     bits::{Representation, Unsigned},
     matrix_kernels::{
-        Cache,
-        blocks::{Params, packed, unpacked},
+        Cache, blocking,
+        blocks::{packed, unpacked},
         bounds, driver,
         num::{Bytes, DimK, Elements},
         ptr::Slice,
@@ -246,7 +246,7 @@ impl<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: u
             dim <= max,
             "contraction dimension {dim} exceeds the MinMax{a_bits} x MinMax{b_bits} limit of {max}",
         );
-        let b_rows_per_tile = Params::new(
+        let b_rows_per_tile = blocking::PackedUnpacked::new(
             cache,
             a_bytes,
             BScratch::<W::BElem>::row_bytes::<PACK>(a.k),
@@ -1809,7 +1809,8 @@ mod tests {
 
         let previous_row_bytes = Bytes::new(4 * size_of::<i16>() + size_of::<MinMaxCompensation>());
         driver.b_rows_per_tile =
-            Params::new(cache, packed.panel_bytes(), previous_row_bytes, 2).b_cols_in_l1;
+            blocking::PackedUnpacked::new(cache, packed.panel_bytes(), previous_row_bytes, 2)
+                .b_cols_in_l1;
         assert_eq!(driver.b_rows_per_tile.get(), 4);
         driver::Drive::drive(&mut driver);
         assert_scores_close(

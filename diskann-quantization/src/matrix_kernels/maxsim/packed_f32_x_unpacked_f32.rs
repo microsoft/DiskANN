@@ -19,8 +19,8 @@
 use diskann_wide::arch::{Architecture, Scalar};
 
 use crate::matrix_kernels::{
-    Cache,
-    blocks::{Params, packed, unpacked},
+    Cache, blocking,
+    blocks::{packed, unpacked},
     bounds, driver,
     microkernel::packed_x_unpacked::{MaxReduce, dot_tile},
     num::DimK,
@@ -52,7 +52,7 @@ pub(crate) struct Driver<'a, A, const MR: usize, const NR: usize> {
     b: unpacked::View<'a, f32>,
     c: &'a mut [f32],
     k: DimK,
-    params: Params,
+    params: blocking::PackedUnpacked,
 }
 
 impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
@@ -88,7 +88,12 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
                 b,
                 c,
                 k,
-                Params::new(cache, a.block_stride(k).bytes(), b.stride(k).bytes(), NR),
+                blocking::PackedUnpacked::new(
+                    cache,
+                    a.block_stride(k).bytes(),
+                    b.stride(k).bytes(),
+                    NR,
+                ),
             )
         }
     }
@@ -103,7 +108,7 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
         b: unpacked::View<'a, f32>,
         c: &'a mut [f32],
         k: DimK,
-        params: Params,
+        params: blocking::PackedUnpacked,
     ) -> Self {
         bounds::check_eq!(a.k(), k, "contraction dimensions do not agree");
         bounds::check_eq!(b.k(), k, "contraction dimensions do not agree");
@@ -735,7 +740,7 @@ mod tests {
                     unpacked::View::from_matrix_view(b.as_view()).unwrap(),
                     &mut c,
                     k,
-                    Params {
+                    blocking::PackedUnpacked {
                         a_panels_in_l2: NonZeroUsize::new(a_panels_per_tile).unwrap(),
                         b_cols_in_l1: NonZeroUsize::new(b_cols_per_tile).unwrap(),
                     },

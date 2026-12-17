@@ -17,8 +17,8 @@ use diskann_wide::arch::{Architecture, Scalar, Target};
 use diskann_wide::{SIMDDotProduct, SIMDMinMax, SIMDReinterpret, SIMDVector};
 
 use crate::matrix_kernels::{
-    Cache,
-    blocks::{Params, packed, unpacked},
+    Cache, blocking,
+    blocks::{packed, unpacked},
     bounds, driver,
     num::{DimK, Elements},
     ptr::{MutSlice, Slice},
@@ -74,7 +74,7 @@ where
     b: unpacked::View<'a, i8>,
     c: &'a mut [i32],
     k: DimK,
-    params: Params,
+    params: blocking::PackedUnpacked,
 }
 
 impl<'a, A, const MR: usize, const NR: usize, const PACK: usize> Driver<'a, A, MR, NR, PACK>
@@ -105,7 +105,7 @@ where
             "output length must occupy exactly the packed A blocks",
         );
 
-        let params = Params::new(
+        let params = blocking::PackedUnpacked::new(
             cache,
             a.block_stride(k).bytes(),
             b.stride(k).cast::<A::Elem>().bytes(),
@@ -126,7 +126,7 @@ where
         b: unpacked::View<'a, i8>,
         c: &'a mut [i32],
         k: DimK,
-        params: Params,
+        params: blocking::PackedUnpacked,
     ) -> Self {
         bounds::check_eq!(a.k(), k, "contraction dimensions do not agree");
         bounds::check_eq!(b.k(), k, "contraction dimensions do not agree");
@@ -1549,7 +1549,7 @@ mod tests {
                     unpacked::View::from_matrix_view(b.as_view()).unwrap(),
                     &mut c,
                     k,
-                    Params {
+                    blocking::PackedUnpacked {
                         a_panels_in_l2: NonZeroUsize::new(a_panels_per_tile).unwrap(),
                         b_cols_in_l1: NonZeroUsize::new(b_cols_per_tile).unwrap(),
                     },

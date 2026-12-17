@@ -37,6 +37,7 @@ pub(crate) mod topk;
 pub(crate) mod blocks;
 
 // private
+mod blocking;
 mod bounds;
 mod cache;
 mod driver;

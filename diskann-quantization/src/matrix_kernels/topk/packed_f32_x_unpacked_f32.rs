@@ -5,7 +5,10 @@
 
 //! Exhaustive TopK selection over a packed `A` candidate matrix (`BlockTransposed<f32, MR>`)
 //! and an unpacked `B` query matrix (`rowmajor::Ref<f32>`), without materializing the score
-//! matrix.
+//! matrix. For each query row `i` in `B`, output row `i` holds the `output.ncols()`
+//! nearest candidates, closest first. IDs are row indices into `A`.
+//! See [`TopKKernel::compute_top_k`](crate::multi_vector::TopKKernel::compute_top_k)
+//! for the handling of ties, non-finite distances, and unfilled slots.
 //!
 //! Blocking mimics a GEMM-style traversal without contraction-dimension (`k`) blocking:
 //!
@@ -20,7 +23,7 @@
 //!   `0.5 * ||a||² - a·b` for squared L2 (using half-norms bound in [`WithNorms`]).
 //! * Each query's current cutoff (`row.last().distance`) is broadcast across all `MR` lanes for
 //!   SIMD rejection; only tiles with at least one beating lane enter the cold [`insert_tile`]
-//!   path to update the hitting queries' sorted [`Candidate`] rows.
+//!   path to update the hitting queries' sorted [`TopKCandidate`] rows.
 //! * On the final `A` sub-view, squared L2 finalizes each L1-resident query row by computing
 //!   `||b||²` once and transforming the `k` selected scores via `2 * s + ||b||²`.
 //!
@@ -37,13 +40,13 @@ use diskann_wide::{Architecture, arch::Target};
 
 use crate::{
     matrix_kernels::{
-        Cache,
-        blocks::{Params, packed, unpacked},
+        Cache, blocking,
+        blocks::{packed, unpacked},
         bounds, driver,
         microkernel::packed_x_unpacked::{TopKWide, dot_tile},
         num::{Bytes, DimK},
     },
-    multi_vector::{BlockTransposed, BlockTransposedRef, Candidate, Overflow},
+    multi_vector::{BlockTransposed, BlockTransposedRef, Overflow, TopKCandidate},
 };
 
 /// Immutable matrix storage and half squared row norms (`0.5 * ||a||²`) prepared from the
@@ -95,7 +98,12 @@ enum Scoring<N> {
 }
 
 impl<const MR: usize> Scoring<&[[f32; MR]]> {
-    fn params<const NR: usize>(self, cache: Cache, dim: usize, width: usize) -> Params {
+    fn params<const NR: usize>(
+        self,
+        cache: Cache,
+        dim: usize,
+        width: usize,
+    ) -> blocking::PackedUnpacked {
         let norm = if matches!(self, Self::L2(_)) {
             size_of::<f32>()
         } else {
@@ -103,8 +111,8 @@ impl<const MR: usize> Scoring<&[[f32; MR]]> {
         };
         let codes = dim.saturating_mul(size_of::<f32>());
         let a_row = codes.saturating_add(norm);
-        let b_row = codes.saturating_add(width.saturating_mul(size_of::<Candidate>()));
-        Params::new(
+        let b_row = codes.saturating_add(width.saturating_mul(size_of::<TopKCandidate>()));
+        blocking::PackedUnpacked::new(
             cache,
             Bytes::new(MR.saturating_mul(a_row)),
             Bytes::new(b_row),
@@ -161,7 +169,7 @@ impl Iterator for Ones {
 
 #[inline(always)]
 fn insert_masked<const MR: usize>(
-    row: &mut [Candidate],
+    row: &mut [TopKCandidate],
     mask: Ones,
     distances: &[f32; MR],
     first_a: usize,
@@ -175,7 +183,7 @@ fn insert_masked<const MR: usize>(
         if distance < cutoff {
             insert_sorted(
                 row,
-                Candidate::new((first_a + lane) as u32, distance),
+                TopKCandidate::new((first_a + lane) as u32, distance),
                 |a, b| a.distance < b.distance,
             );
             cutoff = row[last_idx].distance;
@@ -186,7 +194,7 @@ fn insert_masked<const MR: usize>(
 #[cold]
 #[inline(never)]
 fn insert_tile<const MR: usize>(
-    mut output: rowmajor::Mut<'_, Candidate>,
+    mut output: rowmajor::Mut<'_, TopKCandidate>,
     masks: &[u64],
     distances: &[[f32; MR]],
     first_a: usize,
@@ -201,7 +209,7 @@ fn insert_tile<const MR: usize>(
 #[inline(always)]
 fn offer_tile<A: TopKWide<MR>, const MR: usize, const NR: usize>(
     arch: A,
-    mut output: rowmajor::Mut<'_, Candidate>,
+    mut output: rowmajor::Mut<'_, TopKCandidate>,
     distances: [A::Wide; NR],
     first_a: usize,
     active_mask: u64,
@@ -245,7 +253,7 @@ struct PanelKernel<'a, A, const MR: usize, const NR: usize> {
     arch: A,
     a: CandidatePanel<'a, MR>,
     b: unpacked::View<'a, f32>,
-    output: rowmajor::Mut<'a, Candidate>,
+    output: rowmajor::Mut<'a, TopKCandidate>,
     k: DimK,
 }
 
@@ -257,7 +265,7 @@ impl<'a, A, const MR: usize, const NR: usize> PanelKernel<'a, A, MR, NR> {
         arch: A,
         a: CandidatePanel<'a, MR>,
         b: unpacked::View<'a, f32>,
-        output: rowmajor::Mut<'a, Candidate>,
+        output: rowmajor::Mut<'a, TopKCandidate>,
         k: DimK,
     ) -> Self {
         bounds::check_eq!(a.panel.k(), k);
@@ -339,7 +347,7 @@ struct MicroKernel<'a, A, const MR: usize, const NR: usize> {
     arch: A,
     a: CandidatePanel<'a, MR>,
     b: unpacked::Panel<'a, f32, NR>,
-    output: rowmajor::Mut<'a, Candidate>,
+    output: rowmajor::Mut<'a, TopKCandidate>,
     k: DimK,
 }
 
@@ -351,7 +359,7 @@ impl<'a, A, const MR: usize, const NR: usize> MicroKernel<'a, A, MR, NR> {
         arch: A,
         a: CandidatePanel<'a, MR>,
         b: unpacked::Panel<'a, f32, NR>,
-        output: rowmajor::Mut<'a, Candidate>,
+        output: rowmajor::Mut<'a, TopKCandidate>,
         k: DimK,
     ) -> Self {
         bounds::check_eq!(a.panel.k(), k);
@@ -402,10 +410,10 @@ pub(crate) struct Driver<'a, A, const MR: usize, const NR: usize> {
     a: packed::View<'a, f32, MR>,
     a_nrows: usize,
     b: unpacked::View<'a, f32>,
-    output: rowmajor::Mut<'a, Candidate>,
+    output: rowmajor::Mut<'a, TopKCandidate>,
     score: Scoring<&'a [[f32; MR]]>,
     dim: DimK,
-    params: Params,
+    params: blocking::PackedUnpacked,
 }
 
 impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
@@ -422,7 +430,7 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
         arch: A,
         a: BlockTransposedRef<'a, f32, MR>,
         b: rowmajor::Ref<'a, f32>,
-        output: rowmajor::Mut<'a, Candidate>,
+        output: rowmajor::Mut<'a, TopKCandidate>,
     ) -> Self {
         let score = Scoring::InnerProduct;
         let params = score.params::<NR>(Cache::detect(), a.ncols(), output.ncols());
@@ -437,7 +445,7 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
         arch: A,
         a: &'a WithNorms<BlockTransposed<f32, MR>>,
         b: rowmajor::Ref<'a, f32>,
-        output: rowmajor::Mut<'a, Candidate>,
+        output: rowmajor::Mut<'a, TopKCandidate>,
     ) -> Self {
         let (a_norms, remainder) = a.half_norms.as_chunks::<MR>();
         debug_assert!(remainder.is_empty());
@@ -454,9 +462,9 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
         arch: A,
         a: BlockTransposedRef<'a, f32, MR>,
         b: rowmajor::Ref<'a, f32>,
-        output: rowmajor::Mut<'a, Candidate>,
+        output: rowmajor::Mut<'a, TopKCandidate>,
         score: Scoring<&'a [[f32; MR]]>,
-        params: Params,
+        params: blocking::PackedUnpacked,
     ) -> Self {
         const { assert!(MR > 0 && NR != 0) };
         assert_eq!(a.ncols(), b.ncols());
@@ -526,7 +534,7 @@ where
                                 .subview_mut(first_b..first_b + b_count)
                                 .expect("B subview rows in bounds");
                             if is_first_a {
-                                out_subview.as_mut_slice().fill(Candidate::EMPTY);
+                                out_subview.as_mut_slice().fill(TopKCandidate::EMPTY);
                             }
                             a_view.visit_panels(
                                 dim,
@@ -578,10 +586,10 @@ where
     }
 }
 
-fn finalize_l2_row(row: &mut [Candidate], query: &[f32]) {
+fn finalize_l2_row(row: &mut [TopKCandidate], query: &[f32]) {
     let b_norm = FastL2NormSquared.evaluate(query);
     if !b_norm.is_finite() {
-        row.fill(Candidate::EMPTY);
+        row.fill(TopKCandidate::EMPTY);
         return;
     }
     for i in 0..row.len() {
@@ -593,7 +601,7 @@ fn finalize_l2_row(row: &mut [Candidate], query: &[f32]) {
             row[i].distance = distance;
         } else {
             // Scores are sorted ascending and `b_norm >= 0`, so every later slot overflows too.
-            row[i..].fill(Candidate::EMPTY);
+            row[i..].fill(TopKCandidate::EMPTY);
             break;
         }
     }
@@ -607,7 +615,7 @@ mod tests {
 
     #[test]
     fn insert_masked_updates_cutoff_across_lanes_and_preserves_order() {
-        let mut row = [Candidate::EMPTY; 2];
+        let mut row = [TopKCandidate::EMPTY; 2];
         let mut distances = [100.0f32; 4];
         distances[0] = 3.0;
         distances[1] = 1.0;
@@ -615,13 +623,19 @@ mod tests {
         distances[3] = 2.0;
         // All 4 lanes initially beat INFINITY, but cutoff tightens as earlier lanes insert.
         insert_masked(&mut row, Ones(0b1111), &distances, 10);
-        assert_eq!(row, [Candidate::new(11, 1.0), Candidate::new(13, 2.0)]);
+        assert_eq!(
+            row,
+            [TopKCandidate::new(11, 1.0), TopKCandidate::new(13, 2.0)]
+        );
 
         // Candidate worse than tightened cutoff (2.0) is ignored.
         let mut worse = [5.0f32; 4];
         worse[2] = 1.5;
         insert_masked(&mut row, Ones(0b0111), &worse, 20);
-        assert_eq!(row, [Candidate::new(11, 1.0), Candidate::new(22, 1.5)]);
+        assert_eq!(
+            row,
+            [TopKCandidate::new(11, 1.0), TopKCandidate::new(22, 1.5)]
+        );
     }
 
     fn check_blocks<A, const MR: usize, const NR: usize>(arch: A)
@@ -630,11 +644,18 @@ mod tests {
         for<'a> Driver<'a, A, MR, NR>: driver::Drive,
     {
         // Under Miri keep one full A panel plus a tail, multiple B blocks, and B remainders.
-        let n_candidates = if cfg!(miri) { MR + 1 } else { 2 * MR + 1 };
+        let n_candidates = if cfg!(miri) { MR + 1 } else { 3 * MR + 1 };
         let dim = if cfg!(miri) { 2 } else { 17 };
         let n_queries = if cfg!(miri) { NR + 3 } else { 19 };
         let c = rowmajor::Owned::from_fn(n_candidates, dim, |pos| pos.row as f32 / 2.0);
-        let q = rowmajor::Owned::from_fn(n_queries, dim, |pos| 4.0 + pos.row as f32 / 8.0);
+        // Make the tail candidate the exact L2 match for the first query.
+        let q = rowmajor::Owned::from_fn(n_queries, dim, |pos| {
+            if pos.row == 0 {
+                c.row(n_candidates - 1)[0]
+            } else {
+                4.0 + pos.row as f32 / 8.0
+            }
+        });
         let packed_c = WithNorms::<BlockTransposed<f32, MR>>::try_pack(c.as_view()).unwrap();
         let (a_norms, rem) = packed_c.half_norms.as_chunks::<MR>();
         assert!(rem.is_empty());
@@ -645,41 +666,47 @@ mod tests {
             (&[1, 2, 3, 4, 8, 10, 21], &[1, 5, 6, 7])
         };
         for score in [Scoring::InnerProduct, Scoring::L2(a_norms)] {
-            for &width in widths {
-                for &b_block in blocks {
-                    let mut out = rowmajor::Owned::from_element(
-                        n_queries,
-                        width,
-                        Candidate::new(99, -1000.0),
+            // With two panels per block, the fourth panel has nonzero base and offset.
+            let cases = widths
+                .iter()
+                .flat_map(|&width| blocks.iter().map(move |&b_block| (width, 1, b_block)))
+                .chain([(3, 2, NR + 1)]);
+            for (width, a_block, b_block) in cases {
+                let mut out = rowmajor::Owned::from_element(
+                    n_queries,
+                    width,
+                    TopKCandidate::new(99, -1000.0),
+                );
+                let mut driver = Driver::<_, MR, NR>::with_params(
+                    arch,
+                    packed_c.matrix.as_view(),
+                    q.as_view(),
+                    out.as_view_mut(),
+                    score,
+                    blocking::PackedUnpacked {
+                        a_panels_in_l2: NonZeroUsize::new(a_block).unwrap(),
+                        b_cols_in_l1: NonZeroUsize::new(b_block).unwrap(),
+                    },
+                );
+                driver::Drive::drive(&mut driver);
+                for (i, row) in out.rows().enumerate() {
+                    let x = f64::from(q.row(i)[0]);
+                    let mut expected: Vec<_> = (0..n_candidates)
+                        .map(|j| {
+                            let y = f64::from(c.row(j)[0]);
+                            let dist = match score {
+                                Scoring::InnerProduct => -(dim as f64 * x * y),
+                                Scoring::L2(_) => dim as f64 * (x - y).powi(2),
+                            };
+                            TopKCandidate::new(j as u32, dist as f32)
+                        })
+                        .collect();
+                    expected.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+                    expected.resize(width, TopKCandidate::EMPTY);
+                    assert_eq!(
+                        row, expected,
+                        "query {i}, A block {a_block}, B block {b_block}"
                     );
-                    let mut driver = Driver::<_, MR, NR>::with_params(
-                        arch,
-                        packed_c.matrix.as_view(),
-                        q.as_view(),
-                        out.as_view_mut(),
-                        score,
-                        Params {
-                            a_panels_in_l2: NonZeroUsize::new(1).unwrap(),
-                            b_cols_in_l1: NonZeroUsize::new(b_block).unwrap(),
-                        },
-                    );
-                    driver::Drive::drive(&mut driver);
-                    for (i, row) in out.rows().enumerate() {
-                        let x = f64::from(q.row(i)[0]);
-                        let mut expected: Vec<_> = (0..n_candidates)
-                            .map(|j| {
-                                let y = f64::from(c.row(j)[0]);
-                                let dist = match score {
-                                    Scoring::InnerProduct => -(dim as f64 * x * y),
-                                    Scoring::L2(_) => dim as f64 * (x - y).powi(2),
-                                };
-                                Candidate::new(j as u32, dist as f32)
-                            })
-                            .collect();
-                        expected.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-                        expected.resize(width, Candidate::EMPTY);
-                        assert_eq!(row, expected);
-                    }
                 }
             }
         }

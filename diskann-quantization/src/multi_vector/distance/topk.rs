@@ -5,7 +5,8 @@
 
 //! Exhaustive f32 TopK without materializing the query-by-document score matrix.
 //!
-//! Each compute replaces the output. Rectangular self-search includes the diagonal.
+//! Each call replaces the output. When queries and candidates come from the same
+//! matrix, a query may return its own row as a nearest neighbor.
 
 use diskann_utils::{
     slice::insert_sorted,
@@ -34,12 +35,12 @@ use crate::{
 
 /// One TopK result: a candidate-local row ID and its distance.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Candidate {
+pub struct TopKCandidate {
     pub local_idx: u32,
     pub distance: f32,
 }
 
-impl Candidate {
+impl TopKCandidate {
     /// An unfilled slot. NaN and positive infinity never replace it.
     pub const EMPTY: Self = Self::new(u32::MAX, f32::INFINITY);
 
@@ -55,7 +56,7 @@ impl Candidate {
     }
 }
 
-impl Default for Candidate {
+impl Default for TopKCandidate {
     fn default() -> Self {
         Self::EMPTY
     }
@@ -143,7 +144,7 @@ impl TopKKernel {
     /// Select the backend and prepare the candidate matrix once for reuse across query batches.
     ///
     /// Native backends pack the candidates into their ISA panel layout (`BlockTransposed`);
-    /// squared L2 also precomputes candidate squared norms.
+    /// squared L2 also precomputes half the squared norm of each candidate.
     ///
     /// # Errors
     ///
@@ -153,7 +154,7 @@ impl TopKKernel {
     /// # Example
     ///
     /// ```
-    /// use diskann_quantization::multi_vector::{Candidate, MaxSimIsa, TopKKernel};
+    /// use diskann_quantization::multi_vector::{TopKCandidate, MaxSimIsa, TopKKernel};
     /// use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
     /// use diskann_vector::distance::Metric;
     ///
@@ -164,7 +165,7 @@ impl TopKKernel {
     /// ];
     ///
     /// let kernel = TopKKernel::new(MaxSimIsa::Auto, Metric::L2, centroids)?;
-    /// let mut output = rowmajor::Owned::from_element(1, 2, Candidate::EMPTY);
+    /// let mut output = rowmajor::Owned::from_element(1, 2, TopKCandidate::EMPTY);
     /// for queries in query_batches {
     ///     kernel.compute_top_k(queries, output.as_view_mut())?;
     ///     # let nearest = output.row(0)[0];
@@ -217,7 +218,7 @@ impl TopKKernel {
     /// Write the nearest candidate row IDs and distances for each query, nearest first.
     ///
     /// `k` is the output column count. NaN and positive-infinity distances are ignored,
-    /// and slots without a candidate hold [`Candidate::EMPTY`]. With zero-dimensional
+    /// and slots without a candidate hold [`TopKCandidate::EMPTY`]. With zero-dimensional
     /// candidates every distance is `0.0`, so the first `min(k, nrows)` candidate IDs are
     /// returned.
     ///
@@ -227,7 +228,8 @@ impl TopKKernel {
     /// Squared L2 evaluates `||a||² + ||b||² - 2 a·b`. Finite-precision cancellation can
     /// affect neighbor ordering when vector norms greatly exceed their pairwise distance.
     ///
-    /// Performs no per-call heap allocations.
+    /// Queries are read directly without repacking or per-call heap allocations.
+    /// If the same matrix supplies both inputs, self-matches are not excluded.
     ///
     /// # Errors
     ///
@@ -236,7 +238,7 @@ impl TopKKernel {
     pub fn compute_top_k(
         &self,
         queries: rowmajor::Ref<'_, f32>,
-        mut output: rowmajor::Mut<'_, Candidate>,
+        mut output: rowmajor::Mut<'_, TopKCandidate>,
     ) -> Result<(), TopKError> {
         if output.nrows() != queries.nrows() {
             return Err(TopKError::OutputRows(output.nrows(), queries.nrows()));
@@ -251,9 +253,9 @@ impl TopKKernel {
             // No candidates leaves every slot empty; zero dimensions make every distance zero,
             // so the first k candidate IDs are a valid answer.
             for row in output.rows_mut() {
-                row.fill(Candidate::EMPTY);
+                row.fill(TopKCandidate::EMPTY);
                 for (id, slot) in row.iter_mut().take(self.nrows).enumerate() {
-                    *slot = Candidate::new(id as u32, 0.0);
+                    *slot = TopKCandidate::new(id as u32, 0.0);
                 }
             }
             return Ok(());
@@ -276,7 +278,7 @@ fn native<A, const MR: usize, const NR: usize>(
     arch: A,
     candidates: &Candidates<BlockTransposed<f32, MR>>,
     queries: rowmajor::Ref<'_, f32>,
-    output: rowmajor::Mut<'_, Candidate>,
+    output: rowmajor::Mut<'_, TopKCandidate>,
 ) where
     for<'a> Driver<'a, A, MR, NR>: Drive,
 {
@@ -296,7 +298,7 @@ fn native<A, const MR: usize, const NR: usize>(
 fn reference(
     queries: rowmajor::Ref<'_, f32>,
     candidates: &Candidates<rowmajor::Owned<f32>>,
-    output: rowmajor::Mut<'_, Candidate>,
+    output: rowmajor::Mut<'_, TopKCandidate>,
 ) {
     match candidates {
         Candidates::InnerProduct(candidates) => {
@@ -323,19 +325,19 @@ fn reference(
 fn reference_with<Q>(
     queries: rowmajor::Ref<'_, f32>,
     candidates: rowmajor::Ref<'_, f32>,
-    mut output: rowmajor::Mut<'_, Candidate>,
+    mut output: rowmajor::Mut<'_, TopKCandidate>,
     prepare_query: impl Fn(&[f32]) -> Q,
     distance: impl Fn(&Q, usize, f32) -> f32,
 ) {
     for (query, nearest) in queries.rows().zip(output.rows_mut()) {
-        nearest.fill(Candidate::EMPTY);
+        nearest.fill(TopKCandidate::EMPTY);
         let q = prepare_query(query);
         let mut kth = f32::INFINITY;
         for (id, doc) in candidates.rows().enumerate() {
             let neg_dot: f32 = InnerProduct::evaluate(query, doc);
             let distance = distance(&q, id, neg_dot);
             if distance < kth {
-                insert_sorted(nearest, Candidate::new(id as u32, distance), |a, b| {
+                insert_sorted(nearest, TopKCandidate::new(id as u32, distance), |a, b| {
                     a.distance < b.distance
                 });
                 if let Some(last) = nearest.last() {
@@ -397,7 +399,7 @@ mod tests {
                 let kernel = TopKKernel::new(isa, metric, view(&d, n, dim)).unwrap();
                 for &width in widths {
                     let mut output =
-                        rowmajor::Owned::from_element(m, width, Candidate::new(42, -1000.0));
+                        rowmajor::Owned::from_element(m, width, TopKCandidate::new(42, -1000.0));
                     kernel
                         .compute_top_k(view(&q, m, dim), output.as_view_mut())
                         .unwrap();
@@ -420,7 +422,7 @@ mod tests {
                                 "{isa:?}, m={m}, n={n}, d={dim}, k={width}"
                             );
                         }
-                        assert!(row[filled..].iter().all(|c| *c == Candidate::EMPTY));
+                        assert!(row[filled..].iter().all(|c| *c == TopKCandidate::EMPTY));
                     }
                 }
             }
@@ -466,12 +468,13 @@ mod tests {
 
     #[test]
     fn top_k_ignores_nan_and_positive_infinity_distances() {
-        fn check(metric: Metric, data: &[f32], query: &[f32], expected: &[Candidate]) {
+        fn check(metric: Metric, data: &[f32], query: &[f32], expected: &[TopKCandidate]) {
             let dim = query.len();
             for isa in isas() {
                 let kernel =
                     TopKKernel::new(isa, metric, view(data, data.len() / dim, dim)).unwrap();
-                let mut output = rowmajor::Owned::from_element(1, expected.len(), Candidate::EMPTY);
+                let mut output =
+                    rowmajor::Owned::from_element(1, expected.len(), TopKCandidate::EMPTY);
                 kernel
                     .compute_top_k(view(query, 1, dim), output.as_view_mut())
                     .unwrap();
@@ -479,16 +482,16 @@ mod tests {
             }
         }
 
-        let e = Candidate::EMPTY;
+        let e = TopKCandidate::EMPTY;
         let nonfinite = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 4.0, 2.0];
         check(
             Metric::InnerProduct,
             &nonfinite,
             &[1.0],
             &[
-                Candidate::new(1, f32::NEG_INFINITY),
-                Candidate::new(3, -4.0),
-                Candidate::new(4, -2.0),
+                TopKCandidate::new(1, f32::NEG_INFINITY),
+                TopKCandidate::new(3, -4.0),
+                TopKCandidate::new(4, -2.0),
                 e,
                 e,
             ],
@@ -497,7 +500,13 @@ mod tests {
             Metric::L2,
             &nonfinite,
             &[1.0],
-            &[Candidate::new(4, 1.0), Candidate::new(3, 9.0), e, e, e],
+            &[
+                TopKCandidate::new(4, 1.0),
+                TopKCandidate::new(3, 9.0),
+                e,
+                e,
+                e,
+            ],
         );
 
         // Finite inputs whose distances overflow.
@@ -507,15 +516,15 @@ mod tests {
             &overflow,
             &[1.0, 1.0],
             &[
-                Candidate::new(0, f32::NEG_INFINITY),
-                Candidate::new(1, -2.0),
+                TopKCandidate::new(0, f32::NEG_INFINITY),
+                TopKCandidate::new(1, -2.0),
             ],
         );
         check(
             Metric::L2,
             &overflow,
             &[1.0, 1.0],
-            &[Candidate::new(1, 0.0), e],
+            &[TopKCandidate::new(1, 0.0), e],
         );
         // Query norm overflows to +inf even though candidate norms and dot products are finite.
         check(Metric::L2, &[0.0, 1.0, 1.0, 0.0], &[1e20, 0.0], &[e, e]);
@@ -524,7 +533,7 @@ mod tests {
             Metric::L2,
             &[-1.5e19, 0.0, 1.5e19, 0.0],
             &[1.5e19, 0.0],
-            &[Candidate::new(1, 0.0), e],
+            &[TopKCandidate::new(1, 0.0), e],
         );
     }
 
@@ -534,7 +543,7 @@ mod tests {
             let kernel = TopKKernel::new(isa, Metric::L2, view(&[], 0, 1)).unwrap();
             let wrong_dim = view(&[2.0, 3.0], 1, 2);
             let good = view(&[2.0], 1, 1);
-            let sentinel = Candidate::new(7, 123.0);
+            let sentinel = TopKCandidate::new(7, 123.0);
             let mut output = rowmajor::Owned::from_element(1, 2, sentinel);
             assert!(matches!(
                 kernel.compute_top_k(wrong_dim, output.as_view_mut()),
@@ -586,7 +595,7 @@ mod tests {
     fn top_k_empty_paths_do_not_require_padded_storage() {
         for isa in isas() {
             let kernel = TopKKernel::new(isa, Metric::L2, view(&[], u32::MAX as usize, 0)).unwrap();
-            let mut output = rowmajor::Owned::from_element(usize::MAX, 0, Candidate::EMPTY);
+            let mut output = rowmajor::Owned::from_element(usize::MAX, 0, TopKCandidate::EMPTY);
             kernel
                 .compute_top_k(view(&[], usize::MAX, 0), output.as_view_mut())
                 .unwrap();
@@ -602,7 +611,7 @@ mod tests {
             .collect();
         for isa in isas() {
             let kernel = TopKKernel::new(isa, Metric::L2, view(&data, 9, dim)).unwrap();
-            let mut output = rowmajor::Owned::from_element(1, 3, Candidate::EMPTY);
+            let mut output = rowmajor::Owned::from_element(1, 3, TopKCandidate::EMPTY);
             kernel
                 .compute_top_k(view(&query, 1, dim), output.as_view_mut())
                 .unwrap();
