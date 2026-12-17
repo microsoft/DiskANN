@@ -708,11 +708,6 @@ impl<T: ReprOwned> Mat<T> {
     pub fn as_raw_ptr(&self) -> *const u8 {
         self.ptr.as_ptr()
     }
-
-    /// Return a mutable base pointer for the [`Mat`].
-    pub(crate) fn as_raw_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr.as_ptr()
-    }
 }
 
 impl<T: ReprOwned> Drop for Mat<T> {
@@ -1065,11 +1060,6 @@ impl<'a, T: ReprMut> MatMut<'a, T> {
 
     /// Return the base pointer for the [`MatMut`].
     pub fn as_raw_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
-    }
-
-    /// Return a mutable base pointer for the [`MatMut`].
-    pub(crate) fn as_raw_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
     }
 }

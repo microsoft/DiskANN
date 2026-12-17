@@ -77,18 +77,18 @@
 //! - `PACK > 0`
 //! - `GROUP % PACK == 0`
 
-use std::{alloc::Layout, marker::PhantomData, ptr::NonNull};
+use std::{alloc::Layout, ptr::NonNull};
 
-use diskann_utils::{Reborrow, ReborrowMut, strided::Strided, views::rowmajor};
-
-use super::matrix::{
-    Defaulted, LayoutError, Mat, MatMut, MatRef, NewCloned, NewMut, NewOwned, NewRef, Overflow,
-    Repr, ReprMut, ReprOwned, SliceError,
+use diskann_utils::{
+    Reborrow,
+    strided::Strided,
+    views::{DenseData, MutDenseData, rowmajor},
 };
+
+use super::matrix::{Overflow, SliceError};
 use crate::{
     alloc::{AlignedAllocator, Poly},
     bits::{AsMutPtr, AsPtr, MutSlicePtr, SlicePtr},
-    utils,
 };
 
 /// Cache-line alignment for owned [`BlockTransposed`] allocations so wide SIMD
@@ -109,7 +109,7 @@ fn padded_ncols<const PACK: usize>(ncols: usize) -> usize {
 /// prefer [`checked_compute_capacity`].
 ///
 /// Compile-time constraints (`GROUP > 0`, `PACK > 0`, `GROUP % PACK == 0`) are enforced
-/// by [`BlockTransposedRepr::_ASSERTIONS`]; this function does **not** duplicate them.
+/// by [`BlockTransposedLayout::_ASSERTIONS`]; this function does **not** duplicate them.
 #[inline]
 fn compute_capacity<const GROUP: usize, const PACK: usize>(nrows: usize, ncols: usize) -> usize {
     nrows.next_multiple_of(GROUP) * padded_ncols::<PACK>(ncols)
@@ -156,13 +156,12 @@ fn col_offset<const GROUP: usize, const PACK: usize>(col: usize) -> usize {
 /// This is not part of the public API — use [`BlockTransposed`], [`BlockTransposedRef`],
 /// or [`BlockTransposedMut`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BlockTransposedRepr<T, const GROUP: usize, const PACK: usize = 1> {
+struct BlockTransposedLayout<const GROUP: usize, const PACK: usize> {
     nrows: usize,
     ncols: usize,
-    _elem: PhantomData<T>,
 }
 
-impl<T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRepr<T, GROUP, PACK> {
+impl<const GROUP: usize, const PACK: usize> BlockTransposedLayout<GROUP, PACK> {
     // Compile-time assertions — evaluated whenever any method references this constant.
     const _ASSERTIONS: () = {
         assert!(GROUP > 0, "group size GROUP must be positive");
@@ -173,22 +172,18 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRepr<T, GROU
         );
     };
 
-    /// Create a new `BlockTransposedRepr` descriptor.
+    /// Create a validated layout descriptor for elements of type `T`.
     ///
     /// Successful construction requires that the total memory for the backing allocation
     /// fits within `isize::MAX` after rounding up to the owned alignment.
-    pub fn new(nrows: usize, ncols: usize) -> Result<Self, Overflow> {
+    fn new<T>(nrows: usize, ncols: usize) -> Result<Self, Overflow> {
         let () = Self::_ASSERTIONS;
         let capacity = checked_compute_capacity::<GROUP, PACK>(nrows, ncols)
             .ok_or_else(|| Overflow::for_type::<T>(nrows, ncols))?;
         Layout::array::<T>(capacity)
             .and_then(|layout| layout.align_to(OWNED_ALLOCATOR.alignment()))
             .map_err(|_| Overflow::for_type::<T>(nrows, ncols))?;
-        Ok(Self {
-            nrows,
-            ncols,
-            _elem: PhantomData,
-        })
+        Ok(Self { nrows, ncols })
     }
 
     // ── Query helpers ────────────────────────────────────────────────
@@ -258,7 +253,7 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRepr<T, GROU
     }
 
     /// Verify that `slice` has exactly `self.storage_len()` elements.
-    fn check_slice(&self, slice: &[T]) -> Result<(), SliceError> {
+    fn check_slice<T>(&self, slice: &[T]) -> Result<(), SliceError> {
         let cap = self.storage_len();
         if slice.len() != cap {
             Err(SliceError::LengthMismatch {
@@ -270,29 +265,14 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRepr<T, GROU
         }
     }
 
-    /// Helper: wrap a 64-byte aligned `Poly<[T], AlignedAllocator>` into a [`Mat`]
-    /// without any further checks.
-    ///
-    /// # Safety
-    ///
-    /// `p.len()` must equal `self.storage_len()` and `p` must have been allocated with
-    /// [`OWNED_ALLOCATOR`].
-    unsafe fn poly_to_mat(self, p: Poly<[T], AlignedAllocator>) -> Mat<Self> {
-        debug_assert_eq!(p.len(), self.storage_len(), "safety contract violated");
-        debug_assert_eq!(p.allocator().alignment(), OWNED_ALLOCATOR.alignment());
-
-        let (ptr, _alloc) = Poly::into_raw(p);
-
-        // SAFETY: `ptr` is properly aligned and compatible with our layout, and
-        // `ReprOwned::drop` reconstructs the `Poly` with `OWNED_ALLOCATOR`.
-        unsafe { Mat::from_raw_parts(self, ptr.cast::<u8>()) }
-    }
-
-    fn alloc_layout(&self) -> Layout {
-        #[expect(clippy::expect_used, reason = "validated in BlockTransposedRepr::new")]
+    fn alloc_layout<T>(&self) -> Layout {
+        #[expect(
+            clippy::expect_used,
+            reason = "validated in BlockTransposedLayout::new"
+        )]
         Layout::array::<T>(self.storage_len())
             .and_then(|layout| layout.align_to(OWNED_ALLOCATOR.alignment()))
-            .expect("layout validated during BlockTransposedRepr construction")
+            .expect("layout validated during BlockTransposedLayout construction")
     }
 }
 
@@ -482,190 +462,89 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> std::ops::IndexMut<usize>
 }
 
 // ════════════════════════════════════════════════════════════════════
-// Repr / ReprMut / ReprOwned
+// Dense storage
 // ════════════════════════════════════════════════════════════════════
 
-// SAFETY: `get_row` produces a valid `Row` for valid indices. The layout
-// reports the correct capacity for the block-transposed backing allocation.
-unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> Repr
-    for BlockTransposedRepr<T, GROUP, PACK>
+/// Storage and validated logical dimensions shared by the owned and borrowed types.
+///
+/// The dense slice includes all padding. Logical rows are strided; only individual
+/// physical blocks can be interpreted as row-major matrices.
+#[derive(Debug, Clone, Copy)]
+struct BlockTransposedBase<D, const GROUP: usize, const PACK: usize> {
+    layout: BlockTransposedLayout<GROUP, PACK>,
+    data: D,
+}
+
+impl<D: DenseData, const GROUP: usize, const PACK: usize> BlockTransposedBase<D, GROUP, PACK>
+where
+    D::Elem: Copy,
 {
-    type Row<'a>
-        = Row<'a, T, GROUP, PACK>
-    where
-        Self: 'a;
-
-    fn nrows(&self) -> usize {
-        self.nrows
+    fn new(layout: BlockTransposedLayout<GROUP, PACK>, data: D) -> Result<Self, SliceError> {
+        layout.check_slice(data.as_slice())?;
+        Ok(Self { layout, data })
     }
 
-    fn layout(&self) -> Result<Layout, LayoutError> {
-        Ok(Layout::array::<T>(self.storage_len())?)
-    }
-
-    unsafe fn get_row<'a>(self, ptr: NonNull<u8>, i: usize) -> Self::Row<'a> {
-        debug_assert!(i < self.nrows);
-
-        // When ncols == 0 the backing allocation is zero-sized, so we must not
-        // compute any pointer offset.  Return a dangling base instead.
-        if self.ncols == 0 {
-            return Row {
-                // SAFETY: The row is empty (ncols == 0) so the pointer will never be
-                // dereferenced. A dangling `NonNull` satisfies the non-null invariant.
-                base: unsafe { SlicePtr::new_unchecked(NonNull::dangling()) },
-                ncols: 0,
-            };
-        }
-
-        let base_ptr = ptr.as_ptr().cast::<T>();
-        let offset = linear_index::<GROUP, PACK>(i, 0, self.ncols);
-
-        // SAFETY: The caller asserts `i < self.nrows()`. The backing allocation has at
-        // least `self.storage_len()` elements, so the computed offset is in bounds.
-        let row_base = unsafe { base_ptr.add(offset) };
-
-        Row {
-            // SAFETY: `row_base` is derived from a `NonNull<u8>` with a valid offset,
-            // so it is non-null. The lifetime is tied to the caller's `'a`.
-            base: unsafe { SlicePtr::new_unchecked(NonNull::new_unchecked(row_base)) },
-            ncols: self.ncols,
+    fn as_view(&self) -> BlockTransposedBase<&[D::Elem], GROUP, PACK> {
+        BlockTransposedBase {
+            layout: self.layout,
+            data: self.data.as_slice(),
         }
     }
-}
 
-// SAFETY: `get_row_mut` produces a valid `RowMut`. Disjoint row indices
-// produce disjoint base pointers because each row within a block starts at a unique
-// offset modulo GROUP.
-unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> ReprMut
-    for BlockTransposedRepr<T, GROUP, PACK>
-{
-    type RowMut<'a>
-        = RowMut<'a, T, GROUP, PACK>
-    where
-        Self: 'a;
-
-    unsafe fn get_row_mut<'a>(self, ptr: NonNull<u8>, i: usize) -> Self::RowMut<'a> {
-        debug_assert!(i < self.nrows);
-
-        // When ncols == 0 the backing allocation is zero-sized, so we must not
-        // compute any pointer offset.  Return a dangling base instead.
-        if self.ncols == 0 {
-            return RowMut {
-                // SAFETY: The row is empty (ncols == 0) so the pointer will never be
-                // dereferenced. A dangling `NonNull` satisfies the non-null invariant.
-                base: unsafe { MutSlicePtr::new_unchecked(NonNull::dangling()) },
-                ncols: 0,
-            };
+    fn get_row(&self, i: usize) -> Option<Row<'_, D::Elem, GROUP, PACK>> {
+        if i >= self.layout.nrows() {
+            return None;
         }
 
-        let base_ptr = ptr.as_ptr().cast::<T>();
-        let offset = linear_index::<GROUP, PACK>(i, 0, self.ncols);
+        let ncols = self.layout.ncols();
+        let offset = if ncols == 0 {
+            0
+        } else {
+            linear_index::<GROUP, PACK>(i, 0, ncols)
+        };
+        Some(Row {
+            // SAFETY: The validated layout places every element of this logical row
+            // within the slice; the shared borrow supplies the returned lifetime.
+            base: unsafe {
+                SlicePtr::new_unchecked(NonNull::from(&self.data.as_slice()[offset..]).cast())
+            },
+            ncols,
+        })
+    }
+}
 
-        // SAFETY: `i < self.nrows` (debug-asserted) guarantees the offset is within
-        // the backing allocation. Same reasoning as `get_row`.
-        let row_base = unsafe { base_ptr.add(offset) };
-
-        RowMut {
-            // SAFETY: `row_base` is derived from a `NonNull<u8>` with a valid offset,
-            // so it is non-null. The lifetime is tied to the caller's `'a`.
-            base: unsafe { MutSlicePtr::new_unchecked(NonNull::new_unchecked(row_base)) },
-            ncols: self.ncols,
+impl<D: MutDenseData, const GROUP: usize, const PACK: usize> BlockTransposedBase<D, GROUP, PACK>
+where
+    D::Elem: Copy,
+{
+    fn as_view_mut(&mut self) -> BlockTransposedBase<&mut [D::Elem], GROUP, PACK> {
+        BlockTransposedBase {
+            layout: self.layout,
+            data: self.data.as_mut_slice(),
         }
     }
-}
 
-// SAFETY: Memory is deallocated by reconstructing the `Poly<[T], AlignedAllocator>` that
-// was created during `NewOwned` / `NewCloned`.
-unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> ReprOwned
-    for BlockTransposedRepr<T, GROUP, PACK>
-{
-    unsafe fn drop(self, ptr: NonNull<u8>) {
-        // SAFETY: `ptr` was obtained from `Poly::into_raw` with length `self.storage_len()`
-        // and `OWNED_ALLOCATOR`.
-        unsafe {
-            let slice_ptr = NonNull::new_unchecked(std::ptr::slice_from_raw_parts_mut(
-                ptr.cast::<T>().as_ptr(),
-                self.storage_len(),
-            ));
-            let _ = Poly::from_raw(slice_ptr, OWNED_ALLOCATOR);
+    fn get_row_mut(&mut self, i: usize) -> Option<RowMut<'_, D::Elem, GROUP, PACK>> {
+        if i >= self.layout.nrows() {
+            return None;
         }
-    }
-}
 
-// ════════════════════════════════════════════════════════════════════
-// Constructors
-// ════════════════════════════════════════════════════════════════════
-
-// SAFETY: The returned `Mat` contains a `Poly` with exactly `self.storage_len()` elements
-// allocated with `OWNED_ALLOCATOR`.
-unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> NewOwned<T>
-    for BlockTransposedRepr<T, GROUP, PACK>
-{
-    type Error = crate::error::Infallible;
-
-    fn new_owned(self, value: T) -> Result<Mat<Self>, Self::Error> {
-        let p = Poly::broadcast(value, self.storage_len(), OWNED_ALLOCATOR)
-            .unwrap_or_else(|_| std::alloc::handle_alloc_error(self.alloc_layout()));
-
-        // SAFETY: By construction, `p.len() == self.storage_len()` and `p` was allocated
-        // with `OWNED_ALLOCATOR`.
-        Ok(unsafe { self.poly_to_mat(p) })
-    }
-}
-
-// SAFETY: This safely re-uses `<Self as NewOwned<T>>`.
-unsafe impl<T: Copy + Default, const GROUP: usize, const PACK: usize> NewOwned<Defaulted>
-    for BlockTransposedRepr<T, GROUP, PACK>
-{
-    type Error = crate::error::Infallible;
-
-    fn new_owned(self, _: Defaulted) -> Result<Mat<Self>, Self::Error> {
-        self.new_owned(T::default())
-    }
-}
-
-impl<T: Copy, const GROUP: usize, const PACK: usize> NewCloned
-    for BlockTransposedRepr<T, GROUP, PACK>
-{
-    fn new_cloned(v: MatRef<'_, Self>) -> Mat<Self> {
-        let repr = *v.repr();
-        let p = Poly::from_iter(
-            BlockTransposedRef::new(v).as_slice().iter().copied(),
-            OWNED_ALLOCATOR,
-        )
-        .unwrap_or_else(|_| std::alloc::handle_alloc_error(repr.alloc_layout()));
-
-        // SAFETY: `p` was copied from the complete backing allocation and therefore
-        // has exactly `repr.storage_len()` elements, allocated with `OWNED_ALLOCATOR`.
-        unsafe { repr.poly_to_mat(p) }
-    }
-}
-
-// SAFETY: This checks slice length against storage_len.
-unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> NewRef<T>
-    for BlockTransposedRepr<T, GROUP, PACK>
-{
-    type Error = SliceError;
-
-    fn new_ref(self, data: &[T]) -> Result<MatRef<'_, Self>, Self::Error> {
-        self.check_slice(data)?;
-
-        // SAFETY: `check_slice` verified the length.
-        Ok(unsafe { MatRef::from_raw_parts(self, utils::as_nonnull(data).cast::<u8>()) })
-    }
-}
-
-// SAFETY: This checks slice length against storage_len.
-unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> NewMut<T>
-    for BlockTransposedRepr<T, GROUP, PACK>
-{
-    type Error = SliceError;
-
-    fn new_mut(self, data: &mut [T]) -> Result<MatMut<'_, Self>, Self::Error> {
-        self.check_slice(data)?;
-
-        // SAFETY: `check_slice` verified the length.
-        Ok(unsafe { MatMut::from_raw_parts(self, utils::as_nonnull_mut(data).cast::<u8>()) })
+        let ncols = self.layout.ncols();
+        let offset = if ncols == 0 {
+            0
+        } else {
+            linear_index::<GROUP, PACK>(i, 0, ncols)
+        };
+        Some(RowMut {
+            // SAFETY: The validated layout places this row within the slice. The
+            // exclusive borrow prevents any overlapping access for the returned lifetime.
+            base: unsafe {
+                MutSlicePtr::new_unchecked(
+                    NonNull::from(&mut self.data.as_mut_slice()[offset..]).cast(),
+                )
+            },
+            ncols,
+        })
     }
 }
 
@@ -716,9 +595,9 @@ macro_rules! delegate_to_ref {
 ///
 /// - [`Row`] — a `Copy` handle supporting `Index<usize>` and `.iter()`.
 /// - [`RowMut`] — a mutable handle supporting `IndexMut<usize>`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BlockTransposed<T: Copy, const GROUP: usize, const PACK: usize = 1> {
-    data: Mat<BlockTransposedRepr<T, GROUP, PACK>>,
+    data: BlockTransposedBase<Poly<[T], AlignedAllocator>, GROUP, PACK>,
 }
 
 /// A shared (immutable) view of a block-transposed matrix.
@@ -726,39 +605,39 @@ pub struct BlockTransposed<T: Copy, const GROUP: usize, const PACK: usize = 1> {
 /// Created by [`BlockTransposed::as_view`].
 #[derive(Debug, Clone, Copy)]
 pub struct BlockTransposedRef<'a, T: Copy, const GROUP: usize, const PACK: usize = 1> {
-    data: MatRef<'a, BlockTransposedRepr<T, GROUP, PACK>>,
+    data: BlockTransposedBase<&'a [T], GROUP, PACK>,
 }
 
 /// A mutable view of a block-transposed matrix.
 ///
 /// Created by [`BlockTransposed::as_view_mut`].
 pub struct BlockTransposedMut<'a, T: Copy, const GROUP: usize, const PACK: usize = 1> {
-    data: MatMut<'a, BlockTransposedRepr<T, GROUP, PACK>>,
+    data: BlockTransposedBase<&'a mut [T], GROUP, PACK>,
 }
 
 // ── BlockTransposedRef (core read implementations) ───────────────
 
 impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRef<'a, T, GROUP, PACK> {
-    fn new(data: MatRef<'a, BlockTransposedRepr<T, GROUP, PACK>>) -> Self {
+    fn new(data: BlockTransposedBase<&'a [T], GROUP, PACK>) -> Self {
         Self { data }
     }
 
     /// Returns the number of logical rows.
     #[inline]
     pub fn nrows(&self) -> usize {
-        self.data.repr().nrows()
+        self.data.layout.nrows()
     }
 
     /// Returns the number of logical columns (dimensionality).
     #[inline]
     pub fn ncols(&self) -> usize {
-        self.data.repr().ncols()
+        self.data.layout.ncols()
     }
 
     /// Returns the number of physical (padded) columns.
     #[inline]
     pub fn padded_ncols(&self) -> usize {
-        self.data.repr().padded_ncols()
+        self.data.layout.padded_ncols()
     }
 
     /// Group size (blocking factor `GROUP`).
@@ -779,20 +658,20 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRef<'a, 
     /// Number of completely full blocks.
     #[inline]
     pub fn full_blocks(&self) -> usize {
-        self.data.repr().full_blocks()
+        self.data.layout.full_blocks()
     }
 
     /// Total number of blocks including any partially-filled tail.
     #[inline]
     pub fn num_blocks(&self) -> usize {
-        self.data.repr().num_blocks()
+        self.data.layout.num_blocks()
     }
 
     /// Number of valid elements in the last partially-full block, or 0 if all
     /// blocks are full.
     #[inline]
     pub fn remainder(&self) -> usize {
-        self.data.repr().remainder()
+        self.data.layout.remainder()
     }
 
     /// Total number of logical rows rounded up to the next multiple of `GROUP`.
@@ -801,13 +680,13 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRef<'a, 
     /// including zero-padded rows in the last (possibly partial) block.
     #[inline]
     pub fn padded_nrows(&self) -> usize {
-        self.data.repr().padded_nrows()
+        self.data.layout.padded_nrows()
     }
 
     /// Return a raw typed pointer to the start of the backing data.
     #[inline]
     pub fn as_ptr(&self) -> *const T {
-        self.data.as_raw_ptr().cast::<T>()
+        self.data.data.as_ptr()
     }
 
     /// Return the backing data as a shared slice.
@@ -816,9 +695,7 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRef<'a, 
     /// for partial blocks and column-group alignment.
     #[inline]
     pub fn as_slice(&self) -> &'a [T] {
-        let len = self.data.repr().storage_len();
-        // SAFETY: The backing allocation has exactly `storage_len()` elements of type T.
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), len) }
+        self.data.data
     }
 
     /// Return a pointer to the start of the given block.
@@ -836,7 +713,7 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRef<'a, 
     pub unsafe fn block_ptr_unchecked(&self, block: usize) -> *const T {
         debug_assert!(block < self.num_blocks());
         // SAFETY: Caller asserts `block < self.num_blocks()`.
-        unsafe { self.as_ptr().add(self.data.repr().block_offset(block)) }
+        unsafe { self.as_ptr().add(self.data.layout.block_offset(block)) }
     }
 
     /// Return a view over a full block as a [`rowmajor::Ref`].
@@ -851,11 +728,9 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRef<'a, 
     #[expect(clippy::expect_used)]
     pub fn block(&self, block: usize) -> rowmajor::Ref<'a, T> {
         assert!(block < self.full_blocks());
-        let offset = self.data.repr().block_offset(block);
-        let stride = self.data.repr().block_stride();
-        // SAFETY: `block < full_blocks()` (asserted above) guarantees
-        // `offset + stride` is within the backing allocation.
-        let data: &[T] = unsafe { std::slice::from_raw_parts(self.as_ptr().add(offset), stride) };
+        let offset = self.data.layout.block_offset(block);
+        let stride = self.data.layout.block_stride();
+        let data = &self.as_slice()[offset..offset + stride];
         rowmajor::Ref::try_from_data(data, self.padded_ncols() / PACK, GROUP * PACK)
             .expect("base data should have been sized correctly")
     }
@@ -870,12 +745,9 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRef<'a, 
         if self.remainder() == 0 {
             None
         } else {
-            let offset = self.data.repr().block_offset(self.full_blocks());
-            let stride = self.data.repr().block_stride();
-            // SAFETY: The remainder block exists (`remainder() != 0`),
-            // so `offset + stride` is within the backing allocation.
-            let data: &[T] =
-                unsafe { std::slice::from_raw_parts(self.as_ptr().add(offset), stride) };
+            let offset = self.data.layout.block_offset(self.full_blocks());
+            let stride = self.data.layout.block_stride();
+            let data = &self.as_slice()[offset..offset + stride];
             Some(
                 rowmajor::Ref::try_from_data(data, self.padded_ncols() / PACK, GROUP * PACK)
                     .expect("base data should have been sized correctly"),
@@ -915,7 +787,7 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRef<'a, 
 // ── BlockTransposedMut ───────────────────────────────────────────
 
 impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedMut<'a, T, GROUP, PACK> {
-    fn new(data: MatMut<'a, BlockTransposedRepr<T, GROUP, PACK>>) -> Self {
+    fn new(data: BlockTransposedBase<&'a mut [T], GROUP, PACK>) -> Self {
         Self { data }
     }
 
@@ -977,10 +849,8 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedMut<'a, 
         self.reborrow_mut().mut_slice_inner()
     }
 
-    fn mut_slice_inner(mut self) -> &'a mut [T] {
-        let len = self.data.repr().storage_len();
-        // SAFETY: We own exclusive access through `self`.
-        unsafe { std::slice::from_raw_parts_mut(self.data.as_raw_mut_ptr().cast::<T>(), len) }
+    fn mut_slice_inner(self) -> &'a mut [T] {
+        self.data.data
     }
 
     /// Return a mutable view over a full block.
@@ -993,19 +863,13 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedMut<'a, 
     }
 
     #[expect(clippy::expect_used)]
-    fn block_mut_inner(mut self, block: usize) -> rowmajor::Mut<'a, T> {
-        let repr = *self.data.repr();
+    fn block_mut_inner(self, block: usize) -> rowmajor::Mut<'a, T> {
+        let repr = self.data.layout;
         assert!(block < repr.full_blocks());
         let offset = repr.block_offset(block);
         let stride = repr.block_stride();
         let pncols = repr.padded_ncols();
-        // SAFETY: `block < full_blocks()`, so the range is within the allocation.
-        let data: &mut [T] = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.data.as_raw_mut_ptr().cast::<T>().add(offset),
-                stride,
-            )
-        };
+        let data = &mut self.data.data[offset..offset + stride];
         rowmajor::Mut::try_from_data(data, pncols / PACK, GROUP * PACK)
             .expect("base data should have been sized correctly")
     }
@@ -1017,21 +881,15 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedMut<'a, 
     }
 
     #[expect(clippy::expect_used)]
-    fn remainder_block_mut_inner(mut self) -> Option<rowmajor::Mut<'a, T>> {
-        let repr = *self.data.repr();
+    fn remainder_block_mut_inner(self) -> Option<rowmajor::Mut<'a, T>> {
+        let repr = self.data.layout;
         if repr.remainder() == 0 {
             None
         } else {
             let offset = repr.block_offset(repr.full_blocks());
             let stride = repr.block_stride();
             let pncols = repr.padded_ncols();
-            // SAFETY: Remainder block exists, so the range is within the allocation.
-            let data: &mut [T] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.data.as_raw_mut_ptr().cast::<T>().add(offset),
-                    stride,
-                )
-            };
+            let data = &mut self.data.data[offset..offset + stride];
             Some(
                 rowmajor::Mut::try_from_data(data, pncols / PACK, GROUP * PACK)
                     .expect("base data should have been sized correctly"),
@@ -1048,7 +906,7 @@ impl<'a, T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedMut<'a, 
     // ── Private helpers ──────────────────────────────────────────
 
     fn reborrow_mut(&mut self) -> BlockTransposedMut<'_, T, GROUP, PACK> {
-        BlockTransposedMut::new(self.data.reborrow_mut())
+        BlockTransposedMut::new(self.data.as_view_mut())
     }
 }
 
@@ -1127,6 +985,17 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> BlockTransposed<T, GROUP, P
     }
 }
 
+impl<T: Copy, const GROUP: usize, const PACK: usize> Clone for BlockTransposed<T, GROUP, PACK> {
+    fn clone(&self) -> Self {
+        let layout = self.data.layout;
+        let data = Poly::from_iter(self.as_slice().iter().copied(), OWNED_ALLOCATOR)
+            .unwrap_or_else(|_| std::alloc::handle_alloc_error(layout.alloc_layout::<T>()));
+        Self {
+            data: BlockTransposedBase { layout, data },
+        }
+    }
+}
+
 // ── Reborrow ─────────────────────────────────────────────────────
 
 impl<'this, T: Copy, const GROUP: usize, const PACK: usize> Reborrow<'this>
@@ -1148,10 +1017,18 @@ impl<T: Copy + Default, const GROUP: usize, const PACK: usize> BlockTransposed<T
     /// # Errors
     ///
     /// Returns [`Overflow`] if the padded dimensions exceed the allocation budget.
+    #[expect(
+        clippy::expect_used,
+        reason = "allocation uses the validated storage length"
+    )]
     pub fn try_new(nrows: usize, ncols: usize) -> Result<Self, Overflow> {
-        let repr = BlockTransposedRepr::<T, GROUP, PACK>::new(nrows, ncols)?;
-        let Ok(data) = Mat::new(repr, Defaulted);
-        Ok(Self { data })
+        let layout = BlockTransposedLayout::<GROUP, PACK>::new::<T>(nrows, ncols)?;
+        let data = Poly::broadcast(T::default(), layout.storage_len(), OWNED_ALLOCATOR)
+            .unwrap_or_else(|_| std::alloc::handle_alloc_error(layout.alloc_layout::<T>()));
+        Ok(Self {
+            data: BlockTransposedBase::new(layout, data)
+                .expect("allocation matches the block-transposed layout"),
+        })
     }
 
     /// Construct a block-transposed matrix by copying data from a [`Strided`].
@@ -1174,7 +1051,7 @@ impl<T: Copy + Default, const GROUP: usize, const PACK: usize> BlockTransposed<T
         let ncols = v.ncols();
         let mut mat = Self::try_new(nrows, ncols)?;
 
-        let repr = *mat.data.repr();
+        let repr = mat.data.layout;
         let num_blocks = repr.num_blocks();
         let pncols = repr.padded_ncols();
         let num_col_groups = pncols / PACK;
@@ -1182,7 +1059,7 @@ impl<T: Copy + Default, const GROUP: usize, const PACK: usize> BlockTransposed<T
         // Walk the backing allocation in physical order so that writes are
         // sequential. The allocation is default-initialized, so padding positions
         // already hold `T::default()` and can be skipped.
-        let mut dst = mat.data.as_raw_mut_ptr().cast::<T>();
+        let mut dst = mat.data.data.as_mut_ptr();
         for block in 0..num_blocks {
             let row_base = block * GROUP;
             for cg in 0..num_col_groups {
@@ -2017,18 +1894,18 @@ mod tests {
         assert_sync::<RowMut<'_, i32, 4, 4>>();
     }
 
-    // ── NewRef / NewMut from raw slices ─────────────────────────────
+    // ── Borrowed dense storage ──────────────────────────────────────
 
     #[test]
     fn test_new_ref_and_new_mut() {
         let nrows = 5;
         let ncols = 3;
-        let repr = BlockTransposedRepr::<f32, 4>::new(nrows, ncols).unwrap();
+        let layout = BlockTransposedLayout::<4, 1>::new::<f32>(nrows, ncols).unwrap();
 
         let mat = BlockTransposed::<f32, 4>::try_new(nrows, ncols).unwrap();
         let raw: &[f32] = mat.as_slice();
 
-        let mat_ref = BlockTransposedRef::new(repr.new_ref(raw).unwrap());
+        let mat_ref = BlockTransposedRef::new(BlockTransposedBase::new(layout, raw).unwrap());
         assert_eq!(mat_ref.nrows(), nrows);
         assert_eq!(mat_ref.ncols(), ncols);
         for row in 0..nrows {
@@ -2038,14 +1915,64 @@ mod tests {
         }
 
         let mut buf = raw.to_vec();
-        let mat_mut = BlockTransposedMut::new(repr.new_mut(&mut buf).unwrap());
+        let mat_mut =
+            BlockTransposedMut::new(BlockTransposedBase::new(layout, buf.as_mut_slice()).unwrap());
         assert_eq!(mat_mut.nrows(), nrows);
         assert_eq!(mat_mut.ncols(), ncols);
 
         // Wrong-length slice should fail.
         let mut short = vec![0.0_f32; 2];
-        assert!(repr.new_ref(&short).is_err());
-        assert!(repr.new_mut(&mut short).is_err());
+        assert!(BlockTransposedBase::new(layout, short.as_slice()).is_err());
+        assert!(BlockTransposedBase::new(layout, short.as_mut_slice()).is_err());
+        let mut long = vec![0.0_f32; raw.len() + 1];
+        assert!(BlockTransposedBase::new(layout, long.as_slice()).is_err());
+        assert!(BlockTransposedBase::new(layout, long.as_mut_slice()).is_err());
+    }
+
+    #[test]
+    fn shared_views_retain_storage_lifetime() {
+        fn backing<'a>(view: BlockTransposedRef<'a, f32, 4, 2>) -> &'a [f32] {
+            view.as_slice()
+        }
+        fn block<'a>(view: BlockTransposedRef<'a, f32, 4, 2>) -> rowmajor::Ref<'a, f32> {
+            view.block(0)
+        }
+        fn remainder<'a>(view: BlockTransposedRef<'a, f32, 4, 2>) -> rowmajor::Ref<'a, f32> {
+            view.remainder_block().unwrap()
+        }
+
+        let mat = BlockTransposed::<f32, 4, 2>::try_new(5, 3).unwrap();
+        assert_eq!(backing(mat.as_view()).as_ptr(), mat.as_ptr());
+        assert_eq!(block(mat.as_view()).as_slice(), &mat.as_slice()[..16]);
+        assert_eq!(remainder(mat.as_view()).as_slice(), &mat.as_slice()[16..]);
+    }
+
+    #[test]
+    fn mutable_slice_views_preserve_padding_and_reborrows() {
+        let layout = BlockTransposedLayout::<4, 2>::new::<i32>(5, 3).unwrap();
+        let mut raw = vec![-1; layout.storage_len()];
+        {
+            let mut view = BlockTransposedMut::new(
+                BlockTransposedBase::new(layout, raw.as_mut_slice()).unwrap(),
+            );
+            view.get_row_mut(4).unwrap().set(2, 42);
+            assert_eq!(view.as_view().get_element(4, 2), 42);
+            view.block_mut(0).row_mut(0)[0] = 7;
+            assert_eq!(view.get_element(0, 0), 7);
+            view.remainder_block_mut().unwrap().row_mut(1)[0] = 9;
+            assert_eq!(view.get_element(4, 2), 9);
+            // Borrowing does not initialize or overwrite padding.
+            assert_eq!(view.as_slice()[19], -1);
+            view.as_mut_slice()[19] = 11;
+        }
+        assert_eq!(raw[19], 11);
+
+        let mut owned = BlockTransposed::<i32, 4, 2>::try_new(5, 3).unwrap();
+        owned.as_mut_slice().copy_from_slice(&raw);
+        let mut cloned = owned.clone();
+        assert_eq!(cloned.as_slice(), raw);
+        cloned.get_row_mut(4).unwrap().set(2, 100);
+        assert_eq!(owned.get_element(4, 2), 9);
     }
 
     // ── Row view edge cases ─────────────────────────────────────────
@@ -2221,7 +2148,7 @@ mod tests {
 
         // A byte count within `isize::MAX` that overflows once rounded to 64-byte alignment
         // must also be rejected up front.
-        assert!(BlockTransposedRepr::<u8, 1>::new(1, isize::MAX as usize).is_err());
+        assert!(BlockTransposedLayout::<1, 1>::new::<u8>(1, isize::MAX as usize).is_err());
     }
 
     #[test]
@@ -2246,31 +2173,30 @@ mod tests {
     // ── Concurrent multi-row mutation ───────────────────────────────
 
     #[test]
-    fn test_concurrent_row_mutation() {
+    fn test_concurrent_block_mutation() {
         const GROUP: usize = 8;
         const PACK: usize = 2;
 
-        let (nrows, ncols, num_threads) = if cfg!(miri) { (8, 4, 2) } else { (64, 16, 4) };
+        let (nrows, ncols, num_threads) = if cfg!(miri) { (16, 4, 2) } else { (64, 16, 4) };
 
         let mut mat = BlockTransposed::<f32, GROUP, PACK>::try_new(nrows, ncols).unwrap();
-        let rows: Vec<RowMut<'_, f32, GROUP, PACK>> = mat.data.rows_mut().collect();
         let rows_per_thread = nrows / num_threads;
-        let mut rows = rows.into_boxed_slice();
+        let layout =
+            BlockTransposedLayout::<GROUP, PACK>::new::<f32>(rows_per_thread, ncols).unwrap();
 
         std::thread::scope(|s| {
-            let mut remaining = &mut rows[..];
-            for thread_id in 0..num_threads {
-                let chunk_len = if thread_id == num_threads - 1 {
-                    remaining.len()
-                } else {
-                    rows_per_thread
-                };
-                let (chunk, rest) = remaining.split_at_mut(chunk_len);
-                remaining = rest;
+            for (thread_id, chunk) in mat
+                .as_mut_slice()
+                .chunks_mut(layout.storage_len())
+                .enumerate()
+            {
                 let start_row = thread_id * rows_per_thread;
 
                 s.spawn(move || {
-                    for (offset, row_view) in chunk.iter_mut().enumerate() {
+                    let mut view =
+                        BlockTransposedMut::new(BlockTransposedBase::new(layout, chunk).unwrap());
+                    for offset in 0..rows_per_thread {
+                        let mut row_view = view.get_row_mut(offset).unwrap();
                         let row = start_row + offset;
                         for col in 0..ncols {
                             let value = (thread_id * 10000 + row * 100 + col) as f32;

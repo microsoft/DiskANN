@@ -536,6 +536,23 @@ where
     }
 }
 
+// SAFETY: A Poly slice retains the same initialized allocation and length throughout
+// a shared borrow.
+unsafe impl<T, A: AllocatorCore> diskann_utils::views::DenseData for Poly<[T], A> {
+    type Elem = T;
+
+    fn as_slice(&self) -> &[T] {
+        self
+    }
+}
+
+// SAFETY: DerefMut provides exclusive access to exactly the slice returned by as_slice.
+unsafe impl<T, A: AllocatorCore> diskann_utils::views::MutDenseData for Poly<[T], A> {
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self
+    }
+}
+
 ///////////////
 // From Iter //
 ///////////////
