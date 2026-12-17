@@ -40,6 +40,7 @@ pub use diverse::{Diverse, DiverseSearchParams};
 
 pub mod record;
 pub(crate) mod scratch;
+pub use scratch::VisitedSet;
 
 /// Perform a search using a [`SearchAccessor`], passing the result to `output` after
 /// post-processing.
