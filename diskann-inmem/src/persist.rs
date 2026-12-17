@@ -1,3 +1,8 @@
+/*
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT license.
+ */
+
 //! Slot layout, guarded compaction and graph I/O shared by representations and ID maps.
 
 use std::io::{Read, Seek, SeekFrom, Write};
