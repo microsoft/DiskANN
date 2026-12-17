@@ -22,7 +22,7 @@ use std::io::{BufReader, Seek, SeekFrom};
 
 use crate::{
     Number, Version,
-    load::{Loadable, Loader, Result, error},
+    load::{Loadable, Result, ValueLoader, error},
     save,
 };
 
@@ -164,7 +164,7 @@ impl<'a> Context<'a> {
     /// loader are propagated unchanged.
     pub fn load_with<L>(&self, loader: L) -> Result<L::Value>
     where
-        L: Loader<'a>,
+        L: ValueLoader<'a>,
     {
         loader.load(self.clone())
     }
@@ -326,7 +326,7 @@ impl<'a> Object<'a> {
     /// loader are propagated unchanged.
     pub fn field_with<L>(&self, key: &str, loader: L) -> Result<L::Value>
     where
-        L: Loader<'a>,
+        L: ValueLoader<'a>,
     {
         self.child(key)?.load_with(loader)
     }
@@ -468,6 +468,57 @@ mod tests {
     struct TestContext;
 
     #[test]
+    fn object_loaders_dispatch_each_node_independently() {
+        use crate::load::Loader;
+
+        struct Parent;
+        struct Child(String);
+
+        impl Loader<'_> for Parent {
+            type Value = String;
+            const VERSION: Version = Version::new(1, 0);
+
+            fn load(self, object: Object<'_>) -> Result<String> {
+                object.field_with("child", Child("prefix:".into()))
+            }
+        }
+
+        impl Loader<'_> for Child {
+            type Value = String;
+            const VERSION: Version = Version::new(2, 0);
+
+            fn load(self, object: Object<'_>) -> Result<String> {
+                Ok(self.0 + object.field::<&str>("name")?)
+            }
+
+            fn load_legacy(self, object: Object<'_>) -> Result<String> {
+                if object.version() != Version::new(1, 0) {
+                    return Err(error::Kind::UnknownVersion.into());
+                }
+                Ok(self.0 + object.field::<&str>("old_name")?)
+            }
+        }
+
+        for (version, field) in [(Child::VERSION, "name"), (Version::new(1, 0), "old_name")] {
+            let mut child = save::Record::empty();
+            child.insert(field, "value").unwrap();
+            let mut record = save::Record::empty();
+            record.insert("child", child.into_value(version)).unwrap();
+            let value = record.into_value(Parent::VERSION);
+            let context = Context::new(&TestContext, &value);
+            assert_eq!(context.load_with(Parent).unwrap(), "prefix:value");
+        }
+
+        let mut record = save::Record::empty();
+        record.insert("child", 1u32).unwrap();
+        let value = record.into_value(Child::VERSION);
+        let context = Context::new(&TestContext, &value);
+        assert!(!context.load_with(Parent).unwrap_err().is_recoverable());
+        let scalar = context.as_object().unwrap().child("child").unwrap();
+        assert!(scalar.load_with(Parent).unwrap_err().is_recoverable());
+    }
+
+    #[test]
     fn variant_requires_one_tag_and_a_typed_payload() {
         assert!(save::Record::variant("$reserved", ()).is_err());
         let version = Version::new(0, 1);
@@ -502,7 +553,7 @@ mod tests {
     // Test: A loader that appends loaded strings to a vector.
     struct Append<'r>(&'r mut Vec<String>);
 
-    impl Loader<'_> for Append<'_> {
+    impl ValueLoader<'_> for Append<'_> {
         type Value = ();
 
         fn load(self, context: Context<'_>) -> Result<Self::Value> {
@@ -513,7 +564,7 @@ mod tests {
 
     struct Fail(error::Error);
 
-    impl Loader<'_> for Fail {
+    impl ValueLoader<'_> for Fail {
         type Value = ();
 
         fn load(self, _: Context<'_>) -> Result<Self::Value> {
@@ -584,7 +635,7 @@ mod tests {
             prefix: String,
         }
 
-        impl Loader<'_> for TextLoader {
+        impl ValueLoader<'_> for TextLoader {
             type Value = Text;
 
             fn load(mut self, context: Context<'_>) -> Result<Self::Value> {
@@ -595,7 +646,7 @@ mod tests {
 
         impl Loadable<'_> for Text {
             fn load(context: Context<'_>) -> Result<Self> {
-                Loader::load(TextLoader::default(), context)
+                ValueLoader::load(TextLoader::default(), context)
             }
         }
 

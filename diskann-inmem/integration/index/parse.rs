@@ -321,6 +321,8 @@ mod dto {
             pub(in crate::index::parse) knn: usize,
             pub(in crate::index::parse) search_l: usize,
             #[serde(deserialize_with = "Deserialize::deserialize")]
+            pub(in crate::index::parse) max_two_hop_candidates: Option<NonZeroUsize>,
+            #[serde(deserialize_with = "Deserialize::deserialize")]
             pub(in crate::index::parse) beam_width: Option<usize>,
         }
 
@@ -334,21 +336,25 @@ mod dto {
 
         impl Search {
             pub(in crate::index::parse) fn example() -> Self {
+                const TEN: NonZeroUsize = NonZeroUsize::new(10).unwrap();
                 Self {
                     searches: vec![
                         Params {
                             knn: 10,
                             search_l: 50,
+                            max_two_hop_candidates: Some(TEN),
                             beam_width: None,
                         },
                         Params {
                             knn: 10,
                             search_l: 50,
+                            max_two_hop_candidates: Some(TEN),
                             beam_width: Some(3),
                         },
                         Params {
                             knn: 20,
                             search_l: 100,
+                            max_two_hop_candidates: Some(TEN),
                             beam_width: Some(3),
                         },
                     ],
@@ -773,7 +779,7 @@ pub(super) struct CommonFilter<'a> {
 
 #[derive(Debug)]
 pub(super) struct InlineFilter {
-    searches: Vec<(usize, dgs::InlineFilterSearch)>,
+    searches: Vec<(usize, dgs::filtered::InlineFilterSearch)>,
     predicates: InputFile,
     groundtruth: InputFile,
 }
@@ -806,7 +812,9 @@ impl InlineFilter {
             groundtruth.resolve(checker)?;
         }
 
-        fn make(s: dto::inline_filter::Params) -> anyhow::Result<(usize, dgs::InlineFilterSearch)> {
+        fn make(
+            s: dto::inline_filter::Params,
+        ) -> anyhow::Result<(usize, dgs::filtered::InlineFilterSearch)> {
             let dto::inline_filter::Params {
                 knn,
                 search_l,
@@ -819,11 +827,14 @@ impl InlineFilter {
                 Some(dto::inline_filter::AdaptiveL {
                     sample_count,
                     scale_factor,
-                }) => Some(dgs::AdaptiveL::new(sample_count, scale_factor)?),
+                }) => Some(dgs::filtered::AdaptiveL::new(sample_count, scale_factor)?),
                 None => None,
             };
 
-            Ok((knn, dgs::InlineFilterSearch::new(knn_search, adaptive_l)))
+            Ok((
+                knn,
+                dgs::filtered::InlineFilterSearch::new(knn_search, adaptive_l),
+            ))
         }
 
         let me = Self {
@@ -866,7 +877,7 @@ impl InlineFilter {
 
 #[derive(Debug)]
 pub(super) struct MultihopFilter {
-    searches: Vec<(usize, dgs::MultihopFilterSearch)>,
+    searches: Vec<(usize, dgs::filtered::MultihopFilterSearch)>,
     predicates: InputFile,
     groundtruth: InputFile,
 }
@@ -901,14 +912,18 @@ impl MultihopFilter {
 
         fn make(
             s: dto::multihop_filter::Params,
-        ) -> anyhow::Result<(usize, dgs::MultihopFilterSearch)> {
+        ) -> anyhow::Result<(usize, dgs::filtered::MultihopFilterSearch)> {
             let dto::multihop_filter::Params {
                 knn,
                 search_l,
+                max_two_hop_candidates,
                 beam_width,
             } = s;
 
-            let multihop = dgs::MultihopFilterSearch::new(dgs::Knn::new(search_l, beam_width)?);
+            let multihop = dgs::filtered::MultihopFilterSearch::new(
+                dgs::Knn::new(search_l, beam_width)?,
+                max_two_hop_candidates,
+            );
             Ok((knn, multihop))
         }
 
@@ -930,8 +945,9 @@ impl MultihopFilter {
             .iter()
             .map(|(knn, search)| dto::multihop_filter::Params {
                 knn: *knn,
-                search_l: search.inner.l_value().get(),
-                beam_width: Some(search.inner.beam_width().get()),
+                search_l: search.knn().l_value().get(),
+                max_two_hop_candidates: search.max_two_hop_candidates(),
+                beam_width: Some(search.knn().beam_width().get()),
             })
             .collect();
 

@@ -1,0 +1,54 @@
+{
+  "search_directories": [
+    "test_data/yfcc"
+  ],
+  "output_directory": null,
+  "jobs": [
+    {
+      "type": "inmem2-fp-bigann-stream",
+      "content": {
+        "build": {
+          "alpha": 1.2000000476837158,
+          "insert": "single",
+          "l_build": 100,
+          "max_degree": 32,
+          "num_threads": 4,
+          "pruned_degree": 28
+        },
+        "runbook": {
+          "data": "yfcc_10k.fbin",
+          "data_type": "float32",
+          "dataset": "yfcc-10K",
+          "distance": "squared_l2",
+          "groundtruth": "yfcc_runbook_gt",
+          "queries": "yfcc_query_100.fbin",
+          "runbook": "yfcc_runbook.yaml"
+        },
+        "search": {
+          "num_threads": [
+            4
+          ],
+          "reps": 5,
+          "runs": [
+            {
+              "recall_k": 10,
+              "search_l": [
+                10,
+                20,
+                30,
+                40,
+                50,
+                60,
+                70,
+                80,
+                90,
+                100
+              ],
+              "search_n": 10
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

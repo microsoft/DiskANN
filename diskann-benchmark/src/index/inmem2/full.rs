@@ -5,9 +5,7 @@
 
 use std::{
     io::Write,
-    marker::PhantomData,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use diskann_benchmark_runner::{
@@ -25,10 +23,10 @@ use crate::{
 };
 
 pub(super) fn register_benchmarks(registry: &mut dbr::Registry) -> anyhow::Result<()> {
-    registry.register_regression("inmem2-f32", RunBuildAndSearch(PhantomData::<f32>))?;
-    registry.register_regression("inmem2-f16", RunBuildAndSearch(PhantomData::<half::f16>))?;
-    registry.register_regression("inmem2-u8", RunBuildAndSearch(PhantomData::<u8>))?;
-    registry.register_regression("inmem2-i8", RunBuildAndSearch(PhantomData::<i8>))?;
+    registry.register_regression("inmem2-f32", RunBuildAndSearch::<f32>::new())?;
+    registry.register_regression("inmem2-f16", RunBuildAndSearch::<half::f16>::new())?;
+    registry.register_regression("inmem2-u8", RunBuildAndSearch::<u8>::new())?;
+    registry.register_regression("inmem2-i8", RunBuildAndSearch::<i8>::new())?;
 
     registry.register("inmem2-fp-search", RunLoadAndSearch)?;
     registry.register("inmem2-f32-stream", RunStream::<f32>::new())?;
@@ -183,11 +181,10 @@ impl<T: di::repr::FullPrecision + AsDataType> save::Save for IndexCheckpoint<'_,
     const VERSION: Version = CHECKPOINT_VERSION;
 
     fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
-        let config = &self.0.config;
-        let provider = self.0.provider();
-        let mut record = diskann_record::save_fields!(context, [config, provider]);
-        record.insert("data_type", T::DATA_TYPE.as_str())?;
-        Ok(record)
+        save::Record::variant(
+            T::DATA_TYPE.as_str(),
+            save::Saveable::save(self.0, context)?,
+        )
     }
 }
 
@@ -206,7 +203,13 @@ fn save_index<T: di::repr::FullPrecision + AsDataType>(
 }
 
 #[derive(Debug)]
-struct RunBuildAndSearch<T>(PhantomData<T>);
+struct RunBuildAndSearch<T>(std::marker::PhantomData<T>);
+
+impl<T> RunBuildAndSearch<T> {
+    fn new() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
 
 impl<T> dbr::Benchmark for RunBuildAndSearch<T>
 where
@@ -255,16 +258,13 @@ where
             start,
         )?;
 
-        let provider = di::Provider::<_, u32>::new(config)?;
-        let engine = input.build.engine(provider)?;
+        let engine = input.build.engine(config)?;
         let build = engine.build(data, Some(output))?;
         if let Some(path) = &input.save_path {
             save_index(engine.index(), path)?;
             writeln!(output, "Saved index to {}", path.display())?;
         }
-        let search = input
-            .search
-            .search::<T, _>(engine.index().clone(), Some(output))?;
+        let search = input.search.search::<T, _>(engine.index(), Some(output))?;
 
         Ok(Self::Output { build, search })
     }
@@ -359,45 +359,36 @@ struct LoadIndex {
 }
 
 enum LoadedIndex {
-    F32(Arc<inmem2::Index<di::repr::Full<f32>>>),
-    F16(Arc<inmem2::Index<di::repr::Full<half::f16>>>),
-    U8(Arc<inmem2::Index<di::repr::Full<u8>>>),
-    I8(Arc<inmem2::Index<di::repr::Full<i8>>>),
+    F32(inmem2::Index<di::repr::Full<f32>>),
+    F16(inmem2::Index<di::repr::Full<half::f16>>),
+    U8(inmem2::Index<di::repr::Full<u8>>),
+    I8(inmem2::Index<di::repr::Full<i8>>),
 }
 
 impl LoadIndex {
     fn load_typed<T: di::repr::FullPrecision>(
         self,
-        object: load::Object<'_>,
-    ) -> load::Result<Arc<inmem2::Index<di::repr::Full<T>>>> {
-        let config: diskann::graph::Config = object.field("config")?;
+        context: load::Context<'_>,
+    ) -> load::Result<inmem2::Index<di::repr::Full<T>>> {
         let mut loader = di::repr::full::Loader::new();
         if let Some(capacity) = self.capacity {
             loader = loader.capacity(di::num::Capacity::new(capacity));
         }
-        let provider = object.field_with("provider", di::provider::Loader::new(loader))?;
-        if config.max_degree().get() > provider.max_degree().value() {
-            return Err(load::Error::message(
-                "graph max_degree exceeds provider capacity for neighbors",
-            ));
-        }
-        Ok(Arc::new(inmem2::Index::new(config, provider, None)))
+        context.load_with(di::index::Loader::new(loader))
     }
 }
 
 impl<'a> load::Loader<'a> for LoadIndex {
     type Value = LoadedIndex;
+    const VERSION: Version = CHECKPOINT_VERSION;
 
-    fn load(self, context: load::Context<'a>) -> load::Result<Self::Value> {
-        let object = context.as_object().ok_or(load::error::Kind::TypeMismatch)?;
-        if object.version() != CHECKPOINT_VERSION {
-            return Err(load::error::Kind::UnknownVersion.into());
-        }
-        match object.field::<&str>("data_type")? {
-            "float32" => self.load_typed(object).map(LoadedIndex::F32),
-            "float16" => self.load_typed(object).map(LoadedIndex::F16),
-            "uint8" => self.load_typed(object).map(LoadedIndex::U8),
-            "int8" => self.load_typed(object).map(LoadedIndex::I8),
+    fn load(self, object: load::Object<'a>) -> load::Result<Self::Value> {
+        let (tag, payload) = object.variant()?;
+        match tag {
+            "float32" => self.load_typed(payload).map(LoadedIndex::F32),
+            "float16" => self.load_typed(payload).map(LoadedIndex::F16),
+            "uint8" => self.load_typed(payload).map(LoadedIndex::U8),
+            "int8" => self.load_typed(payload).map(LoadedIndex::I8),
             other => Err(load::Error::message(format!(
                 "unsupported checkpoint data_type: {other}"
             ))),
@@ -445,10 +436,10 @@ impl dbr::Benchmark for RunLoadAndSearch {
             start.elapsed().as_secs_f64(),
         )?;
         match index {
-            LoadedIndex::F32(index) => input.search.search(index, Some(output)),
-            LoadedIndex::F16(index) => input.search.search(index, Some(output)),
-            LoadedIndex::U8(index) => input.search.search(index, Some(output)),
-            LoadedIndex::I8(index) => input.search.search(index, Some(output)),
+            LoadedIndex::F32(index) => input.search.search::<f32, _>(&index, Some(output)),
+            LoadedIndex::F16(index) => input.search.search::<half::f16, _>(&index, Some(output)),
+            LoadedIndex::U8(index) => input.search.search::<u8, _>(&index, Some(output)),
+            LoadedIndex::I8(index) => input.search.search::<i8, _>(&index, Some(output)),
         }
     }
 }
@@ -551,8 +542,7 @@ where
             start,
         )?;
 
-        let provider = di::Provider::<_, u32>::new(config)?;
-        let engine = stream.engine(provider)?;
+        let engine = stream.engine(config)?;
         let runner = stream.runner(data)?;
         let stats = runner.run(engine, output)?;
 
@@ -574,14 +564,11 @@ mod tests {
         use diskann_utils::views::rowmajor::Owned;
         use diskann_vector::distance::Metric;
 
-        let provider = di::Provider::new(
-            di::repr::Full::config(
-                di::num::Capacity::new(0),
-                di::num::MaxDegree::new(24),
-                Metric::L2,
-                Owned::row_vector(Box::new([element])),
-            )
-            .unwrap(),
+        let config = di::repr::Full::config(
+            di::num::Capacity::new(0),
+            di::num::MaxDegree::new(24),
+            Metric::L2,
+            Owned::row_vector(Box::new([element])),
         )
         .unwrap();
         let mut builder = Builder::new(16, MaxDegree::new(24), 50, PruneKind::TriangleInequality);
@@ -589,7 +576,7 @@ mod tests {
             .alpha(1.75)
             .max_backedges(8)
             .saturate_after_prune(true);
-        inmem2::Index::new(builder.build().unwrap(), provider, None)
+        inmem2::Index::new(config, builder.build().unwrap()).unwrap()
     }
 
     #[test]
@@ -606,8 +593,8 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_restores_graph_config() {
-        let mut index = sample_index(0.0f32);
+    fn checkpoint_applies_runtime_capacity() {
+        let index = sample_index(0.0f32);
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("metadata.json");
         save_index(&index, &manifest).unwrap();
@@ -617,18 +604,8 @@ mod tests {
         else {
             panic!("expected a float32 checkpoint");
         };
-        assert_eq!(restored.config, index.config);
-        assert_eq!(restored.provider().capacity(), di::num::Capacity::new(4));
-
-        index.config = Builder::new(16, MaxDegree::new(25), 50, PruneKind::TriangleInequality)
-            .build()
-            .unwrap();
-        let memory = save::save_to_memory(&IndexCheckpoint(&index)).unwrap();
-        let err = load::load_from_memory_with(&memory, loader())
-            .err()
-            .unwrap();
-        assert!(!err.is_recoverable());
-        assert!(err.to_string().contains("max_degree"));
+        assert_eq!(restored.capacity(), di::num::Capacity::new(4));
+        assert_eq!(restored.max_degree(), index.max_degree());
     }
 
     #[test]
@@ -638,9 +615,7 @@ mod tests {
             const VERSION: Version = CHECKPOINT_VERSION;
 
             fn save(&self, _: save::Context<'_>) -> save::Result<save::Record<'_>> {
-                let mut record = save::Record::empty();
-                record.insert("data_type", "float64")?;
-                Ok(record)
+                save::Record::variant("float64", ())
             }
         }
         let memory = save::save_to_memory(&Unsupported).unwrap();

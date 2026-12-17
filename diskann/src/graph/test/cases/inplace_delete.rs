@@ -3,36 +3,24 @@
  * Licensed under the MIT license.
  */
 
-use std::{iter, sync::Arc};
+use std::{iter, num::NonZeroUsize, sync::Arc};
 
 use diskann_vector::distance::Metric;
 
-use crate::{
-    graph::{
-        self, AdjacencyList, DiskANNIndex, InplaceDeleteMethod,
-        test::provider::{self as test_provider},
-    },
-    provider::NeighborAccessor,
+use crate::graph::{
+    self, AdjacencyList,
+    algorithms::inplace_delete::{InplaceDeleteMethod, OneHop, TwoHopAndOneHop, VisitedAndTopK},
+    glue::NeighborAccessor,
+    test::{self, index::Index},
 };
 
 use super::helpers::{
     generate_2d_square_adjacency_list, setup_2d_square, setup_2d_square_using_synthetics_grid,
 };
 
-fn inplace_delete_setup() -> Arc<DiskANNIndex<test_provider::Provider>> {
-    let provider_config = test_provider::Config::new(
-        Metric::L2,
-        10,
-        test_provider::StartPoint::new(0, vec![0.0, 0.0]),
-    )
-    .unwrap();
-    let provider = test_provider::Provider::new_from(
-        provider_config,
-        iter::once((0, AdjacencyList::new())),
-        iter::empty(),
-    )
-    .unwrap();
+const THREE: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
+fn inplace_delete_setup() -> Arc<Index> {
     let index_config = graph::config::Builder::new(
         10,
         graph::config::MaxDegree::default_slack(),
@@ -42,7 +30,21 @@ fn inplace_delete_setup() -> Arc<DiskANNIndex<test_provider::Provider>> {
     .build()
     .unwrap();
 
-    Arc::new(DiskANNIndex::new(index_config, provider, None))
+    let provider_config = test::index::Config::new(
+        index_config,
+        Metric::L2,
+        test::index::StartPoint::new(0, vec![0.0, 0.0]),
+    )
+    .unwrap();
+
+    let provider = Index::new_from(
+        provider_config,
+        iter::once((0, AdjacencyList::new())),
+        iter::empty(),
+    )
+    .unwrap();
+
+    Arc::new(provider)
 }
 
 /// Test that `inplace_delete()` succeeds on a simple index. The test provider will refuse to
@@ -52,26 +54,28 @@ fn inplace_delete_setup() -> Arc<DiskANNIndex<test_provider::Provider>> {
 async fn basic_single() {
     let index = inplace_delete_setup();
 
-    let ctx = test_provider::Context::default();
-    let strat = test_provider::Strategy::new();
+    let options = test::index::Options::new();
 
     for i in 1..6 {
         index
-            .insert(&strat, &ctx, &i, &[i as f32, i as f32])
+            .insert(&[i as f32, i as f32], i, &options)
             .await
             .unwrap();
     }
 
-    index
-        .inplace_delete(
-            strat.clone(),
-            &ctx,
-            &3,
+    let succeeded = index
+        .delete(
             3,
-            graph::InplaceDeleteMethod::OneHop,
+            OneHop {
+                replacements: THREE,
+            }
+            .into(),
+            &options,
         )
         .await
         .unwrap();
+
+    assert!(succeeded.get());
 }
 
 /// Test that `multi_inplace_delete()` succeeds on a simple index. The test provider will refuse to
@@ -83,23 +87,24 @@ async fn basic_single() {
 async fn basic_multi() {
     let index = inplace_delete_setup();
 
-    let ctx = test_provider::Context::default();
-    let strat = test_provider::Strategy::new();
+    let options = test::index::Options::new();
 
     for i in 1..6 {
         index
-            .insert(&strat, &ctx, &i, &[i as f32, i as f32])
+            .insert(&[i as f32, i as f32], i, &options)
             .await
             .unwrap();
     }
 
     index
-        .multi_inplace_delete(
-            strat.clone(),
-            &ctx,
+        .batch_delete(
             Arc::new([3, 4]),
-            3,
-            graph::InplaceDeleteMethod::OneHop,
+            OneHop {
+                replacements: THREE,
+            }
+            .into(),
+            &options,
+            &tokio::runtime::Handle::current(),
         )
         .await
         .unwrap();
@@ -109,14 +114,15 @@ async fn basic_multi() {
 async fn delete_node_3_and_validate(method: InplaceDeleteMethod) {
     let adjacency_lists = generate_2d_square_adjacency_list();
     let index = setup_2d_square(adjacency_lists, 4);
-    let ctx = test_provider::Context::new();
 
-    index
-        .inplace_delete(test_provider::Strategy::new(), &ctx, &3, 3, method)
+    let succeeded = index
+        .delete(3, method, &test::index::Options::new())
         .await
         .unwrap();
 
-    let neighbors = &mut index.provider().neighbors();
+    assert!(succeeded.get());
+
+    let neighbors = &mut index.neighbors();
     validate_graph_rebuild_for_simple_graph_after_3_delete(neighbors).await;
 }
 
@@ -124,55 +130,79 @@ async fn delete_node_3_and_validate(method: InplaceDeleteMethod) {
 async fn multi_delete_2_and_3_and_validate(method: InplaceDeleteMethod) {
     let adjacency_lists = generate_2d_square_adjacency_list();
     let index = setup_2d_square(adjacency_lists, 4);
-    let ctx = test_provider::Context::new();
 
     index
-        .multi_inplace_delete(
-            test_provider::Strategy::new(),
-            &ctx,
+        .batch_delete(
             Arc::new([2, 3]),
-            3,
             method,
+            &test::index::Options::new(),
+            &tokio::runtime::Handle::current(),
         )
         .await
         .unwrap();
 
-    let neighbors = &mut index.provider().neighbors();
+    let neighbors = &mut index.neighbors();
     validate_graph_after_2_and_3_delete(neighbors).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn inplace_delete_onehop() {
-    delete_node_3_and_validate(InplaceDeleteMethod::OneHop).await;
+    delete_node_3_and_validate(
+        OneHop {
+            replacements: THREE,
+        }
+        .into(),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn inplace_delete_twohop_and_onehop() {
-    delete_node_3_and_validate(InplaceDeleteMethod::TwoHopAndOneHop).await;
+    delete_node_3_and_validate(
+        TwoHopAndOneHop {
+            replacements: THREE,
+        }
+        .into(),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn inplace_delete_visited_and_topk() {
-    delete_node_3_and_validate(InplaceDeleteMethod::VisitedAndTopK {
-        k_value: 4,
-        l_value: 10,
-    })
+    delete_node_3_and_validate(
+        VisitedAndTopK {
+            replacements: THREE,
+            k_value: NonZeroUsize::new(4).unwrap(),
+            l_value: NonZeroUsize::new(10).unwrap(),
+        }
+        .into(),
+    )
     .await;
 }
 
 /// Multi-delete vertices 2 and 3 using TwoHopAndOneHop, then validate the graph.
 #[tokio::test(flavor = "current_thread")]
 async fn multi_inplace_delete_twohop_and_onehop() {
-    multi_delete_2_and_3_and_validate(InplaceDeleteMethod::TwoHopAndOneHop).await;
+    multi_delete_2_and_3_and_validate(
+        TwoHopAndOneHop {
+            replacements: THREE,
+        }
+        .into(),
+    )
+    .await;
 }
 
 /// Multi-delete vertices 2 and 3 using VisitedAndTopK, then validate the graph.
 #[tokio::test(flavor = "current_thread")]
 async fn multi_inplace_delete_visited_and_topk() {
-    multi_delete_2_and_3_and_validate(InplaceDeleteMethod::VisitedAndTopK {
-        k_value: 4,
-        l_value: 10,
-    })
+    multi_delete_2_and_3_and_validate(
+        VisitedAndTopK {
+            replacements: THREE,
+            k_value: NonZeroUsize::new(4).unwrap(),
+            l_value: NonZeroUsize::new(10).unwrap(),
+        }
+        .into(),
+    )
     .await;
 }
 
@@ -188,7 +218,10 @@ where
     let mut list = AdjacencyList::new();
 
     for node in [0u32, 1, 2, 4] {
-        neighbors.get_neighbors(node, &mut list).await.unwrap();
+        neighbors
+            .get_neighbors(node, list.as_empty())
+            .await
+            .unwrap();
         assert!(
             !list.contains(3),
             "node {node} should not point to deleted vertex 3, got: {:?}",
@@ -198,7 +231,7 @@ where
 
     // Node 2 originally only connected to [3, 4]. After 3's deletion,
     // repair must have given it at least one live neighbor.
-    neighbors.get_neighbors(2, &mut list).await.unwrap();
+    neighbors.get_neighbors(2, list.as_empty()).await.unwrap();
     assert!(
         !list.is_empty(),
         "node 2 should still have neighbors after repair"
@@ -206,7 +239,7 @@ where
     assert!(list.contains(4), "node 2 should still point to start (4)");
 
     // Start node (4) should still connect to all live corners.
-    neighbors.get_neighbors(4, &mut list).await.unwrap();
+    neighbors.get_neighbors(4, list.as_empty()).await.unwrap();
     list.sort();
     assert_eq!(
         &*list,
@@ -230,7 +263,10 @@ where
 
     // No live node should reference either deleted vertex.
     for node in [0u32, 1, 4] {
-        neighbors.get_neighbors(node, &mut list).await.unwrap();
+        neighbors
+            .get_neighbors(node, list.as_empty())
+            .await
+            .unwrap();
         assert!(
             !list.contains(2),
             "node {node} should not point to deleted vertex 2, got: {:?}",
@@ -244,17 +280,17 @@ where
     }
 
     // Node 0: had [1, 4], neither deleted — should still have both.
-    neighbors.get_neighbors(0, &mut list).await.unwrap();
+    neighbors.get_neighbors(0, list.as_empty()).await.unwrap();
     assert!(list.contains(1), "node 0 should still point to node 1");
     assert!(list.contains(4), "node 0 should still point to start (4)");
 
     // Node 1: had [0, 4], neither deleted — should still have both.
-    neighbors.get_neighbors(1, &mut list).await.unwrap();
+    neighbors.get_neighbors(1, list.as_empty()).await.unwrap();
     assert!(list.contains(0), "node 1 should still point to node 0");
     assert!(list.contains(4), "node 1 should still point to start (4)");
 
     // Start node (4): had [0, 1, 2, 3], should now connect to only live corners.
-    neighbors.get_neighbors(4, &mut list).await.unwrap();
+    neighbors.get_neighbors(4, list.as_empty()).await.unwrap();
     list.sort();
     assert_eq!(
         &*list,
@@ -274,31 +310,36 @@ async fn delete_isolated_node() {
     ];
 
     let index = setup_2d_square(adjacency_list, 4);
-    let ctx = test_provider::Context::new();
 
     //capture state of neighbors pre-delete (ignoring node 2)
-    let mut accessor = index.provider().neighbors();
+    let mut accessor = index.neighbors();
     let mut list = AdjacencyList::new();
     let mut before: Vec<Vec<u32>> = Vec::new();
 
     for node in [0u32, 1, 3, 4] {
-        accessor.get_neighbors(node, &mut list).await.unwrap();
+        accessor.get_neighbors(node, list.as_empty()).await.unwrap();
         before.push(list.iter().copied().collect());
     }
 
-    index
-        .inplace_delete(
-            test_provider::Strategy::new(),
-            &ctx,
-            &2,
-            3,
-            InplaceDeleteMethod::OneHop,
+    let succeeded = index
+        .delete(
+            2,
+            OneHop {
+                replacements: THREE,
+            }
+            .into(),
+            &test::index::Options::new(),
         )
         .await
         .unwrap(); // shouldn't panic
 
+    assert!(succeeded.get());
+
     for (i, node) in [0u32, 1, 3, 4].iter().enumerate() {
-        accessor.get_neighbors(*node, &mut list).await.unwrap();
+        accessor
+            .get_neighbors(*node, list.as_empty())
+            .await
+            .unwrap();
         let after: Vec<u32> = list.iter().copied().collect();
         assert_eq!(
             after, before[i],
@@ -311,20 +352,22 @@ async fn delete_isolated_node() {
 async fn inplace_delete_two_hop_and_one_hop_wider_topology() {
     let start_id = u32::MAX;
     let index = setup_2d_square_using_synthetics_grid(3, start_id, 4);
-    let ctx = test_provider::Context::new();
 
-    index
-        .inplace_delete(
-            test_provider::Strategy::new(),
-            &ctx,
-            &4,
-            3,
-            InplaceDeleteMethod::TwoHopAndOneHop,
+    let succeeded = index
+        .delete(
+            4,
+            TwoHopAndOneHop {
+                replacements: THREE,
+            }
+            .into(),
+            &test::index::Options::new(),
         )
         .await
         .unwrap();
 
-    let mut accessor = index.provider().neighbors();
+    assert!(succeeded.get());
+
+    let mut accessor = index.neighbors();
     let mut list = AdjacencyList::new();
 
     for node in 0u32..9 {
@@ -332,15 +375,14 @@ async fn inplace_delete_two_hop_and_one_hop_wider_topology() {
             continue; // we deleted 4
         }
 
-        accessor.get_neighbors(node, &mut list).await.unwrap();
+        accessor.get_neighbors(node, list.as_empty()).await.unwrap();
         assert!(
             !list.contains(4),
             "node {node} should not reference 4, it's deleted"
         );
     }
 
-    let reachable = index
-        .count_reachable_nodes(&[start_id], &mut accessor)
+    let reachable = graph::algorithms::measure::reachable_from(&mut index.neighbors(), &[start_id])
         .await
         .unwrap();
     assert_eq!(reachable, 9, "8 data nodes + start should be reachable");
@@ -352,28 +394,29 @@ async fn inplace_delete_two_hop_and_one_hop_wider_topology() {
 async fn multi_inplace_delete_wider_topology() {
     let start_id = u32::MAX;
     let index = setup_2d_square_using_synthetics_grid(3, start_id, 4);
-    let ctx = test_provider::Context::new();
 
     let deleted: [u32; 3] = [0, 4, 6];
     index
-        .multi_inplace_delete(
-            test_provider::Strategy::new(),
-            &ctx,
+        .batch_delete(
             Arc::new(deleted),
-            3,
-            InplaceDeleteMethod::TwoHopAndOneHop,
+            TwoHopAndOneHop {
+                replacements: THREE,
+            }
+            .into(),
+            &test::index::Options::new(),
+            &tokio::runtime::Handle::current(),
         )
         .await
         .unwrap();
 
-    let mut accessor = index.provider().neighbors();
+    let mut accessor = index.neighbors();
     let mut list = AdjacencyList::new();
 
     for node in 0u32..9 {
         if deleted.contains(&node) {
             continue; // deleted
         }
-        accessor.get_neighbors(node, &mut list).await.unwrap();
+        accessor.get_neighbors(node, list.as_empty()).await.unwrap();
         for &d in &deleted {
             assert!(
                 !list.contains(d),
@@ -382,10 +425,10 @@ async fn multi_inplace_delete_wider_topology() {
         }
     }
 
-    let reachable = index
-        .count_reachable_nodes(&[start_id], &mut accessor)
+    let reachable = graph::algorithms::measure::reachable_from(&mut accessor, &[start_id])
         .await
         .unwrap();
+
     assert_eq!(
         reachable, 7,
         "6 surviving data nodes + start should be reachable"

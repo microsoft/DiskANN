@@ -226,7 +226,7 @@ mod tests {
         blob: &'r mut Vec<u8>,
     }
 
-    impl<'a, 'r> load::Loader<'a> for DocLoader<'r> {
+    impl<'a, 'r> load::ValueLoader<'a> for DocLoader<'r> {
         type Value = (String, &'r mut Vec<u8>);
 
         fn load(self, context: load::Context<'a>) -> load::Result<Self::Value> {

@@ -2,17 +2,13 @@
   "file": "diskann/src/graph/test/cases/grid_insert.rs",
   "test": "graph/test/cases/grid_insert/insert_3_5_batch_125/ibc_max_4",
   "payload": {
-    "context_metrics": {
-      "clones": 7,
-      "spawns": 6
-    },
     "description": "After inserting 125 points (batch (all-at-once), ibc=max(4)) into a 3D grid of size 5.",
     "grid_dims": 3,
     "grid_size": 5,
     "insert_metrics": {
       "append_neighbors": 74,
       "get_neighbors": 251,
-      "get_vector": 15945,
+      "get_vector": 320,
       "set_neighbors": 125,
       "set_vector": 125
     },
@@ -28,7 +24,7 @@
         "metrics": {
           "append_neighbors": 74,
           "get_neighbors": 264,
-          "get_vector": 15973,
+          "get_vector": 348,
           "set_neighbors": 125,
           "set_vector": 125
         },
@@ -91,7 +87,7 @@
         "metrics": {
           "append_neighbors": 74,
           "get_neighbors": 275,
-          "get_vector": 15995,
+          "get_vector": 370,
           "set_neighbors": 125,
           "set_vector": 125
         },
@@ -144,6 +140,7 @@
           ]
         ]
       }
-    ]
+    ],
+    "spawns": 2
   }
 }

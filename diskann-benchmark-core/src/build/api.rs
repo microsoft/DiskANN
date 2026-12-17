@@ -243,7 +243,7 @@ impl Parallelism {
 /// Enable lazy creation of a progress reporter for the long running build operation.
 ///
 /// See: [`Progress`].
-pub trait AsProgress {
+pub trait AsProgress: Sync {
     /// Construct a progress reporter for an operation consisting of `max` points.
     fn as_progress(&self, max: usize) -> Arc<dyn Progress>;
 }

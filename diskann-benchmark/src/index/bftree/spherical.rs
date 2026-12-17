@@ -5,29 +5,26 @@
 
 use std::{io::Write, sync::Arc};
 
-use diskann::graph::DiskANNIndex;
+use diskann::graph::{compat::DiskANNIndex, strategy::Quantized};
 use diskann_benchmark_runner::{
     benchmark::{MatchContext, Score},
     output::Output,
     Benchmark, Checkpoint,
 };
 use diskann_bftree::{quant::QuantVectorProvider, BfTreeProvider};
-use diskann_providers::{
-    model::graph::provider::async_::common::Quantized,
-    storage::{FileStorageProvider, SaveWith},
-};
+use diskann_providers::storage::{FileStorageProvider, SaveWith};
 use diskann_quantization::alloc::GlobalAllocator;
 use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::SeedableRng;
 
 use crate::{
-    index::{
+    index::bftree::{
         benchmarks::{QueryType, Strategy},
         build::single_or_multi_insert,
         result::BuildResult,
         search::plugins::{Plugin, Plugins},
     },
-    inputs::{bftree::BfTreeSphericalBuild, graph_index::SearchPhase},
+    inputs::bftree::{BfTreeSphericalBuild, SearchPhase},
     utils::{self, datafiles, tokio},
 };
 
@@ -151,7 +148,7 @@ impl Benchmark for BfTreeSpherical {
             .start_point_strategy()
             .compute(data.as_view())?;
         let provider = BfTreeProvider::new(params, start_points.as_view(), quantizer_poly)?;
-        let index = Arc::new(DiskANNIndex::new(config, provider, None));
+        let index = Arc::new(DiskANNIndex::new(config, provider));
 
         // 4. Insert all vectors using Quantized strategy.
         let build_stats =

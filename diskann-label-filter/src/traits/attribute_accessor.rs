@@ -5,8 +5,8 @@
 
 use crate::attribute::AttributeType;
 use crate::set::Set;
-use diskann::utils::VectorId;
 use diskann::ANNError;
+use diskann::Id;
 use std::borrow::Cow;
 
 /// An `AttributeAccessor` provides read access to the labels associated with points
@@ -19,7 +19,7 @@ use std::borrow::Cow;
 ///
 /// ## Type parameters
 /// - `IdType`: identifier type for the point, typically a vector id.
-///   Must satisfy [`VectorId`] so it can interoperate with the indexing layer.
+///   Must satisfy [`Id`] so it can interoperate with the indexing layer.
 ///
 /// ## Associated types
 /// - `AttributeType`: type of the individual labels (e.g. `u32` or `String`).
@@ -35,7 +35,7 @@ use std::borrow::Cow;
 /// that requires it.
 pub trait AttributeAccessor<IdType>: Send + Sync
 where
-    IdType: VectorId,
+    IdType: Id,
 {
     /// Element type stored inside the label set. This could be
     /// a key-value pair or just a u32 if we "hash" the kvps into

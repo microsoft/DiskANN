@@ -31,10 +31,6 @@ impl load::Load<'_> for PruneKind {
             _ => Err(load::error::Kind::UnknownVariant.into()),
         }
     }
-
-    fn load_legacy(_: load::Object<'_>) -> load::Result<Self> {
-        Err(load::error::Kind::UnknownVersion.into())
-    }
 }
 
 impl save::Save for IntraBatchCandidates {
@@ -60,10 +56,6 @@ impl load::Load<'_> for IntraBatchCandidates {
             "All" => payload.load().map(|()| Self::All),
             _ => Err(load::error::Kind::UnknownVariant.into()),
         }
-    }
-
-    fn load_legacy(_: load::Object<'_>) -> load::Result<Self> {
-        Err(load::error::Kind::UnknownVersion.into())
     }
 }
 
@@ -113,10 +105,6 @@ impl load::Load<'_> for Config {
         }
         builder.build().map_err(load::Error::new)
     }
-
-    fn load_legacy(_: load::Object<'_>) -> load::Result<Self> {
-        Err(load::error::Kind::UnknownVersion.into())
-    }
 }
 
 impl save::Save for InsertRetry {
@@ -143,10 +131,6 @@ impl load::Load<'_> for InsertRetry {
             object.field("retry_if_candidates_shorter_than")?,
             object.field("saturate_on_last_attempt")?,
         ))
-    }
-
-    fn load_legacy(_: load::Object<'_>) -> load::Result<Self> {
-        Err(load::error::Kind::UnknownVersion.into())
     }
 }
 

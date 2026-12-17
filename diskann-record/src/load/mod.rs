@@ -9,10 +9,8 @@
 //! primitive-like leaves, [`Loadable`]) and obtain an [`Object`] / [`Context`] from which
 //! they extract individual fields and side-car artifacts.
 //!
-//! Implement [`Loader`] to supply runtime settings or resources without changing the
-//! saved format.
-//! NOTE:: Do not also implement [`Load`], which already provides a blanket
-//! [`Loadable`] implementation.
+//! Implement [`Loader`] to supply runtime settings or resources for a versioned
+//! record. Implement [`ValueLoader`] directly for other values, such as scalars and arrays.
 //!
 //! The generic entry point is `load`; `load_from_disk` (available under the `disk`
 //! feature) is the disk-backed convenience wrapper that reads a manifest and dispatches
@@ -26,11 +24,9 @@
 //!
 //! # Version Dispatch
 //!
-//! Each [`Load`] impl declares a [`VERSION`](Load::VERSION). If the version stored in the
-//! manifest matches, [`Load::load`] is called. Otherwise [`Load::load_legacy`] is invoked
-//! so the impl can perform a custom upgrade; returning an
-//! [`error::Kind::UnknownVersion`] from `load_legacy` indicates the loader has no upgrade
-//! path for that schema.
+//! [`Load`] and [`Loader`] declare the version of the current object. A match
+//! calls `load`; a mismatch calls `load_legacy`, which returns
+//! [`error::Kind::UnknownVersion`] unless overridden. Children dispatch independently.
 //!
 //! # Recoverable vs. Critical Errors
 //!
@@ -72,7 +68,7 @@ where
 /// Load the root value using caller-supplied settings or resources.
 pub(crate) fn load_with<'a, L>(context: &'a dyn LoadContext, loader: L) -> Result<L::Value>
 where
-    L: Loader<'a>,
+    L: ValueLoader<'a>,
 {
     let value = context.value()?;
     loader.load(Context::new(context, value))
@@ -106,7 +102,7 @@ pub fn load_from_memory_with<'a, L>(
     loader: L,
 ) -> Result<L::Value>
 where
-    L: Loader<'a>,
+    L: ValueLoader<'a>,
 {
     load_with(context, loader)
 }
@@ -143,14 +139,17 @@ where
 #[cfg(feature = "disk")]
 pub fn load_from_disk_with<L, T>(metadata: &Path, dir: &Path, loader: L) -> Result<T>
 where
-    L: for<'a> Loader<'a, Value = T>,
+    L: for<'a> ValueLoader<'a, Value = T>,
 {
     let context = crate::backend::disk::DiskLoadContext::new(metadata, dir)?;
     load_with(&context, loader)
 }
 
 /// Reconstruct a value using caller-supplied settings or resources.
-pub trait Loader<'a>: Sized {
+///
+/// For versioned records, implement [`Loader`] instead to get automatic
+/// dispatch and a `ValueLoader` implementation.
+pub trait ValueLoader<'a>: Sized {
     /// The value produced by this loader.
     type Value;
 
@@ -158,8 +157,39 @@ pub trait Loader<'a>: Sized {
     fn load(self, context: Context<'a>) -> Result<Self::Value>;
 }
 
-/// Trick to load a [`Loadable`] type through [`Loader`].
-impl<'a, T> Loader<'a> for PhantomData<T>
+/// The runtime counterpart of [`Load`]. Each loader owns its object's version,
+/// independently of its parent and children.
+pub trait Loader<'a>: Sized {
+    /// The value produced by this loader.
+    type Value;
+
+    /// The schema version handled by [`Self::load`].
+    const VERSION: Version;
+
+    /// Reconstruct a record matching [`Self::VERSION`].
+    fn load(self, object: Object<'a>) -> Result<Self::Value>;
+
+    /// Handle a different version, rejecting unsupported versions by default.
+    fn load_legacy(self, _: Object<'a>) -> Result<Self::Value> {
+        Err(error::Kind::UnknownVersion.into())
+    }
+}
+
+impl<'a, L: Loader<'a>> ValueLoader<'a> for L {
+    type Value = L::Value;
+
+    fn load(self, context: Context<'a>) -> Result<Self::Value> {
+        let object = context.as_object().ok_or(error::Kind::TypeMismatch)?;
+        if object.version() == L::VERSION {
+            Loader::load(self, object)
+        } else {
+            self.load_legacy(object)
+        }
+    }
+}
+
+/// Load a [`Loadable`] type through [`ValueLoader`] without runtime settings.
+impl<'a, T> ValueLoader<'a> for PhantomData<T>
 where
     T: Loadable<'a>,
 {
@@ -195,7 +225,9 @@ pub trait Load<'a>: Sized {
     ///
     /// Implementations may either upgrade the older record or refuse with
     /// [`error::Kind::UnknownVersion`] when no upgrade is possible.
-    fn load_legacy(object: Object<'a>) -> Result<Self>;
+    fn load_legacy(_: Object<'a>) -> Result<Self> {
+        Err(error::Kind::UnknownVersion.into())
+    }
 }
 
 /// Implemented by any value that can be deserialized from a [`Context`].
@@ -210,18 +242,24 @@ pub trait Loadable<'a>: Sized {
     fn load(context: Context<'a>) -> Result<Self>;
 }
 
-impl<'a, T> Loadable<'a> for T
-where
-    T: Load<'a>,
-{
+struct StaticLoader<T>(PhantomData<T>);
+
+impl<'a, T: Load<'a>> Loader<'a> for StaticLoader<T> {
+    type Value = T;
+    const VERSION: Version = T::VERSION;
+
+    fn load(self, object: Object<'a>) -> Result<T> {
+        T::load(object)
+    }
+
+    fn load_legacy(self, object: Object<'a>) -> Result<T> {
+        T::load_legacy(object)
+    }
+}
+
+impl<'a, T: Load<'a>> Loadable<'a> for T {
     fn load(context: Context<'a>) -> Result<Self> {
-        let object = context.as_object().ok_or(error::Kind::TypeMismatch)?;
-        let version = object.version();
-        if version == T::VERSION {
-            T::load(object)
-        } else {
-            T::load_legacy(object)
-        }
+        ValueLoader::load(StaticLoader::<T>(PhantomData), context)
     }
 }
 

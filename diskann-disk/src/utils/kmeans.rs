@@ -441,6 +441,7 @@ mod kmeans_test {
         },
     };
     use diskann_utils::test_data_root;
+    use rand::Rng;
     use rstest::rstest;
 
     use crate::error::{ErrorKind, error_kind};

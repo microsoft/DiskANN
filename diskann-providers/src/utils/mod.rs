@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 pub mod file_util;
-pub use file_util::{file_exists, load_metadata_from_file};
+pub use file_util::load_metadata_from_file;
 
 mod bridge_error;
 pub use bridge_error::{Bridge, BridgeErr};

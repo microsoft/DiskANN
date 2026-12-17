@@ -16,16 +16,15 @@
 use std::{future::Future, sync::Arc};
 
 use diskann::{
-    ANNResult,
+    ANNResult, HasId, Id,
     error::StandardError,
     graph::{
         SearchOutputBuffer,
+        compat::{DataProvider, SearchStrategy},
         ext::labeled::QueryLabelProvider,
-        glue::{self, SearchPostProcessStep, SearchStrategy},
+        glue::{self, SearchPostProcessStep},
     },
     neighbor::Neighbor,
-    provider::{DataProvider, HasId},
-    utils::VectorId,
 };
 
 /// A [`SearchStrategy`] type that composes the inner distance computer with beta filtering.
@@ -64,7 +63,7 @@ impl<Strategy, I> BetaFilter<Strategy, I> {
 pub struct Unwrap;
 
 /// Delegate post-processing to the inner strategy's post-processing routine.
-impl<A, T, O> SearchPostProcessStep<BetaAccessor<A>, T, O> for Unwrap
+impl<A, O> SearchPostProcessStep<BetaAccessor<A>, O> for Unwrap
 where
     A: HasId,
 {
@@ -79,16 +78,15 @@ where
         &self,
         next: &Next,
         accessor: &mut BetaAccessor<A>,
-        query: T,
         candidates: I,
         output: &mut B,
     ) -> impl Future<Output = Result<usize, Next::Error>> + Send
     where
         I: Iterator<Item = Neighbor<A::Id>> + Send,
         B: SearchOutputBuffer<O> + Send + ?Sized,
-        Next: glue::SearchPostProcess<Self::NextAccessor, T, O>,
+        Next: glue::SearchPostProcess<Self::NextAccessor, O>,
     {
-        next.post_process(&mut accessor.inner, query, candidates, output)
+        next.post_process(&mut accessor.inner, candidates, output)
     }
 }
 
@@ -102,7 +100,7 @@ where
 /// distance accordingly.
 impl<'a, Provider, Strategy, T, I> SearchStrategy<'a, Provider, T> for BetaFilter<Strategy, I>
 where
-    I: VectorId,
+    I: Id,
     Provider: DataProvider<InternalId = I>,
     Strategy: SearchStrategy<'a, Provider, T>,
 {
@@ -131,18 +129,15 @@ where
 
 /// [`glue::DefaultPostProcessor`] delegation for [`BetaFilter`]. The processor is composed by
 /// wrapping the inner strategy's processor with [`Unwrap`] via [`glue::Pipeline`].
-impl<'a, Provider, Strategy, T, I, O> glue::DefaultPostProcessor<'a, Provider, T, O>
-    for BetaFilter<Strategy, I>
+impl<A, O> glue::DefaultPostProcessor<O> for BetaAccessor<A>
 where
-    I: VectorId,
+    A: glue::DefaultPostProcessor<O>,
     O: Send,
-    Provider: DataProvider<InternalId = I>,
-    Strategy: glue::DefaultPostProcessor<'a, Provider, T, O>,
 {
-    type Processor = glue::Pipeline<Unwrap, Strategy::Processor>;
+    type Processor = glue::Pipeline<Unwrap, A::Processor>;
 
-    fn default_post_processor(&'a self) -> Self::Processor {
-        glue::Pipeline::new(Unwrap, self.strategy.default_post_processor())
+    fn default_post_processor(&self) -> Self::Processor {
+        glue::Pipeline::new(Unwrap, self.inner.default_post_processor())
     }
 }
 
@@ -163,6 +158,14 @@ impl<Inner> BetaAccessor<Inner>
 where
     Inner: HasId,
 {
+    /// Construct a new [`BetaAccessor`].
+    pub fn new(inner: Inner, labels: Arc<dyn QueryLabelProvider<Inner::Id>>, beta: f32) -> Self {
+        Self {
+            inner,
+            filter: Filter { labels, beta },
+        }
+    }
+
     /// Return a mutable reference to the inner accessor.
     pub fn inner(&mut self) -> &mut Inner {
         &mut self.inner
@@ -176,7 +179,7 @@ struct Filter<I> {
 
 impl<I> Filter<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn apply(&self, id: I, distance: f32) -> f32 {
         if self.labels.is_match(id) {
@@ -198,7 +201,7 @@ impl<Inner> glue::SearchAccessor for BetaAccessor<Inner>
 where
     Inner: glue::SearchAccessor,
 {
-    fn starting_points(&self) -> impl Future<Output = ANNResult<Vec<Inner::Id>>> + Send {
+    fn starting_points(&mut self) -> impl Future<Output = ANNResult<Vec<Inner::Id>>> + Send {
         self.inner.starting_points()
     }
 
@@ -242,7 +245,7 @@ mod tests {
 
     use diskann::graph::{
         glue::{HybridPredicate, Predicate, PredicateMut, SearchAccessor},
-        test::{provider as test_provider, synthetic::Grid},
+        test::{index as test_index, synthetic::Grid},
     };
     use std::collections::HashSet;
 
@@ -283,12 +286,9 @@ mod tests {
         // | 0  4  8 12
         // +---------------
         //
-        let provider = test_provider::Provider::grid(Grid::Two, 4).unwrap();
-        let context = test_provider::Context::new();
+        let provider = test_index::Index::grid(Grid::Two, 4).unwrap();
 
         let beta: f32 = 0.25;
-
-        let strategy = BetaFilter::new(test_provider::Strategy::new(), Arc::new(ThreeFilter), beta);
 
         let start_point_ids: Vec<_> = provider.start_point_ids().collect();
         assert_eq!(
@@ -306,9 +306,11 @@ mod tests {
         let mut visited = HashSet::new();
         let mut buf = Vec::new();
 
-        let mut accessor = strategy
-            .search_accessor(&provider, &context, &[0.0, 0.0])
-            .unwrap();
+        let mut accessor = BetaAccessor::new(
+            provider.search_accessor(&[0.0, 0.0]).unwrap(),
+            Arc::new(ThreeFilter),
+            beta,
+        );
 
         assert_eq!(
             &*accessor.starting_points().await.unwrap(),

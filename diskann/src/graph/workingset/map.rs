@@ -10,7 +10,7 @@
 //!
 //! * Controlling reuse of the working set across multiple prunes.
 //! * Zero-copy seeding from batches passed to
-//!   [`multi_insert`](crate::graph::DiskANNIndex::multi_insert).
+//!   [`batch insert`](crate::graph::algorithms::batch::insert).
 //!
 //! # Guidance
 //!
@@ -34,7 +34,7 @@
 //!
 //! ### Multi insert, element types are slice-like
 //!
-//! If using [`multi_insert`](crate::graph::DiskANNIndex::multi_insert) and your elements
+//! If using [`batch insert`](crate::graph::algorithms::batch::insert) and your elements
 //! look like slices, then the [`Ref`] [projection](Projection) can be used. See the section
 //! on element projection down below.
 //!
@@ -81,11 +81,9 @@
 //!
 //! ## Zero Copy Batch Overlays
 //!
-//! [`glue::MultiInsertStrategy::finish`] provides the batch of inserted vectors for use as a
-//! "seed" for the final working set. In situations where
-//! [intra-batch candidates](`crate::graph::config::IntraBatchCandidates`) are used, this
-//! provides an opportunity to use the existing data provided to multi-insert directly, rather
-//! than fetching vectors from the underlying provider every time.
+//! In situations where [intra-batch candidates](`crate::graph::config::IntraBatchCandidates`)
+//! are used, this provides an opportunity to use the existing data provided to multi-insert
+//! directly, rather than fetching vectors from the underlying provider every time.
 //!
 //! This module provides functionality in the form of [`Overlay`]. The simplest constructor
 //! to use is [`Overlay::from_batch`] which is designed to work natively with the
@@ -138,8 +136,7 @@ use crate::graph::glue;
 // Map //
 /////////
 
-/// Default [working set](super) state backed by a `HashMap` with an optional overlay for
-/// [`multi_insert`](crate::graph::glue::MultiInsertStrategy).
+/// Default [working set](super) state backed by a `HashMap` with an optional overlay.
 ///
 /// This struct uses [`Builder`] as its constructor.
 ///
@@ -664,13 +661,12 @@ where
 /// assert!(overlay.get(&4).is_none());
 /// ```
 ///
-/// See [`Builder`] for the [`Seed`](crate::graph::glue::MultiInsertStrategy::Seed) that
-/// should be used for [`Map`].
-///
 /// # Construction
 ///
 /// Users will typically use [`Self::from_batch`] for multi-insert scenarios. Additional
 /// construction using the [`MapLike`] trait are provided for more fine-grained control.
+///
+/// See also: [`Builder`].
 #[derive(Debug)]
 pub struct Overlay<K, P: Projection> {
     overlay: Arc<dyn MapLike<K, P>>,
@@ -784,13 +780,6 @@ where
 /////////////
 
 /// Builder for [`Map`]-backed working sets.
-///
-/// Doubles as the `Seed` type for
-/// [`MultiInsertStrategy::Seed`](crate::graph::glue::MultiInsertStrategy::Seed): strategies
-/// return a `Builder` from
-/// [`MultiInsertStrategy::finish`](crate::graph::glue::MultiInsertStrategy::finish),
-/// and later provide it to
-/// [`MultiInsertStrategy::seeded_prune_accessor`](crate::graph::glue::MultiInsertStrategy::seeded_prune_accessor).
 ///
 /// # Examples
 ///

@@ -6,25 +6,19 @@
 use std::{
     io::{Seek, Write},
     num::NonZeroUsize,
-    pin::Pin,
-    sync::Arc,
 };
 
 use diskann::{
     ANNError, ANNResult,
-    graph::DiskANNIndex,
     utils::{IntoUsize, VectorRepr},
 };
 use diskann_inmem::{
     self as di,
+    index::buildonly,
     num::{Capacity, MaxDegree},
-    provider::buildonly::Provider,
 };
 
-use diskann_utils::{
-    future::SendFuture,
-    views::rowmajor::{self, Matrix},
-};
+use diskann_utils::views::rowmajor::{self, Matrix};
 use tracing::debug;
 
 use crate::error::{ErrorKind, diskann_error};
@@ -104,7 +98,7 @@ pub(super) trait CreateBuilder<T>: std::fmt::Debug + Send + Sync + 'static {
         graph: diskann::graph::Config,
         provider: Config,
         start: StartPoint<T>,
-    ) -> ANNResult<Arc<dyn InmemIndexBuilder<T>>>;
+    ) -> ANNResult<Box<dyn InmemIndexBuilder<T>>>;
 }
 
 pub(super) trait WriteSeek: Write + Seek {}
@@ -122,17 +116,10 @@ pub(super) trait InmemIndexBuilder<T: Sized>: Send + Sync {
     /// Insert a vector with a `id`.
     ///
     /// The slice must match the underlying vector type.
-    fn insert_vector<'a>(
-        &'a self,
-        id: u32,
-        vector: &'a [T],
-    ) -> Pin<Box<dyn SendFuture<ANNResult<()>> + 'a>>;
+    fn insert_vector(&self, id: u32, vector: &[T]) -> ANNResult<()>;
 
     /// Prune the built graph over `[range.start, range.end)`.
-    fn final_prune(
-        &self,
-        range: core::ops::Range<u32>,
-    ) -> Pin<Box<dyn SendFuture<ANNResult<()>> + '_>>;
+    fn final_prune(&self, range: core::ops::Range<u32>) -> ANNResult<()>;
 
     /// Write the graph into `io`.
     fn save_graph_mut(&mut self, io: &mut dyn WriteSeek) -> ANNResult<()>;
@@ -173,7 +160,7 @@ where
         graph: diskann::graph::Config,
         provider: Config,
         start: StartPoint<T>,
-    ) -> ANNResult<Arc<dyn InmemIndexBuilder<T>>> {
+    ) -> ANNResult<Box<dyn InmemIndexBuilder<T>>> {
         let Self { metric } = *self;
 
         let Config {
@@ -195,14 +182,13 @@ where
         .store(store_config(num_threads))
         .locate_start_point_ids_at(start_point_ids)?;
 
-        let provider = Provider::new(full)?;
         let index = Index {
-            index: DiskANNIndex::new(graph, provider, None),
+            index: buildonly::Index::new(full, graph)?,
             start_id: start.id(),
         };
 
         debug!("Set start point to medoid ID: {}", start.id());
-        Ok(Arc::new(index))
+        Ok(Box::new(index))
     }
 }
 
@@ -211,49 +197,32 @@ where
     T: di::repr::FullPrecision,
 {
     fn capacity(&self) -> usize {
-        self.index.provider().id_limit().value().into_usize()
+        self.index.id_limit().value().into_usize()
     }
 
-    fn insert_vector<'a>(
-        &'a self,
-        id: u32,
-        vector: &'a [T],
-    ) -> Pin<Box<dyn SendFuture<ANNResult<()>> + 'a>> {
+    fn insert_vector(&self, id: u32, vector: &[T]) -> ANNResult<()> {
         // Skip inserting the start ID since it's already in the graph.
-        if id == self.start_id {
-            Box::pin(std::future::ready(Ok(())))
-        } else {
-            Box::pin(async move {
-                self.index
-                    .insert(&di::Strategy, &di::Context, &id, vector)
-                    .await
-            })
+        if id != self.start_id {
+            self.index.write()?.insert(vector, id)?;
         }
+        Ok(())
     }
 
-    fn final_prune(
-        &self,
-        range: core::ops::Range<u32>,
-    ) -> Pin<Box<dyn SendFuture<ANNResult<()>> + '_>> {
-        Box::pin(async move {
-            self.index
-                .prune_range(&di::Strategy, &di::Context, range)
-                .await
-        })
+    fn final_prune(&self, range: core::ops::Range<u32>) -> ANNResult<()> {
+        if let Some(range) = di::num::Range::new(range.start, range.end) {
+            self.index.write()?.prune_range(range)?;
+        }
+        Ok(())
     }
 
     fn save_graph_mut(&mut self, write: &mut dyn WriteSeek) -> ANNResult<()> {
-        save_graph(
-            self.index.provider_mut().inspect_neighbors(),
-            write,
-            self.start_id,
-        )?;
+        save_graph(self.index.inspect_neighbors(), write, self.start_id)?;
         Ok(())
     }
 
     #[cfg(debug_assertions)]
     fn count_reachable_nodes(&mut self) -> usize {
-        count_reachable_nodes(self.index.provider_mut().inspect_neighbors(), self.start_id)
+        count_reachable_nodes(self.index.inspect_neighbors(), self.start_id)
     }
 }
 
@@ -284,7 +253,7 @@ where
         graph: diskann::graph::Config,
         provider: Config,
         start: StartPoint<T>,
-    ) -> ANNResult<Arc<dyn InmemIndexBuilder<T>>> {
+    ) -> ANNResult<Box<dyn InmemIndexBuilder<T>>> {
         quantized(self.0.quantized_backend(), graph, provider, start)
     }
 }
@@ -299,7 +268,7 @@ fn quantized<T>(
     graph: diskann::graph::Config,
     provider: Config,
     start: StartPoint<T>,
-) -> ANNResult<Arc<dyn InmemIndexBuilder<T>>>
+) -> ANNResult<Box<dyn InmemIndexBuilder<T>>>
 where
     T: VectorRepr,
 {
@@ -324,14 +293,13 @@ where
     .store(store_config(num_threads))
     .locate_start_point_ids_at(start_point_ids)?;
 
-    let provider = Provider::new(quantized)?;
     let index = Index {
-        index: DiskANNIndex::new(graph, provider, None),
+        index: buildonly::Index::new(quantized, graph)?,
         start_id: start.id(),
     };
 
     debug!("Set start point to medoid ID: {}", start.id());
-    Ok(Arc::new(index))
+    Ok(Box::new(index))
 }
 
 impl<T> InmemIndexBuilder<T> for Index<di::repr::Quantized>
@@ -339,50 +307,33 @@ where
     T: VectorRepr,
 {
     fn capacity(&self) -> usize {
-        self.index.provider().id_limit().value().into_usize()
+        self.index.id_limit().value().into_usize()
     }
 
-    fn insert_vector<'a>(
-        &'a self,
-        id: u32,
-        vector: &'a [T],
-    ) -> Pin<Box<dyn SendFuture<ANNResult<()>> + 'a>> {
+    fn insert_vector(&self, id: u32, vector: &[T]) -> ANNResult<()> {
         // Skip inserting the start ID since it's already in the graph.
-        if id == self.start_id {
-            Box::pin(std::future::ready(Ok(())))
-        } else {
-            Box::pin(async move {
-                let vector: Box<[f32]> = (*T::as_f32(vector).map_err(ANNError::new)?).into();
-                self.index
-                    .insert(&di::Strategy, &di::Context, &id, &vector)
-                    .await
-            })
+        if id != self.start_id {
+            let vector: Box<[f32]> = (*T::as_f32(vector).map_err(ANNError::new)?).into();
+            self.index.write()?.insert(&vector, id)?;
         }
+        Ok(())
     }
 
-    fn final_prune(
-        &self,
-        range: core::ops::Range<u32>,
-    ) -> Pin<Box<dyn SendFuture<ANNResult<()>> + '_>> {
-        Box::pin(async move {
-            self.index
-                .prune_range(&di::Strategy, &di::Context, range)
-                .await
-        })
+    fn final_prune(&self, range: core::ops::Range<u32>) -> ANNResult<()> {
+        if let Some(range) = di::num::Range::new(range.start, range.end) {
+            self.index.write()?.prune_range(range)?;
+        }
+        Ok(())
     }
 
     fn save_graph_mut(&mut self, write: &mut dyn WriteSeek) -> ANNResult<()> {
-        save_graph(
-            self.index.provider_mut().inspect_neighbors(),
-            write,
-            self.start_id,
-        )?;
+        save_graph(self.index.inspect_neighbors(), write, self.start_id)?;
         Ok(())
     }
 
     #[cfg(debug_assertions)]
     fn count_reachable_nodes(&mut self) -> usize {
-        count_reachable_nodes(self.index.provider_mut().inspect_neighbors(), self.start_id)
+        count_reachable_nodes(self.index.inspect_neighbors(), self.start_id)
     }
 }
 
@@ -424,7 +375,7 @@ struct Index<R>
 where
     R: di::repr::Representation,
 {
-    index: DiskANNIndex<Provider<R>>,
+    index: buildonly::Index<R>,
     start_id: u32,
 }
 

@@ -12,8 +12,7 @@ use diskann_inmem::{self as di, repr::quantized};
 use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann_providers::{
     common::MinMaxElement,
-    index::diskann_async::train_pq,
-    model::MAX_PQ_TRAINING_SET_SIZE,
+    model::{MAX_PQ_TRAINING_SET_SIZE, pq::train_pq},
     storage::{PQStorage, SQStorage},
     utils::{BridgeErr, PQPathNames, create_thread_pool, gen_random_slice},
 };
@@ -103,7 +102,7 @@ impl<T> Backend<T> {
         graph: diskann::graph::Config,
         provider: inmem_builder::Config,
         start: inmem_builder::StartPoint<T>,
-    ) -> ANNResult<std::sync::Arc<dyn inmem_builder::InmemIndexBuilder<T>>>
+    ) -> ANNResult<Box<dyn inmem_builder::InmemIndexBuilder<T>>>
     where
         T: 'static,
     {
@@ -378,7 +377,7 @@ where
             ))))
         }
         QuantizationType::Spherical(SphericalBits::One) => {
-            let metric: SupportedMetric = config.metric.try_into().bridge_err()?;
+            let metric: SupportedMetric = config.metric.try_into().map_err(ANNError::new)?;
             let rng = diskann_providers::utils::create_rnd_provider_from_optional_seed(config.seed);
             let mut rnd = rng.create_rnd();
             let (train_data, train_size, train_dim) =

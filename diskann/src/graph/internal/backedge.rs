@@ -5,9 +5,7 @@
 
 use std::{fmt::Debug, ops::Deref};
 
-use diskann_vector::contains::ContainsSimd;
-
-use crate::graph::AdjacencyList;
+use crate::{graph::AdjacencyList, id::FindIn};
 
 /// A specialized vector-like like data structure for holding unique values, targeting the
 /// "backedge aggregation" phase of `multi-insert`.
@@ -77,7 +75,7 @@ impl<I> BackedgeBuffer<I> {
 
 impl<I> BackedgeBuffer<I>
 where
-    I: Copy + Debug + Default + PartialEq + ContainsSimd,
+    I: Copy + Debug + Default + FindIn,
 {
     /// Append `value` to the buffer if it does not compare equal to any value already in
     /// the buffer. Return `true` if `value` was inserted.
@@ -144,7 +142,7 @@ where
 #[inline(never)]
 fn push_slow<I>(list: &mut AdjacencyList<I>, v: I) -> bool
 where
-    I: ContainsSimd + Copy + Debug,
+    I: FindIn + Copy + Debug,
 {
     list.push(v)
 }
@@ -160,6 +158,19 @@ impl<I> Deref for BackedgeBuffer<I> {
             Inner::Four(v) => v,
             Inner::Many(v) => v,
         }
+    }
+}
+
+impl<I> FromIterator<I> for BackedgeBuffer<I>
+where
+    I: Copy + Debug + Default + FindIn,
+{
+    fn from_iter<T: IntoIterator<Item = I>>(iter: T) -> Self {
+        let mut me = Self::default();
+        for i in iter {
+            me.push(i);
+        }
+        me
     }
 }
 
@@ -214,5 +225,20 @@ mod tests {
                 assert!(!buf.push(*j), "repeat elements are not allowed");
             }
         }
+    }
+
+    #[test]
+    fn test_from_iter() {
+        let buf: BackedgeBuffer<_> = std::iter::empty::<u32>().collect();
+        assert!(buf.is_empty());
+
+        let buf: BackedgeBuffer<_> = [0u32, 0].into_iter().collect();
+        assert_eq!(buf.as_slice(), &[0]);
+
+        let buf: BackedgeBuffer<_> = [0u32, 1, 0, 1].into_iter().collect();
+        assert_eq!(buf.as_slice(), &[0, 1]);
+
+        let buf: BackedgeBuffer<_> = [0u32, 1, 2, 3, 0, 4, 5, 1].into_iter().collect();
+        assert_eq!(buf.as_slice(), &[0, 1, 2, 3, 4, 5]);
     }
 }

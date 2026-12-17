@@ -5,7 +5,7 @@
 | **Authors** | Suhas Jayaram Subramanya (suhasjs) |
 | **Contributors** | |
 | **Created** | 2026-09-08 |
-| **Updated** | 2026-11-03 |
+| **Updated** | 2026-12-16 |
 
 ## Summary
 
@@ -17,25 +17,36 @@ Let callers pass settings and resources when loading saved data with `diskann-re
 
 The existing `Load` API receives only saved data. A loader supplies the extra inputs: capacity, shared resources, storage, or an existing value to fill. Different loaders can produce the same type; that type does not have to declare which settings they accept.
 
-[`diskann-inmem::Provider`](../diskann-inmem/src/provider.rs) is the motivating use case. Its [full-precision configuration](../diskann-inmem/src/repr/full.rs) combines data that should be saved, such as the distance metric and start points, with load-time settings like capacity, concurrency, and prefetching. Since it has no save/load support today, this proposal intends to add that support with caller-supplied settings.
+[`diskann_inmem::Index`](../diskann-inmem/src/index/mod.rs) is the motivating use case. Its [full-precision configuration](../diskann-inmem/src/repr/full.rs) combines data that should be saved, such as the distance metric and start points, with runtime settings like capacity and concurrency.
 
 ## The `Loader` trait
 
-Keep `Load` and `Loadable` unchanged and add a `Loader` trait. The code below sketches the proposed API.
+Runtime loading mirrors ordinary loading. `Loader` is the counterpart of `Load` for versioned objects. Every `Loader` automatically implements `ValueLoader`, the counterpart of `Loadable` for arbitrary values.
 
 ```rust
-pub trait Loader<'a>: Sized {
+pub trait ValueLoader<'a>: Sized {
     type Value;
 
     fn load(self, context: Context<'a>) -> Result<Self::Value>;
 }
+
+pub trait Loader<'a>: Sized {
+    type Value;
+    const VERSION: Version;
+
+    fn load(self, object: Object<'a>) -> Result<Self::Value>;
+
+    fn load_legacy(self, _: Object<'a>) -> Result<Self::Value> {
+        Err(error::Kind::UnknownVersion.into())
+    }
+}
 ```
 
-`load` takes ownership of the loader, so it can pass storage to the result or write into an existing value. `Value` need not implement `Load`; a loader that fills an existing value may return `()`. Implement `Loader` for `PhantomData<T>` where `T: Loadable<'a>` by calling `Loadable::load`, so ordinary loading works with the new API too.
+`load` takes ownership of the loader, so it can pass storage to the result or write into an existing value. `Value` need not implement `Load`; a loader that fills an existing value may return `()`. `PhantomData<T>` implements `ValueLoader` where `T: Loadable<'a>` by calling `Loadable::load`, so ordinary loading works with the new API too.
 
 ### Sharing the Load Path
 
-Put decoding, version handling, validation, and construction in the loader. When all required runtime inputs have meaningful defaults, implement `Loadable` for the result by delegating to a default loader:
+Put decoding, validation, and construction in the loader. When all required runtime inputs have meaningful defaults, implement `Loadable` for the result by delegating to a default loader:
 
 ```text
 (ordinary) Loadable -> default loader ---------+
@@ -54,13 +65,13 @@ Add `*_with*` helpers that accept a loader:
 
 ```rust
 impl<'a> Context<'a> {
-    pub fn load_with<L: Loader<'a>>(&self, loader: L) -> Result<L::Value> {
+    pub fn load_with<L: ValueLoader<'a>>(&self, loader: L) -> Result<L::Value> {
         loader.load(self.clone())
     }
 }
 
 impl<'a> Object<'a> {
-    pub fn field_with<L: Loader<'a>>(&self, key: &str, loader: L) -> Result<L::Value> {
+    pub fn field_with<L: ValueLoader<'a>>(&self, key: &str, loader: L) -> Result<L::Value> {
         self.child(key)?.load_with(loader)
     }
 }
@@ -72,36 +83,40 @@ Settings are not passed automatically through `Option<T>` or `Vec<T>`. Callers h
 
 ### Versions and Errors
 
-`Loader` does not receive automatic version dispatch. A loader reading a versioned object directly must check its shape and `Object::version()`, handle supported older formats, and validate saved data as well as runtime settings. Nested values loaded through `context.load::<T>()` or ordinary `field` calls retain their existing checks and version handling. Caller settings must not change how saved fields are interpreted.
+Each object owns its schema version. For both `Load` and `Loader`, `diskann-record` compares the current object's version with the implementation's `VERSION`. A match calls `load`; a mismatch calls `load_legacy`, which rejects unknown versions by default. An error from `load` never triggers a retry through `load_legacy`.
+
+To support a migration, override `load_legacy` on the affected component and use `object.version()` to select supported formats. Both hooks receive the same runtime inputs. Neither the current decoder nor the parent needs to change. Caller settings must not change how saved fields are interpreted.
 
 Use the existing load error types and categories. Invalid settings, corrupt data, and reported memory-allocation failures are critical errors, not reasons to try another format. This proposal does not add error handling to allocations that lack it today. Retrying a recoverable error requires a new loader and unchanged or reset external state; loading into an existing value may leave it partly changed on failure.
 
 ## Sketch for In-Mem 2.0
 
-For `Provider<Full<T>, I>`, where `T: FullPrecision`, vectors use raw little-endian bytes and external IDs use `diskann-record`'s existing `Saveable` and `Loadable` implementations. The external ID type defaults to `u32`; internal graph IDs remain `u32`. The provider composes independently versioned representation and ID-map records rather than flattening their fields. Instrumentation counters are runtime-only: they are omitted from the record and initialized afresh on load.
+For `Index<Full<T>, I>`, where `T: FullPrecision`, vectors use raw little-endian bytes and external IDs use `diskann-record`'s existing `Saveable` and `Loadable` implementations. The index loader defaults to `u32` external IDs; internal graph IDs remain `u32`. Instrumentation counters are omitted from the record and initialized afresh on load.
 
 | Saved data | Supplied or rebuilt when loading |
 |---|---|
 | Live and frozen counts, vector dimension | Capacity for writable slots |
-| Distance metric and max nbrs per node | Store concurrency, prefetch settings |
+| Graph configuration, element type, metric and neighbor capacity | Store concurrency, default prefetch settings |
 | Live and frozen vectors, nbr lists | Slot state, free-slot lists, reader tracking, and locks |
 | External IDs in compacted live-slot order | Two-way ID map and fresh counters |
 
 ### Loading
 
-The provider record has three children: `layout`, `representation`, and `mapping`. `provider::Loader<L, I = u32>` loads `layout` once and passes it to the representation loader via `field_with`. That loader applies the requested capacity, validates its own payload, and returns the restored representation. The provider then loads `mapping` via `field_with`, using the same saved layout and the representation's actual ID limit. It does not inspect either child's fields or supply their schema versions.
+The [index record](../diskann-inmem/src/index/persist.rs) has four independently versioned children: `config`, `layout`, `representation`, and `mapping`. `index::Loader<L, I = u32>` loads graph configuration and layout with `field`. It passes the layout to the representation loader via `field_with`. That loader validates the element type and artifact sizes, applies the requested capacity, and restores the representation. The mapping loader receives the same layout and the restored representation's actual ID limit. The index checks that the graph's maximum degree fits the representation, just as it does for a new index.
 
 ```rust
-use diskann_inmem::{num::Capacity, provider, repr::full};
+use diskann_inmem::{num::Capacity, index, repr::full};
 
-let loader = provider::Loader::<_, u64>::new(
+let loader = index::Loader::<_, u64>::new(
     full::Loader::<f32>::new().capacity(Capacity::new(1_000)),
 );
 ```
 
-Standalone `Full` records contain `layout` and `representation`, using the same child serializers as a provider but without a mapping. Only the compacted ID map is persisted. Its `external_ids` array has one entry for each saved slot outside the frozen range, in increasing slot order. Loading rejects duplicate external IDs and a count that disagrees with the layout. Each child checks its own version; older experimental checkpoints must be regenerated.
+Standalone `Full` records contain only `layout` and `representation`, using the same child serializers as an index. The full-precision payload requires `element_type` so the loader can reject mismatches even when two types have the same width. The benchmark wraps a complete index in a separately versioned record whose tag selects the typed loader.
 
-`capacity: None` is a policy, not a capacity chosen before loading. After reading the saved live-node count `N` and frozen-point count `F`, resolve writable capacity `C` to the supplied value or `N`. Check `C >= N`, that `F + C` fits `IdLimit`, and allocation sizes before allocating the provider. Other defaults use `store::Config::default()` and `Full`'s default prefetch settings. Ordinary `Loadable` delegates to this same loader with defaults.
+Only the compacted ID map is persisted. Its `external_ids` array has one entry for each saved slot outside the frozen range, in increasing slot order. Loading rejects duplicate external IDs and a count that disagrees with the layout.
+
+`capacity: None` is a policy, not a capacity chosen before loading. After reading the saved live-node count `N` and frozen-point count `F`, resolve writable capacity `C` to the supplied value or `N`. Check `C >= N`, that `F + C` fits `IdLimit`, and allocation sizes before allocating the index. Other defaults use `store::Config::default()` and `Full`'s default prefetch settings. Ordinary `Loadable` delegates to this same loader with defaults.
 
 ### Saved ID Layout
 
@@ -118,15 +133,15 @@ Let `S` be the number of retained live nodes before the original frozen range. T
 `frozen_start` is required. Increasing capacity only adds empty slots after the dense saved prefix, so saved graph IDs do not need another remap on load.
 
 Compaction and graph-row encoding/validation remain independent of vector layout and are tested against full-precision and quantized stores, including reranking. The ID map owns serialization of a borrowed compacted view; this view reuses the representation's remapping without copying the whole map. There is no separate per-ID codec trait. Quantizer state and vector payload encoding remain representation-specific; this does not define a complete quantized persistence format.
-    
-### Taking care of 'holes'
 
-The save path for in-mem 2.0 is a little more involved because the live ID space can contain 'holes' from deletions. So, on `Save`, live nodes must be compacted (**writes must be paused here**): 
+### Compacting deleted slots
+
+Saving compacts gaps left by deletions. Callers must pause mutations and release write guards before saving.
 
 Consolidation after deletions is optional. Saving drops edges to deleted slots from both live and frozen rows, preserving the order of the surviving neighbors.
 
-1. The `Representation` scans readable slots in physical ID order, verifies that all frozen slots are retained, and assigns each retained slot its dense saved ID. This produces the compacted frozen range and the temporary `old ID -> new ID` map; the provider does not decide where frozen points are placed.
+1. The snapshot scans readable store slots in physical ID order, verifies that all frozen slots are retained, and assigns each retained slot its dense saved ID. This produces the compacted frozen range and the temporary `old ID -> new ID` map.
 2. The representation's snapshot owns writer exclusion and implements `Save`, writing vectors and graph rows in saved-ID order with remapped edges.
-3. `IdMap` validates and serializes its compacted view using the same remapping. The provider uses `save_fields!` to compose layout, representation, and mapping while the snapshot keeps writer exclusion alive.
+3. `IdMap` validates and serializes its compacted view using the same remapping. The index uses `save_fields!` to compose config, layout, representation, and mapping while the snapshot keeps writer exclusion alive.
 
 Writable capacity is not persisted. The ID-map loader sizes the map from the restored representation's runtime limit; the record does not store a second ID limit or per-entry internal IDs.

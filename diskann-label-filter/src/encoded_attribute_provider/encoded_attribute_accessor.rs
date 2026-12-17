@@ -3,8 +3,8 @@
  * Licensed under the MIT license.
  */
 use crate::{set::SetProvider, traits::attribute_accessor::AttributeAccessor};
-use diskann::utils::VectorId;
 use diskann::ANNError;
+use diskann::Id;
 use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 
@@ -44,7 +44,7 @@ impl<SP> EncodedAttributeAccessor<SP> {
         attr_index: std::sync::RwLockReadGuard<'_, SP>,
     ) -> Result<R, ANNError>
     where
-        IdType: VectorId,
+        IdType: Id,
         SP: SetProvider<IdType, u64>,
         F: FnOnce(IdType, Option<Cow<'_, AccessorSetType<IdType, SP>>>) -> R,
     {
@@ -61,7 +61,7 @@ impl<SP> EncodedAttributeAccessor<SP> {
         attr_index: &std::sync::RwLockReadGuard<'_, SP>,
     ) -> Result<(), ANNError>
     where
-        IdType: VectorId,
+        IdType: Id,
         SP: SetProvider<IdType, u64>,
         F: FnMut(IdType, Option<Cow<'_, AccessorSetType<IdType, SP>>>),
     {
@@ -77,7 +77,7 @@ impl<SP> EncodedAttributeAccessor<SP> {
 
 impl<IdType, SP> AttributeAccessor<IdType> for EncodedAttributeAccessor<SP>
 where
-    IdType: VectorId,
+    IdType: Id,
     SP: SetProvider<IdType, u64>,
 {
     type AT = u64;

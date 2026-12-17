@@ -148,21 +148,6 @@ pub(crate) fn load_groundtruth(
     Ok(groundtruth)
 }
 
-/// Load a range groundtruth set from disk
-/// Range ground truth consists of a header with the number of points and
-/// the total number of range results, then a `num_points` size array detailing
-/// the number of results for each point, then the ground truth ids and distances
-/// for all points in two contiguous arrays
-/// We do not return groundtruth distances because there is no use for them in tie breaking
-pub(crate) fn load_range_groundtruth(path: BinFile<'_>) -> anyhow::Result<Vec<Vec<u32>>> {
-    let provider = diskann_providers::storage::FileStorageProvider;
-    let mut file = provider
-        .open_reader(&path.0.to_string_lossy())
-        .with_context(|| format!("while opening {}", path.0.display()))?;
-
-    Ok(diskann_utils::io::read_staggered_bin(&mut file)?)
-}
-
 // Helper struct for serializing BitSet as Vec<u8> (raw storage)
 #[derive(Serialize, Deserialize)]
 struct SerializableBitSet(Vec<u8>);

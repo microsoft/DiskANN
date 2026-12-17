@@ -13,9 +13,7 @@ use std::{
 
 use crate::neighbor::{
     Neighbor,
-    queue::{
-        BestCandidatesIterator, NeighborPriorityQueue, NeighborPriorityQueueIdType, NeighborQueue,
-    },
+    queue::{BestCandidatesIterator, NeighborPriorityQueue, NeighborQueue},
 };
 
 /// Trait combining all required bounds for attribute value types.
@@ -27,20 +25,12 @@ impl<T> Attribute for T where T: Hash + Eq + Copy + Default + Debug + Display + 
 
 /// A wrapper type for (VectorIdType, attribute) tuples to implement required traits
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct VectorIdWithAttribute<I, A>
-where
-    I: NeighborPriorityQueueIdType,
-    A: Attribute,
-{
+pub struct VectorIdWithAttribute<I, A> {
     pub id: I,
     pub attribute: A,
 }
 
-impl<I, A> VectorIdWithAttribute<I, A>
-where
-    I: NeighborPriorityQueueIdType,
-    A: Attribute,
-{
+impl<I, A> VectorIdWithAttribute<I, A> {
     fn new(id: I, attribute: A) -> Self {
         Self { id, attribute }
     }
@@ -48,8 +38,8 @@ where
 
 impl<I, A> Display for VectorIdWithAttribute<I, A>
 where
-    I: NeighborPriorityQueueIdType,
-    A: Attribute,
+    I: Display,
+    A: Display,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "({}, {})", self.id, self.attribute)
@@ -265,7 +255,7 @@ where
 /// Trait for providing attribute values for vector IDs.
 /// Implementations of this trait can be used with diverse search to retrieve
 /// attribute values for vectors during search operations.
-pub trait AttributeValueProvider: crate::provider::HasId + Send + Sync + std::fmt::Debug {
+pub trait AttributeValueProvider: crate::HasId + Send + Sync + std::fmt::Debug {
     type Value: Attribute;
 
     /// Get the attribute value for a given vector ID.
@@ -304,7 +294,7 @@ mod diverse_priority_queue_test {
         }
     }
 
-    impl crate::provider::HasId for TestAttributeValueProvider {
+    impl crate::HasId for TestAttributeValueProvider {
         type Id = u32;
     }
 

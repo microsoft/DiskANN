@@ -3,19 +3,23 @@
  * Licensed under the MIT license.
  */
 
+use std::num::NonZeroUsize;
+
 use crate::{
     SearchResults,
     garnet::{Context, GarnetError, GarnetId, Term},
-    provider::{DynamicQuantization, GarnetProvider, GarnetProviderError},
+    provider::{GarnetProvider, GarnetProviderError},
 };
 use diskann::{
     ANNResult,
-    graph::{InplaceDeleteMethod, index::SearchStats, search},
+    graph::{
+        algorithms::{self, SearchStats},
+        glue::DefaultPostProcessor,
+        search,
+    },
     neighbor::Neighbor,
-    provider::DataProvider,
     utils::VectorRepr,
 };
-use diskann_providers::index::wrapped_async::DiskANNIndex;
 
 /// Type-erased version of `DiskANNIndex<GarnetProvider>`.
 /// All vector data is passed as untyped byte slices.
@@ -52,7 +56,7 @@ pub(crate) trait DynIndex: Send + Sync {
         &self,
         context: &Context,
         data: &[u8],
-        params: search::InlineFilterSearch,
+        params: search::filtered::InlineFilterSearch,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats>;
 
@@ -61,7 +65,7 @@ pub(crate) trait DynIndex: Send + Sync {
         &self,
         context: &Context,
         id: &GarnetId,
-        params: search::InlineFilterSearch,
+        params: search::filtered::InlineFilterSearch,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats>;
 
@@ -127,49 +131,45 @@ pub(crate) trait DynIndex: Send + Sync {
     fn finish_import(&self, context: &Context) -> bool;
 }
 
-impl<T: VectorRepr> DynIndex for DiskANNIndex<GarnetProvider<T>> {
+impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
     /// Inserts a type erased vector into the index.
     ///
     /// The data slice here must be aligned to `T` or this will panic.
     fn insert(&self, context: &Context, id: &GarnetId, data: &[u8], attrs: &[u8]) -> ANNResult<()> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.run(|_| async {
-            let _pending = self.inner.provider().reserve_external_id(id).await?;
-            self.inner
-                .insert(
-                    &DynamicQuantization,
-                    context,
-                    id,
-                    (bytemuck::cast_slice::<u8, T>(data), attrs),
-                )
-                .await
+        self.run(async {
+            let _pending = self.reserve_external_id(id).await?;
+
+            let data = bytemuck::cast_slice::<u8, T>(data);
+            let guard = self.set_element(context, id, (data, attrs))?;
+            let mut insert = self.insert_access(context, data)?;
+            algorithms::insert::insert(&mut insert, self.graph_config(), guard.id()).await?;
+
+            guard.complete();
+            Ok(())
         })
     }
 
     fn set_attributes(&self, context: &Context, id: &GarnetId, data: &[u8]) -> ANNResult<()> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.run(|_| async {
-            let provider = self.inner.provider();
-            let _pending = provider.reserve_external_id(id).await?;
-            provider
-                .set_attributes(context, id, data)
+        self.run(async {
+            let _pending = self.reserve_external_id(id).await?;
+            self.set_attributes(context, id, data)
                 .map_err(|error| error.into())
         })
     }
 
     fn delete_attributes(&self, context: &Context, id: &GarnetId) -> ANNResult<()> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.run(|_| async {
-            let provider = self.inner.provider();
-            let _pending = provider.reserve_external_id(id).await?;
-            provider
-                .delete_attributes(context, id)
+        self.run(async {
+            let _pending = self.reserve_external_id(id).await?;
+            self.delete_attributes(context, id)
                 .map_err(|error| error.into())
         })
     }
@@ -181,11 +181,16 @@ impl<T: VectorRepr> DynIndex for DiskANNIndex<GarnetProvider<T>> {
         params: search::Knn,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        let query = bytemuck::cast_slice::<u8, T>(data);
-        self.search(params, &DynamicQuantization, context, query, output)
+
+        self.run(async {
+            let query = bytemuck::cast_slice::<u8, T>(data);
+            let mut search = self.search_accessor(context, query)?;
+            let post_process = search.default_post_processor();
+            <_ as search::Search<_>>::search(params, &mut search, post_process, output).await
+        })
     }
 
     fn search_element(
@@ -195,115 +200,157 @@ impl<T: VectorRepr> DynIndex for DiskANNIndex<GarnetProvider<T>> {
         params: search::Knn,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        // Look up internal ID
-        let iid = self.inner.provider().to_internal_id(context, id)?;
-        let data = self.inner.provider().get_full_vector(context, iid)?;
-        self.search(
-            params,
-            &DynamicQuantization,
-            context,
-            data.as_slice(),
-            output,
-        )
+        self.run(async {
+            // Look up internal ID
+            let iid = self.to_internal_id(context, id)?;
+            let data = self.get_full_vector(context, iid)?;
+            let mut search = self.search_accessor(context, &data)?;
+            let post_process = search.default_post_processor();
+
+            <_ as search::Search<_>>::search(params, &mut search, post_process, output).await
+        })
     }
 
     fn filtered_search_vector(
         &self,
         context: &Context,
         data: &[u8],
-        params: search::InlineFilterSearch,
+        params: search::filtered::InlineFilterSearch,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        let query = bytemuck::cast_slice::<u8, T>(data);
-        self.search(params, &DynamicQuantization, context, query, output)
+        self.run(async {
+            let query = bytemuck::cast_slice::<u8, T>(data);
+            let mut search = self.search_accessor(context, query)?;
+            let post_process = search.default_post_processor();
+            <_ as search::FilteredSearch<_>>::filtered_search(
+                params,
+                &mut search,
+                post_process,
+                output,
+            )
+            .await
+        })
     }
 
     fn filtered_search_element(
         &self,
         context: &Context,
         id: &GarnetId,
-        params: search::InlineFilterSearch,
+        params: search::filtered::InlineFilterSearch,
         output: &mut SearchResults<'_>,
     ) -> ANNResult<SearchStats> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
         // Look up internal ID
-        let iid = self.inner.provider().to_internal_id(context, id)?;
-        let data = self.inner.provider().get_full_vector(context, iid)?;
-        self.search(
-            params,
-            &DynamicQuantization,
-            context,
-            data.as_slice(),
-            output,
-        )
+        self.run(async {
+            let iid = self.to_internal_id(context, id)?;
+            let data = self.get_full_vector(context, iid)?;
+
+            let mut search = self.search_accessor(context, &data)?;
+            let post_process = search.default_post_processor();
+
+            <_ as search::FilteredSearch<_>>::filtered_search(
+                params,
+                &mut search,
+                post_process,
+                output,
+            )
+            .await
+        })
     }
 
     fn remove(&self, context: &Context, id: &GarnetId) -> ANNResult<()> {
-        if !self.inner.provider().disable_import(context) {
+        use algorithms::inplace_delete::{TwoHopAndOneHop, Workspace};
+
+        const REPLACEMENTS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.run(|_| async {
-            let _pending = self.inner.provider().reserve_external_id(id).await?;
-            self.inner
-                .inplace_delete(
-                    DynamicQuantization,
-                    context,
-                    id,
-                    3,
-                    InplaceDeleteMethod::TwoHopAndOneHop,
-                )
+
+        // Sequence:
+        //
+        // 1. Reserve the external ID to prevent concurrent modifications.
+        // 2. Get the current internal ID for the external ID.
+        // 3. Create the necessary accessors.
+        // 4. Delete the itme.
+        // 5. Run the inplace-delete algorithm.
+        //
+        // Potential concerns:
+        //
+        // 1. If `two_hop_and_one_hop` fails, `id` may not be completely patched around.
+        //    However, since it is deleted first, it will still be removed from the dataset.
+        //
+        // 2. The external ID is reserved for the duration of this call, but not necessarily
+        //    the internal ID. An insert operation reusing the internal ID *could* conflict
+        //    with inplace-delete. This is not a major concern since inplace-delete will not
+        //    form edges to `id` - but this could result in silently dropping some otherwise
+        //    valid edges.
+        self.run(async {
+            let _pending = self.reserve_external_id(id).await?;
+            let internal_id = self.to_internal_id(context, id)?;
+
+            let kind = TwoHopAndOneHop {
+                replacements: REPLACEMENTS,
+            };
+
+            let mut access = self.inplace_delete_access(context)?;
+            let mut workspace = Workspace::new();
+
+            // Mark this entry as deleted. The inplace delete algorithm will be best-effort
+            // to patch around the delete.
+            self.delete(context, id)?;
+            workspace
+                .two_hop_and_one_hop(&mut access, &kind, self.graph_config(), internal_id)
                 .await
         })
     }
 
     fn approximate_count(&self, context: &Context) -> ANNResult<u64> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        Ok(self.inner.provider().total_used() as u64)
+        Ok(self.total_used() as u64)
     }
 
     fn max_degree(&self) -> usize {
-        self.inner.provider().max_degree()
+        <GarnetProvider<T>>::max_degree(self)
     }
 
     fn maybe_set_start_point(&self, context: &Context, data: &[u8]) -> ANNResult<()> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.inner
-            .provider()
-            .maybe_set_start_point(context, bytemuck::cast_slice::<u8, T>(data))
+        self.maybe_set_start_point(context, bytemuck::cast_slice::<u8, T>(data))
             .map_err(|e| e.into())
     }
 
     fn internal_id_exists(&self, context: &Context, id: u32) -> bool {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return false;
         }
-        self.inner.provider().vector_iid_exists(context, id)
+        self.vector_iid_exists(context, id)
     }
 
     fn external_id_exists(&self, context: &Context, id: &GarnetId) -> bool {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return false;
         }
-        self.inner.provider().vector_id_exists(context, id)
+        self.vector_id_exists(context, id)
     }
 
     fn train_quantizer(&self, context: &Context) -> bool {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return false;
         }
-        self.inner.provider().train_quantizer(context)
+        <GarnetProvider<T>>::train_quantizer(self, context)
     }
 
     fn backfill_quant_vectors(
@@ -312,12 +359,10 @@ impl<T: VectorRepr> DynIndex for DiskANNIndex<GarnetProvider<T>> {
         task_idx: usize,
         task_count: usize,
     ) -> bool {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return false;
         }
-        self.inner
-            .provider()
-            .backfill_quant_vectors(context, task_idx, task_count)
+        <GarnetProvider<T>>::backfill_quant_vectors(self, context, task_idx, task_count)
     }
 
     fn random_members(
@@ -326,42 +371,40 @@ impl<T: VectorRepr> DynIndex for DiskANNIndex<GarnetProvider<T>> {
         count: u32,
         output: &mut SearchResults<'_>,
     ) -> bool {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return false;
         }
-        self.inner.provider().random_members(context, count, output)
+        <GarnetProvider<T>>::random_members(self, context, count, output)
     }
 
     fn neighbors(&self, context: &Context, id: &GarnetId) -> ANNResult<Vec<Neighbor<GarnetId>>> {
-        if !self.inner.provider().disable_import(context) {
+        if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.inner.provider().neighbors(context, id)
+        <GarnetProvider<T>>::neighbors(self, context, id)
     }
 
     fn log(&self, context: &Context, msg: &str) {
-        self.inner.provider().log(context, msg);
+        <GarnetProvider<T>>::log(self, context, msg)
     }
 
     fn set_quant_state(&self, context: &Context, state: &[u8]) -> bool {
-        self.inner.provider().set_quant_state(context, state)
+        <GarnetProvider<T>>::set_quant_state(self, context, state)
     }
 
     fn can_import(&self, context: &Context) -> bool {
-        self.inner.provider().can_import(context)
+        <GarnetProvider<T>>::can_import(self, context)
     }
 
     fn import_term(&self, context: &Context, term: Term, id: &[u8], value: &[u8]) -> bool {
-        self.inner.provider().import_term(context, term, id, value)
+        <GarnetProvider<T>>::import_term(self, context, term, id, value)
     }
 
     fn verify_import(&self, context: &Context, task_idx: usize, task_count: usize) -> bool {
-        self.inner
-            .provider()
-            .verify_import(context, task_idx, task_count)
+        <GarnetProvider<T>>::verify_import(self, context, task_idx, task_count)
     }
 
     fn finish_import(&self, context: &Context) -> bool {
-        self.inner.provider().finish_import(context)
+        <GarnetProvider<T>>::finish_import(self, context)
     }
 }

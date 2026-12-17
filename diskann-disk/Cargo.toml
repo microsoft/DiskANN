@@ -37,7 +37,6 @@ rand.workspace = true
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 vfs = { workspace = true }
 
@@ -49,7 +48,7 @@ diskann-inmem = { workspace = true, features = ["quantization"] }
 io-uring = "0.6.4"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.148"
+libc = "0.2.191"
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 version = "0.61.2"
@@ -74,6 +73,7 @@ diskann-providers = { workspace = true, default-features = false, features = [
     "virtual_storage",
 ] }
 diskann-utils = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["full"] }
 criterion.workspace = true
 gungraun.workspace = true
 diskann = { workspace = true }

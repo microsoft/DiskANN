@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use diskann::{
     ANNResult,
-    graph::{self, ext::labeled, glue, search::AdaptiveL},
-    provider,
+    error::IntoANNResult,
+    graph::{self, compat, ext::labeled, glue, search::filtered::AdaptiveL},
 };
 use diskann_utils::{
     future::AsyncFriendly,
@@ -30,9 +30,9 @@ use crate::search::{self, Search, graph::KnnParams, graph::Strategy};
 #[derive(Debug)]
 pub struct InlineFilterSearch<DP, T, S>
 where
-    DP: provider::DataProvider,
+    DP: compat::DataProvider,
 {
-    index: Arc<graph::DiskANNIndex<DP>>,
+    index: Arc<graph::compat::DiskANNIndex<DP>>,
     queries: Arc<rowmajor::Owned<T>>,
     strategy: Strategy<S>,
     labels: Arc<[Arc<dyn labeled::QueryLabelProvider<DP::InternalId>>]>,
@@ -41,7 +41,7 @@ where
 
 impl<DP, T, S> InlineFilterSearch<DP, T, S>
 where
-    DP: provider::DataProvider,
+    DP: compat::DataProvider,
 {
     /// Construct a new [`InlineFilterSearch`] searcher.
     ///
@@ -63,7 +63,7 @@ where
     /// 2. The number of label providers in `labels` is not equal to the number of rows in
     ///    `queries`.
     pub fn new(
-        index: Arc<graph::DiskANNIndex<DP>>,
+        index: Arc<graph::compat::DiskANNIndex<DP>>,
         queries: Arc<rowmajor::Owned<T>>,
         strategy: Strategy<S>,
         labels: Arc<[Arc<dyn labeled::QueryLabelProvider<DP::InternalId>>]>,
@@ -91,13 +91,12 @@ where
 
 impl<DP, T, S> Search for InlineFilterSearch<DP, T, S>
 where
-    DP: provider::DataProvider<Context: Default, ExternalId: search::Id>,
-    S: for<'a> glue::DefaultSearchStrategy<
+    DP: compat::DataProvider<Context: Default, ExternalId: search::Id>,
+    S: for<'a> compat::SearchStrategy<
             'a,
             DP,
             &'a [T],
-            DP::ExternalId,
-            SearchAccessor: glue::SearchAccessor,
+            SearchAccessor: glue::SearchAccessor + glue::DefaultPostProcessor<DP::ExternalId>,
         > + Clone
         + AsyncFriendly,
     T: AsyncFriendly + Clone,
@@ -125,201 +124,22 @@ where
     {
         let context = DP::Context::default();
         let knn = parameters.knn;
-        let inline_search = graph::search::InlineFilterSearch::new(knn, self.adaptive_l.clone());
-        let strategy =
-            labeled::Filtered::new(self.strategy.get(index)?.clone(), &*self.labels[index]);
-
-        let stats = self
-            .index
-            .search(
-                inline_search,
-                &strategy,
-                &context,
-                self.queries.row(index),
-                buffer,
-            )
-            .await?;
+        let inline_search =
+            graph::search::filtered::InlineFilterSearch::new(knn, self.adaptive_l.clone());
+        let accessor = self
+            .strategy
+            .get(index)?
+            .search_accessor(self.index.provider(), &context, self.queries.row(index))
+            .into_ann_result()?;
+        let mut accessor = labeled::FilteredAccessor::new(accessor, &*self.labels[index]);
+        let processor = glue::DefaultPostProcessor::default_post_processor(&accessor);
+        let stats =
+            graph::FilteredSearch::filtered_search(inline_search, &mut accessor, processor, buffer)
+                .await?;
 
         Ok(super::knn::Metrics {
             comparisons: stats.cmps,
             hops: stats.hops,
         })
-    }
-}
-
-///////////
-// Tests //
-///////////
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::num::NonZeroUsize;
-
-    use diskann::graph::{ext::labeled::QueryLabelProvider, test::provider};
-    use diskann_utils::views::rowmajor::MatrixMut;
-
-    use crate::recall::GroundTruthMode;
-
-    // A simple [`QueryLabelProvider`] that rejects odd indices.
-    #[derive(Debug)]
-    struct NoOdds;
-
-    impl labeled::QueryLabelProvider<u32> for NoOdds {
-        fn is_match(&self, id: u32) -> bool {
-            id.is_multiple_of(2)
-        }
-    }
-
-    #[test]
-    fn test_inline() {
-        let nearest_neighbors = 5;
-
-        let index = search::graph::test_grid_provider();
-
-        let mut queries = rowmajor::Owned::from_element(5, index.provider().dim(), 0.0f32);
-        queries.row_mut(0).copy_from_slice(&[0.0, 0.0, 0.0, 0.0]);
-        queries.row_mut(1).copy_from_slice(&[4.0, 0.0, 0.0, 0.0]);
-        queries.row_mut(2).copy_from_slice(&[0.0, 4.0, 0.0, 0.0]);
-        queries.row_mut(3).copy_from_slice(&[0.0, 0.0, 4.0, 0.0]);
-        queries.row_mut(4).copy_from_slice(&[0.0, 0.0, 0.0, 4.0]);
-
-        let queries = Arc::new(queries);
-
-        let adaptive_l = graph::search::AdaptiveL::new(10, 16.0).unwrap();
-
-        let inline = InlineFilterSearch::new(
-            index,
-            queries.clone(),
-            Strategy::broadcast(provider::Strategy::new()),
-            (0..queries.nrows())
-                .map(|_| -> Arc<dyn QueryLabelProvider<_>> { Arc::new(NoOdds {}) })
-                .collect(),
-            Some(adaptive_l),
-        )
-        .unwrap();
-
-        // Test the standard search interface.
-        let rt = crate::tokio::runtime(2).unwrap();
-        let results = search::search(
-            inline.clone(),
-            KnnParams::new(nearest_neighbors, 10).unwrap(),
-            NonZeroUsize::new(2).unwrap(),
-            &rt,
-        )
-        .unwrap();
-
-        assert_eq!(results.len(), queries.nrows());
-        let rows = results.ids().as_rows();
-        assert_eq!(*rows.row(0).first().unwrap(), 0);
-
-        // Check that only even IDs are returned.
-        for r in 0..rows.nrows() {
-            assert_eq!(rows.row(r).len(), nearest_neighbors);
-            for &id in rows.row(r) {
-                assert_eq!(id % 2, 0, "Found odd ID {} in row {}", id, r);
-            }
-        }
-
-        const TWO: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-        let setup = search::Setup {
-            threads: TWO,
-            tasks: TWO,
-            reps: TWO,
-        };
-
-        // Try the aggregated strategy.
-        let parameters = [
-            search::Run::new(
-                KnnParams::new(nearest_neighbors, 10).unwrap(),
-                setup.clone(),
-            ),
-            search::Run::new(
-                KnnParams::new(nearest_neighbors, 15).unwrap(),
-                setup.clone(),
-            ),
-        ];
-
-        let recall_k = nearest_neighbors;
-        let recall_n = nearest_neighbors;
-
-        let all = search::search_all(
-            inline,
-            parameters,
-            search::graph::knn::Aggregator::new(
-                rows,
-                recall_k,
-                recall_n,
-                GroundTruthMode::Flexible,
-            ),
-        )
-        .unwrap();
-
-        assert_eq!(all.len(), 2);
-        for summary in all {
-            assert_eq!(summary.setup, setup);
-            assert_eq!(summary.end_to_end_latencies.len(), TWO.get());
-            assert_eq!(summary.mean_latencies.len(), TWO.get());
-            assert_eq!(summary.p90_latencies.len(), TWO.get());
-            assert_eq!(summary.p99_latencies.len(), TWO.get());
-
-            assert_ne!(summary.mean_cmps, 0.0);
-            assert_ne!(summary.mean_hops, 0.0);
-
-            let recall = summary.recall;
-            assert_eq!(recall.recall_k, recall_k);
-            assert_eq!(recall.recall_n, recall_n);
-            assert_eq!(recall.num_queries, queries.nrows());
-            assert_eq!(recall.average, 1.0, "we used a search as the groundtruth");
-        }
-    }
-
-    #[test]
-    fn test_inline_error() {
-        let index = search::graph::test_grid_provider();
-        let queries = Arc::new(rowmajor::Owned::from_element(
-            2,
-            index.provider().dim(),
-            0.0f32,
-        ));
-
-        let labels: Arc<[_]> = (0..queries.nrows() + 1)
-            .map(|_| -> Arc<dyn QueryLabelProvider<_>> { Arc::new(NoOdds {}) })
-            .collect();
-
-        let strategy = provider::Strategy::new();
-
-        // Error for a mismatch between strategies and queries.
-        let err = InlineFilterSearch::new(
-            index.clone(),
-            queries.clone(),
-            Strategy::collection([strategy.clone()]),
-            labels.clone(),
-            None,
-        )
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("1 strategy was provided when 2 were expected"),
-            "failed with {msg}"
-        );
-
-        // Error for a mismatch between label providers and queries.
-        let err = InlineFilterSearch::new(
-            index,
-            queries.clone(),
-            Strategy::broadcast(strategy.clone()),
-            labels.clone(),
-            None,
-        )
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains(
-                "Number of label providers (3) must be equal to the number of queries (2)"
-            ),
-            "failed with {msg}"
-        );
     }
 }

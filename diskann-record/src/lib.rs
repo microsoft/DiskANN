@@ -17,9 +17,8 @@
 //! * Field values are either [`save::Value`]s embedded directly in the manifest, or
 //!   [`save::Handle`]s pointing at side-car binary artifacts written via the
 //!   [`save::Context`].
-//! * Every record carries a [`Version`] so that loaders can detect schema changes and
-//!   either upgrade ([`load::Load::load_legacy`]) or fall back through a probing chain
-//!   (see [`load::Error::is_recoverable`]).
+//! * Every record carries its own [`Version`]. On a mismatch, `load_legacy` can upgrade
+//!   the record or reject it with [`load::error::Kind::UnknownVersion`].
 //!
 //! # Entry Points
 //!
@@ -39,7 +38,9 @@
 //! handle the field-by-field plumbing. See [`save`] and [`load`] for the relevant traits
 //! and helpers.
 //!
-//! Implement [`load::Loader`] when loading requires runtime settings or resources.
+//! Implement [`load::Loader`] for versioned records that need runtime settings or
+//! resources. It receives the same version dispatch as [`load::Load`]. Implement
+//! [`load::ValueLoader`] directly for unversioned values.
 //! Use [`load::Context::load_with`] or [`load::Object::field_with`] for nested values,
 //! and `load::load_from_disk_with` (requires the `disk` feature) for disk loading.
 //!
@@ -63,9 +64,6 @@
 //!     fn load(object: load::Object<'_>) -> load::Result<Self> {
 //!         diskann_record::load_fields!(object, [dim: usize, label: String]);
 //!         Ok(Self { dim, label })
-//!     }
-//!     fn load_legacy(_: load::Object<'_>) -> load::Result<Self> {
-//!         Err(load::error::Kind::UnknownVersion.into())
 //!     }
 //! }
 //! ```

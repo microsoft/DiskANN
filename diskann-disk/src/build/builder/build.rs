@@ -4,11 +4,7 @@
  */
 
 //! Shared disk pipeline and configuration-selected graph construction.
-use std::{
-    marker::PhantomData,
-    num::NonZeroUsize,
-    sync::{Arc, Mutex},
-};
+use std::{marker::PhantomData, num::NonZeroUsize, sync::Mutex};
 
 use crate::data_model::GraphDataType;
 use diskann::{
@@ -20,12 +16,12 @@ use diskann_providers::{
     model::{MAX_PQ_TRAINING_SET_SIZE, NUM_KMEANS_REPS_PQ, NUM_PQ_CENTROIDS},
     storage::PQStorage,
     utils::{
-        MAX_MEDOID_SAMPLE_SIZE, RayonThreadPoolRef, VectorDataIterator, create_thread_pool,
-        find_medoid_with_sampling, load_metadata_from_file,
+        MAX_MEDOID_SAMPLE_SIZE, ParallelIteratorInPool, RayonThreadPoolRef, VectorDataIterator,
+        create_thread_pool, find_medoid_with_sampling, load_metadata_from_file,
     },
 };
 use diskann_utils::io::Metadata;
-use tokio::task::JoinSet;
+use rayon::iter::IntoParallelIterator;
 #[cfg(debug_assertions)]
 use tracing::debug;
 use tracing::info;
@@ -35,7 +31,6 @@ use crate::{
         backend::{Backend, BuildElement},
         core::{IndexBuildStrategy, MergedVamanaIndexBuilder, determine_build_strategy},
         inmem_builder::{self, InmemIndexBuilder, StartPoint},
-        tokio::create_runtime,
     },
     build::configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
     error::{ErrorKind, diskann_error},
@@ -173,7 +168,6 @@ where
             &self.index_writer.get_index_path_prefix(),
             self.storage_provider,
         )?;
-        let runtime = create_runtime(self.config.common.num_threads)?;
         info!(
             "Starting index build: R={} L={} Indexing RAM budget={} T={}",
             vamana.graph.pruned_degree(),
@@ -182,36 +176,29 @@ where
             self.config.common.num_threads
         );
         self.build_with(metadata, |pool| {
-            runtime.block_on(async {
-                match determine_build_strategy::<Data>(metadata, vamana) {
-                    IndexBuildStrategy::Merged => {
-                        MergedVamanaIndexBuilder::<Data, _>::new(
-                            &self.config.common,
-                            &self.index_writer,
-                            &backend,
-                            self.storage_provider,
-                        )
-                        .build(vamana, metadata, pool)
-                        .await
-                    }
-                    IndexBuildStrategy::OneShot => {
-                        build_inmem_index::<Data::VectorDataType, _>(
-                            vamana.graph.clone(),
-                            inmem_builder::Config::new(
-                                metadata.npoints(),
-                                self.config.common.num_threads,
-                                vamana.prefetch_lookahead,
-                            )?,
-                            self.config.common.seed,
-                            &backend,
-                            &data_path,
-                            &self.index_writer.get_mem_index_file(),
-                            self.storage_provider,
-                        )
-                        .await
-                    }
-                }
-            })
+            match determine_build_strategy::<Data>(metadata, vamana) {
+                IndexBuildStrategy::Merged => MergedVamanaIndexBuilder::<Data, _>::new(
+                    &self.config.common,
+                    &self.index_writer,
+                    &backend,
+                    self.storage_provider,
+                )
+                .build(vamana, metadata, pool),
+                IndexBuildStrategy::OneShot => build_inmem_index::<Data::VectorDataType, _>(
+                    vamana.graph.clone(),
+                    inmem_builder::Config::new(
+                        metadata.npoints(),
+                        self.config.common.num_threads,
+                        vamana.prefetch_lookahead,
+                    )?,
+                    self.config.common.seed,
+                    &backend,
+                    &data_path,
+                    &self.index_writer.get_mem_index_file(),
+                    self.storage_provider,
+                    pool,
+                ),
+            }
         })
     }
 }
@@ -258,7 +245,8 @@ where
     }
 }
 
-pub(super) async fn build_inmem_index<T, StorageProvider>(
+#[expect(clippy::too_many_arguments)]
+pub(super) fn build_inmem_index<T, StorageProvider>(
     graph_config: diskann::graph::Config,
     provider_config: inmem_builder::Config,
     seed: Option<u64>,
@@ -266,6 +254,7 @@ pub(super) async fn build_inmem_index<T, StorageProvider>(
     data_path: &str,
     save_path: &str,
     storage_provider: &StorageProvider,
+    pool: RayonThreadPoolRef<'_>,
 ) -> ANNResult<()>
 where
     T: VectorRepr,
@@ -275,23 +264,21 @@ where
     let num_tasks = provider_config.num_threads;
 
     // Associated data will only be used in the write_disk_layout function which only requires the none-partitioned associated data stream.
-    let dataset_iter = Arc::new(Mutex::new({
+    let dataset_iter = Mutex::new({
         let iter = VectorDataIterator::<_, T>::new(data_path, Option::None, storage_provider)?;
         iter.enumerate()
-    }));
+    });
 
     let start_point = start_point_from_medoid::<T, _>(data_path, seed, storage_provider)?;
 
     let mut index = backend.builder(graph_config, provider_config, start_point)?;
 
-    run_build(&index, dataset_iter, num_tasks).await?;
+    run_build(&*index, dataset_iter, num_tasks, pool)?;
 
     #[cfg(debug_assertions)]
-    log_build_stats::<_>(Arc::get_mut(&mut index).expect("there should be no clones remaining"));
+    log_build_stats::<_>(&mut *index);
 
-    run_final_prune(&index, num_tasks).await?;
-
-    let index = Arc::get_mut(&mut index).expect("there should be no clones remaining");
+    run_final_prune(&*index, num_tasks, pool)?;
     index.save_graph_mut(&mut storage_provider.create_for_write(save_path)?)?;
 
     Ok(())
@@ -335,27 +322,24 @@ where
     Ok(StartPoint::new(medoid, medoid_id))
 }
 
-async fn run_build<T, I>(
-    index: &Arc<dyn InmemIndexBuilder<T>>,
-    iterator: Arc<Mutex<I>>,
+fn run_build<T, I>(
+    index: &dyn InmemIndexBuilder<T>,
+    iterator: Mutex<I>,
     num_tasks: NonZeroUsize,
+    pool: RayonThreadPoolRef<'_>,
 ) -> ANNResult<()>
 where
     T: VectorRepr,
     I: Iterator<Item = (usize, (Box<[T]>, ()))> + Send + 'static,
 {
     let total_points = index.capacity();
-    let partitions = async_tools::PartitionIter::new(total_points, num_tasks);
 
-    let mut tasks = JoinSet::new();
-
-    for partition in partitions {
-        let index_clone = index.clone();
-        let iterator_clone = iterator.clone();
-        tasks.spawn(async move {
-            for _ in partition {
+    (0..num_tasks.get())
+        .into_par_iter()
+        .try_for_each_in_pool(pool, |_| -> ANNResult<()> {
+            loop {
                 let vector_data = {
-                    let mut guard = iterator_clone.lock().map_err(|_| {
+                    let mut guard = iterator.lock().map_err(|_| {
                         diskann_error!(ErrorKind::IndexError, "Poisoned mutex during construction")
                     })?;
                     guard.next()
@@ -364,46 +348,28 @@ where
                 match vector_data {
                     Some((i, (vector, _))) => {
                         let id = u32_try_from(i)?;
-                        index_clone.insert_vector(id, vector.as_ref()).await?;
+                        index.insert_vector(id, vector.as_ref())?;
                     }
                     None => break,
                 }
             }
-            ANNResult::Ok(())
-        });
-    }
-
-    // Wait for all tasks to complete.
-    while let Some(res) = tasks.join_next().await {
-        res.map_err(|_| diskann_error!(ErrorKind::IndexError, "A spawned insert task failed"))??;
-    }
+            Ok(())
+        })?;
 
     info!("Linked all points. Num points: #{}", total_points);
     Ok(())
 }
 
-async fn run_final_prune<T: VectorRepr>(
-    index: &Arc<dyn InmemIndexBuilder<T>>,
+fn run_final_prune<T: VectorRepr>(
+    index: &dyn InmemIndexBuilder<T>,
     num_tasks: NonZeroUsize,
+    pool: RayonThreadPoolRef<'_>,
 ) -> ANNResult<()> {
-    let partitions = async_tools::PartitionIter::new(index.capacity(), num_tasks);
-
-    let mut tasks = JoinSet::new();
-
-    for partition in partitions {
-        let index_clone = index.clone();
-        tasks.spawn(async move {
+    (0..num_tasks.get())
+        .into_par_iter()
+        .try_for_each_in_pool(pool, |task| {
+            let partition = async_tools::partition(index.capacity(), num_tasks, task)?;
             let range = u32_try_from(partition.start)?..u32_try_from(partition.end)?;
-            index_clone.final_prune(range).await
-        });
-    }
-
-    // Wait for all final prune tasks to complete
-    while let Some(res) = tasks.join_next().await {
-        res.map_err(|_| {
-            diskann_error!(ErrorKind::IndexError, "A spawned final prune task failed")
-        })??;
-    }
-
-    Ok(())
+            index.final_prune(range)
+        })
 }

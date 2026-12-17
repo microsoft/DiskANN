@@ -20,13 +20,12 @@ mod poll;
 mod prefetch;
 mod tag;
 
-pub(crate) use poll::poll;
+pub mod index;
 
-pub mod provider;
 pub mod repr;
 pub mod store;
 
-pub use provider::{Context, Loader, Provider, Strategy};
+pub use index::{Index, Loader};
 
 #[cfg(test)]
 mod test;

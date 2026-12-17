@@ -3,21 +3,40 @@
  * Licensed under the MIT license.
  */
 
+use serde::{Deserialize, Serialize};
+
+#[cfg(any(
+    feature = "bftree",
+    feature = "disk-index",
+    feature = "inmem2",
+    feature = "multi-vector"
+))]
 use diskann_benchmark_runner::{
     benchmark::Score,
     utils::datatype::{AsDataType, DataType},
 };
-use serde::{Deserialize, Serialize};
 
 pub(crate) mod datafiles;
 pub(crate) mod filters;
+#[cfg(any(feature = "bftree", feature = "inmem2"))]
 pub(crate) mod progress;
 pub(crate) mod recall;
-pub(crate) mod streaming;
 pub(crate) mod tokio;
 
+#[cfg(any(
+    feature = "bftree",
+    feature = "disk-index",
+    feature = "inmem2",
+    feature = "multi-vector"
+))]
 const DATA_TYPE_MISMATCH: u32 = 1000;
 
+#[cfg(any(
+    feature = "bftree",
+    feature = "disk-index",
+    feature = "inmem2",
+    feature = "multi-vector"
+))]
 pub(crate) fn match_data_type<T>(score: &mut Score, data_type: DataType)
 where
     T: AsDataType,
@@ -73,10 +92,12 @@ impl std::fmt::Display for SimilarityMeasure {
 /// A new-type wrapper to allow implementation of `std::fmt::Display` for non-local types.
 #[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
+#[cfg(any(test, feature = "bftree", feature = "multi-vector"))]
 pub(crate) struct DisplayWrapper<'a, T>(pub(crate) &'a T)
 where
     T: ?Sized;
 
+#[cfg(any(test, feature = "bftree", feature = "multi-vector"))]
 impl<T> std::ops::Deref for DisplayWrapper<'_, T>
 where
     T: ?Sized,
@@ -118,8 +139,10 @@ where
 // SmallBanner //
 /////////////////
 
+#[cfg(any(feature = "bftree", feature = "inmem2"))]
 pub(crate) struct SmallBanner<'a>(pub(crate) &'a str);
 
+#[cfg(any(feature = "bftree", feature = "inmem2"))]
 impl std::fmt::Display for SmallBanner<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let st = format!("| {} |", self.0);
