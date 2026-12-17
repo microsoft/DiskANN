@@ -102,8 +102,8 @@ use crate::{
     Checker,
     benchmark::{PassFail, internal::CheckedPassFail},
     input::internal::Any,
-    internal::load_from_disk,
     jobs, registry, result,
+    runner::{Sink, Source},
 };
 
 ////////////
@@ -126,17 +126,18 @@ pub(crate) struct Checks<'a> {
 
 impl<'a> Checks<'a> {
     pub(crate) fn new(
-        tolerances: &Path,
-        input_file: &Path,
+        tolerances: Source<'_>,
+        input: Source<'_>,
+        search_root: Option<&Path>,
         registry: &'a registry::Registry,
     ) -> anyhow::Result<Self> {
         // Load the raw input file.
-        let partial = jobs::Partial::load(input_file)?;
+        let partial = jobs::Partial::load(input)?;
 
         // Parse and validate the raw jobs against the registered inputs.
         //
         // This preserves the ordering of the jobs.
-        let inputs = jobs::Jobs::parse(&partial, registry)?;
+        let inputs = jobs::Jobs::parse(&partial, search_root, registry)?;
 
         // Now that the inputs have been fully parsed and validated, we then check that we
         // can load the raw tolerance file.
@@ -144,25 +145,26 @@ impl<'a> Checks<'a> {
         Self::match_all(parsed, partial, inputs)
     }
 
-    pub(crate) fn jobs(self, before: &Path, after: &Path) -> anyhow::Result<Jobs<'a>> {
-        let (before_path, after_path) = (before, after);
+    pub(crate) fn jobs(self, before: Source<'_>, after: Source<'_>) -> anyhow::Result<Jobs<'a>> {
+        let (before_source, after_source) = (before, after);
 
-        let before = result::RawResult::load(before_path)?;
-        let after = result::RawResult::load(after_path)?;
+        let before = result::RawResult::load(before_source.internal_clone())?;
+        let after = result::RawResult::load(after_source.internal_clone())?;
 
         let expected = self.checks.len();
+
         anyhow::ensure!(
             before.len() == expected,
-            "\"before\" file \"{}\" has {} entries but expected {}",
-            before_path.display(),
+            "\"before\" {} has {} entries but expected {}",
+            before_source.diagnostic(),
             before.len(),
             expected,
         );
 
         anyhow::ensure!(
             after.len() == expected,
-            "\"after\" file \"{}\" has {} entries but expected {}",
-            after_path.display(),
+            "\"after\" {} has {} entries but expected {}",
+            after_source.diagnostic(),
             after.len(),
             expected,
         );
@@ -287,8 +289,8 @@ pub(crate) struct Raw {
 }
 
 impl Raw {
-    pub(crate) fn load(path: &Path) -> anyhow::Result<Self> {
-        load_from_disk(path)
+    pub(crate) fn load(source: Source<'_>) -> anyhow::Result<Self> {
+        source.load()
     }
 
     fn parse<'a>(
@@ -593,8 +595,8 @@ impl Jobs<'_> {
     /// priority, but for now the hierarchy of reporting seems the most pragmatic.
     pub(crate) fn run(
         &self,
-        mut output: &mut dyn crate::output::Output,
-        output_file: Option<&Path>,
+        mut stream: &mut dyn crate::output::Output,
+        output: Sink<'_>,
     ) -> anyhow::Result<()> {
         // Step 1: Run all checks, collecting results.
         let results: Vec<_> = self.jobs.iter().map(|job| job.run()).collect();
@@ -614,11 +616,14 @@ impl Jobs<'_> {
             .collect::<anyhow::Result<_>>()?;
 
         // Write JSON output before the cascade so it's available even on failure.
-        if let Some(path) = output_file {
-            let json = serde_json::to_string_pretty(&check_outputs)?;
-            std::fs::write(path, json)
-                .with_context(|| format!("failed to write output to \"{}\"", path.display()))?;
-        }
+        match output {
+            Sink::Null => {}
+            Sink::File(path) => {
+                let json = serde_json::to_string_pretty(&check_outputs)?;
+                std::fs::write(path, json)
+                    .with_context(|| format!("failed to write output to \"{}\"", path.display()))?;
+            }
+        };
 
         // Step 3: If any errors, report all of them and bail.
         let mut has_errors = false;
@@ -626,7 +631,7 @@ impl Jobs<'_> {
             if let Err(err) = result {
                 let job = &self.jobs[i];
                 writeln!(
-                    output,
+                    stream,
                     "Check {} of {} ({:?}) encountered an error:\n{:?}\n",
                     i + 1,
                     self.jobs.len(),
@@ -654,14 +659,14 @@ impl Jobs<'_> {
             if let PassFail::Fail(checked) = outcome {
                 let job = &self.jobs[i];
                 writeln!(
-                    output,
+                    stream,
                     "Check {} of {} ({:?}) FAILED:",
                     i + 1,
                     self.jobs.len(),
                     job.regression.name(),
                 )?;
-                writeln!(output, "{}", checked.display)?;
-                writeln!(output)?;
+                writeln!(stream, "{}", checked.display)?;
+                writeln!(stream)?;
                 has_failures = true;
             }
         }
@@ -683,14 +688,14 @@ impl Jobs<'_> {
             };
             let job = &self.jobs[i];
             writeln!(
-                output,
+                stream,
                 "Check {} of {} ({:?}) PASSED:",
                 i + 1,
                 self.jobs.len(),
                 job.regression.name(),
             )?;
-            writeln!(output, "{}", checked.display)?;
-            writeln!(output)?;
+            writeln!(stream, "{}", checked.display)?;
+            writeln!(stream)?;
         }
 
         Ok(())

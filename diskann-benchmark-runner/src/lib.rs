@@ -18,6 +18,7 @@ pub mod input;
 pub mod output;
 pub mod registry;
 pub mod report;
+pub mod runner;
 pub mod utils;
 
 pub use app::App;

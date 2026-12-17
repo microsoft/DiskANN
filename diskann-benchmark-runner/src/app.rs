@@ -62,25 +62,12 @@ use std::{io::Write, path::PathBuf};
 use clap::{Parser, Subcommand};
 
 use crate::{
-    internal::{self, visibility::Filter as VisibilityFilter},
-    jobs::{self, Jobs},
+    internal,
+    jobs::Jobs,
     output::Output,
     registry,
-    result::Checkpoint,
-    utils::fmt::{Banner, Indent},
+    runner::{Sink, Source},
 };
-
-/// Check if we're running in debug mode and error if not allowed.
-fn check_debug_mode(allow_debug: bool) -> anyhow::Result<()> {
-    // Unit tests are treated as debug mode to ensure consistent behavior across builds.
-    if cfg!(any(test, debug_assertions)) && !allow_debug {
-        anyhow::bail!(
-            "Benchmarking in debug mode produces misleading performance results.\n\
-             Please compile in release mode or use the --allow-debug flag to bypass this check."
-        );
-    }
-    Ok(())
-}
 
 /// Parsed command line options.
 #[derive(Debug, Subcommand)]
@@ -195,112 +182,25 @@ impl App {
         Self { command }
     }
 
-    /// Run the application using the registered `inputs` and `benchmarks`.
     pub fn run(
         &self,
         registry: &registry::Registry,
         mut output: &mut dyn Output,
     ) -> anyhow::Result<()> {
         match &self.command {
-            // If a named benchmark isn't given, then list the available benchmarks.
+            // The CLI ensures that `describe` and `all` are mutually exclusive.
+            // So providing `describe` means that we want a specific input.
             Commands::Inputs { describe, all } => {
-                if let Some(describe) = describe {
-                    if let Some(input) = registry.input(describe) {
-                        let repr = jobs::Unprocessed::format_input(input)?;
-                        writeln!(
-                            output,
-                            "The example JSON representation for \"{}\" is:",
-                            describe
-                        )?;
-                        writeln!(output, "{}", serde_json::to_string_pretty(&repr)?)?;
-                        return Ok(());
-                    } else {
-                        writeln!(output, "No input found for \"{}\"", describe)?;
-                    }
-
-                    return Ok(());
-                }
-
-                // The algorithm below does a number of things. It:
-                //
-                // 1. Gathers all registered inputs.
-                // 2. Filters out inputs by visibility (but notes if any *were* filtered out)
-                // 3. Sorts and displays the inputs.
-                // 4. Notifies the user if additional unprinted inputs remain.
-                writeln!(output, "Available input kinds are listed below:")?;
-
-                let mut has_hidden = false;
-                let filter = if *all {
-                    VisibilityFilter::All
-                } else {
-                    VisibilityFilter::OnlyAvailable
+                let runner = match describe {
+                    Some(describe) => crate::runner::Inputs::describe(describe),
+                    None => crate::runner::Inputs::print(*all),
                 };
 
-                let mut inputs: Vec<_> = registry
-                    .inputs()
-                    .filter(|i| {
-                        let vis = i.visibility();
-                        if !vis.is_available() {
-                            has_hidden = true;
-                        }
-
-                        filter.matches(&vis)
-                    })
-                    .collect();
-
-                inputs.sort_by(|a, b| crate::input::internal::order(a, b));
-
-                for i in inputs.iter() {
-                    writeln!(output, "    {}", i.display())?;
-                }
-
-                // If we did not print all inputs and there are hidden inputs - inform the user.
-                let should_notify_of_hidden = !*all && has_hidden;
-                if should_notify_of_hidden {
-                    writeln!(
-                        output,
-                        "\nOne or more inputs are hidden, use \"inputs --all\" to list all inputs"
-                    )?;
-                }
+                runner.run(registry, output)?;
             }
             // List the available benchmarks.
             Commands::Benchmarks { all } => {
-                writeln!(output, "Registered Benchmarks:")?;
-
-                let mut has_hidden = false;
-                let filter = if *all {
-                    VisibilityFilter::All
-                } else {
-                    VisibilityFilter::OnlyAvailable
-                };
-
-                let mut benchmarks: Vec<_> = registry
-                    .benchmarks()
-                    .iter()
-                    .filter(|b| {
-                        let vis = b.visibility();
-                        if !vis.is_available() {
-                            has_hidden = true;
-                        }
-
-                        filter.matches(&vis)
-                    })
-                    .collect();
-
-                benchmarks.sort_by(registry::RegisteredBenchmark::order);
-
-                for b in benchmarks {
-                    writeln!(output, "{}", Indent::new(&b.display().to_string(), 4))?;
-                }
-
-                // If we did not print all inputs and there are hidden inputs - inform the user.
-                let should_notify_of_hidden = !*all && has_hidden;
-                if should_notify_of_hidden {
-                    writeln!(
-                        output,
-                        "\nOne or more benchmarks are hidden, use \"benchmarks --all\" to list all benchmarks"
-                    )?;
-                }
+                crate::runner::Benchmarks::print(*all).run(registry, output)?;
             }
             Commands::Skeleton => {
                 writeln!(output, "Skeleton input file:")?;
@@ -313,75 +213,16 @@ impl App {
                 dry_run,
                 allow_debug,
             } => {
-                // Parse and validate the input.
-                let run = Jobs::load(input_file, registry)?;
-                // Check if we have a match for each benchmark.
-                for job in run.jobs().iter() {
-                    const MAX_METHODS: usize = 3;
-                    if let Err(mismatches) = registry.debug(job, MAX_METHODS) {
-                        let repr = serde_json::to_string_pretty(&job.serialize()?)?;
-
-                        writeln!(
-                            output,
-                            "Could not find a match for the following input:\n\n{}\n",
-                            repr
-                        )?;
-                        writeln!(output, "{}", mismatches)?;
-
-                        return Err(anyhow::Error::msg(
-                            "could not find a benchmark for all inputs",
-                        ));
-                    }
-                }
+                let runner = crate::runner::Run::new(
+                    Source::File(input_file),
+                    Sink::File(output_file),
+                    *allow_debug,
+                );
 
                 if *dry_run {
-                    writeln!(
-                        output,
-                        "Success - skipping running benchmarks because \"--dry-run\" was used."
-                    )?;
-                    return Ok(());
-                }
-
-                // Check for debug mode before running benchmarks.
-                // This check is placed after the dry-run early return since dry-run doesn't
-                // actually execute benchmarks and thus won't produce misleading performance results.
-                check_debug_mode(*allow_debug)?;
-
-                // The collection of output results for each run.
-                let mut results = Vec::<serde_json::Value>::new();
-
-                // Now - we've verified the integrity of all the jobs we want to run and that
-                // each job can match an associated benchmark.
-                //
-                // All that's left is to actually run the benchmarks.
-                let jobs = run.jobs();
-                let serialized = jobs
-                    .iter()
-                    .map(|job| {
-                        Ok(serde_json::to_value(jobs::Unprocessed::new(
-                            job.tag().into(),
-                            job.serialize()?,
-                        ))?)
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                for (i, job) in jobs.iter().enumerate() {
-                    let prefix: &str = if i != 0 { "\n\n" } else { "" };
-                    writeln!(
-                        output,
-                        "{}{}",
-                        prefix,
-                        Banner::new(&format!("Running Job {} of {}", i + 1, jobs.len()))
-                    )?;
-
-                    // Run the specified job.
-                    let checkpoint = Checkpoint::new(&serialized, &results, output_file)?;
-                    let r = registry.call(job, checkpoint, output)?;
-
-                    // Collect the results
-                    results.push(r);
-
-                    // Save everything.
-                    Checkpoint::new(&serialized, &results, output_file)?.save()?;
+                    runner.dry_run(registry, output)?;
+                } else {
+                    runner.run(registry, output)?;
                 }
             }
             // Extensions
@@ -410,64 +251,22 @@ impl App {
                 Ok(())
             }
             Check::Tolerances { describe } => {
-                let tolerances = registry.tolerances();
+                let runner = match describe {
+                    Some(name) => crate::runner::check::Tolerances::describe(name),
+                    None => crate::runner::check::Tolerances::print(),
+                };
 
-                match describe {
-                    Some(name) => match tolerances.get(&**name) {
-                        Some(registered) => {
-                            let repr = internal::regression::RawInner::new(
-                                jobs::Unprocessed::new(
-                                    "".to_string(),
-                                    serde_json::Value::Object(Default::default()),
-                                ),
-                                jobs::Unprocessed::format_input(&registered.tolerance)?,
-                            );
-
-                            write!(
-                                output,
-                                "The example JSON representation for \"{}\" is shown below.\n\
-                                 Populate the \"input\" field with a compatible benchmark input.\n\
-                                 Matching will be performed by partial structural map on the input.\n\n",
-                                name
-                            )?;
-                            writeln!(output, "{}", serde_json::to_string_pretty(&repr)?)?;
-                            Ok(())
-                        }
-                        None => {
-                            writeln!(output, "No tolerance input found for \"{}\"", name)?;
-                            Ok(())
-                        }
-                    },
-                    None => {
-                        writeln!(output, "Available tolerance kinds are listed below.")?;
-
-                        // Print the registered tolerance files in alphabetical order.
-                        let mut keys: Vec<_> = tolerances.keys().collect();
-                        keys.sort();
-                        for k in keys {
-                            // This access should not panic - we just obtained all the keys.
-                            let registered = &tolerances[k];
-                            writeln!(output, "    {}", registered.tolerance.tag())?;
-                            for pair in registered.regressions.iter() {
-                                writeln!(
-                                    output,
-                                    "    - \"{}\" => \"{}\"",
-                                    pair.input_tag(),
-                                    pair.name(),
-                                )?;
-                            }
-                        }
-                        Ok(())
-                    }
-                }
+                runner.run(registry, output)
             }
             Check::Verify {
                 tolerances,
                 input_file,
-            } => {
-                let _ = internal::regression::Checks::new(tolerances, input_file, registry)?;
-                Ok(())
-            }
+            } => crate::runner::check::Verify::new(
+                Source::File(tolerances),
+                Source::File(input_file),
+                None,
+            )
+            .run(registry),
             Check::Run {
                 tolerances,
                 input_file,
@@ -475,10 +274,19 @@ impl App {
                 after,
                 output_file,
             } => {
-                let checks = internal::regression::Checks::new(tolerances, input_file, registry)?;
-                let jobs = checks.jobs(before, after)?;
-                jobs.run(output, output_file.as_deref())?;
-                Ok(())
+                let output_sink = match output_file {
+                    Some(path) => Sink::File(path),
+                    None => Sink::Null,
+                };
+
+                crate::runner::check::Run::new(
+                    Source::File(tolerances),
+                    Source::File(input_file),
+                    Source::File(before),
+                    Source::File(after),
+                    output_sink,
+                )
+                .run(registry, output)
             }
         }
     }
