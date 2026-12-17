@@ -6,6 +6,7 @@
 use diskann_wide::{SIMDMask, SIMDMulAdd, SIMDPartialOrd, SIMDSelect, SIMDSumTree, SIMDVector};
 
 use super::common::square_norm;
+use crate::multi_vector::Overflow;
 use diskann_utils::{
     strided::Strided,
     views::{
@@ -430,7 +431,7 @@ pub(crate) fn lloyds_inner(
 /// Failure to prepare the dataset for Lloyd's algorithm.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error(transparent)]
-pub struct LloydsError(#[from] block_transposed::LayoutError);
+pub struct LloydsError(#[from] Overflow);
 
 /// Run `max_reps` of Lloyd's algorithm over `data` and `centers`, updating the `centers`
 /// argument with the result.
@@ -464,7 +465,8 @@ pub fn lloyds(
         "data and centers must have the same dimension",
     );
 
-    let transpose = block_transposed::Owned::<f32, 16>::try_from_rowmajor(data)?;
+    let transpose =
+        block_transposed::Owned::<f32, 16>::try_from_rowmajor(data).map_err(Overflow::from)?;
     let square_norms: Vec<f32> = data.rows().map(square_norm).collect();
     Ok(lloyds_inner(
         data.into(),
@@ -926,7 +928,8 @@ mod tests {
     fn lloyds_reports_packed_extent_overflow() {
         let data = rowmajor::Ref::try_from_data(&[] as &[f32], usize::MAX, 0).unwrap();
         let mut centers = rowmajor::Owned::from_element(1, 0, 0.0);
-        assert!(lloyds(data, centers.as_view_mut(), 1).is_err());
+        let err = lloyds(data, centers.as_view_mut(), 1).unwrap_err();
+        assert_eq!(err.0, Overflow::for_type::<f32>(usize::MAX, 0));
     }
 
     #[test]

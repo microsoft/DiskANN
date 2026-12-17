@@ -20,6 +20,7 @@ use rand::{
 use thiserror::Error;
 
 use super::common::square_norm;
+use crate::multi_vector::Overflow;
 
 /// An internal trait implemented for `block_transposed::Owned` used to accelerate
 ///
@@ -333,7 +334,7 @@ pub enum FailureReason {
     SawInfinity,
     /// The padded dataset does not fit the allocation budget.
     #[error("dataset packing overflowed")]
-    PackingOverflow(#[source] block_transposed::LayoutError),
+    PackingOverflow(#[source] Overflow),
 }
 
 impl FailureReason {
@@ -511,7 +512,11 @@ pub fn kmeans_plusplus_into(
     const GROUPSIZE: usize = 16;
     let transpose =
         block_transposed::Owned::<f32, GROUPSIZE>::try_from_rowmajor(data).map_err(|err| {
-            KMeansPlusPlusError::new(0, centers.nrows(), FailureReason::PackingOverflow(err))
+            KMeansPlusPlusError::new(
+                0,
+                centers.nrows(),
+                FailureReason::PackingOverflow(err.into()),
+            )
         })?;
     let mut norms: Vec<f32> = vec![0.0; data.nrows()];
 
@@ -548,12 +553,7 @@ mod tests {
         let report = format(&error);
         assert_contains!(report, "only populated 0 of 1 points");
         assert_contains!(report, "caused by: dataset packing overflowed");
-        assert_contains!(
-            report,
-            block_transposed::Layout::<f32, 16>::new(usize::MAX, 0)
-                .unwrap_err()
-                .to_string()
-        );
+        assert_contains!(report, Overflow::for_type::<f32>(usize::MAX, 0).to_string());
     }
 
     fn check_post_conditions(

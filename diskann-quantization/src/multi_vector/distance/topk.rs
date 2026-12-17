@@ -32,6 +32,7 @@ use crate::matrix_kernels::{
     Drive,
     topk::packed_f32_x_unpacked_f32::{Driver, WithNorms},
 };
+use crate::multi_vector::Overflow;
 
 /// One TopK result: a candidate-local row ID and its distance.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,10 +76,7 @@ enum Candidates<M> {
 }
 
 impl<const MR: usize> Candidates<block_transposed::Owned<f32, MR>> {
-    fn try_pack(
-        metric: TopKMetric,
-        candidates: rowmajor::Ref<'_, f32>,
-    ) -> Result<Self, block_transposed::LayoutError> {
+    fn try_pack(metric: TopKMetric, candidates: rowmajor::Ref<'_, f32>) -> Result<Self, Overflow> {
         Ok(match metric {
             TopKMetric::InnerProduct => {
                 Self::InnerProduct(block_transposed::Owned::try_from_rowmajor(candidates)?)
@@ -121,7 +119,7 @@ pub enum BuildTopKError {
     #[error("candidate count {0} exceeds the u32 candidate ID range")]
     CandidateCount(usize),
     #[error(transparent)]
-    Overflow(#[from] block_transposed::LayoutError),
+    Overflow(#[from] Overflow),
 }
 
 /// Failure to compute TopK.
@@ -564,6 +562,20 @@ mod tests {
                 kernel
                     .compute_top_k(wrong_dim, zero_width.as_view_mut())
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn top_k_packing_reports_the_original_dimensions() {
+        const GROUP: usize = 1 << (usize::BITS - 2);
+        let input = rowmajor::Ref::row_vector(&[1.0f32]);
+        for metric in [TopKMetric::InnerProduct, TopKMetric::L2] {
+            let err = Candidates::<block_transposed::Owned<f32, GROUP>>::try_pack(metric, input)
+                .unwrap_err();
+            assert!(
+                matches!(BuildTopKError::from(err), BuildTopKError::Overflow(cause)
+                if cause == Overflow::for_type::<f32>(1, 1))
             );
         }
     }
