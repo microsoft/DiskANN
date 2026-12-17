@@ -469,11 +469,7 @@ where
             return Err(RetireError::SlotIsReserved { tag: current });
         }
 
-        let guard = self
-            .registry
-            .retire()
-            .map_err(RetireError::GuardUnavailable)?;
-
+        let guard = self.write_guard().map_err(RetireError::GuardUnavailable)?;
         let retiring = Tag::RETIRING;
 
         // Even if we make this change, we can't access any data until we wait for the
@@ -486,7 +482,7 @@ where
                 // authoritative state from "published" to "retired" and prevents other
                 // threads from attempting the same transition.
                 unsafe { slots::Slots::retire(self.slots(), i as u32, Lifecycle::new()) };
-                guard.retire(i as u32);
+                self.registry.enqueue_retired(&guard, i as u32);
                 Ok(())
             }
             Err(_) => Err(RetireError::CouldNotClaimSlot),
