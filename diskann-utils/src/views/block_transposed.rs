@@ -1282,14 +1282,26 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> Owned<T, GROUP, PACK> {
                 let rows = GROUP.min(nrows - first);
                 for (pack, band) in dst.chunks_exact_mut(GROUP * PACK).enumerate() {
                     let col = pack * PACK;
-                    // Keep the common case a fixed-size copy with no per-lane padding checks.
-                    if rows == GROUP && col + PACK <= ncols {
-                        for (i, slot) in band.chunks_exact_mut(PACK).enumerate() {
-                            // SAFETY: All GROUP rows and all PACK columns are in bounds.
+                    // Splitting out the inactive rows pays off for wide panels. Keep
+                    // smaller tails on the fixed-trip loop so they can be unrolled.
+                    if col + PACK <= ncols && (rows == GROUP || GROUP >= 32) {
+                        let copy_pack = |(i, slot): (usize, &mut [MaybeUninit<T>])| {
+                            // SAFETY: Both loops visit only i < rows <= nrows - first,
+                            // and col + PACK <= ncols was checked above.
                             let src = unsafe {
                                 v.row_unchecked(first + i).get_unchecked(col..col + PACK)
                             };
                             slot.write_copy_of_slice(src);
+                        };
+                        if rows == GROUP {
+                            band.chunks_exact_mut(PACK).enumerate().for_each(copy_pack);
+                        } else {
+                            let (active, tail) = band.split_at_mut(rows * PACK);
+                            active
+                                .chunks_exact_mut(PACK)
+                                .enumerate()
+                                .for_each(copy_pack);
+                            tail.fill(padding);
                         }
                     } else {
                         for (i, slot) in band.chunks_exact_mut(PACK).enumerate() {
@@ -2240,6 +2252,24 @@ mod tests {
         assert!(err.to_string().contains("exceeding `usize::MAX`"));
         let err = Mut::<f32, 8>::try_from_data(&mut buf, usize::MAX, 0).unwrap_err();
         assert_eq!(err.into_inner()[0], 7.0);
+    }
+
+    #[test]
+    fn wide_partial_block_pads_inactive_rows_and_incomplete_packs() {
+        const GROUP: usize = 32;
+        for nrows in [16, 24, 31, 32, 33] {
+            test_full_api::<f32, GROUP, 1>(nrows, 3, gen_f32);
+            test_full_api::<u8, GROUP, 4>(nrows, 7, gen_u8);
+        }
+
+        // The skipped stride elements must not leak into the final pack.
+        let data = [1u8, 2, 3, 4, 5, 255, 255, 6, 7, 8, 9, 10];
+        let src = Strided::try_from_data(&data, 2, 5, 7).unwrap();
+        let packed = Owned::<_, GROUP, 4>::try_from_strided(src).unwrap();
+        let (first, last) = packed.as_slice().split_at(GROUP * 4);
+        assert_eq!(&first[..8], &[1, 2, 3, 4, 6, 7, 8, 9]);
+        assert_eq!(&last[..8], &[5, 0, 0, 0, 10, 0, 0, 0]);
+        assert!(first[8..].iter().chain(&last[8..]).all(|&x| x == 0));
     }
 
     #[test]

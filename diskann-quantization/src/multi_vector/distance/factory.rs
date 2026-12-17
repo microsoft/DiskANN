@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 
 use diskann_utils::views::{
     block_transposed::{self, BlockTransposed},
-    rowmajor::Matrix,
+    rowmajor::{self, Matrix},
 };
 use diskann_vector::PureDistanceFunction;
 use diskann_vector::distance::InnerProduct;
@@ -329,6 +329,12 @@ fn reference_scores_i8(
 
 struct BuildAndErase<E>(E);
 
+fn pack_query<T: Copy + Default, const MR: usize, const PACK: usize>(
+    query: rowmajor::Ref<'_, T>,
+) -> Result<block_transposed::Owned<T, MR, PACK>, Overflow> {
+    block_transposed::Owned::try_from_rowmajor(query).map_err(Overflow::from)
+}
+
 fn pack_mapped<T, U: Copy + Default, const MR: usize, const PACK: usize>(
     query: MatRef<'_, Standard<T>>,
     convert: impl FnMut(&T) -> U,
@@ -337,9 +343,7 @@ fn pack_mapped<T, U: Copy + Default, const MR: usize, const PACK: usize>(
         .as_matrix_view()
         .try_map(convert)
         .map_err(|_| Overflow::for_type::<U>(query.num_vectors(), query.vector_dim()))?;
-    Ok(block_transposed::Owned::try_from_rowmajor(
-        mapped.as_view(),
-    )?)
+    pack_query(mapped.as_view())
 }
 
 // ───── f32 Target1 impls ─────
@@ -356,8 +360,7 @@ impl<E: Erase<f32>>
         arch: Scalar,
         query: MatRef<'_, Standard<f32>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared =
-            block_transposed::Owned::<f32, 8>::try_from_rowmajor(query.as_matrix_view())?;
+        let prepared = pack_query::<_, 8, 1>(query.as_matrix_view())?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -376,8 +379,7 @@ impl<E: Erase<f32>>
         arch: V3,
         query: MatRef<'_, Standard<f32>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared =
-            block_transposed::Owned::<f32, 16>::try_from_rowmajor(query.as_matrix_view())?;
+        let prepared = pack_query::<_, 16, 1>(query.as_matrix_view())?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -396,8 +398,7 @@ impl<E: Erase<f32>>
         arch: V4,
         query: MatRef<'_, Standard<f32>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared =
-            block_transposed::Owned::<f32, 32>::try_from_rowmajor(query.as_matrix_view())?;
+        let prepared = pack_query::<_, 32, 1>(query.as_matrix_view())?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -419,8 +420,7 @@ impl<E: Erase<f32>>
         arch: Neon,
         query: MatRef<'_, Standard<f32>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared =
-            block_transposed::Owned::<f32, 8>::try_from_rowmajor(query.as_matrix_view())?;
+        let prepared = pack_query::<_, 8, 1>(query.as_matrix_view())?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -533,8 +533,7 @@ impl<E: Erase<i8>>
         arch: Scalar,
         query: MatRef<'_, Standard<i8>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared =
-            block_transposed::Owned::<i8, 8, 2>::try_from_rowmajor(query.as_matrix_view())?;
+        let prepared = pack_query::<_, 8, 2>(query.as_matrix_view())?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -585,8 +584,7 @@ impl<E: Erase<i8>>
         arch: Neon,
         query: MatRef<'_, Standard<i8>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared =
-            block_transposed::Owned::<i8, 8, 4>::try_from_rowmajor(query.as_matrix_view())?;
+        let prepared = pack_query::<_, 8, 4>(query.as_matrix_view())?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -715,12 +713,6 @@ pub enum BuildMaxSimError {
     DimTooLarge(usize, usize),
     #[error(transparent)]
     Overflow(#[from] Overflow),
-}
-
-impl From<block_transposed::LayoutError> for BuildMaxSimError {
-    fn from(error: block_transposed::LayoutError) -> Self {
-        Self::Overflow(error.into())
-    }
 }
 
 /// Build a multi-vector MaxSim kernel for any [`MaxSimElement`] type.
@@ -921,7 +913,12 @@ mod tests {
         let query = make_mat::<f32>(&[], usize::MAX, 0);
         assert!(matches!(
             build_max_sim(MaxSimIsa::Scalar, query, BoxErase),
-            Err(BuildMaxSimError::Overflow(_))
+            Err(BuildMaxSimError::Overflow(err)) if err == Overflow::for_type::<f32>(usize::MAX, 0)
+        ));
+        let mapped = make_mat::<half::f16>(&[], usize::MAX, 0);
+        assert!(matches!(
+            build_max_sim(MaxSimIsa::Scalar, mapped, BoxErase),
+            Err(BuildMaxSimError::Overflow(err)) if err == Overflow::for_type::<f32>(usize::MAX, 0)
         ));
     }
 
