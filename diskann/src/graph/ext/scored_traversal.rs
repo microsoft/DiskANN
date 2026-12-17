@@ -7,8 +7,8 @@
 //!
 //! [`Scored`] changes navigation and final ranking without owning metadata or changing
 //! graph construction. Its callbacks can borrow query metadata and a metadata store.
-//! Call the original strategy when query metadata is absent to retain the original
-//! search path without scoring overhead.
+//! Call the original strategy when scoring is disabled or query metadata is absent
+//! to retain the original search path without scoring overhead.
 //!
 //! Filtering is independent: wrap a filtered strategy to preserve its classification
 //! and accept-only expansion, including skipping distances for rejected second-hop
@@ -32,12 +32,15 @@
 //!
 //! This example assumes internal and output IDs use the same timestamp lookup. For
 //! providers that translate IDs, use the appropriate lookup in each callback.
+//! Timestamps are UTC Unix epoch milliseconds; their presence does not enable freshness.
+//! The illustrative recency policy matches the retention example.
 //!
 //! ```
 //! # use diskann::{ANNResult, graph::{DiskANNIndex, ext::scored_traversal::Scored, glue, search::Knn},
 //! #     neighbor::Neighbor, provider::DataProvider};
 //! # async fn search<DP, S>(index: &DiskANNIndex<DP>, base: S, context: &DP::Context,
-//! #     query: &[f32], timestamps: &[f32], query_timestamp: Option<f32>)
+//! #     query: &[f32], timestamps: &[Option<i64>], query_time_epoch_ms: Option<i64>,
+//! #     weight: f32, freshness_enabled: bool)
 //! #     -> ANNResult<Vec<Neighbor<u32>>>
 //! # where
 //! #     DP: DataProvider<InternalId = u32, ExternalId = u32>,
@@ -47,19 +50,27 @@
 //! // Keep up to 64 candidates during graph exploration; this is the search budget.
 //! let knn = Knn::new_default(64)?;
 //! let mut output = Vec::new();
-//! // Only opt into the new scoring behavior when this query includes a timestamp.
-//! if let Some(timestamp) = query_timestamp {
-//!     // Add a penalty for time difference. With no stored timestamp, use distance alone.
-//!     let score = |id: u32, distance: f32| {
-//!         let penalty = timestamps.get(id as usize)
-//!             .map_or(0.0, |stored| (stored - timestamp).abs());
-//!         distance + penalty
+//! if let Some(query_time) = query_time_epoch_ms.filter(|_| freshness_enabled) {
+//!     // Borrow one immutable metadata snapshot and one configuration for this query.
+//!     // This linear recency penalty is illustrative, not a production scoring policy.
+//!     let score = |received: Option<i64>, distance: f32| {
+//!         let age_days = received.map_or(0.0, |time| {
+//!             let elapsed_ms = (i128::from(query_time) - i128::from(time)).max(0);
+//!             (elapsed_ms as f64 / 86_400_000.0) as f32
+//!         });
+//!         distance + weight * age_days / 365.0
 //!     };
+//!     let navigation = |id: u32, distance| timestamps.get(id as usize)
+//!         .map_or(distance, |&received| score(received, distance));
 //!     // Apply the policy while exploring the graph and when ranking final answers.
-//!     let strategy = Scored::new(base, score, |id: &u32, distance| score(*id, distance));
+//!     let strategy = Scored::new(base, navigation, |id: &u32, distance| -> ANNResult<f32> {
+//!         let received = timestamps.get(*id as usize).ok_or_else(||
+//!             diskann::ANNError::message("output ID missing from metadata snapshot"))?;
+//!         Ok(score(*received, distance))
+//!     });
 //!     index.search(knn, &strategy, context, query, &mut output).await?;
 //! } else {
-//!     // Without query metadata, call the original search with no scoring overhead.
+//!     // Disabled freshness or absent query time keeps the original path, with no clock fallback.
 //!     index.search(knn, &base, context, query, &mut output).await?;
 //! }
 //! # Ok(output)
