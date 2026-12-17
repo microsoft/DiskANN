@@ -6,10 +6,12 @@
 use diskann_wide::{SIMDMask, SIMDMulAdd, SIMDPartialOrd, SIMDSelect, SIMDSumTree, SIMDVector};
 
 use super::common::square_norm;
-use crate::multi_vector::{BlockTransposed, BlockTransposedRef, Overflow};
 use diskann_utils::{
     strided::Strided,
-    views::rowmajor::{self, Matrix, MatrixMut},
+    views::{
+        block_transposed::{self, BlockTransposed},
+        rowmajor::{self, Matrix, MatrixMut},
+    },
 };
 
 ////////////////////////////////
@@ -26,7 +28,7 @@ diskann_wide::alias!(u32s = u32x8);
 //
 // Return the residual distance.
 pub fn distances_in_place(
-    dataset: BlockTransposedRef<'_, f32, 16>,
+    dataset: block_transposed::Ref<'_, f32, 16>,
     data_norms: &[f32],
     centers: rowmajor::Ref<'_, f32>,
     center_norms: &[f32],
@@ -372,7 +374,7 @@ fn update_centroids(mut centers: rowmajor::Mut<'_, f32>, data: Strided<'_, f32>,
 pub(crate) fn lloyds_inner(
     data: Strided<'_, f32>,
     square_norms: &[f32],
-    transpose: BlockTransposedRef<'_, f32, 16>,
+    transpose: block_transposed::Ref<'_, f32, 16>,
     mut centers: rowmajor::Mut<'_, f32>,
     max_reps: usize,
 ) -> (Vec<u32>, f32) {
@@ -428,7 +430,7 @@ pub(crate) fn lloyds_inner(
 /// Failure to prepare the dataset for Lloyd's algorithm.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error(transparent)]
-pub struct LloydsError(#[from] Overflow);
+pub struct LloydsError(#[from] block_transposed::LayoutError);
 
 /// Run `max_reps` of Lloyd's algorithm over `data` and `centers`, updating the `centers`
 /// argument with the result.
@@ -462,7 +464,7 @@ pub fn lloyds(
         "data and centers must have the same dimension",
     );
 
-    let transpose = BlockTransposed::<f32, 16>::try_from_matrix_view(data)?;
+    let transpose = block_transposed::Owned::<f32, 16>::try_from_rowmajor(data)?;
     let square_norms: Vec<f32> = data.rows().map(square_norm).collect();
     Ok(lloyds_inner(
         data.into(),
@@ -539,7 +541,7 @@ mod tests {
             let data_norms: Vec<f32> = data.rows().map(square_norm).collect();
 
             let residual = distances_in_place(
-                BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+                block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                     .unwrap()
                     .as_view(),
                 &data_norms,
@@ -604,7 +606,7 @@ mod tests {
         let mut nearest = vec![0; ndata];
 
         let _ = distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -775,7 +777,7 @@ mod tests {
         let center_norms = vec![0.0; centers.nrows()];
         let mut nearest = vec![0; data.nrows()];
         distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -794,7 +796,7 @@ mod tests {
         let center_norms = vec![0.0; centers.nrows()];
         let mut nearest = vec![0; data.nrows()];
         distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -813,7 +815,7 @@ mod tests {
         let center_norms = vec![0.0; centers.nrows() + 1]; // Incorrect
         let mut nearest = vec![0; data.nrows()];
         distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -832,7 +834,7 @@ mod tests {
         let center_norms = vec![0.0; centers.nrows()];
         let mut nearest = vec![0; data.nrows() + 1]; // Incorrect
         distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -855,7 +857,7 @@ mod tests {
         lloyds_inner(
             data.as_view().into(),
             &square_norms,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             centers.as_view_mut(),
@@ -873,7 +875,7 @@ mod tests {
         lloyds_inner(
             data.as_view().into(),
             &square_norms,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data_incorrect.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data_incorrect.as_view())
                 .unwrap()
                 .as_view(),
             centers.as_view_mut(),
@@ -891,7 +893,7 @@ mod tests {
         lloyds_inner(
             data.as_view().into(),
             &square_norms,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data_incorrect.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data_incorrect.as_view())
                 .unwrap()
                 .as_view(), // Incorrect
             centers.as_view_mut(),
@@ -908,7 +910,7 @@ mod tests {
         lloyds_inner(
             data.as_view().into(),
             &square_norms,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             centers.as_view_mut(),

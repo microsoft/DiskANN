@@ -10,7 +10,10 @@
 
 use diskann_utils::{
     slice::insert_sorted,
-    views::rowmajor::{self, Matrix, MatrixMut},
+    views::{
+        block_transposed::{self, BlockTransposed},
+        rowmajor::{self, Matrix, MatrixMut},
+    },
 };
 use diskann_vector::{
     Norm, PureDistanceFunction,
@@ -25,12 +28,9 @@ use diskann_wide::arch::x86_64::{V3, V4};
 use thiserror::Error;
 
 use super::isa::{MaxSimIsa, NotSupported, RuntimeArch};
-use crate::{
-    matrix_kernels::{
-        Drive,
-        topk::packed_f32_x_unpacked_f32::{Driver, WithNorms},
-    },
-    multi_vector::{BlockTransposed, Overflow},
+use crate::matrix_kernels::{
+    Drive,
+    topk::packed_f32_x_unpacked_f32::{Driver, WithNorms},
 };
 
 /// One TopK result: a candidate-local row ID and its distance.
@@ -74,11 +74,14 @@ enum Candidates<M> {
     L2(WithNorms<M>),
 }
 
-impl<const MR: usize> Candidates<BlockTransposed<f32, MR>> {
-    fn try_pack(metric: TopKMetric, candidates: rowmajor::Ref<'_, f32>) -> Result<Self, Overflow> {
+impl<const MR: usize> Candidates<block_transposed::Owned<f32, MR>> {
+    fn try_pack(
+        metric: TopKMetric,
+        candidates: rowmajor::Ref<'_, f32>,
+    ) -> Result<Self, block_transposed::LayoutError> {
         Ok(match metric {
             TopKMetric::InnerProduct => {
-                Self::InnerProduct(BlockTransposed::try_from_matrix_view(candidates)?)
+                Self::InnerProduct(block_transposed::Owned::try_from_rowmajor(candidates)?)
             }
             TopKMetric::L2 => Self::L2(WithNorms::try_pack(candidates)?),
         })
@@ -97,13 +100,13 @@ impl Candidates<rowmajor::Owned<f32>> {
 
 #[derive(Debug)]
 enum Prepared {
-    Scalar(Scalar, Candidates<BlockTransposed<f32, 8>>),
+    Scalar(Scalar, Candidates<block_transposed::Owned<f32, 8>>),
     #[cfg(target_arch = "x86_64")]
-    V3(V3, Candidates<BlockTransposed<f32, 16>>),
+    V3(V3, Candidates<block_transposed::Owned<f32, 16>>),
     #[cfg(target_arch = "x86_64")]
-    V4(V4, Candidates<BlockTransposed<f32, 32>>),
+    V4(V4, Candidates<block_transposed::Owned<f32, 32>>),
     #[cfg(target_arch = "aarch64")]
-    Neon(Neon, Candidates<BlockTransposed<f32, 8>>),
+    Neon(Neon, Candidates<block_transposed::Owned<f32, 8>>),
     Reference(Candidates<rowmajor::Owned<f32>>),
 }
 
@@ -118,7 +121,7 @@ pub enum BuildTopKError {
     #[error("candidate count {0} exceeds the u32 candidate ID range")]
     CandidateCount(usize),
     #[error(transparent)]
-    Overflow(#[from] Overflow),
+    Overflow(#[from] block_transposed::LayoutError),
 }
 
 /// Failure to compute TopK.
@@ -143,7 +146,7 @@ pub struct TopKKernel {
 impl TopKKernel {
     /// Select the backend and prepare the candidate matrix once for reuse across query batches.
     ///
-    /// Native backends pack the candidates into their ISA panel layout (`BlockTransposed`);
+    /// Native backends pack the candidates into their ISA panel layout (`block_transposed::Owned`);
     /// squared L2 also precomputes half the squared norm of each candidate.
     ///
     /// # Errors
@@ -276,7 +279,7 @@ impl TopKKernel {
 
 fn native<A, const MR: usize, const NR: usize>(
     arch: A,
-    candidates: &Candidates<BlockTransposed<f32, MR>>,
+    candidates: &Candidates<block_transposed::Owned<f32, MR>>,
     queries: rowmajor::Ref<'_, f32>,
     output: rowmajor::Mut<'_, TopKCandidate>,
 ) where

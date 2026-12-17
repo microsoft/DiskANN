@@ -8,7 +8,10 @@
 
 use std::num::NonZeroUsize;
 
-use diskann_utils::views::rowmajor::Matrix;
+use diskann_utils::views::{
+    block_transposed::{self, BlockTransposed},
+    rowmajor::Matrix,
+};
 use diskann_vector::PureDistanceFunction;
 use diskann_vector::distance::InnerProduct;
 use diskann_wide::Architecture;
@@ -25,7 +28,7 @@ use super::kernel::{Erase, MaxSimKernel};
 use super::max_sim::MaxSimError;
 use crate::matrix_kernels as mk;
 use crate::multi_vector::distance::QueryMatRef;
-use crate::multi_vector::{BlockTransposed, Mat, MatRef, Overflow, Standard};
+use crate::multi_vector::{Mat, MatRef, Overflow, Standard};
 
 // ─────────────────────────────────────────────────────────────────────────
 //  Prepared<A, Q, NR> — concrete kernel for the arch-dispatched paths.
@@ -45,7 +48,7 @@ struct Prepared<A, Q, const NR: usize> {
 }
 
 impl<A, const GROUP: usize, const NR: usize> MaxSimKernel<f32>
-    for Prepared<A, BlockTransposed<f32, GROUP>, NR>
+    for Prepared<A, block_transposed::Owned<f32, GROUP>, NR>
 where
     A: Architecture,
     for<'a> mk::maxsim::packed_f32_x_unpacked_f32::Driver<'a, A, GROUP, NR>: mk::Drive,
@@ -112,7 +115,7 @@ where
 }
 
 impl<A, const GROUP: usize, const NR: usize> MaxSimKernel<half::f16>
-    for Prepared<A, BlockTransposed<f32, GROUP>, NR>
+    for Prepared<A, block_transposed::Owned<f32, GROUP>, NR>
 where
     A: Architecture,
     for<'a> mk::maxsim::packed_f32_x_unpacked_f16::Driver<'a, A, GROUP, NR>: mk::Drive,
@@ -179,7 +182,7 @@ where
 }
 
 impl<A, Q, const GROUP: usize, const NR: usize, const PACK: usize> MaxSimKernel<i8>
-    for Prepared<A, BlockTransposed<Q, GROUP, PACK>, NR>
+    for Prepared<A, block_transposed::Owned<Q, GROUP, PACK>, NR>
 where
     Q: Copy + Send + Sync + std::fmt::Debug,
     A: mk::maxsim::packed_i8_x_unpacked_i8::PrepareB<AElem = Q> + Architecture,
@@ -329,12 +332,14 @@ struct BuildAndErase<E>(E);
 fn pack_mapped<T, U: Copy + Default, const MR: usize, const PACK: usize>(
     query: MatRef<'_, Standard<T>>,
     convert: impl FnMut(&T) -> U,
-) -> Result<BlockTransposed<U, MR, PACK>, Overflow> {
+) -> Result<block_transposed::Owned<U, MR, PACK>, Overflow> {
     let mapped = query
         .as_matrix_view()
         .try_map(convert)
         .map_err(|_| Overflow::for_type::<U>(query.num_vectors(), query.vector_dim()))?;
-    BlockTransposed::try_from_matrix_view(mapped.as_view())
+    Ok(block_transposed::Owned::try_from_rowmajor(
+        mapped.as_view(),
+    )?)
 }
 
 // ───── f32 Target1 impls ─────
@@ -351,7 +356,8 @@ impl<E: Erase<f32>>
         arch: Scalar,
         query: MatRef<'_, Standard<f32>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared = BlockTransposed::<f32, 8>::try_from_matrix_view(query.as_matrix_view())?;
+        let prepared = block_transposed::Owned::<f32, 8>::try_from_rowmajor(query.as_matrix_view())
+            .map_err(Overflow::from)?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -370,7 +376,9 @@ impl<E: Erase<f32>>
         arch: V3,
         query: MatRef<'_, Standard<f32>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared = BlockTransposed::<f32, 16>::try_from_matrix_view(query.as_matrix_view())?;
+        let prepared =
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(query.as_matrix_view())
+                .map_err(Overflow::from)?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -389,7 +397,9 @@ impl<E: Erase<f32>>
         arch: V4,
         query: MatRef<'_, Standard<f32>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared = BlockTransposed::<f32, 32>::try_from_matrix_view(query.as_matrix_view())?;
+        let prepared =
+            block_transposed::Owned::<f32, 32>::try_from_rowmajor(query.as_matrix_view())
+                .map_err(Overflow::from)?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -411,7 +421,8 @@ impl<E: Erase<f32>>
         arch: Neon,
         query: MatRef<'_, Standard<f32>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared = BlockTransposed::<f32, 8>::try_from_matrix_view(query.as_matrix_view())?;
+        let prepared = block_transposed::Owned::<f32, 8>::try_from_rowmajor(query.as_matrix_view())
+            .map_err(Overflow::from)?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -524,7 +535,9 @@ impl<E: Erase<i8>>
         arch: Scalar,
         query: MatRef<'_, Standard<i8>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared = BlockTransposed::<i8, 8, 2>::try_from_matrix_view(query.as_matrix_view())?;
+        let prepared =
+            block_transposed::Owned::<i8, 8, 2>::try_from_rowmajor(query.as_matrix_view())
+                .map_err(Overflow::from)?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,
@@ -575,7 +588,9 @@ impl<E: Erase<i8>>
         arch: Neon,
         query: MatRef<'_, Standard<i8>>,
     ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared = BlockTransposed::<i8, 8, 4>::try_from_matrix_view(query.as_matrix_view())?;
+        let prepared =
+            block_transposed::Owned::<i8, 8, 4>::try_from_rowmajor(query.as_matrix_view())
+                .map_err(Overflow::from)?;
         Ok(self.0.erase(Prepared {
             arch,
             prepared,

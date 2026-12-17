@@ -3,13 +3,15 @@
  * Licensed under the MIT license.
  */
 
-use diskann_utils::strided::Strided;
+use diskann_utils::{
+    strided::Strided,
+    views::block_transposed::{self, BlockTransposed},
+};
 use diskann_wide::{LoHi, SIMDMask, SIMDMulAdd, SIMDPartialOrd, SIMDSelect, SIMDVector};
 
 use crate::{
     algorithms::kmeans,
     distances::{Cosine, InnerProduct, SquaredL2},
-    multi_vector::{BlockTransposed, Overflow},
     product::tables::lookup::DotAndNorm,
 };
 
@@ -29,7 +31,7 @@ pub enum ChunkConstructionError {
     LengthCannotBeZero,
     /// The padded centroids exceed the allocation budget.
     #[error(transparent)]
-    Overflow(#[from] Overflow),
+    Overflow(#[from] block_transposed::LayoutError),
 }
 
 /// The index of the closest center found during compression.
@@ -137,14 +139,14 @@ impl CompressionResult {
 #[derive(Debug)]
 pub struct Chunk {
     /// The data actually underlying the blocked representation.
-    data: BlockTransposed<f32, 16>,
+    data: block_transposed::Owned<f32, 16>,
     /// The squared norms of each center.
     square_norms: Vec<f32>,
 }
 
 impl Chunk {
     const fn groupsize() -> usize {
-        BlockTransposed::<f32, 16>::const_group_size()
+        block_transposed::Owned::<f32, 16>::GROUP
     }
 
     /// The number of queries that can be processed at a time in an efficient manner.
@@ -223,7 +225,7 @@ impl Chunk {
             return Err(ChunkConstructionError::LengthCannotBeZero);
         }
 
-        let packed = BlockTransposed::<f32, 16>::try_from_strided(data)?;
+        let packed = block_transposed::Owned::<f32, 16>::try_from_strided(data)?;
         let square_norms = data.rows().map(kmeans::square_norm).collect();
         Ok(Self {
             data: packed,

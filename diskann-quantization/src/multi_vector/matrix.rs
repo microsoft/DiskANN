@@ -424,6 +424,16 @@ impl std::fmt::Display for Overflow {
 
 impl std::error::Error for Overflow {}
 
+impl From<diskann_utils::views::block_transposed::LayoutError> for Overflow {
+    fn from(err: diskann_utils::views::block_transposed::LayoutError) -> Self {
+        Self {
+            nrows: err.nrows(),
+            ncols: err.ncols(),
+            elsize: err.elsize(),
+        }
+    }
+}
+
 /// Error types for [`Standard`].
 #[derive(Debug, Clone, Copy, Error)]
 #[non_exhaustive]

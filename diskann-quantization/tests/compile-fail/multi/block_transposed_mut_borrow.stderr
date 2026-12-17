@@ -1,7 +1,7 @@
 error[E0502]: cannot borrow `view` as mutable because it is also borrowed as immutable
   --> tests/compile-fail/multi/block_transposed_mut_borrow.rs:12:5
    |
-11 |     let shared = view.as_view().as_slice();
+11 |     let shared = view.as_view().into_slice();
    |                  ---- immutable borrow occurs here
 12 |     view.get_row_mut(0).unwrap().set(0, 1.0);
    |     ^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
