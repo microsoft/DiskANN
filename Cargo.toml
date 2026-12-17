@@ -11,8 +11,9 @@ members = [
     "diskann-linalg",
     "diskann-utils",
     "diskann-quantization",
-    # Algorithm
+    # Algorithms
     "diskann",
+    "diskann-ivf",
     # Providers
     "diskann-providers",
     "diskann-disk",
@@ -58,8 +59,9 @@ diskann-vector = { path = "diskann-vector", version = "0.64.0" }
 diskann-linalg = { path = "diskann-linalg", version = "0.64.0" }
 diskann-utils = { path = "diskann-utils", default-features = false, version = "0.64.0" }
 diskann-quantization = { path = "diskann-quantization", default-features = false, version = "0.64.0" }
-# Algorithm
+# Algorithms
 diskann = { path = "diskann", version = "0.64.0" }
+diskann-ivf = { path = "diskann-ivf", version = "0.64.0" }
 # Providers
 diskann-providers = { path = "diskann-providers", default-features = false, version = "0.64.0" }
 diskann-inmem = { path = "diskann-inmem", default-features = false, version = "0.64.0" }

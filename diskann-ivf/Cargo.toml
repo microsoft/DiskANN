@@ -1,0 +1,29 @@
+[package]
+name = "diskann-ivf"
+version.workspace = true
+description.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+diskann.workspace = true
+diskann-linalg.workspace = true
+diskann-quantization.workspace = true
+diskann-utils.workspace = true
+diskann-vector.workspace = true
+half.workspace = true
+rayon = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+
+[features]
+default = ["rayon"]
+# Plan list maintenance on Rayon's current thread pool with `Parallelism::Rayon`.
+rayon = ["dep:rayon"]
+
+[lints]
+workspace = true
