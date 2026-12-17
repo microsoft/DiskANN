@@ -16,6 +16,7 @@ pub mod future;
 pub mod io;
 pub mod object_pool;
 pub mod sampling;
+pub mod slice;
 
 // Views
 pub mod strided;

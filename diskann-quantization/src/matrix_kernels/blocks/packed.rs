@@ -14,6 +14,29 @@ use crate::{
     multi_vector::BlockTransposedRef,
 };
 
+/// Index of a packed panel/block within its parent [`View`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::matrix_kernels) struct PanelIndex(usize);
+
+impl PanelIndex {
+    pub(in crate::matrix_kernels) const fn new(value: usize) -> Self {
+        Self(value)
+    }
+
+    pub(in crate::matrix_kernels) const fn value(self) -> usize {
+        self.0
+    }
+}
+
+impl std::ops::Add for PanelIndex {
+    type Output = Self;
+
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+
 /// Round the logical contraction dimension up to the extent physically stored per band.
 #[inline]
 fn padded_k<const PACK: usize>(k: usize) -> usize {
@@ -147,13 +170,14 @@ impl<'a, T, const SZ: usize, const PACK: usize> View<'a, T, SZ, PACK> {
     /// # Safety
     ///
     /// The bound [`Self::k`] must be equal to `k`.
+    #[inline(always)]
     pub(in crate::matrix_kernels) unsafe fn visit_sub_views<F>(
         &self,
         sub_blocks: NonZeroUsize,
         k: DimK,
         mut f: F,
     ) where
-        F: FnMut(View<'_, T, SZ, PACK>, usize),
+        F: FnMut(View<'_, T, SZ, PACK>, PanelIndex),
     {
         let stride = self.block_stride(k);
 
@@ -183,7 +207,7 @@ impl<'a, T, const SZ: usize, const PACK: usize> View<'a, T, SZ, PACK> {
                 )
             };
 
-            f(sub, i);
+            f(sub, PanelIndex::new(i));
 
             i += this_blocks.get();
         }
@@ -197,9 +221,10 @@ impl<'a, T, const SZ: usize, const PACK: usize> View<'a, T, SZ, PACK> {
     /// # Safety
     ///
     /// The bound [`Self::k`] must be equal to `k`.
+    #[inline(always)]
     pub(in crate::matrix_kernels) unsafe fn visit_panels<F>(&self, k: DimK, mut f: F)
     where
-        F: FnMut(Panel<'_, T, SZ, PACK>, usize),
+        F: FnMut(Panel<'_, T, SZ, PACK>, PanelIndex),
     {
         let stride = self.block_stride(k);
         for b in 0..self.blocks().get() {
@@ -214,7 +239,7 @@ impl<'a, T, const SZ: usize, const PACK: usize> View<'a, T, SZ, PACK> {
             // * The size of the resulting slice is equal to `SZ * self.k`.
             let panel =
                 unsafe { Panel::new_inner(self.ptr.add(stride * b).truncate(stride), self.k) };
-            f(panel, b);
+            f(panel, PanelIndex::new(b));
         }
     }
 }
@@ -223,7 +248,7 @@ impl<'a, T, const SZ: usize, const PACK: usize> View<'a, T, SZ, PACK> {
 impl<T, const SZ: usize, const PACK: usize> View<'_, T, SZ, PACK> {
     fn checked_visit_sub_views<F>(&self, sub_blocks: NonZeroUsize, f: F)
     where
-        F: FnMut(View<'_, T, SZ, PACK>, usize),
+        F: FnMut(View<'_, T, SZ, PACK>, PanelIndex),
     {
         let k = DimK::from_bound(self.k());
         // SAFETY: Checked in test builds.
@@ -232,7 +257,7 @@ impl<T, const SZ: usize, const PACK: usize> View<'_, T, SZ, PACK> {
 
     fn checked_visit_panels<F>(&self, f: F)
     where
-        F: FnMut(Panel<'_, T, SZ, PACK>, usize),
+        F: FnMut(Panel<'_, T, SZ, PACK>, PanelIndex),
     {
         let k = DimK::from_bound(self.k());
         // SAFETY: Checked in test builds.
@@ -361,6 +386,7 @@ mod tests {
         let mut blocks = 0;
 
         view.checked_visit_panels(|panel, block| {
+            let block = block.value();
             assert_eq!(block, blocks, "{ctx}");
             assert_eq!(panel.packs(dim_k), padded / PACK, "{ctx}");
             assert_eq!(panel.pack_stride().value(), SZ * PACK, "{ctx}");
@@ -429,8 +455,8 @@ mod tests {
 
         let mut count = 0;
         view.checked_visit_panels(|panel, start| {
-            assert_eq!(start, count, "{ctx}");
-            assert_panel(panel, matrix.as_view(), start, ctx);
+            assert_eq!(start.value(), count, "{ctx}");
+            assert_panel(panel, matrix.as_view(), start.value(), ctx);
             count += 1;
         });
 
@@ -479,7 +505,7 @@ mod tests {
             let mut count = 0;
 
             view.checked_visit_sub_views(sub_blocks, |sub_view, start| {
-                assert_eq!(start, count, "{ctx}");
+                assert_eq!(start.value(), count, "{ctx}");
                 assert!(sub_view.blocks() <= sub_blocks, "{ctx}");
                 assert_eq!(
                     sub_view.extent().get(),
@@ -490,8 +516,8 @@ mod tests {
 
                 let mut panel_count = 0;
                 sub_view.checked_visit_panels(|panel, panel_start| {
-                    assert_eq!(panel_start, panel_count, "{ctx}");
-                    assert_panel(panel, matrix.as_view(), start + panel_start, ctx);
+                    assert_eq!(panel_start.value(), panel_count, "{ctx}");
+                    assert_panel(panel, matrix.as_view(), (start + panel_start).value(), ctx);
                     panel_count += 1;
                 });
 
