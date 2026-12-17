@@ -210,7 +210,7 @@ pub(crate) mod private {
             &'a self,
             guard: &epoch::WriteGuard<'a>,
             counters: LocalCounters<'a>,
-        ) -> ANNResult<crate::index::accessors::Prune<'a>>;
+        ) -> crate::index::accessors::Prune<'a>;
     }
 }
 

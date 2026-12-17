@@ -744,7 +744,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
         &'a self,
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
-    ) -> ANNResult<crate::index::accessors::Prune<'a>> {
+    ) -> crate::index::accessors::Prune<'a> {
         let reader = self
             .store
             .slots()
@@ -753,11 +753,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
 
         let prune = self.quantizer.prune(reader);
 
-        Ok(crate::index::accessors::Prune::new(
-            prune,
-            self.store.neighbors(),
-            counters,
-        ))
+        crate::index::accessors::Prune::new(prune, self.store.neighbors(), counters)
     }
 }
 
@@ -1467,8 +1463,7 @@ mod tests {
 
             let guard = repr::private::Representation::write_guard(quantized).unwrap();
             let counters = Counters::new();
-            let mut pa =
-                repr::private::Insert::prune_accessor(quantized, &guard, counters.local()).unwrap();
+            let mut pa = repr::private::Insert::prune_accessor(quantized, &guard, counters.local());
 
             test_prune(
                 pa.get_prune(),

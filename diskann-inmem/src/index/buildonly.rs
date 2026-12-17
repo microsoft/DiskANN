@@ -252,7 +252,7 @@ impl<'a, R> Write<'a, R> {
             return Err(ANNError::message("range exceeds the id-limit"));
         }
 
-        let mut prune = self.prune_accessor()?;
+        let mut prune = self.prune_accessor();
         let mut workspace = diskann::graph::algorithms::insert::Workspace::new();
         for id in range {
             let fut = workspace.prune_node(&mut prune, &self.index.graph, id);
@@ -274,12 +274,12 @@ impl<'a, R> Write<'a, R> {
                 &self.guard,
                 self.index.local_counters(),
             )?,
-            self.prune_accessor()?,
+            self.prune_accessor(),
         ))
     }
 
     /// See: [`crate::index::Write::prune_accessor`].
-    fn prune_accessor(&self) -> ANNResult<accessors::Prune<'a>>
+    fn prune_accessor(&self) -> accessors::Prune<'a>
     where
         R: repr::Insert,
     {

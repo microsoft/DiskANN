@@ -706,7 +706,7 @@ where
 
         let id = self.index.temp_delete(&self.guard, id)?;
 
-        let mut access = algorithms::InplaceDelete::new(self.prune_accessor()?);
+        let mut access = algorithms::InplaceDelete::new(self.prune_accessor());
         let mut workspace = inplace_delete::Workspace::new();
         let kind = inplace_delete::TwoHopAndOneHop {
             replacements: THREE,
@@ -732,14 +732,14 @@ where
                 &self.guard,
                 self.index.local_counters(),
             )?,
-            self.prune_accessor()?,
+            self.prune_accessor(),
         );
 
         Ok(insert)
     }
 
     /// Construct an [`accessors::Prune`].
-    fn prune_accessor(&self) -> ANNResult<accessors::Prune<'a>>
+    fn prune_accessor(&self) -> accessors::Prune<'a>
     where
         R: repr::Insert,
     {
