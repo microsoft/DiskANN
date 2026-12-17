@@ -9,6 +9,9 @@
 //! primitive-like leaves, [`Loadable`]) and obtain an [`Object`] / [`Context`] from which
 //! they extract individual fields and side-car artifacts.
 //!
+//! Implement [`Loader`] to supply runtime settings or resources for a versioned
+//! record. Implement [`ValueLoader`] directly for other values, such as scalars and arrays.
+//!
 //! The generic entry point is `load`; `load_from_disk` (available under the `disk`
 //! feature) is the disk-backed convenience wrapper that reads a manifest and dispatches
 //! into the user type's [`Load`] impl.
@@ -21,11 +24,9 @@
 //!
 //! # Version Dispatch
 //!
-//! Each [`Load`] impl declares a [`VERSION`](Load::VERSION). If the version stored in the
-//! manifest matches, [`Load::load`] is called. Otherwise [`Load::load_legacy`] is invoked
-//! so the impl can perform a custom upgrade; returning an
-//! [`error::Kind::UnknownVersion`] from `load_legacy` indicates the loader has no upgrade
-//! path for that schema.
+//! [`Load`] and [`Loader`] declare the version of the current object. A match
+//! calls `load`; a mismatch calls `load_legacy`, which returns
+//! [`error::Kind::UnknownVersion`] unless overridden. Children dispatch independently.
 //!
 //! # Recoverable vs. Critical Errors
 //!
@@ -39,6 +40,8 @@ pub use error::{Error, Result};
 mod context;
 pub(crate) use context::LoadContext;
 pub use context::{Context, Object, Reader};
+
+use std::marker::PhantomData;
 
 #[cfg(feature = "disk")]
 use std::path::Path;
@@ -55,13 +58,53 @@ use crate::{Version, save};
 /// # Errors
 ///
 /// Returns [`Error`] if the context cannot produce a root value or if `T`'s loader fails.
-pub(crate) fn load<'a, T, C>(context: &'a C) -> Result<T>
+pub(crate) fn load<'a, T>(context: &'a dyn LoadContext) -> Result<T>
 where
     T: Loadable<'a>,
-    C: LoadContext,
+{
+    load_with(context, PhantomData::<T>)
+}
+
+/// Load the root value using caller-supplied settings or resources.
+pub(crate) fn load_with<'a, L>(context: &'a dyn LoadContext, loader: L) -> Result<L::Value>
+where
+    L: ValueLoader<'a>,
 {
     let value = context.value()?;
-    T::load(Context::new(context, value))
+    loader.load(Context::new(context, value))
+}
+
+/// Reload a value from an in-memory context.
+///
+/// The result may borrow from `context`; keep the context alive for as long as those
+/// borrows are used. The in-memory save never serializes the manifest through JSON.
+///
+/// # Errors
+///
+/// Returns [`Error`] if `context` cannot produce its root value or if `T`'s loader
+/// fails.
+pub fn load_from_memory<'a, T>(context: &'a crate::MemoryContext) -> Result<T>
+where
+    T: Loadable<'a>,
+{
+    load(context)
+}
+
+/// Reload a value from an in-memory context using caller-supplied settings or resources.
+///
+/// The result may borrow either from `context` or from resources owned by the loader.
+///
+/// # Errors
+///
+/// Returns [`Error`] if `context` cannot produce its root value or if the loader fails.
+pub fn load_from_memory_with<'a, L>(
+    context: &'a crate::MemoryContext,
+    loader: L,
+) -> Result<L::Value>
+where
+    L: ValueLoader<'a>,
+{
+    load_with(context, loader)
 }
 
 /// Reload a value previously written by [`save::save_to_disk`].
@@ -83,6 +126,80 @@ where
     load(&context)
 }
 
+/// Reload a saved value using caller-supplied settings or resources.
+///
+/// NOTE:: The loader must work for any metadata lifetime: the result cannot borrow from
+/// the disk context (dropped before returning), but may borrow resources
+/// supplied by the caller (which need not be `'static`).
+///
+/// # Errors
+///
+/// Returns the same manifest and artifact errors as [`load_from_disk`], or any error
+/// returned by the loader.
+#[cfg(feature = "disk")]
+pub fn load_from_disk_with<L, T>(metadata: &Path, dir: &Path, loader: L) -> Result<T>
+where
+    L: for<'a> ValueLoader<'a, Value = T>,
+{
+    let context = crate::backend::disk::DiskLoadContext::new(metadata, dir)?;
+    load_with(&context, loader)
+}
+
+/// Reconstruct a value using caller-supplied settings or resources.
+///
+/// For versioned records, implement [`Loader`] instead to get automatic
+/// dispatch and a `ValueLoader` implementation.
+pub trait ValueLoader<'a>: Sized {
+    /// The value produced by this loader.
+    type Value;
+
+    /// Load from the supplied context, consuming this loader.
+    fn load(self, context: Context<'a>) -> Result<Self::Value>;
+}
+
+/// The runtime counterpart of [`Load`]. Each loader owns its object's version,
+/// independently of its parent and children.
+pub trait Loader<'a>: Sized {
+    /// The value produced by this loader.
+    type Value;
+
+    /// The schema version handled by [`Self::load`].
+    const VERSION: Version;
+
+    /// Reconstruct a record matching [`Self::VERSION`].
+    fn load(self, object: Object<'a>) -> Result<Self::Value>;
+
+    /// Handle a different version, rejecting unsupported versions by default.
+    fn load_legacy(self, _: Object<'a>) -> Result<Self::Value> {
+        Err(error::Kind::UnknownVersion.into())
+    }
+}
+
+impl<'a, L: Loader<'a>> ValueLoader<'a> for L {
+    type Value = L::Value;
+
+    fn load(self, context: Context<'a>) -> Result<Self::Value> {
+        let object = context.as_object().ok_or(error::Kind::TypeMismatch)?;
+        if object.version() == L::VERSION {
+            Loader::load(self, object)
+        } else {
+            self.load_legacy(object)
+        }
+    }
+}
+
+/// Load a [`Loadable`] type through [`ValueLoader`] without runtime settings.
+impl<'a, T> ValueLoader<'a> for PhantomData<T>
+where
+    T: Loadable<'a>,
+{
+    type Value = T;
+
+    fn load(self, context: Context<'a>) -> Result<Self::Value> {
+        T::load(context)
+    }
+}
+
 /// Implemented by user types that can be reloaded from a versioned [`Object`].
 ///
 /// This is the symmetric counterpart to [`super::save::Save`]. Implementations describe
@@ -91,8 +208,8 @@ where
 ///
 /// # Enums
 ///
-/// Enum types dispatch on the single non-reserved key of the object (see
-/// [`Object::single_key`]) and recurse via [`Object::child`] into the payload.
+/// Use [`Object::variant`] to dispatch on the tag and load its payload. Loading a
+/// payload as `()` checks that it is null.
 pub trait Load<'a>: Sized {
     /// The schema version this impl was written against.
     ///
@@ -108,7 +225,9 @@ pub trait Load<'a>: Sized {
     ///
     /// Implementations may either upgrade the older record or refuse with
     /// [`error::Kind::UnknownVersion`] when no upgrade is possible.
-    fn load_legacy(object: Object<'a>) -> Result<Self>;
+    fn load_legacy(_: Object<'a>) -> Result<Self> {
+        Err(error::Kind::UnknownVersion.into())
+    }
 }
 
 /// Implemented by any value that can be deserialized from a [`Context`].
@@ -116,24 +235,31 @@ pub trait Load<'a>: Sized {
 /// This is the bottom of the trait hierarchy and is implemented for the same set of
 /// primitive-like types as [`super::save::Saveable`]. Most user types should implement
 /// [`Load`] (which gets a [`Loadable`] impl for free via the blanket below) rather than
-/// [`Loadable`] directly.
+/// [`Loadable`] directly. A type whose shared load path lives in a [`Loader`] can
+/// instead implement this trait directly by delegating to that loader with defaults.
 pub trait Loadable<'a>: Sized {
     /// Deserialize `Self` from a [`Context`].
     fn load(context: Context<'a>) -> Result<Self>;
 }
 
-impl<'a, T> Loadable<'a> for T
-where
-    T: Load<'a>,
-{
+struct StaticLoader<T>(PhantomData<T>);
+
+impl<'a, T: Load<'a>> Loader<'a> for StaticLoader<T> {
+    type Value = T;
+    const VERSION: Version = T::VERSION;
+
+    fn load(self, object: Object<'a>) -> Result<T> {
+        T::load(object)
+    }
+
+    fn load_legacy(self, object: Object<'a>) -> Result<T> {
+        T::load_legacy(object)
+    }
+}
+
+impl<'a, T: Load<'a>> Loadable<'a> for T {
     fn load(context: Context<'a>) -> Result<Self> {
-        let object = context.as_object().ok_or(error::Kind::TypeMismatch)?;
-        let version = object.version();
-        if version == T::VERSION {
-            T::load(object)
-        } else {
-            T::load_legacy(object)
-        }
+        ValueLoader::load(StaticLoader::<T>(PhantomData), context)
     }
 }
 
@@ -145,27 +271,27 @@ where
 ///
 /// Each name in the list becomes a `let` binding of the same name. An optional `: T`
 /// suffix selects the [`Loadable`] target type; without it, type inference picks the
-/// type from the surrounding context. Errors from individual fields are propagated with
-/// `?`.
+/// type from the surrounding context. Errors include the field name and retain their
+/// original recoverability.
 ///
-/// ```ignore
-/// load_fields!(object, [
+/// ```
+/// # use diskann_record::{load, save};
+/// # fn fields(object: load::Object<'_>) -> load::Result<(usize, String, save::Handle)> {
+/// diskann_record::load_fields!(object, [
 ///     dim: usize,
 ///     label,                       // type inferred
 ///     vectors: save::Handle,
 /// ]);
+/// # Ok((dim, label, vectors))
+/// # }
 /// ```
 #[macro_export]
 macro_rules! load_fields {
-    (@field $object:ident, $field:ident: $T:ty) => {
-        let $field: $T = $object.field(stringify!($field))?;
-    };
-    (@field $object:ident, $field:ident) => {
-        let $field = $object.field(stringify!($field))?;
-    };
     ($object:ident, [$($field:ident $(: $ty:ty)?),+ $(,)?]) => {
         $(
-            $crate::load_fields!(@field $object, $field $(: $ty)?);
+            let $field $(: $ty)? = $object.field(stringify!($field)).map_err(|err| {
+                err.context(concat!("while deserializing field \"", stringify!($field), "\""))
+            })?;
         )+
     };
 }
@@ -193,6 +319,15 @@ impl Loadable<'_> for save::Handle {
         context
             .as_handle()
             .cloned()
+            .ok_or_else(|| error::Kind::TypeMismatch.into())
+    }
+}
+
+impl Loadable<'_> for () {
+    fn load(context: Context<'_>) -> Result<Self> {
+        context
+            .is_null()
+            .then_some(())
             .ok_or_else(|| error::Kind::TypeMismatch.into())
     }
 }
@@ -230,6 +365,20 @@ where
     }
 }
 
+impl<'a, T: Loadable<'a>, U: Loadable<'a>> Loadable<'a> for (T, U) {
+    fn load(context: Context<'a>) -> Result<Self> {
+        let array = context.as_array().ok_or(error::Kind::TypeMismatch)?;
+        if array.len() != 2 {
+            return Err(error::Kind::TypeMismatch.into());
+        }
+        let mut values = array.iter();
+        Ok((
+            values.next().ok_or(error::Kind::TypeMismatch)?.load()?,
+            values.next().ok_or(error::Kind::TypeMismatch)?.load()?,
+        ))
+    }
+}
+
 macro_rules! load_number {
     ($T:ty) => {
         impl Loadable<'_> for $T {
@@ -261,6 +410,7 @@ macro_rules! load_nonzero {
     };
 }
 
+load_nonzero!(std::num::NonZeroU16, u16);
 load_nonzero!(std::num::NonZeroU32, u32);
 load_nonzero!(std::num::NonZeroU64, u64);
 load_nonzero!(std::num::NonZeroUsize, usize);

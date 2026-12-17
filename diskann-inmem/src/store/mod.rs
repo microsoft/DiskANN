@@ -67,14 +67,15 @@ use std::{
 };
 
 use diskann::{ANNError, utils::IntoUsize};
+use diskann_record::load;
 use thiserror::Error;
 
 use crate::{
-    buffer::BufferError,
+    buffer::{Buffer, BufferError},
     epoch::{self, Registry},
     freelist::{self, Freelist},
     neighbors::{Neighbors, NeighborsError},
-    num::{IdLimit, MaxDegree},
+    num::{Bytes, IdLimit, MaxDegree, Range},
     tag::{self, AtomicTag, Tag},
 };
 
@@ -249,6 +250,59 @@ const SCAN_ADVANCE_RETRY_LIMIT: usize = 20;
 // free ID in another bucket.
 const CHECK_FREELIST_EVERY: usize = 4;
 
+impl Store<packed::Packed> {
+    /// Populate the saved prefix by ID, leaving only the suffix available for insertion.
+    /// A failed row discards the partially initialized store.
+    pub(crate) fn restore(
+        id_limit: IdLimit,
+        max_degree: u32,
+        config: Config,
+        bytes: Bytes,
+        count: u32,
+        frozen: Range,
+        mut fill: impl FnMut(u32, &mut [u8], &Neighbors) -> load::Result<()>,
+    ) -> load::Result<Self> {
+        if count > id_limit.value() || frozen.end() > count {
+            return Err(load::Error::message("invalid saved slot prefix"));
+        }
+        let mut store =
+            Self::new_for_restore(id_limit, max_degree, config, bytes).map_err(load::Error::new)?;
+        for id in 0..count {
+            let mut slot = store
+                .slot(id)
+                .ok_or_else(|| load::Error::message("could not acquire a restored slot"))?;
+            fill(id, slot.data().as_mut_slice(), store.neighbors())?;
+            if frozen.iter().contains(&id) {
+                slot.freeze();
+            } else {
+                slot.publish();
+            }
+        }
+        store.freelist.reserve_prefix(count);
+        Ok(store)
+    }
+
+    /// Validate both data and graph layouts before allocating any part of the store.
+    fn new_for_restore(
+        id_limit: IdLimit,
+        max_degree: u32,
+        config: Config,
+        bytes: Bytes,
+    ) -> Result<Self, StoreError> {
+        for (stride, align) in [
+            packed::Packed::row_layout(bytes).map_err(StoreError::slots)?,
+            Neighbors::row_layout(max_degree)?,
+        ] {
+            Buffer::checked_layout(id_limit.as_usize(), stride, align)?;
+        }
+        Self::new(
+            Layout::new(id_limit, MaxDegree::new(max_degree.into_usize())),
+            config,
+            packed::Packed::config(bytes),
+        )
+    }
+}
+
 impl<T> Store<T>
 where
     T: slots::Slots,
@@ -398,9 +452,8 @@ where
         self.registry.try_exclude_workers()
     }
 
-    /// Attempt to exclude all workers from the [`Store`], potentially blocking as it waits
-    /// for current workers to finish.
-    #[expect(unused, reason = "this will be used for serialization")]
+    /// Attempt to exclude writers from the [`Store`], potentially blocking as it waits
+    /// for current writers to finish.
     pub(crate) fn try_exclude_writers(&self) -> Option<epoch::WriterExclusionGuard<'_>> {
         self.registry.try_exclude_writers()
     }
@@ -602,7 +655,6 @@ where
     /// slot's specific reader.
     ///
     /// Returns `None` if `i` is not within [`Self::id_limit`].
-    #[cfg(test)]
     pub(crate) fn can_read_approximate(&self, i: usize) -> Option<bool> {
         self.tags
             .get(i)

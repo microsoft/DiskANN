@@ -16,6 +16,7 @@ mod epoch;
 mod freelist;
 mod ids;
 mod neighbors;
+mod persist;
 mod poll;
 mod prefetch;
 mod tag;
@@ -25,7 +26,7 @@ pub mod index;
 pub mod repr;
 pub mod store;
 
-pub use index::Index;
+pub use index::{Index, Loader};
 
 #[cfg(test)]
 mod test;

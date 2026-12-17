@@ -17,16 +17,19 @@
 //! * Field values are either [`save::Value`]s embedded directly in the manifest, or
 //!   [`save::Handle`]s pointing at side-car binary artifacts written via the
 //!   [`save::Context`].
-//! * Every record carries a [`Version`] so that loaders can detect schema changes and
-//!   either upgrade ([`load::Load::load_legacy`]) or fall back through a probing chain
-//!   (see [`load::Error::is_recoverable`]).
+//! * Every record carries its own [`Version`]. On a mismatch, `load_legacy` can upgrade
+//!   the record or reject it with [`load::error::Kind::UnknownVersion`].
 //!
 //! # Entry Points
 //!
+//! - [`save::save_to_memory`] and [`load::load_from_memory`]: Round-trip a value through
+//!   an owned in-memory context without serialization or the `disk` feature.
 //! - `save::save_to_disk` (requires the `disk` feature): Save a value to a directory
 //!   plus a manifest path.
 //! - `load::load_from_disk` (requires the `disk` feature): Reload a value from a
 //!   manifest and its artifact directory.
+//! - [`load::load_from_memory_with`]: Load in memory with caller-supplied settings or
+//!   resources. Use `load::load_from_disk_with` for the equivalent disk operation.
 //!
 //! # Defining Save / Load
 //!
@@ -35,9 +38,15 @@
 //! handle the field-by-field plumbing. See [`save`] and [`load`] for the relevant traits
 //! and helpers.
 //!
+//! Implement [`load::Loader`] for versioned records that need runtime settings or
+//! resources. It receives the same version dispatch as [`load::Load`]. Implement
+//! [`load::ValueLoader`] directly for unversioned values.
+//! Use [`load::Context::load_with`] or [`load::Object::field_with`] for nested values,
+//! and `load::load_from_disk_with` (requires the `disk` feature) for disk loading.
+//!
 //! ## Example
 //!
-//! ```ignore
+//! ```
 //! use diskann_record::{Version, save, load};
 //!
 //! #[derive(Debug, PartialEq)]
@@ -56,10 +65,27 @@
 //!         diskann_record::load_fields!(object, [dim: usize, label: String]);
 //!         Ok(Self { dim, label })
 //!     }
-//!     fn load_legacy(_: load::Object<'_>) -> load::Result<Self> {
-//!         Err(load::error::Kind::UnknownVersion.into())
+//! }
+//!
+//! struct RequireDim(usize);
+//!
+//! impl<'a> load::ValueLoader<'a> for RequireDim {
+//!     type Value = Config;
+//!     fn load(self, context: load::Context<'a>) -> load::Result<Config> {
+//!         let config: Config = context.load()?;
+//!         if config.dim != self.0 {
+//!             return Err(load::Error::message("unexpected dimension"));
+//!         }
+//!         Ok(config)
 //!     }
 //! }
+//!
+//! let config = Config { dim: 128, label: "test".into() };
+//! let memory = save::save_to_memory(&config)?;
+//! assert_eq!(load::load_from_memory::<Config>(&memory)?, config);
+//! assert_eq!(load::load_from_memory_with(&memory, RequireDim(128))?, config);
+//! assert!(load::load_from_memory_with(&memory, RequireDim(64)).is_err());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! # Wire Format
@@ -295,34 +321,26 @@ mod tests {
     impl save::Save for Metric {
         const VERSION: Version = Version::new(0, 0);
         fn save(&self, context: save::Context<'_>) -> save::Result<save::Record<'_>> {
-            let mut record = save::Record::empty();
             match self {
-                Self::L2 => {
-                    record.insert("L2", save::Value::Null)?;
-                }
-                Self::Cosine => {
-                    record.insert("Cosine", save::Value::Null)?;
-                }
+                Self::L2 => save::Record::variant("L2", ()),
+                Self::Cosine => save::Record::variant("Cosine", ()),
                 Self::Weighted { weights } => {
                     let payload = save_fields!(context, [weights]).into_value(Self::VERSION);
-                    record.insert("Weighted", payload)?;
+                    save::Record::variant("Weighted", payload)
                 }
             }
-            Ok(record)
         }
     }
 
     impl load::Load<'_> for Metric {
         const VERSION: Version = Version::new(0, 0);
         fn load(object: load::Object<'_>) -> load::Result<Self> {
-            match object.single_key()? {
-                "L2" => Ok(Self::L2),
-                "Cosine" => Ok(Self::Cosine),
+            let (tag, payload) = object.variant()?;
+            match tag {
+                "L2" => payload.load().map(|()| Self::L2),
+                "Cosine" => payload.load().map(|()| Self::Cosine),
                 "Weighted" => {
-                    let inner = object
-                        .child("Weighted")?
-                        .as_object()
-                        .ok_or(load::error::Kind::TypeMismatch)?;
+                    let inner = payload.as_object().ok_or(load::error::Kind::TypeMismatch)?;
                     load_fields!(inner, [weights: Vec<f32>]);
                     Ok(Self::Weighted { weights })
                 }
@@ -542,6 +560,9 @@ mod tests {
             &metadata,
         )?;
         let restored: Upgraded = load::load_from_disk(&metadata, dir)?;
+        let with_loader =
+            load::load_from_disk_with(&metadata, dir, std::marker::PhantomData::<Upgraded>)?;
+        assert_eq!(restored, with_loader);
 
         assert_eq!(
             restored,
@@ -663,6 +684,17 @@ mod tests {
         fn load_legacy(_object: load::Object<'_>) -> load::Result<Self> {
             panic!("nope!");
         }
+    }
+
+    #[test]
+    fn disk_preserves_widened_f32_values() -> anyhow::Result<()> {
+        let values = vec![1.04f32, 1.2, 1.21, 1.29, 1.46, f32::MIN_POSITIVE];
+        let dir = tempfile::tempdir()?;
+        let metadata = dir.path().join("metadata.json");
+        save::save_to_disk(&values, dir.path(), &metadata)?;
+        let restored: Vec<f32> = load::load_from_disk(&metadata, dir.path())?;
+        assert_eq!(restored, values);
+        Ok(())
     }
 
     #[test]

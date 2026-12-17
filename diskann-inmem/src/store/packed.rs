@@ -262,6 +262,13 @@ impl Packed {
         Config::new(bytes)
     }
 
+    pub(super) fn row_layout(bytes: Bytes) -> Result<(Bytes, Align), PackedError> {
+        let padded = bytes
+            .checked_next_multiple_of(Bytes::CACHELINE)
+            .ok_or(PackedError::BytesOverflowed)?;
+        Ok((padded, Align::_128))
+    }
+
     /// Create a new [`Packed`] with capacity for `id_limit` slots of `bytes`.
     ///
     /// # Safety
@@ -283,11 +290,8 @@ impl Packed {
         handle: epoch::RegistryHandle,
         id_limit: IdLimit,
     ) -> Result<Self, PackedError> {
-        let padded = bytes
-            .checked_next_multiple_of(Bytes::CACHELINE)
-            .ok_or(PackedError::BytesOverflowed)?;
-
-        let buffer = Buffer::new(id_limit.value().into_usize(), padded, Align::_128)?;
+        let (stride, align) = Self::row_layout(bytes)?;
+        let buffer = Buffer::new(id_limit.as_usize(), stride, align)?;
         let readable = Readable::new(id_limit);
 
         Ok(Self {

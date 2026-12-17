@@ -32,6 +32,7 @@ diskann-wide = { workspace = true }
 # Optional Dependencies
 dashmap = { workspace = true, optional = true }
 diskann-linalg = { workspace = true, optional = true }
+diskann-record = { workspace = true, optional = true }
 
 [dev-dependencies]
 diskann-utils = { workspace = true, features = ["testing"] }
@@ -60,6 +61,9 @@ panic = "warn"
 
 [features]
 default = ["tracing"]
+
+# Enable versioned graph configuration checkpoints.
+persistence = ["dep:diskann-record"]
 
 # Enable PiPNN batch graph construction.
 pipnn = ["dep:diskann-linalg", "dep:rayon", "diskann-utils/rayon"]

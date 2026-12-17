@@ -114,16 +114,10 @@ impl<'de> Deserialize<'de> for Value<'static> {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Value<'static>, E> {
-                if let Some(n) = Number::from_sentinel(v) {
-                    return Ok(Value::Number(n));
-                }
                 Ok(Value::String(Cow::Owned(v.to_owned())))
             }
 
             fn visit_string<E: de::Error>(self, v: String) -> Result<Value<'static>, E> {
-                if let Some(n) = Number::from_sentinel(&v) {
-                    return Ok(Value::Number(n));
-                }
                 Ok(Value::String(Cow::Owned(v)))
             }
 
@@ -149,6 +143,14 @@ impl<'de> Deserialize<'de> for Value<'static> {
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
+                        Number::TAG => {
+                            if version.is_some() || handle_name.is_some() || !fields.is_empty() {
+                                return Err(de::Error::custom(
+                                    "number object must contain only $number",
+                                ));
+                            }
+                            return Number::read_tagged(map).map(Value::Number);
+                        }
                         "$version" => {
                             version = Some(map.next_value()?);
                         }
@@ -177,7 +179,7 @@ impl<'de> Deserialize<'de> for Value<'static> {
                 }
 
                 Err(de::Error::custom(
-                    "map must contain either \"$version\" or \"$handle\"",
+                    "map must contain $version, $handle or $number",
                 ))
             }
         }
@@ -189,6 +191,18 @@ impl<'de> Deserialize<'de> for Value<'static> {
 impl From<Handle> for Value<'_> {
     fn from(handle: Handle) -> Self {
         Self::Handle(handle)
+    }
+}
+
+impl<'a> From<&'a str> for Value<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::String(Cow::Borrowed(value))
+    }
+}
+
+impl From<String> for Value<'_> {
+    fn from(value: String) -> Self {
+        Self::String(Cow::Owned(value))
     }
 }
 
@@ -237,6 +251,14 @@ impl<'a> Record<'a> {
         }
     }
 
+    /// Construct a single-key enum record. Use `()` for a unit variant's payload.
+    /// Reserved tags are rejected just as in [`Self::insert`].
+    pub fn variant(tag: &'a str, payload: impl Into<Value<'a>>) -> crate::save::Result<Self> {
+        let mut record = Self::empty();
+        record.insert(tag, payload)?;
+        Ok(record)
+    }
+
     /// Returns `true` if a value is registered under `key`.
     pub fn contains_key(&self, key: &str) -> bool {
         self.record.contains_key(key)
@@ -266,6 +288,7 @@ impl<'a> Record<'a> {
     }
 
     /// Insert `value` under `key`.
+    /// NOTE: Inserting a `&str` borrows it for the record's lifetime.
     ///
     /// # Errors
     ///
@@ -418,15 +441,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn insert_scalars() {
+        let mut record = Record::empty();
+        macro_rules! check_number {
+            ($value:expr, $variant:ident, $expected:expr) => {{
+                let scalar = $value;
+                record.insert("direct", scalar).unwrap();
+                let memory = crate::save::save_to_memory(&scalar).unwrap();
+                let saved = crate::load::LoadContext::value(&memory).unwrap();
+                for value in [record.get("direct").unwrap(), saved] {
+                    assert!(matches!(value, Value::Number(Number::$variant(n)) if *n == $expected));
+                }
+            }};
+        }
+        check_number!(u64::MAX, U64, u64::MAX);
+        check_number!(17usize, U64, 17);
+        check_number!(i16::MIN, I64, -32768);
+        check_number!(1.25f32, F64, 1.25);
+        check_number!(std::num::NonZeroU32::MIN, U64, 1);
+
+        let metric = String::from("l2");
+        record.insert("metric", metric.as_str()).unwrap();
+        assert!(matches!(
+            record.get("metric"),
+            Some(Value::String(Cow::Borrowed("l2")))
+        ));
+        record.insert("owned", String::from("l2")).unwrap();
+        assert!(
+            matches!(record.get("owned"), Some(Value::String(Cow::Owned(value))) if value == "l2")
+        );
+    }
+
+    #[test]
     fn insert_rejects_reserved_key() {
         let mut record = Record::empty();
         record
-            .insert("$version", Value::Null)
+            .insert("$version", 1u32)
             .expect_err("reserved key must be rejected");
         record
-            .insert("ok", Value::Bool(true))
+            .insert("ok", true)
             .expect("normal key must be accepted");
-        assert!(record.contains_key("ok"));
+        assert!(matches!(record.get("ok"), Some(Value::Bool(true))));
         assert_eq!(record.len(), 1);
     }
 
@@ -440,28 +495,48 @@ mod tests {
 
     #[cfg(feature = "disk")]
     #[test]
-    fn deserialize_rejects_object_without_version_or_handle() {
+    fn deserialize_rejects_untagged_object() {
         let json = r#"{ "field": 1 }"#;
-        serde_json::from_str::<Value<'static>>(json)
-            .expect_err("object without $version or $handle must be rejected");
+        serde_json::from_str::<Value<'static>>(json).expect_err("untagged object must be rejected");
     }
 
-    // The non-finite float sentinels (`"nan"`, `"inf"`, `"neg_inf"`) are reserved wire
-    // tokens: a JSON string equal to one of them always deserializes back as the
-    // corresponding `Number::F64`, never as a `Value::String`. This is intentional — those
-    // exact strings are not used as user string values in this repository, so the
-    // round-trip ambiguity is resolved in favor of the float sentinel.
     #[cfg(feature = "disk")]
     #[test]
-    fn float_sentinel_strings_deserialize_as_numbers() {
-        for (s, is_nan) in [("nan", true), ("inf", false), ("neg_inf", false)] {
-            let json = serde_json::to_string(&Value::String(Cow::Borrowed(s))).unwrap();
-            let back: Value<'static> = serde_json::from_str(&json).unwrap();
-            match back {
-                Value::Number(Number::F64(v)) if is_nan => assert!(v.is_nan()),
-                Value::Number(Number::F64(_)) => {}
-                other => panic!("sentinel {s:?} deserialized as {other:?}, expected Number::F64"),
-            }
+    fn strings_and_nonfinite_numbers_remain_distinct() {
+        for (text, number) in [
+            ("nan", f64::NAN),
+            ("inf", f64::INFINITY),
+            ("neg_inf", f64::NEG_INFINITY),
+        ] {
+            let values = [Value::from(text), Value::Number(Number::F64(number))];
+            let json = serde_json::to_string(&values).unwrap();
+            assert_eq!(json, format!(r#"["{text}",{{"$number":"{text}"}}]"#));
+            let [literal, tagged]: [Value<'static>; 2] = serde_json::from_str(&json).unwrap();
+            assert!(matches!(literal, Value::String(value) if value == text));
+            let Value::Number(Number::F64(restored)) = tagged else {
+                panic!("expected a tagged number, got {tagged:?}");
+            };
+            assert!(restored == number || (number.is_nan() && restored.is_nan()));
+        }
+    }
+
+    #[cfg(feature = "disk")]
+    #[test]
+    fn rejects_invalid_number_objects() {
+        for json in [
+            r#"{"$number":"unknown"}"#,
+            r#"{"$number":42}"#,
+            r#"{"$number":"nan","$number":"inf"}"#,
+            r#"{"$number":"nan","extra":1}"#,
+            r#"{"extra":1,"$number":"nan"}"#,
+            r#"{"$version":"0.1","$number":"nan"}"#,
+            r#"{"$handle":"file","$number":"nan"}"#,
+        ] {
+            assert!(serde_json::from_str::<Number>(json).is_err(), "{json}");
+            assert!(
+                serde_json::from_str::<Value<'static>>(json).is_err(),
+                "{json}"
+            );
         }
     }
 }

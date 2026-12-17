@@ -11,7 +11,7 @@
 //! precision; loaders surface this as [`crate::load::error::Kind::NumberOutOfRange`].
 
 #[cfg(feature = "serde")]
-use serde::de::{self, Visitor};
+use serde::de::{self, MapAccess, Visitor};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -28,14 +28,11 @@ pub enum Number {
     F64(f64),
 }
 
+#[cfg(feature = "serde")]
 impl Number {
-    /// Returns the string sentinel for a non-finite `f64`, or `None` for any finite or
-    /// integer value.
-    ///
-    /// JSON cannot represent `NaN`/`\pm inf` as numeric literals, so these are encoded as
-    /// the strings `"nan"`, `"inf"`, and `"neg_inf"` instead. [`Number::from_sentinel`]
-    /// is the inverse.
-    pub(crate) fn sentinel(self) -> Option<&'static str> {
+    pub(crate) const TAG: &'static str = "$number";
+
+    fn sentinel(self) -> Option<&'static str> {
         match self {
             Self::F64(v) if v.is_nan() => Some("nan"),
             Self::F64(v) if v == f64::INFINITY => Some("inf"),
@@ -44,15 +41,23 @@ impl Number {
         }
     }
 
-    /// Decodes a non-finite `f64` sentinel produced by [`Number::sentinel`], or `None`
-    /// for any other string.
-    pub(crate) fn from_sentinel(s: &str) -> Option<Self> {
-        match s {
-            "nan" => Some(Self::F64(f64::NAN)),
-            "inf" => Some(Self::F64(f64::INFINITY)),
-            "neg_inf" => Some(Self::F64(f64::NEG_INFINITY)),
-            _ => None,
+    /// Complete a single-field number object after reading its `$number` key.
+    pub(crate) fn read_tagged<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let value = match map.next_value::<String>()?.as_str() {
+            "nan" => f64::NAN,
+            "inf" => f64::INFINITY,
+            "neg_inf" => f64::NEG_INFINITY,
+            other => {
+                return Err(de::Error::unknown_variant(
+                    other,
+                    &["nan", "inf", "neg_inf"],
+                ));
+            }
+        };
+        if map.next_key::<String>()?.is_some() {
+            return Err(de::Error::custom("number object must contain only $number"));
         }
+        Ok(Self::F64(value))
     }
 }
 
@@ -60,7 +65,7 @@ impl Number {
 impl Serialize for Number {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if let Some(sentinel) = self.sentinel() {
-            return serializer.serialize_str(sentinel);
+            return serializer.collect_map([(Self::TAG, sentinel)]);
         }
         match *self {
             Self::U64(v) => serializer.serialize_u64(v),
@@ -94,10 +99,11 @@ impl<'de> Deserialize<'de> for Number {
                 Ok(Number::F64(v))
             }
 
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Number, E> {
-                Number::from_sentinel(v).ok_or_else(|| {
-                    de::Error::custom(format!("expected a number or numeric sentinel, got {v:?}"))
-                })
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Number, A::Error> {
+                if map.next_key::<String>()?.as_deref() != Some(Number::TAG) {
+                    return Err(de::Error::missing_field(Number::TAG));
+                }
+                Number::read_tagged(map)
             }
         }
 
@@ -271,14 +277,14 @@ mod tests {
 
     #[cfg(feature = "disk")]
     #[test]
-    fn non_finite_floats_round_trip_via_sentinels() {
-        for (value, sentinel) in [
-            (f64::NAN, "\"nan\""),
-            (f64::INFINITY, "\"inf\""),
-            (f64::NEG_INFINITY, "\"neg_inf\""),
+    fn non_finite_floats_round_trip_as_tagged_numbers() {
+        for (value, expected) in [
+            (f64::NAN, r#"{"$number":"nan"}"#),
+            (f64::INFINITY, r#"{"$number":"inf"}"#),
+            (f64::NEG_INFINITY, r#"{"$number":"neg_inf"}"#),
         ] {
             let json = serde_json::to_string(&Number::F64(value)).unwrap();
-            assert_eq!(json, sentinel);
+            assert_eq!(json, expected);
 
             let back: Number = serde_json::from_str(&json).unwrap();
             match back {
@@ -315,11 +321,9 @@ mod tests {
 
     #[cfg(feature = "disk")]
     #[test]
-    fn non_sentinel_string_is_rejected() {
-        let err = serde_json::from_str::<Number>("\"bogus\"").unwrap_err();
-        assert!(
-            err.to_string().contains("numeric sentinel"),
-            "unexpected error message: {err}"
-        );
+    fn bare_strings_are_not_numbers() {
+        for json in [r#""nan""#, r#""inf""#, r#""neg_inf""#, r#""bogus""#] {
+            assert!(serde_json::from_str::<Number>(json).is_err(), "{json}");
+        }
     }
 }

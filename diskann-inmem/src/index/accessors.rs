@@ -361,7 +361,7 @@ impl glue::FilteredAccessor for Filtered<'_> {
 #[derive(Debug)]
 pub(crate) struct Prune<'a> {
     prune: Box<dyn repr::Prune + 'a>,
-    neighbors: &'a Neighbors,
+    pub(super) neighbors: &'a Neighbors,
     counters: LocalCounters<'a>,
 }
 

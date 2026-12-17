@@ -164,6 +164,9 @@ use crate::{
 
 pub(crate) mod accessors;
 mod algorithms;
+mod persist;
+
+pub use persist::Loader;
 
 #[doc(hidden)]
 pub mod buildonly;
@@ -215,9 +218,21 @@ where
     where
         C: repr::RepresentationConfig<Representation = R>,
     {
-        // TODO: Reconcile graph and representation configuration, including degree limits.
         let representation = <_ as repr::RepresentationConfig>::build(config)?;
         let mapping = IdMap::new(representation.id_limit());
+        Self::from_parts(representation, mapping, graph)
+    }
+
+    fn from_parts(
+        representation: R,
+        mapping: IdMap<M>,
+        graph: diskann::graph::Config,
+    ) -> ANNResult<Self> {
+        if graph.max_degree().get() > representation.max_degree().value() {
+            return Err(ANNError::message(
+                "graph max_degree exceeds representation capacity for neighbors",
+            ));
+        }
         Ok(Self {
             representation,
             mapping,

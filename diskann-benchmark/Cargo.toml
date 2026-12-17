@@ -39,6 +39,7 @@ opentelemetry_sdk = { workspace = true, optional = true }
 scopeguard = { version = "1.2", optional = true }
 diskann-benchmark-core = { workspace = true, features = ["bigann"] }
 itertools.workspace = true
+diskann-record = { workspace = true, optional = true, features = ["disk"] }
 diskann-inmem = { workspace = true, optional = true, features = ["quantization", "diskann-builtins"] }
 
 [lints]
@@ -73,6 +74,7 @@ multi-vector = []
 inmem2 = [
     "diskann-benchmark-core/sync",
     "dep:diskann-inmem",
+    "dep:diskann-record",
 ]
 
 # Enable bftree backend

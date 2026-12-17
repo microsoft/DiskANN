@@ -10,10 +10,10 @@ edition = "2024"
 [dependencies]
 anyhow.workspace = true
 serde = { workspace = true, features = ["derive"], optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["float_roundtrip"] }
 
 [features]
-default = ["disk"]
+default = []
 serde = ["dep:serde"]
 disk = ["serde", "dep:serde_json"]
 
