@@ -14,8 +14,8 @@ mod internal_docs {
     //!
     //! A [`Store`] provides no direct way of reading data. Instead, the [`slots::Slots`] is
     //! responsible for exposing an appropriate reader (e.g., [`packed::Packed::reader`])
-    //! in accordance with its lifecycle implementation. [`Store::with_read_guard`] provides
-    //! both the slots and an [`epoch::ReadGuard`] from the same store.
+    //! in accordance with its lifecycle implementation. [`Store::read_guard`] provides an
+    //! [`epoch::ReadGuard`] from the store, which can then be forwarded to a slots reader.
     //!
     //! ## Writing
     //!
