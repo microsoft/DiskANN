@@ -745,6 +745,7 @@ where
     {
         repr::private::Insert::prune_accessor(
             &self.index.representation,
+            &self.guard,
             self.index.local_counters(),
         )
     }

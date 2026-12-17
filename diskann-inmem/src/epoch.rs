@@ -1304,7 +1304,7 @@ impl Registry {
     /// # Deadlock Potential
     ///
     /// This function can deadlock if the calling thread is holding onto a [`WriteGuard`],
-    /// or a [`ReadGuard`] obtained from [`WriteGuard::into_read_guard`].
+    /// or a [`ReadGuard`] obtained from [`WriteGuard::read_guard`].
     ///
     /// See also: [`Self::try_exclude_workers`], [`Self::try_advance`].
     pub(crate) fn try_exclude_writers(&self) -> Option<WriterExclusionGuard<'_>> {
@@ -1420,7 +1420,7 @@ impl RegistryHandle {
 /// While this guard is held, the [`Registry`] will ensure that any item that the guard can
 /// observe being retired by `self` is not reclaimed.
 ///
-/// Obtained via [`Registry::read_guard`], [`WriteGuard::into_read_guard`].
+/// Obtained via [`Registry::read_guard`], [`WriteGuard::read_guard`].
 ///
 /// See also: [`WriteGuard`].
 #[derive(Debug)]
@@ -1513,14 +1513,6 @@ impl<'a> WriteGuard<'a> {
     /// thus delay acquisition of a [`WriterExclusionGuard`] while alive.
     pub(crate) fn read_guard(&self) -> &ReadGuard<'a> {
         &self.inner
-    }
-
-    /// Consume `self`, returning a [`ReadGuard`] with the same lifetime as `self`.
-    ///
-    /// The returned [`ReadGuard`] will still be classified internally as a writer and will
-    /// thus delay acquisition of a [`WriterExclusionGuard`] while alive.
-    pub(crate) fn into_read_guard(self) -> ReadGuard<'a> {
-        self.inner
     }
 
     fn epoch(&self) -> U62 {

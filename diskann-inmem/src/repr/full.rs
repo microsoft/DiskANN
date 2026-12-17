@@ -306,6 +306,7 @@ trait FullPrecisionImpl: bytemuck::Pod + std::fmt::Debug + Send + Sync {
 
     fn make_prune_accessor<'a>(
         representation: &'a Full<Self>,
+        guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>>;
 }
@@ -435,11 +436,6 @@ where
                 .with_read_guard(|packed, guard| packed.reader(guard)),
         }
     }
-
-    fn writer(&self) -> Result<packed::Reader<'_>, epoch::Unavailable> {
-        self.store
-            .with_write_guard(|packed, guard| packed.reader(guard.into_read_guard()))
-    }
 }
 
 // FIXME: This will be needed when we restore the ability to use `VisitedAndTopK`.
@@ -531,9 +527,10 @@ where
 
     fn prune_accessor(
         &'a self,
+        guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
-        T::make_prune_accessor(self, counters)
+        T::make_prune_accessor(self, guard, counters)
     }
 }
 
@@ -788,9 +785,10 @@ impl FullPrecisionImpl for f32 {
 
     fn make_prune_accessor<'a>(
         full: &'a Full<Self>,
+        guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
-        let reader = full.writer()?;
+        let reader = full.reader(Some(guard.read_guard().share()))?;
 
         let prune: Box<dyn repr::Prune> = match full.metric {
             Metric::L2 => prune!(Self, reader, SquaredL2),
@@ -846,9 +844,10 @@ impl FullPrecisionImpl for f16 {
 
     fn make_prune_accessor<'a>(
         full: &'a Full<Self>,
+        guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
-        let reader = full.writer()?;
+        let reader = full.reader(Some(guard.read_guard().share()))?;
 
         let prune: Box<dyn repr::Prune> = match full.metric {
             Metric::L2 => prune!(Self, reader, SquaredL2),
@@ -897,9 +896,10 @@ impl FullPrecisionImpl for u8 {
 
     fn make_prune_accessor<'a>(
         full: &'a Full<Self>,
+        guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
-        let reader = full.writer()?;
+        let reader = full.reader(Some(guard.read_guard().share()))?;
 
         let prune: Box<dyn repr::Prune> = match full.metric {
             Metric::L2 => prune!(Self, reader, SquaredL2),
@@ -942,9 +942,10 @@ impl FullPrecisionImpl for i8 {
 
     fn make_prune_accessor<'a>(
         full: &'a Full<Self>,
+        guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Prune<'a>> {
-        let reader = full.writer()?;
+        let reader = full.reader(Some(guard.read_guard().share()))?;
 
         let distance = VDistance::<Self, Self>::new(full.metric(), Some(full.dim()));
 
@@ -1232,8 +1233,10 @@ mod tests {
                 ((s2, s2), v22),
             ]);
 
+            let guard = repr::private::Representation::write_guard(full).unwrap();
             let counters = Counters::new();
-            let mut pa = repr::private::Insert::prune_accessor(full, counters.local()).unwrap();
+            let mut pa =
+                repr::private::Insert::prune_accessor(full, &guard, counters.local()).unwrap();
 
             repr::test::test_prune(
                 pa.get_prune(),
@@ -1547,8 +1550,10 @@ mod tests {
 
         // Prune
         {
+            let guard = repr::private::Representation::write_guard(&full).unwrap();
             let mut prune =
-                <T as FullPrecisionImpl>::make_prune_accessor(&full, counters.local()).unwrap();
+                <T as FullPrecisionImpl>::make_prune_accessor(&full, &guard, counters.local())
+                    .unwrap();
             let inner = prune.get_prune();
 
             let query = inner.get(internal_query).unwrap();

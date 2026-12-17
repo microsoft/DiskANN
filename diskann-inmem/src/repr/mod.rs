@@ -205,6 +205,7 @@ pub(crate) mod private {
 
         fn prune_accessor(
             &'a self,
+            guard: &epoch::WriteGuard<'a>,
             counters: LocalCounters<'a>,
         ) -> ANNResult<crate::index::accessors::Prune<'a>>;
     }

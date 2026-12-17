@@ -395,18 +395,6 @@ where
         Ok(f(self.slots(), guard))
     }
 
-    /// Pass this store's slots and a newly acquired write guard to `f`, returning its result.
-    ///
-    /// This can be used by [`slots::Slots`] readers to establish a verifiable chain of
-    /// custody for an [`epoch::WriteGuard`] over the slots.
-    pub(crate) fn with_write_guard<'a, F, R>(&'a self, f: F) -> Result<R, epoch::Unavailable>
-    where
-        F: FnOnce(&'a T, epoch::WriteGuard<'a>) -> R,
-    {
-        let guard = self.write_guard()?;
-        Ok(f(self.slots(), guard))
-    }
-
     /// Attempt to exclude all workers from the [`Store`], potentially blocking as it waits
     /// for current workers to finish.
     #[expect(unused, reason = "this will be used for serialization")]
@@ -462,7 +450,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if `guard` was not obtained from [`Self::write_guard`] or [`Self::with_write_guard`].
+    /// Panics if `guard` was not obtained from [`Self::write_guard`].
     pub(crate) fn retire(
         &self,
         guard: &epoch::WriteGuard<'_>,
