@@ -9,78 +9,68 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 
+use crate::runner::{Sink, Source};
+
 /// A helper to generate incremental snapshots of data while a benchmark is progressing.
 ///
 /// Benchmark implementations may use this to save results as they become available rather
 /// than waiting until the end.
 #[derive(Debug, Clone, Copy)]
 pub struct Checkpoint<'a> {
-    inner: Option<CheckpointInner<'a>>,
+    current: &'a [RawResult],
+    next_input: &'a serde_json::Value,
+    path: Option<&'a Path>,
 }
 
 impl<'a> Checkpoint<'a> {
-    /// Create a new check-point that serializes the zip-combination of `input` and `results`
-    /// to `path`.
+    /// Create a new check-point that serializes `current` with a raw result consisting of
+    /// `next_input` and whatever is passed to [`Self::checkpoint`].
     ///
     /// This is meant to be used in context where we wish to incrementally save new results
-    /// along with all the results generated so far. As such, this requires
-    /// ```text
-    /// inputs.len() <= results.len()
-    /// ```
-    /// Subsequent calls to `checkpoint` will be assumed to belong to the input at
-    /// `results.len() + 1` and will be saved at that position.
+    /// along with all the results generated so far.
     pub(crate) fn new(
-        input: &'a [serde_json::Value],
-        results: &'a [serde_json::Value],
-        path: &'a Path,
-    ) -> anyhow::Result<Self> {
-        if results.len() > input.len() {
-            Err(anyhow::Error::msg(format!(
-                "internal error - results len ({}) is greater than input len ({})",
-                results.len(),
-                input.len(),
-            )))
-        } else {
-            Ok(Self {
-                inner: Some(CheckpointInner {
-                    input,
-                    results,
-                    path,
-                }),
-            })
-        }
-    }
+        current: &'a [RawResult],
+        next_input: &'a serde_json::Value,
+        sink: Sink<'a>,
+    ) -> Self {
+        let path = match sink {
+            Sink::Null => None,
+            Sink::File(path) => Some(path),
+        };
 
-    /// Atomically save the zip of the inputs and results to the configured path.
-    pub fn save(&self) -> anyhow::Result<()> {
-        if let Some(inner) = &self.inner {
-            atomic_save(inner.path, &inner)
-        } else {
-            Ok(())
+        Self {
+            current,
+            next_input,
+            path,
         }
     }
 
     /// Treat `partial` as a new partial result for the current contents of the checkpoint.
     ///
     /// All previously generated results will be saved and `partial` will be grouped at
-    /// the input at `self.inner.results.len() + 1`.
-    ///
-    /// This function should only be called if `self` is not full (as in, there is at least
-    /// one input that does not have a corresponding result.
+    /// the current input stored in the checkpoint.
     pub fn checkpoint<T: Serialize + ?Sized>(&self, partial: &T) -> anyhow::Result<()> {
-        if let Some(inner) = &self.inner {
-            if inner.results.len() == inner.input.len() {
-                Err(anyhow::Error::msg("internal error - checkpoint is full"))
-            } else {
-                let appended = Appended {
-                    checkpoint: *inner,
-                    partial: serde_json::to_value(partial)?,
-                };
-                atomic_save(inner.path, &appended)
-            }
-        } else {
-            Ok(())
+        match self.path {
+            Some(path) => atomic_save(path, &self.appended(partial)?),
+            None => Ok(()),
         }
+    }
+
+    /// Return the value that [`Self::checkpoint`] would save for `partial`.
+    #[cfg(test)]
+    pub(crate) fn snapshot<T: Serialize + ?Sized>(
+        &self,
+        partial: &T,
+    ) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::to_value(self.appended(partial)?)?)
+    }
+
+    fn appended<T: Serialize + ?Sized>(&self, partial: &T) -> anyhow::Result<Appended<'a>> {
+        Ok(Appended {
+            current: self.current,
+            next_input: self.next_input,
+            partial: serde_json::to_value(partial)?,
+        })
     }
 }
 
@@ -121,8 +111,19 @@ pub(crate) struct RawResult {
 }
 
 impl RawResult {
-    pub(crate) fn load(path: &Path) -> anyhow::Result<Vec<Self>> {
-        crate::internal::load_from_disk(path)
+    pub(crate) fn new(input: serde_json::Value, results: serde_json::Value) -> Self {
+        Self { input, results }
+    }
+
+    pub(crate) fn load(source: Source<'_>) -> anyhow::Result<Vec<Self>> {
+        source.load()
+    }
+
+    fn as_single_result(&self) -> SingleResult<'_> {
+        SingleResult {
+            input: &self.input,
+            results: &self.results,
+        }
     }
 }
 
@@ -130,41 +131,19 @@ impl RawResult {
 // Implementation Details //
 ////////////////////////////
 
-#[derive(Debug, Clone, Copy)]
-struct CheckpointInner<'a> {
-    input: &'a [serde_json::Value],
-    results: &'a [serde_json::Value],
-    path: &'a Path,
-}
-
-// This applies the "zip" like behavior between pairs of `input` and `results` in
-// `CheckpointInner`, so the data structure can act as a vector of pairs rather than as a
-// pair of vectors.
+// The serialized form of a single `{ input, results }` pair.
 #[derive(Debug, Serialize)]
 struct SingleResult<'a> {
     input: &'a serde_json::Value,
     results: &'a serde_json::Value,
 }
-impl Serialize for CheckpointInner<'_> {
-    /// Serialize up to `self.results.len()` pairs of inputs and results.
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut seq = serializer.serialize_seq(Some(self.results.len()))?;
-        for (input, results) in std::iter::zip(self.input.iter(), self.results.iter()) {
-            seq.serialize_element(&SingleResult { input, results })?;
-        }
-        seq.end()
-    }
-}
 
 /// A lazily appended partial data result.
 ///
-/// NOTE: The associated `Checkpoint` must "have room" for an additional value, That is,
-/// `checkpoint.results.len() < checkpoint.input.len()`.
+/// Note: this must be kept in-sync with [`crate::runner::Results`].
 struct Appended<'a> {
-    checkpoint: CheckpointInner<'a>,
+    current: &'a [RawResult],
+    next_input: &'a serde_json::Value,
     partial: serde_json::Value,
 }
 
@@ -173,15 +152,18 @@ impl Serialize for Appended<'_> {
     where
         S: Serializer,
     {
-        let mut seq = serializer.serialize_seq(Some(self.checkpoint.results.len() + 1))?;
-        std::iter::zip(
-            self.checkpoint.input.iter(),
-            self.checkpoint
-                .results
-                .iter()
-                .chain(std::iter::once(&self.partial)),
-        )
-        .try_for_each(|(input, results)| seq.serialize_element(&SingleResult { input, results }))?;
+        let mut seq = serializer.serialize_seq(Some(self.current.len() + 1))?;
+        let appended = SingleResult {
+            input: self.next_input,
+            results: &self.partial,
+        };
+
+        self.current
+            .iter()
+            .map(|raw| raw.as_single_result())
+            .chain(std::iter::once(appended))
+            .try_for_each(|single| seq.serialize_element(&single))?;
+
         seq.end()
     }
 }
@@ -260,16 +242,10 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpoint() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-
-        let savepath = path.join("output.json");
-
+    fn test_checkpoint_snapshot() {
         let inputs = [
             TypeInput::new(DataType::Float32, 1),
             TypeInput::new(DataType::Float16, 2),
-            TypeInput::new(DataType::Float64, 3),
         ];
 
         let serialized: Vec<_> = inputs
@@ -277,93 +253,54 @@ mod tests {
             .map(|i| serde_json::to_value(i).unwrap())
             .collect();
 
-        // No saved values.
+        // No completed results: only the partial result is present.
         {
-            let checkpoint = Checkpoint::new(&serialized, &[], &savepath).unwrap();
-            assert!(!savepath.exists());
-            checkpoint.save().unwrap();
-            assert!(savepath.exists());
-            let reloaded: Vec<Value> = load_from_file(&savepath);
-            assert!(reloaded.is_empty());
-
-            // Append a new result.
-            checkpoint.checkpoint("some string").unwrap();
-            let reloaded: Vec<Value> = load_from_file(&savepath);
+            let checkpoint = Checkpoint::new(&[], &serialized[0], Sink::Null);
+            let snapshot = checkpoint.snapshot("some string").unwrap();
             check_results(
-                &reloaded,
+                snapshot.as_array().unwrap(),
                 &inputs[0..1],
                 &[Value::String("some string".into())],
             );
         }
 
-        // One saved value.
+        // One completed result: the partial result is appended after it.
         {
-            let values = vec![serde_json::to_value("some result").unwrap()];
-            let checkpoint = Checkpoint::new(&serialized, &values, &savepath).unwrap();
-
-            checkpoint.save().unwrap();
-            {
-                let reloaded: Vec<Value> = load_from_file(&savepath);
-                check_results(
-                    &reloaded,
-                    &inputs[0..1],
-                    &[Value::String("some result".into())],
-                );
-            }
-
-            // Checkpointing will now yield 2 elements.
-            checkpoint.checkpoint("another result").unwrap();
-            {
-                let reloaded: Vec<Value> = load_from_file(&savepath);
-                check_results(
-                    &reloaded,
-                    &inputs[0..2],
-                    &[
-                        Value::String("some result".into()),
-                        Value::String("another result".into()),
-                    ],
-                );
-            }
-        }
-
-        // Full checkpoint.
-        {
-            let values = vec![
-                serde_json::to_value("a").unwrap(),
-                serde_json::to_value("b").unwrap(),
-                serde_json::to_value("c").unwrap(),
-            ];
-            let checkpoint = Checkpoint::new(&serialized, &values, &savepath).unwrap();
-            checkpoint.save().unwrap();
-            let reloaded: Vec<Value> = load_from_file(&savepath);
-
+            let current = [RawResult::new(
+                serialized[0].clone(),
+                serde_json::to_value("some result").unwrap(),
+            )];
+            let checkpoint = Checkpoint::new(&current, &serialized[1], Sink::Null);
+            let snapshot = checkpoint.snapshot("another result").unwrap();
             check_results(
-                &reloaded,
+                snapshot.as_array().unwrap(),
                 &inputs,
                 &[
-                    Value::String("a".into()),
-                    Value::String("b".into()),
-                    Value::String("c".into()),
+                    Value::String("some result".into()),
+                    Value::String("another result".into()),
                 ],
             );
-
-            // If we try to checkpoint, we should get an error.
-            let err = checkpoint.checkpoint("too full").unwrap_err();
-            let message = err.to_string();
-            assert!(message.contains("internal error - checkpoint is full"));
         }
+    }
 
-        // Malformed Input
-        {
-            let values = vec![
-                serde_json::to_value("a").unwrap(),
-                serde_json::to_value("b").unwrap(),
-                serde_json::to_value("c").unwrap(),
-                serde_json::to_value("d").unwrap(),
-            ];
-            let err = Checkpoint::new(&serialized, &values, &savepath).unwrap_err();
-            let message = err.to_string();
-            assert!(message.contains("internal error - results len"));
+    #[test]
+    fn test_checkpoint_writes_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let savepath = dir.path().join("output.json");
+        let input = serde_json::to_value(TypeInput::new(DataType::Float32, 1)).unwrap();
+
+        // A null sink writes nothing.
+        Checkpoint::new(&[], &input, Sink::Null)
+            .checkpoint("ignored")
+            .unwrap();
+        assert!(!savepath.exists());
+
+        // A file sink writes the snapshot, and repeated calls replace the partial result.
+        let checkpoint = Checkpoint::new(&[], &input, Sink::File(&savepath));
+        for partial in ["first", "second"] {
+            checkpoint.checkpoint(partial).unwrap();
+            let reloaded: Value = load_from_file(&savepath);
+            assert_eq!(reloaded, checkpoint.snapshot(partial).unwrap());
         }
     }
 }
