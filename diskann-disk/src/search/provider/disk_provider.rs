@@ -28,7 +28,7 @@ use diskann::{
         },
         search_output_buffer::{self, BufferState, IdDistanceAssociatedData},
     },
-    neighbor::{self, Neighbor},
+    neighbor::{self, Neighbor, NeighborPriorityQueue},
     utils::{IntoUsize, VectorRepr},
 };
 use diskann_providers::storage::StorageReadProvider;
@@ -58,7 +58,7 @@ use crate::{
             disk_vertex_provider_factory::DiskVertexProviderFactory,
         },
         search_mode::SearchMode,
-        traits::{VertexProvider, VertexProviderFactory},
+        traits::{SubmitOutcome, VertexProvider, VertexProviderFactory},
     },
     storage::{api::AsyncDiskLoadContext, disk_index_reader::DiskIndexReader},
     utils::QueryStatistics,
@@ -933,6 +933,201 @@ where
         }
         Ok(())
     }
+
+    /// Execute fine-grained pipelined disk graph search, overlapping asynchronous vertex
+    /// loads with CPU PQ neighbor evaluation while progressively ramping in-flight width
+    /// from `1` up to `max_width`.
+    fn pipelined_search(
+        &mut self,
+        l_value: usize,
+        max_width: usize,
+    ) -> ANNResult<(graph::algorithms::SearchStats, NeighborPriorityQueue<u32>)> {
+        // Matches `MAX_IO_CONCURRENCY` in Linux/Windows aligned readers.
+        const MAX_PIPELINE_CONCURRENCY: usize = 128;
+
+        let max_width = max_width.clamp(1, MAX_PIPELINE_CONCURRENCY);
+        let max_degree = self
+            .provider
+            .graph_header
+            .max_degree::<Data::VectorDataType>()
+            .unwrap_or(32);
+
+        self.scratch.vertex_provider.prepare_pipeline(max_width)?;
+
+        let mut best = NeighborPriorityQueue::new(l_value + 1);
+        let mut visited =
+            hashbrown::HashSet::with_capacity(max_degree.saturating_mul(l_value).max(64));
+
+        let start_vertex_id = self.provider.graph_header.metadata().medoid as u32;
+        visited.insert(start_vertex_id);
+        let mut cmps: u32 = 0;
+        self.pq_distances(&[start_vertex_id], |dist, id| {
+            best.insert(Neighbor::new(id, dist));
+            cmps += 1;
+        })?;
+
+        let mut hops: u32 = 0;
+        let mut cur_width: usize = 1;
+
+        let mut unvisited_nbrs: Vec<u32> = Vec::with_capacity(max_degree);
+        let mut pq_neighbors: Vec<Neighbor<u32>> = Vec::with_capacity(max_degree);
+        let mut cached_ready: Vec<u32> = Vec::with_capacity(max_width);
+
+        let expand_node = |this: &mut Self,
+                           vid: u32,
+                           visited: &mut hashbrown::HashSet<u32>,
+                           best: &mut NeighborPriorityQueue<u32>,
+                           unvisited_nbrs: &mut Vec<u32>,
+                           pq_neighbors: &mut Vec<Neighbor<u32>>,
+                           cmps: &mut u32,
+                           hops: &mut u32,
+                           cur_width: &mut usize|
+         -> ANNResult<()> {
+            let vector = this.scratch.vertex_provider.get_vector(&vid)?;
+            let exact_dist = this
+                .provider
+                .distance_comparer
+                .evaluate_similarity(this.query, vector);
+            let associated_data = *this.scratch.vertex_provider.get_associated_data(&vid)?;
+            let indexed_vector = this.cache_indexed_vectors.then(|| Box::from(vector));
+            this.scratch
+                .distance_cache
+                .insert(vid, (exact_dist, associated_data, indexed_vector));
+
+            unvisited_nbrs.clear();
+            for &nb in this.scratch.vertex_provider.get_adjacency_list(&vid)? {
+                if visited.insert(nb) {
+                    unvisited_nbrs.push(nb);
+                }
+            }
+
+            pq_neighbors.clear();
+            if !unvisited_nbrs.is_empty() {
+                this.pq_distances(unvisited_nbrs, |dist, id| {
+                    pq_neighbors.push(Neighbor::new(id, dist));
+                })?;
+                *cmps += pq_neighbors.len() as u32;
+                best.batch_insert(pq_neighbors);
+            }
+
+            *hops += 1;
+            *cur_width = (*cur_width).saturating_mul(2).min(max_width);
+            Ok(())
+        };
+
+        let loop_result: ANNResult<()> = (|| {
+            loop {
+                while let Some(vid) = cached_ready.pop() {
+                    expand_node(
+                        self,
+                        vid,
+                        &mut visited,
+                        &mut best,
+                        &mut unvisited_nbrs,
+                        &mut pq_neighbors,
+                        &mut cmps,
+                        &mut hops,
+                        &mut cur_width,
+                    )?;
+                }
+
+                while let Some(vid) = self.scratch.vertex_provider.try_pop_ready_vertex()? {
+                    expand_node(
+                        self,
+                        vid,
+                        &mut visited,
+                        &mut best,
+                        &mut unvisited_nbrs,
+                        &mut pq_neighbors,
+                        &mut cmps,
+                        &mut hops,
+                        &mut cur_width,
+                    )?;
+                }
+
+                let mut submitted_any = false;
+                while self.scratch.vertex_provider.in_flight_count() < cur_width
+                    && self.io_tracker.io_count() < self.provider.search_io_limit
+                {
+                    let Some(next) = best.closest_notvisited() else {
+                        break;
+                    };
+                    let vid = *next.id();
+                    let submit_timer = Instant::now();
+                    let outcome = self.scratch.vertex_provider.submit_vertex(vid)?;
+                    match outcome {
+                        SubmitOutcome::Cached(cached_vid) => {
+                            self.io_tracker.add_io_count(1);
+                            cached_ready.push(cached_vid);
+                            // Expand cached hits immediately so subsequent disk submissions
+                            // benefit from their neighbors without speculative waste.
+                            break;
+                        }
+                        SubmitOutcome::Pending => {
+                            IOTracker::add_time(
+                                &self.io_tracker.io_time_us,
+                                submit_timer.elapsed().as_micros() as u64,
+                            );
+                            self.io_tracker.add_io_count(1);
+                            submitted_any = true;
+                        }
+                    }
+                }
+
+                if submitted_any {
+                    let timer = Instant::now();
+                    self.scratch.vertex_provider.flush_pipeline()?;
+                    IOTracker::add_time(
+                        &self.io_tracker.io_time_us,
+                        timer.elapsed().as_micros() as u64,
+                    );
+                }
+
+                if !cached_ready.is_empty() {
+                    continue;
+                }
+
+                if self.scratch.vertex_provider.in_flight_count() == 0 {
+                    break;
+                }
+
+                let timer = Instant::now();
+                let completed_vid = self.scratch.vertex_provider.wait_next_vertex()?;
+                IOTracker::add_time(
+                    &self.io_tracker.io_time_us,
+                    timer.elapsed().as_micros() as u64,
+                );
+
+                expand_node(
+                    self,
+                    completed_vid,
+                    &mut visited,
+                    &mut best,
+                    &mut unvisited_nbrs,
+                    &mut pq_neighbors,
+                    &mut cmps,
+                    &mut hops,
+                    &mut cur_width,
+                )?;
+            }
+            Ok(())
+        })();
+
+        // Always drain any remaining in-flight reads before returning or propagating an error.
+        let drain_result = self.scratch.vertex_provider.drain_pipeline();
+        loop_result?;
+        drain_result?;
+
+        Ok((
+            graph::algorithms::SearchStats {
+                cmps,
+                hops,
+                result_count: 0,
+                range_search_second_round: false,
+            },
+            best,
+        ))
+    }
 }
 
 impl<Data, VP> Drop for DiskAccessor<'_, Data, VP>
@@ -1366,6 +1561,28 @@ where
                     &mut result_output_buffer,
                 )
                 .await?
+            }
+            SearchMode::PipelinedGraph { filter } => {
+                let strategy = self.search_strategy(
+                    &io_tracker,
+                    filter
+                        .as_deref()
+                        .map_or(PostprocessStrategy::AcceptAll, PostprocessStrategy::Apply),
+                    cache_indexed_vectors,
+                );
+                let knn_search = Knn::new(l, beam_width)
+                    .map_err(|e| diskann_error!(ErrorKind::IndexError, e))?;
+
+                let mut accessor = DiskAccessor::new(&self.provider, query, &strategy)?;
+                let post_process = accessor.default_post_processor();
+                let (mut stats, best) = accessor
+                    .pipelined_search(knn_search.l_value().get(), knn_search.beam_width().get())?;
+                let result_count = post_process
+                    .post_process(&mut accessor, best.iter(), &mut result_output_buffer)
+                    .await
+                    .into_ann_result()?;
+                stats.result_count = result_count as u32;
+                stats
             }
             SearchMode::InlineFilter { filter, adaptive_l } => {
                 // Strategy is passed by value into `filter_search` so that the
@@ -3027,5 +3244,254 @@ mod disk_provider_tests {
         //Verify the recall is above 60%. The threshold her eis arbitrary, just to make sure when
         // search hits io_limit that it doesn't break and the recall degrades gracefully
         assert!(recall >= 60.0, "Match percentage is below 60%: {}", recall);
+    }
+
+    #[rstest]
+    #[case(0, 1)]
+    #[case(0, 4)]
+    #[case(0, 8)]
+    #[case(32, 4)]
+    #[case(32, 8)]
+    #[tokio::test]
+    async fn test_pipeann_dyn_search_matches_truth_and_indexed_vectors(
+        #[case] num_nodes_to_cache: usize,
+        #[case] max_width: usize,
+    ) {
+        let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
+        let caching_strategy = if num_nodes_to_cache > 0 {
+            CachingStrategy::StaticCacheWithBfsNodes(num_nodes_to_cache)
+        } else {
+            CachingStrategy::None
+        };
+        let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
+            CreateDiskIndexSearcherParams {
+                pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
+                pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
+                index_path: TEST_INDEX_128DIM,
+                index_path_prefix: TEST_INDEX_PREFIX_128DIM,
+                caching_strategy,
+                ..Default::default()
+            },
+            &storage_provider,
+        );
+
+        let queries = read_bin::<f32>(
+            &mut storage_provider
+                .open_reader(TEST_QUERY_10PTS_128DIM)
+                .unwrap(),
+        )
+        .unwrap();
+        let exact_gt = load_query_result(
+            storage_provider.as_ref(),
+            "/disk_index_search/disk_index_10pts_idx_uint32_exact_ground_truth.bin",
+        );
+        let source = load_source_data(storage_provider.as_ref(), TEST_DATA_FILE);
+
+        let k = 10usize;
+        let l = 30usize;
+        let mut pipe_exact_hits = 0usize;
+
+        for (i, query) in queries.rows().enumerate() {
+            let graph_res = search_engine
+                .search(
+                    query,
+                    k as u32,
+                    l as u32,
+                    Some(max_width),
+                    SearchMode::graph(),
+                )
+                .await
+                .unwrap();
+            let result = search_engine
+                .search(
+                    query,
+                    k as u32,
+                    l as u32,
+                    Some(max_width),
+                    SearchMode::pipelined_graph(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.stats.result_count, k as u32);
+            assert!(result.stats.query_statistics.total_io_operations > 0);
+            assert!(result.stats.query_statistics.search_hops > 0);
+
+            if max_width == 1 {
+                let pipe_ids: Vec<u32> = result.results.iter().map(|r| r.vertex_id).collect();
+                let graph_ids: Vec<u32> = graph_res.results.iter().map(|r| r.vertex_id).collect();
+                assert_eq!(
+                    pipe_ids, graph_ids,
+                    "W=1 pipelined search should match W=1 lock-step graph search identically"
+                );
+            }
+
+            let indexed = search_engine
+                .search_with_indexed_vectors(
+                    query,
+                    k as u32,
+                    l as u32,
+                    Some(max_width),
+                    SearchMode::pipelined_graph(),
+                )
+                .await
+                .unwrap();
+            assert_indexed_search_results_match(&result, &indexed, &source);
+
+            let gt_slice = &exact_gt[i * k..(i + 1) * k];
+            pipe_exact_hits += result
+                .results
+                .iter()
+                .filter(|item| gt_slice.contains(&item.vertex_id))
+                .count();
+        }
+
+        let pipe_recall = pipe_exact_hits as f32 / (queries.nrows() * k) as f32;
+        assert!(
+            pipe_recall >= 0.90,
+            "PipeANN-Dyn exact recall {pipe_recall:.3} below 0.90 (cache={num_nodes_to_cache}, W={max_width})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pipeann_dyn_filtered_and_io_limit() {
+        let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
+
+        // Filtered pipelined search: every returned ID must satisfy the predicate.
+        let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
+            CreateDiskIndexSearcherParams {
+                pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
+                pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
+                index_path: TEST_INDEX_128DIM,
+                index_path_prefix: TEST_INDEX_PREFIX_128DIM,
+                caching_strategy: CachingStrategy::StaticCacheWithBfsNodes(16),
+                ..Default::default()
+            },
+            &storage_provider,
+        );
+
+        let queries = read_bin::<f32>(
+            &mut storage_provider
+                .open_reader(TEST_QUERY_10PTS_128DIM)
+                .unwrap(),
+        )
+        .unwrap();
+        let query = queries.row(0);
+
+        let filtered = search_engine
+            .search(
+                query,
+                5,
+                30,
+                Some(4),
+                SearchMode::pipelined_graph_filtered(|id| id % 2 == 0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.stats.result_count, 5);
+        for item in &filtered.results {
+            assert_eq!(item.vertex_id % 2, 0, "filter predicate violated");
+        }
+
+        // IO limit enforcement: pipeline must respect `search_io_limit` and still succeed.
+        let io_limit = 8usize;
+        let limited_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
+            CreateDiskIndexSearcherParams {
+                pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
+                pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
+                index_path: TEST_INDEX_128DIM,
+                index_path_prefix: TEST_INDEX_PREFIX_128DIM,
+                io_limit,
+                ..Default::default()
+            },
+            &storage_provider,
+        );
+        let limited = limited_engine
+            .search(query, 5, 40, Some(8), SearchMode::pipelined_graph())
+            .await
+            .unwrap();
+        assert!(
+            limited.stats.query_statistics.total_io_operations as usize <= io_limit,
+            "expected IO count <= {io_limit}, got {}",
+            limited.stats.query_statistics.total_io_operations
+        );
+        assert_eq!(limited.stats.result_count, 5);
+    }
+
+    #[test]
+    fn test_pipeann_dyn_real_aligned_file_reader_multithreaded() {
+        let root = test_data_root();
+        let disk_index_path = root
+            .join("disk_index_search/disk_index_sift_learn_R4_L50_A1.2_truth_search_disk.index")
+            .to_string_lossy()
+            .into_owned();
+        let pivot_path = root
+            .join("disk_index_search/disk_index_sift_learn_R4_L50_A1.2_truth_search_pq_pivots.bin")
+            .to_string_lossy()
+            .into_owned();
+        let comp_path = root
+            .join(
+                "disk_index_search/disk_index_sift_learn_R4_L50_A1.2_truth_search_pq_compressed.bin",
+            )
+            .to_string_lossy()
+            .into_owned();
+
+        let file_storage = diskann_providers::storage::FileStorageProvider;
+        let index_reader = DiskIndexReader::new(pivot_path, comp_path, &file_storage).unwrap();
+        let factory = DiskVertexProviderFactory::<
+            GraphDataF32VectorUnitData,
+            AlignedFileReaderFactory,
+        >::from_disk_index_path(
+            disk_index_path,
+            CachingStrategy::StaticCacheWithBfsNodes(16),
+        )
+        .unwrap();
+        let searcher =
+            DiskIndexSearcher::new(usize::MAX, &index_reader, factory, Metric::L2).unwrap();
+
+        let virtual_storage = VirtualStorageProvider::new_overlay(root);
+        let queries = read_bin::<f32>(
+            &mut virtual_storage
+                .open_reader(TEST_QUERY_10PTS_128DIM)
+                .unwrap(),
+        )
+        .unwrap();
+        let exact_gt = load_query_result(
+            &virtual_storage,
+            "/disk_index_search/disk_index_10pts_idx_uint32_exact_ground_truth.bin",
+        );
+
+        let pool = create_thread_pool(4).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let total_hits = AtomicUsize::new(0);
+        queries
+            .par_rows()
+            .enumerate()
+            .for_each_in_pool(pool.as_ref(), |(i, query)| {
+                let res = runtime
+                    .block_on(searcher.search(
+                        query,
+                        10,
+                        30,
+                        Some(8),
+                        SearchMode::pipelined_graph(),
+                    ))
+                    .unwrap();
+                assert_eq!(res.stats.result_count, 10);
+                let gt_slice = &exact_gt[i * 10..(i + 1) * 10];
+                let hits = res
+                    .results
+                    .iter()
+                    .filter(|item| gt_slice.contains(&item.vertex_id))
+                    .count();
+                total_hits.fetch_add(hits, std::sync::atomic::Ordering::Relaxed);
+            });
+        let recall = total_hits.load(std::sync::atomic::Ordering::Relaxed) as f32
+            / (queries.nrows() * 10) as f32;
+        assert!(
+            recall >= 0.90,
+            "real OS reader multithreaded PipeANN-Dyn recall {recall:.3} below 0.90"
+        );
     }
 }

@@ -17,7 +17,7 @@ use crate::{
         provider::{
             aligned_file_reader::traits::AlignedFileReader, disk_sector_graph::DiskSectorGraph,
         },
-        traits::VertexProvider,
+        traits::{SubmitOutcome, VertexProvider},
     },
 };
 
@@ -56,6 +56,15 @@ where
     // A hashmap containing the loaded vertex_ids to local data offsets.
     loaded_nodes: HashMap<Data::VectorIdType, Offsets>,
 
+    // Pipelined async slot state (PipeANN).
+    free_slots: Vec<usize>,
+    slot_vids: Vec<Option<Data::VectorIdType>>,
+    in_flight: usize,
+    completed_vid: Option<Data::VectorIdType>,
+    completed_vector: Vec<Data::VectorDataType>,
+    completed_adjacency_list: Vec<Data::VectorIdType>,
+    completed_associated_data: Option<Data::AssociatedDataType>,
+
     /// The size of the data associated with each vertex.
     associated_data_size: usize,
 
@@ -69,6 +78,18 @@ where
     max_batch_size: usize,
 }
 
+impl<Data, AlignedReaderType> Drop for DiskVertexProvider<Data, AlignedReaderType>
+where
+    Data: GraphDataType<VectorIdType = u32>,
+    AlignedReaderType: AlignedFileReader,
+{
+    fn drop(&mut self) {
+        // Guarantee no OS asynchronous read remains in flight against `self.sector_graph`'s
+        // aligned buffers before they are freed.
+        let _ = self.drain_pipeline();
+    }
+}
+
 impl<Data, AlignedReaderType> VertexProvider<Data> for DiskVertexProvider<Data, AlignedReaderType>
 where
     Data: GraphDataType<VectorIdType = u32>,
@@ -78,6 +99,9 @@ where
         &self,
         vertex_id: &Data::VectorIdType,
     ) -> ANNResult<&[<Data as GraphDataType>::VectorDataType]> {
+        if self.completed_vid == Some(*vertex_id) {
+            return Ok(&self.completed_vector);
+        }
         match self.loaded_nodes.get(vertex_id) {
             Some(local_offset) => Ok(&self.vector_buf
                 [local_offset.idx * self.dim..(local_offset.idx * self.dim) + self.dim]),
@@ -92,6 +116,9 @@ where
         &self,
         vertex_id: &Data::VectorIdType,
     ) -> ANNResult<&[Data::VectorIdType]> {
+        if self.completed_vid == Some(*vertex_id) {
+            return Ok(&self.completed_adjacency_list);
+        }
         match self.loaded_nodes.get(vertex_id) {
             Some(local_offset) => Ok(&self.cached_adjacency_list[local_offset.vec_idx]),
             None => Err(diskann_error!(
@@ -105,6 +132,11 @@ where
         &self,
         vertex_id: &Data::VectorIdType,
     ) -> ANNResult<&Data::AssociatedDataType> {
+        if self.completed_vid == Some(*vertex_id)
+            && let Some(ref assoc) = self.completed_associated_data
+        {
+            return Ok(assoc);
+        }
         match self.loaded_nodes.get(vertex_id) {
             Some(local_offset) => Ok(&self.cached_associated_data[local_offset.vec_idx]),
             None => Err(diskann_error!(
@@ -115,6 +147,7 @@ where
     }
 
     fn load_vertices(&mut self, vertex_ids: &[Data::VectorIdType]) -> ANNResult<()> {
+        self.drain_pipeline()?;
         self.clear_before_next_read();
         self.fetch_nodes(vertex_ids)?;
         self.io_operations += vertex_ids.len() as u32;
@@ -126,56 +159,17 @@ where
         vertex_id: &Data::VectorIdType,
         idx: usize,
     ) -> Result<(), ANNError> {
-        let fp_vector_buf =
-            &self.sector_graph.node_disk_buf(idx, *vertex_id)[..self.fp_vector_len as usize];
-
-        // memcpy from fp_vector_buf to the vector buffer.
-        // The safe condition is met here since the dimension of the vector in fp_vector_buffer is
-        // the same with vector_buf. fp_vector_buf and vector_buf.as_mut_ptr() are guaranteed to be
-        // non-overlapping.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                fp_vector_buf.as_ptr(),
-                self.vector_buf[idx * self.dim..(idx * self.dim) + self.dim].as_mut_ptr()
-                    as *mut u8,
-                fp_vector_buf.len(),
-            );
-        }
-        let neighbor_and_data_buf =
-            &self.sector_graph.node_disk_buf(idx, *vertex_id)[self.fp_vector_len as usize..];
-        let num_neighbors = LittleEndian::read_u32(&neighbor_and_data_buf[0..4]) as usize;
-        match neighbor_and_data_buf.get(4..4 + num_neighbors * 4) {
-            Some(buf) => {
-                let mut adjacency_list = vec![Default::default(); num_neighbors];
-
-                // `copy_from_slice` cannot panic: we sized `adjacency_list` correctly.
-                bytemuck::must_cast_slice_mut::<_, u8>(&mut adjacency_list).copy_from_slice(buf);
-                self.cached_adjacency_list.push(adjacency_list);
-            }
-            None => {
-                return Err(diskann_error!(
-                    ErrorKind::SerdeError,
-                    "malformed length for vertex {} \
-                     - reported neighbors is {} ({} bytes) which exceeds the buffer length {}",
-                    vertex_id,
-                    num_neighbors,
-                    4 * num_neighbors + 4,
-                    neighbor_and_data_buf.len()
-                ));
-            }
-        }
-
-        let data_end: usize = (self.node_len - self.fp_vector_len) as usize;
-        let associated_data = bincode::deserialize(
-            &neighbor_and_data_buf[data_end - self.associated_data_size..data_end],
-        )
-        .map_err(|err| {
-            diskann_error!(
-                ErrorKind::SerdeError,
-                "Error deserializing associated data from bytes: {}",
-                err,
-            )
-        })?;
+        let node_buf = self.sector_graph.node_disk_buf(idx, *vertex_id);
+        let (adjacency_list, associated_data) = Self::decode_node_buf(
+            *vertex_id,
+            node_buf,
+            self.dim,
+            self.fp_vector_len,
+            self.node_len,
+            self.associated_data_size,
+            &mut self.vector_buf[idx * self.dim..(idx + 1) * self.dim],
+        )?;
+        self.cached_adjacency_list.push(adjacency_list);
         self.cached_associated_data.push(associated_data);
 
         // due to async nature i/o operation finished: vec_idx is different from request issue index: idx
@@ -191,12 +185,136 @@ where
     }
 
     fn clear(&mut self) {
+        let _ = self.drain_pipeline();
         self.clear_before_next_read();
         self.io_operations = 0;
     }
 
     fn vertices_loaded_count(&self) -> u32 {
         self.io_operations
+    }
+
+    fn prepare_pipeline(&mut self, max_in_flight: usize) -> ANNResult<()> {
+        if max_in_flight == 0 {
+            return Err(diskann_error!(
+                ErrorKind::IndexError,
+                "pipeline max_in_flight must be greater than zero",
+            ));
+        }
+        self.drain_pipeline()?;
+        self.clear_before_next_read();
+        self.reconfigure(max_in_flight)?;
+        self.free_slots.clear();
+        self.free_slots.extend((0..max_in_flight).rev());
+        self.slot_vids.clear();
+        self.slot_vids.resize(max_in_flight, None);
+        self.in_flight = 0;
+        self.completed_vid = None;
+        Ok(())
+    }
+
+    fn submit_vertex(
+        &mut self,
+        vertex_id: Data::VectorIdType,
+    ) -> ANNResult<SubmitOutcome<Data::VectorIdType>> {
+        let slot = self.free_slots.pop().ok_or_else(|| {
+            diskann_error!(
+                ErrorKind::IndexError,
+                "no free I/O pipeline slots available (in_flight={})",
+                self.in_flight,
+            )
+        })?;
+        let sector_id = self.sector_graph.node_sector_index(vertex_id);
+        // SAFETY: `slot` was popped from `free_slots` so it is not in flight; `prepare_pipeline`
+        // pre-sized `sector_graph` so it will not be reconfigured while `in_flight > 0`; and
+        // `Drop` drains all in-flight reads before freeing `sector_graph`.
+        if let Err(err) = unsafe { self.sector_graph.submit_sector(slot, sector_id) } {
+            self.free_slots.push(slot);
+            return Err(err);
+        }
+        self.slot_vids[slot] = Some(vertex_id);
+        self.in_flight += 1;
+        self.io_operations += 1;
+        Ok(SubmitOutcome::Pending)
+    }
+
+    fn flush_pipeline(&mut self) -> ANNResult<()> {
+        self.sector_graph.flush_submissions()
+    }
+
+    fn wait_next_vertex(&mut self) -> ANNResult<Data::VectorIdType> {
+        if self.in_flight == 0 {
+            return Err(diskann_error!(
+                ErrorKind::IndexError,
+                "wait_next_vertex called with no in-flight reads",
+            ));
+        }
+        let slot = self.sector_graph.wait_any_sector()?;
+        self.in_flight -= 1;
+        let vertex_id = self
+            .slot_vids
+            .get_mut(slot)
+            .and_then(Option::take)
+            .ok_or_else(|| {
+                diskann_error!(
+                    ErrorKind::IndexError,
+                    "completed pipeline slot {slot} had no associated vertex id",
+                )
+            })?;
+
+        // Decode into dedicated `completed_*` buffers before recycling `slot` so the slot is
+        // immediately safe to reuse for the next `submit_vertex` call.
+        let decode_result = {
+            let node_buf = self.sector_graph.node_disk_buf(slot, vertex_id);
+            Self::decode_node_buf(
+                vertex_id,
+                node_buf,
+                self.dim,
+                self.fp_vector_len,
+                self.node_len,
+                self.associated_data_size,
+                &mut self.completed_vector,
+            )
+        };
+        self.free_slots.push(slot);
+
+        let (adjacency_list, associated_data) = decode_result?;
+        self.completed_adjacency_list = adjacency_list;
+        self.completed_associated_data = Some(associated_data);
+        self.completed_vid = Some(vertex_id);
+        Ok(vertex_id)
+    }
+
+    fn drain_pipeline(&mut self) -> ANNResult<()> {
+        let mut first_err: Option<ANNError> = None;
+        while self.in_flight > 0 {
+            match self.sector_graph.wait_any_sector() {
+                Ok(slot) => {
+                    self.in_flight -= 1;
+                    if let Some(entry) = self.slot_vids.get_mut(slot) {
+                        *entry = None;
+                    }
+                    self.free_slots.push(slot);
+                }
+                Err(err) => {
+                    self.in_flight = 0;
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    break;
+                }
+            }
+        }
+        self.completed_vid = None;
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.in_flight
     }
 }
 
@@ -223,6 +341,13 @@ where
             cached_adjacency_list: Vec::with_capacity(max_batch_size),
             cached_associated_data: Vec::with_capacity(max_batch_size),
             loaded_nodes: HashMap::with_capacity(max_batch_size),
+            free_slots: Vec::new(),
+            slot_vids: Vec::new(),
+            in_flight: 0,
+            completed_vid: None,
+            completed_vector: vec![Data::VectorDataType::default(); dim],
+            completed_adjacency_list: Vec::new(),
+            completed_associated_data: None,
             associated_data_size: metadata.associated_data_length,
             node_len: metadata.node_len,
             io_operations: 0,
@@ -230,7 +355,70 @@ where
         })
     }
 
+    fn decode_node_buf(
+        vertex_id: Data::VectorIdType,
+        node_buf: &[u8],
+        dim: usize,
+        fp_vector_len: u64,
+        node_len: u64,
+        associated_data_size: usize,
+        dst_vector: &mut [Data::VectorDataType],
+    ) -> Result<(Vec<Data::VectorIdType>, Data::AssociatedDataType), ANNError> {
+        let fp_vector_buf = &node_buf[..fp_vector_len as usize];
+
+        debug_assert_eq!(dst_vector.len(), dim);
+        // SAFETY: `fp_vector_buf` has exact byte length `dim * size_of::<VectorDataType>()`,
+        // `dst_vector` has length `dim`, and `node_buf` cannot alias `dst_vector`.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                fp_vector_buf.as_ptr(),
+                dst_vector.as_mut_ptr() as *mut u8,
+                fp_vector_buf.len(),
+            );
+        }
+
+        let neighbor_and_data_buf = &node_buf[fp_vector_len as usize..];
+        let num_neighbors = LittleEndian::read_u32(&neighbor_and_data_buf[0..4]) as usize;
+        let adjacency_list = match neighbor_and_data_buf.get(4..4 + num_neighbors * 4) {
+            Some(buf) => {
+                let mut adjacency_list = vec![Default::default(); num_neighbors];
+
+                // `copy_from_slice` cannot panic: we sized `adjacency_list` correctly.
+                bytemuck::must_cast_slice_mut::<_, u8>(&mut adjacency_list).copy_from_slice(buf);
+                adjacency_list
+            }
+            None => {
+                return Err(diskann_error!(
+                    ErrorKind::SerdeError,
+                    "malformed length for vertex {} \
+                     - reported neighbors is {} ({} bytes) which exceeds the buffer length {}",
+                    vertex_id,
+                    num_neighbors,
+                    4 * num_neighbors + 4,
+                    neighbor_and_data_buf.len()
+                ));
+            }
+        };
+
+        let data_end: usize = (node_len - fp_vector_len) as usize;
+        let associated_data =
+            bincode::deserialize(&neighbor_and_data_buf[data_end - associated_data_size..data_end])
+                .map_err(|err| {
+                    diskann_error!(
+                        ErrorKind::SerdeError,
+                        "Error deserializing associated data from bytes: {}",
+                        err,
+                    )
+                })?;
+
+        Ok((adjacency_list, associated_data))
+    }
+
     fn reconfigure(&mut self, max_batch_size: usize) -> ANNResult<()> {
+        debug_assert_eq!(
+            self.in_flight, 0,
+            "reconfigure must not run with in-flight reads"
+        );
         if max_batch_size > self.max_batch_size {
             self.clear_before_next_read();
             self.sector_graph.reconfigure(max_batch_size)?;
@@ -262,6 +450,7 @@ where
         self.loaded_nodes.clear();
         self.cached_adjacency_list.clear();
         self.cached_associated_data.clear();
+        self.completed_vid = None;
     }
 }
 

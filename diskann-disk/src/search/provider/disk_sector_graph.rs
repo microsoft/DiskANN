@@ -153,6 +153,55 @@ impl<AlignedReaderType: AlignedFileReader> DiskSectorGraph<AlignedReaderType> {
         Ok(())
     }
 
+    /// Submit a single asynchronous sector read into `slot` without blocking for completion.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `slot` is not already in flight, and must not call
+    /// [`Self::reconfigure`] or drop `self` until [`Self::wait_any_sector`] has reaped
+    /// every submitted slot.
+    pub unsafe fn submit_sector(&mut self, slot: usize, sector_id: u64) -> ANNResult<()> {
+        if slot >= self.max_n_batch_sector_read {
+            return Err(diskann_error!(
+                ErrorKind::IndexError,
+                "slot {slot} out of range (max_n_batch_sector_read={})",
+                self.max_n_batch_sector_read,
+            ));
+        }
+        let len_per_node = self.num_sectors_per_node * self.block_size;
+        if len_per_node == 0 {
+            return Err(diskann_error!(
+                ErrorKind::IndexError,
+                "len_per_node is 0 (num_sectors_per_node={}, block_size={})",
+                self.num_sectors_per_node,
+                self.block_size,
+            ));
+        }
+        let byte_offset = sector_id * self.block_size as u64;
+        let start = slot * len_per_node;
+        let slice = &mut self.sectors_data[start..start + len_per_node];
+        // Validate offset, buffer pointer, and length alignment using `AlignedRead::new`.
+        let mut req = AlignedRead::<u8, AlignedReaderType::Alignment>::new(byte_offset, slice)?;
+        let buf_ptr = req.aligned_buf_mut().as_mut_ptr();
+        let buf_len = req.aligned_buf().len();
+        // SAFETY: `AlignedRead::new` verified alignment; caller guarantees `slot` is idle and
+        // `self.sectors_data` will not be reallocated or dropped before `wait_any_sector` reaps `slot`.
+        unsafe {
+            self.sector_reader
+                .submit_read(slot, byte_offset, buf_ptr, buf_len)
+        }
+    }
+
+    /// Flush any queued asynchronous sector reads to the OS.
+    pub fn flush_submissions(&mut self) -> ANNResult<()> {
+        self.sector_reader.flush_submissions()
+    }
+
+    /// Wait until any single in-flight sector read completes and return its slot index.
+    pub fn wait_any_sector(&mut self) -> ANNResult<usize> {
+        self.sector_reader.wait_any()
+    }
+
     #[inline]
     /// Get node data by local index.
     pub fn node_disk_buf(&self, node_index_local: usize, vertex_id: u32) -> &[u8] {

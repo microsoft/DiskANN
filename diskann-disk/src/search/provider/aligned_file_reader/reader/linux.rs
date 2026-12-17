@@ -55,24 +55,42 @@ impl LinuxAlignedFileReader {
         ring: &mut IoUring,
         identifier: u64,
     ) -> Result<(), ANNError> {
-        let fixed_buffer = libc::iovec {
-            iov_base: aligned_read.aligned_buf_mut().as_mut_ptr() as _,
-            iov_len: aligned_read.aligned_buf_mut().len() as _,
-        };
+        let buf = aligned_read.aligned_buf_mut();
+        // SAFETY: `AlignedRead` guarantees alignment and the caller keeps `buf` live until
+        // the corresponding CQE is reaped in `read`.
+        unsafe {
+            Self::push_read_sqe(
+                ring,
+                identifier,
+                aligned_read.offset(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        }
+    }
 
+    unsafe fn push_read_sqe(
+        ring: &mut IoUring,
+        identifier: u64,
+        offset: u64,
+        buf: *mut u8,
+        len: usize,
+    ) -> Result<(), ANNError> {
+        let len_u32 = u32::try_from(len).map_err(|_| {
+            diskann_error!(ErrorKind::IndexError, "read length {len} exceeds u32::MAX")
+        })?;
         let read = io_uring::opcode::Read::new(
             // 0 represents the file descriptor that was registered with the ring via `register_files()` method.
             io_uring::types::Fixed(0),
-            fixed_buffer.iov_base.cast::<u8>(),
-            fixed_buffer.iov_len as _,
+            buf,
+            len_u32,
         )
-        .offset(aligned_read.offset())
+        .offset(offset)
         .build()
         .user_data(identifier);
 
-        // Submission should not fail because the batch_size should always be less
-        // than MAX_IO_CONCURRENCY and the ring was initialized with MAX_IO_CONCURRENCY
-        // spaces in the processing queue
+        // SAFETY: Caller guarantees `[buf, buf + len)` stays live and unaliased until the CQE
+        // with `user_data == identifier` is reaped, and `ring` has SQE capacity.
         unsafe {
             ring.submission()
                 .push(&read)
@@ -113,12 +131,61 @@ impl AlignedFileReader for LinuxAlignedFileReader {
             // Flush the completion queue.
             for cqe in ring.completion() {
                 if cqe.result() < 0 {
-                    return Err(std::io::Error::from_raw_os_error(cqe.result()).into());
+                    return Err(std::io::Error::from_raw_os_error(-cqe.result()).into());
                 }
             }
         }
 
         Ok(())
+    }
+
+    unsafe fn submit_read(
+        &mut self,
+        slot_id: usize,
+        offset: u64,
+        buf: *mut u8,
+        len: usize,
+    ) -> ANNResult<()> {
+        if slot_id >= MAX_IO_CONCURRENCY {
+            return Err(diskann_error!(
+                ErrorKind::IndexError,
+                "slot_id {slot_id} exceeds MAX_IO_CONCURRENCY ({MAX_IO_CONCURRENCY})"
+            ));
+        }
+        // SAFETY: Upheld by the `AlignedFileReader::submit_read` trait contract.
+        unsafe { Self::push_read_sqe(&mut self.io_context.ring, slot_id as u64, offset, buf, len) }
+    }
+
+    fn flush_submissions(&mut self) -> ANNResult<()> {
+        let ring = &mut self.io_context.ring;
+        if !ring.submission().is_empty() {
+            ring.submit()?;
+        }
+        Ok(())
+    }
+
+    fn wait_any(&mut self) -> ANNResult<usize> {
+        let ring = &mut self.io_context.ring;
+        // Fast path: reap an already-completed CQE without an extra syscall, while still
+        // submitting any pending SQEs so the drive stays saturated.
+        if !ring.submission().is_empty() {
+            ring.submit()?;
+        }
+        let cqe = if let Some(cqe) = ring.completion().next() {
+            cqe
+        } else {
+            ring.submit_and_wait(1)?;
+            ring.completion().next().ok_or_else(|| {
+                diskann_error!(
+                    ErrorKind::IndexError,
+                    "io_uring submit_and_wait(1) returned without a CQE"
+                )
+            })?
+        };
+        if cqe.result() < 0 {
+            return Err(std::io::Error::from_raw_os_error(-cqe.result()).into());
+        }
+        Ok(cqe.user_data() as usize)
     }
 }
 
@@ -354,6 +421,52 @@ mod tests {
 
         let result = reader.read(&mut []);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_pipelined_submit_and_wait_any() {
+        let mut reader = LinuxAlignedFileReader::new(TEST_INDEX_PATH).unwrap();
+        let read_length = DEFAULT_DISK_SECTOR_LEN;
+        let num_slots = 6;
+        let mut aligned_mem =
+            Poly::broadcast(0u8, read_length * num_slots, AlignedAllocator::A512).unwrap();
+
+        for slot in 0..num_slots {
+            let offset = (slot * read_length) as u64;
+            let buf_ptr = unsafe { aligned_mem.as_mut_ptr().add(slot * read_length) };
+            // SAFETY: `aligned_mem` is 512-byte aligned, each slot is disjoint, and
+            // `aligned_mem` stays live until all `num_slots` completions are reaped below.
+            unsafe {
+                reader
+                    .submit_read(slot, offset, buf_ptr, read_length)
+                    .unwrap();
+            }
+        }
+        reader.flush_submissions().unwrap();
+
+        let mut seen = vec![false; num_slots];
+        for _ in 0..num_slots {
+            let done_slot = reader.wait_any().unwrap();
+            assert!(
+                !seen[done_slot],
+                "duplicate completion for slot {done_slot}"
+            );
+            seen[done_slot] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
+
+        let mut file = File::open(TEST_INDEX_PATH).unwrap();
+        for slot in 0..num_slots {
+            let mut expected = vec![0u8; read_length];
+            file.seek(SeekFrom::Start((slot * read_length) as u64))
+                .unwrap();
+            file.read_exact(&mut expected).unwrap();
+            assert_eq!(
+                expected.as_slice(),
+                &aligned_mem[slot * read_length..(slot + 1) * read_length],
+                "pipelined read mismatch at slot {slot}"
+            );
+        }
     }
 
     fn reconstruct_disk_meta(buffer: &[u8]) -> Vec<u64> {

@@ -17,7 +17,7 @@ use crate::{
             aligned_file_reader::traits::AlignedFileReader,
             disk_vertex_provider::DiskVertexProvider,
         },
-        traits::VertexProvider,
+        traits::{SubmitOutcome, VertexProvider},
     },
 };
 
@@ -113,6 +113,42 @@ where
 
     fn vertices_loaded_count(&self) -> u32 {
         self.vertices_loaded_count
+    }
+
+    fn prepare_pipeline(&mut self, max_in_flight: usize) -> ANNResult<()> {
+        self.clear_before_next_read();
+        self.vector_provider.prepare_pipeline(max_in_flight)
+    }
+
+    fn submit_vertex(
+        &mut self,
+        vertex_id: Data::VectorIdType,
+    ) -> ANNResult<SubmitOutcome<Data::VectorIdType>> {
+        self.vertices_loaded_count += 1;
+        if self.cache.contains(&vertex_id) {
+            return Ok(SubmitOutcome::Cached(vertex_id));
+        }
+        self.vector_provider.submit_vertex(vertex_id)
+    }
+
+    fn flush_pipeline(&mut self) -> ANNResult<()> {
+        self.vector_provider.flush_pipeline()
+    }
+
+    fn try_pop_ready_vertex(&mut self) -> ANNResult<Option<Data::VectorIdType>> {
+        self.vector_provider.try_pop_ready_vertex()
+    }
+
+    fn wait_next_vertex(&mut self) -> ANNResult<Data::VectorIdType> {
+        self.vector_provider.wait_next_vertex()
+    }
+
+    fn drain_pipeline(&mut self) -> ANNResult<()> {
+        self.vector_provider.drain_pipeline()
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.vector_provider.in_flight_count()
     }
 }
 
