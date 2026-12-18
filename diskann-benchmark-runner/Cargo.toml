@@ -15,7 +15,10 @@ half = { workspace = true }
 indicatif = "0.18.6"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-thiserror.workspace = true
+thiserror = { workspace = true }
+
+# optional
+diskann-utils = { workspace = true, default-features = false, optional = true }
 
 [lints.clippy]
 allow_attributes = "warn"
@@ -37,7 +40,8 @@ ux-tools = []
 
 # Expose unstable testing utilities.
 testing = [
-  "ux-tools"
+  "diskann-utils/testing",
+  "ux-tools",
 ]
 
 # Enable building the test executable.

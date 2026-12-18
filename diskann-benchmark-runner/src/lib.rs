@@ -18,8 +18,10 @@ pub mod input;
 pub mod output;
 pub mod registry;
 pub mod report;
-pub mod runner;
 pub mod utils;
+
+#[doc(hidden)]
+pub mod runner;
 
 pub use app::App;
 pub use benchmark::Benchmark;

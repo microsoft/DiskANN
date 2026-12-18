@@ -47,8 +47,10 @@ clippy.undocumented_unsafe_blocks = "warn"
 clippy.uninlined_format_args = "allow"
 
 [dev-dependencies]
-rand.workspace = true
-tempfile.workspace = true
+rand = { workspace = true }
+tempfile = { workspace = true }
+diskann-utils = { workspace = true, features = ["testing"] }
+diskann-benchmark-runner = { workspace = true, features = ["testing"] }
 half = { workspace = true, features = ["rand_distr", "num-traits"] }
 
 [features]
