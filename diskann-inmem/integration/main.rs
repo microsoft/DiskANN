@@ -35,6 +35,7 @@ mod tests {
     use std::path::Path;
 
     use diskann_benchmark_runner::{
+        self as dbr,
         app::{Check, Commands},
         output::Memory,
     };
@@ -52,56 +53,56 @@ mod tests {
             .join("jsons")
     }
 
-    // TODO: add first class `diskann-benchmark-runner` support for this.
-    fn load_from_file<T>(path: &std::path::Path) -> T
-    where
-        T: for<'a> Deserialize<'a>,
-    {
-        let file = std::fs::File::open(path).unwrap();
-        let reader = std::io::BufReader::new(file);
-        serde_json::from_reader(reader).unwrap()
-    }
+    // // TODO: add first class `diskann-benchmark-runner` support for this.
+    // fn load_from_file<T>(path: &std::path::Path) -> T
+    // where
+    //     T: for<'a> Deserialize<'a>,
+    // {
+    //     let file = std::fs::File::open(path).unwrap();
+    //     let reader = std::io::BufReader::new(file);
+    //     serde_json::from_reader(reader).unwrap()
+    // }
 
-    fn value_from_file(path: &std::path::Path) -> serde_json::Value {
-        load_from_file(path)
-    }
+    // fn value_from_file(path: &std::path::Path) -> serde_json::Value {
+    //     load_from_file(path)
+    // }
 
-    fn save_to_file<T>(path: &std::path::Path, value: &T, force: bool)
-    where
-        T: Serialize + ?Sized,
-    {
-        if path.exists() && !force {
-            panic!("path {} already exists!", path.display());
-        }
-        let buffer = std::fs::File::create(path).unwrap();
-        serde_json::to_writer_pretty(buffer, value).unwrap();
-    }
+    // fn save_to_file<T>(path: &std::path::Path, value: &T, force: bool)
+    // where
+    //     T: Serialize + ?Sized,
+    // {
+    //     if path.exists() && !force {
+    //         panic!("path {} already exists!", path.display());
+    //     }
+    //     let buffer = std::fs::File::create(path).unwrap();
+    //     serde_json::to_writer_pretty(buffer, value).unwrap();
+    // }
 
-    fn prefix_search_directories(raw: &mut serde_json::Value, root: &std::path::Path) {
-        let key = "search_directories";
-        if let serde_json::Value::Object(obj) = raw {
-            let value = obj
-                .get_mut(key)
-                .expect("key \"search_directories\" should exist");
-            if let serde_json::Value::Array(directories) = value {
-                for value in directories.iter_mut() {
-                    if let serde_json::Value::String(dir) = value {
-                        *dir = root.join(&dir).to_str().unwrap().into();
-                    }
-                }
-            } else {
-                panic!("Expected an Array - got {}", raw);
-            }
-        } else {
-            panic!("Expected an Object - got {}", raw);
-        }
-    }
+    // fn prefix_search_directories(raw: &mut serde_json::Value, root: &std::path::Path) {
+    //     let key = "search_directories";
+    //     if let serde_json::Value::Object(obj) = raw {
+    //         let value = obj
+    //             .get_mut(key)
+    //             .expect("key \"search_directories\" should exist");
+    //         if let serde_json::Value::Array(directories) = value {
+    //             for value in directories.iter_mut() {
+    //                 if let serde_json::Value::String(dir) = value {
+    //                     *dir = root.join(&dir).to_str().unwrap().into();
+    //                 }
+    //             }
+    //         } else {
+    //             panic!("Expected an Array - got {}", raw);
+    //         }
+    //     } else {
+    //         panic!("Expected an Object - got {}", raw);
+    //     }
+    // }
 
-    fn prepend(input: &Path, output: &Path, root: &Path) {
-        let mut v = value_from_file(input);
-        prefix_search_directories(&mut v, root);
-        save_to_file(output, &v, false);
-    }
+    // fn prepend(input: &Path, output: &Path, root: &Path) {
+    //     let mut v = value_from_file(input);
+    //     prefix_search_directories(&mut v, root);
+    //     save_to_file(output, &v, false);
+    // }
 
     // Drive the named example through the full runner flow: load the JSON input file,
     // dispatch through the registry, run the benchmark, and write results to disk.
@@ -109,26 +110,28 @@ mod tests {
         let input_file = example_directory().join(name);
         assert!(input_file.exists(), "missing example file: {input_file:?}");
 
-        let tempdir = tempfile::tempdir().unwrap();
-        let modified_input_file = tempdir.path().join("input.json");
-        let output_file = tempdir.path().join("output.json");
+        dbr::testing::run_example(&registry().unwrap(), &input_file, &test_data_root()).unwrap();
 
-        prepend(&input_file, &modified_input_file, &test_data_root());
+        // let tempdir = tempfile::tempdir().unwrap();
+        // let modified_input_file = tempdir.path().join("input.json");
+        // let output_file = tempdir.path().join("output.json");
 
-        let command = Commands::Run {
-            input_file: modified_input_file,
-            output_file: output_file.clone(),
-            dry_run: false,
-            // Unit tests are a debug build; bypass the runner's debug-mode guard.
-            allow_debug: true,
-        };
-        let app = App::from_commands(command);
+        // prepend(&input_file, &modified_input_file, &test_data_root());
 
-        let mut output = Memory::new();
-        // A benchmark error (e.g. an invariant violation) propagates here and fails the test.
-        app.run(&registry().unwrap(), &mut output).unwrap();
+        // let command = Commands::Run {
+        //     input_file: modified_input_file,
+        //     output_file: output_file.clone(),
+        //     dry_run: false,
+        //     // Unit tests are a debug build; bypass the runner's debug-mode guard.
+        //     allow_debug: true,
+        // };
+        // let app = App::from_commands(command);
 
-        assert!(output_file.exists(), "results file was not written");
+        // let mut output = Memory::new();
+        // // A benchmark error (e.g. an invariant violation) propagates here and fails the test.
+        // app.run(&registry().unwrap(), &mut output).unwrap();
+
+        // assert!(output_file.exists(), "results file was not written");
     }
 
     // Drive the named example through the runner, then run a regression check comparing the
@@ -138,73 +141,82 @@ mod tests {
     // `DISKANN_TEST=overwrite` is set, the committed baseline is instead overwritten with the
     // freshly produced results (enabling future migrations) and no check is performed.
     fn run_regression_example(input_name: &str, tolerances_name: &str, baseline_name: &str) {
-        let input_file = example_directory().join(input_name);
-        let tolerances_file = example_directory().join(tolerances_name);
-        let baseline_file = example_directory().join(baseline_name);
-        assert!(input_file.exists(), "missing example file: {input_file:?}");
+        let input = example_directory().join(input_name);
+        let tolerances = example_directory().join(tolerances_name);
+        let baseline = example_directory().join(baseline_name);
+        assert!(input.exists(), "missing example file: {input:?}");
         assert!(
-            tolerances_file.exists(),
-            "missing tolerances file: {tolerances_file:?}"
+            tolerances.exists(),
+            "missing tolerances file: {tolerances:?}"
         );
 
-        let tempdir = tempfile::tempdir().unwrap();
-        let modified_input_file = tempdir.path().join("input.json");
-        let output_file = tempdir.path().join("output.json");
+        dbr::testing::run_regression(
+            &registry().unwrap(),
+            &input,
+            &tolerances,
+            &baseline,
+            &test_data_root(),
+            should_overwrite_baselines()
+        ).unwrap();
 
-        prepend(&input_file, &modified_input_file, &test_data_root());
+        // let tempdir = tempfile::tempdir().unwrap();
+        // let modified_input_file = tempdir.path().join("input.json");
+        // let output_file = tempdir.path().join("output.json");
 
-        // Run the benchmark to produce the "after" results.
-        let command = Commands::Run {
-            input_file: modified_input_file.clone(),
-            output_file: output_file.clone(),
-            dry_run: false,
-            // Unit tests are a debug build; bypass the runner's debug-mode guard.
-            allow_debug: true,
-        };
-        let mut output = Memory::new();
-        App::from_commands(command)
-            .run(&registry().unwrap(), &mut output)
-            .unwrap();
-        assert!(output_file.exists(), "results file was not written");
+        // prepend(&input_file, &modified_input_file, &test_data_root());
 
-        // In overwrite mode, replace the committed baseline and skip the check.
-        if should_overwrite_baselines() {
-            // When over-writing, we need to scrub the file paths of the test directory.
-            //
-            // Otherwise, we end up with absolute paths in the baselines.
-            let mut v = value_from_file(&output_file);
-            scrub(&mut v, &test_data_root());
-            save_to_file(&baseline_file, &v, true);
+        // // Run the benchmark to produce the "after" results.
+        // let command = Commands::Run {
+        //     input_file: modified_input_file.clone(),
+        //     output_file: output_file.clone(),
+        //     dry_run: false,
+        //     // Unit tests are a debug build; bypass the runner's debug-mode guard.
+        //     allow_debug: true,
+        // };
+        // let mut output = Memory::new();
+        // App::from_commands(command)
+        //     .run(&registry().unwrap(), &mut output)
+        //     .unwrap();
+        // assert!(output_file.exists(), "results file was not written");
 
-            return;
-        }
+        // // In overwrite mode, replace the committed baseline and skip the check.
+        // if should_overwrite_baselines() {
+        //     // When over-writing, we need to scrub the file paths of the test directory.
+        //     //
+        //     // Otherwise, we end up with absolute paths in the baselines.
+        //     let mut v = value_from_file(&output_file);
+        //     scrub(&mut v, &test_data_root());
+        //     save_to_file(&baseline_file, &v, true);
 
-        if !baseline_file.exists() {
-            panic!(
-                "missing baseline {baseline_file:?}; \
-                 this can likely be regenerated with {}",
-                diskann_test_env_hint()
-            );
-        }
+        //     return;
+        // }
 
-        // Run the regression check. A negative result (or any error) propagates here and
-        // fails the test.
-        let command = Commands::Check(Check::Run {
-            tolerances: tolerances_file,
-            input_file: modified_input_file,
-            before: baseline_file,
-            after: output_file,
-            output_file: None,
-        });
-        let mut output = Memory::new();
+        // if !baseline_file.exists() {
+        //     panic!(
+        //         "missing baseline {baseline_file:?}; \
+        //          this can likely be regenerated with {}",
+        //         diskann_test_env_hint()
+        //     );
+        // }
 
-        if let Err(err) = App::from_commands(command).run(&registry().unwrap(), &mut output) {
-            panic!(
-                "Regression check failed:\n\n{:#}\n\n{}",
-                err,
-                String::from_utf8(output.into_inner()).unwrap()
-            );
-        }
+        // // Run the regression check. A negative result (or any error) propagates here and
+        // // fails the test.
+        // let command = Commands::Check(Check::Run {
+        //     tolerances: tolerances_file,
+        //     input_file: modified_input_file,
+        //     before: baseline_file,
+        //     after: output_file,
+        //     output_file: None,
+        // });
+        // let mut output = Memory::new();
+
+        // if let Err(err) = App::from_commands(command).run(&registry().unwrap(), &mut output) {
+        //     panic!(
+        //         "Regression check failed:\n\n{:#}\n\n{}",
+        //         err,
+        //         String::from_utf8(output.into_inner()).unwrap()
+        //     );
+        // }
     }
 
     fn scrub(value: &mut Value, root: &Path) {
