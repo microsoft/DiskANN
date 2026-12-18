@@ -33,6 +33,10 @@ pub use result::Checkpoint;
 #[cfg(any(test, feature = "test-app"))]
 pub mod test;
 
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
+
 #[cfg(any(test, feature = "ux-tools"))]
 #[doc(hidden)]
 pub mod ux;

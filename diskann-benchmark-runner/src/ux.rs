@@ -27,6 +27,22 @@ pub fn scrub_path(s: String, path: &std::path::Path, replacement: &str) -> Strin
         .replace("\\", "/")
 }
 
+/// Apply [`scrub_path`] to every string value in a JSON tree, leaving object keys unchanged.
+#[doc(hidden)]
+pub fn scrub_all(value: &mut serde_json::Value, path: &std::path::Path, replacement: &str) {
+    use serde_json::Value;
+
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(s) => *s = scrub_path(std::mem::take(s), path, replacement),
+            Value::Array(values) => pending.extend(values),
+            Value::Object(object) => pending.extend(object.values_mut()),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+}
+
 // There does not appear to be a supported was of checking whether backtraces are
 // enabled without first actually capturing a backtrace.
 static BACKTRACE_ENABLED: LazyLock<bool> = LazyLock::new(|| {
@@ -89,4 +105,24 @@ pub fn strip_backtrace(s: String) -> String {
     }
 
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn scrub_all_reaches_nested_values_but_not_keys() {
+        let mut value = json!({
+            "/machine/dataset": ["/machine/first", {"file": "/machine/second"}, null, true, 3],
+        });
+
+        super::scrub_all(&mut value, Path::new("/machine"), "$ROOT");
+
+        assert_eq!(
+            value,
+            json!({"/machine/dataset": ["$ROOT/first", {"file": "$ROOT/second"}, null, true, 3]})
+        );
+    }
 }
