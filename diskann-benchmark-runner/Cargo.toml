@@ -35,13 +35,9 @@ tempfile.workspace = true
 [features]
 default = []
 
-# Expose internal utilities for performing UX error message normalization.
-ux-tools = []
-
 # Expose unstable testing utilities.
 testing = [
   "diskann-utils/testing",
-  "ux-tools",
 ]
 
 # Enable building the test executable.
