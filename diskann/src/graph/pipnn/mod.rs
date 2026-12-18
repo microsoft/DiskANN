@@ -36,17 +36,12 @@
 //! assert_eq!(graph.len(), 32);
 //! ```
 //!
-//! The build links dataset points only. It does not select start points,
-//! quantize, serialize, or search the graph.
+//! With the `pipnn-quantized` feature, pass `QuantizedRows` to rank encoded
+//! points directly. Graph construction does not train an encoder, select
+//! start points, serialize, or search the graph.
 
-// Implementation notes.
-//
-// `build_graph` reads rows through the `inner::Dataset` trait object of a
-// `Backend`, and the partition and leaf kernels through the `Kernels` trait
-// object that the backend selects once for the metric and the running CPU. The
-// element type, architecture and metric stay behind these objects, so the steps
-// compile once. Each step takes ownership of the previous output and frees it
-// when it returns.
+// A build selects its numerical operations once. The three steps share point
+// IDs, not coordinates or scratch. Each step consumes the previous output.
 
 mod dataset;
 mod finalization;
@@ -57,6 +52,8 @@ mod leaf_metric;
 mod partition_kernel;
 mod partition_metric;
 mod partitioning;
+#[cfg(feature = "pipnn-quantized")]
+mod quantized;
 mod simd;
 mod topk;
 
@@ -72,6 +69,9 @@ use crate::{
 };
 
 pub use self::dataset::{Backend, Dataset, Element, IntoBackend, Rows};
+#[cfg(feature = "pipnn-quantized")]
+#[doc(inline)]
+pub use self::quantized::QuantizedRows;
 
 /// Squared Euclidean distance.
 pub(super) struct L2;
@@ -189,6 +189,8 @@ mod cosine_distance_tests {
 pub enum ConfigError {
     #[error("p_samp ({0}) must be in (0, 1]")]
     SamplingFraction(f64),
+    #[error("RobustPrune alpha ({0}) must be at least 1 and less than f32::MAX")]
+    Alpha(f32),
     #[error("fanout must not be empty")]
     EmptyFanout,
     #[error(
@@ -435,7 +437,7 @@ impl Builder {
     }
 
     /// RobustPrune alpha of final pruning. A larger alpha occludes fewer
-    /// candidates and keeps longer edges.
+    /// candidates and keeps longer edges. Use a value in `[1, f32::MAX)`.
     pub fn alpha(mut self, alpha: f32) -> Self {
         self.alpha = alpha;
         self
@@ -453,6 +455,11 @@ impl Builder {
     pub fn build(self) -> Result<Config, ConfigError> {
         if !(0.0 < self.p_samp && self.p_samp <= 1.0) {
             return Err(ConfigError::SamplingFraction(self.p_samp));
+        }
+        // RobustPrune starts at 1. It marks selected neighbors with f32::MAX.
+        // Reaching that value would make a selected neighbor eligible again.
+        if !(1.0..f32::MAX).contains(&self.alpha) {
+            return Err(ConfigError::Alpha(self.alpha));
         }
         if self.fanout.is_empty() {
             return Err(ConfigError::EmptyFanout);
@@ -487,7 +494,8 @@ impl Builder {
 
 /// Build one adjacency list for each row of `data`.
 ///
-/// `data` is a reference to a [`Dataset`], or a [`Backend`]. Row `i` of the
+/// Pass a [`Dataset`] reference, a [`Backend`], or a reference to prepared
+/// `QuantizedRows` with the `pipnn-quantized` feature. Row `i` of the
 /// result lists the neighbors of row `i`, at most [`Config::degree`] of them.
 ///
 /// The build runs as Rayon jobs in the thread pool of the caller: the pool of
@@ -507,19 +515,10 @@ pub fn build_graph<'a>(
 
 /// The body of [`build_graph`], compiled once.
 fn build(backend: Backend<'_>, config: &Config) -> ANNResult<Vec<AdjacencyList<u32>>> {
-    let data = backend.dataset();
-    if data.nrows() == 0 {
-        return Err(DatasetError::NoPoints.into());
-    }
-    if data.dimensions() == 0 {
-        return Err(DatasetError::NoDimensions.into());
-    }
-    if data.nrows() > u32::MAX as usize {
-        return Err(DatasetError::TooManyPoints(data.nrows()).into());
-    }
-    let kernels = data.kernels();
+    let count = backend.input.point_count()?;
+    let kernels = backend.input.kernels();
     let start = Instant::now();
-    let leaves = partitioning::partition(data, &*kernels, &config.partition)?;
+    let leaves = partitioning::partition(count, &*kernels, &config.partition)?;
     tracked_debug!(
         "PiPNN partition: {} leaves in {:.2?}",
         leaves.len(),
@@ -529,11 +528,11 @@ fn build(backend: Backend<'_>, config: &Config) -> ANNResult<Vec<AdjacencyList<u
     // final pruning starts.
     let start = Instant::now();
     let candidates =
-        leaf_build::build_leaf_candidates(data, &*kernels, leaves, config.leaf_k.get())?;
+        leaf_build::build_leaf_candidates(count, &*kernels, leaves, config.leaf_k.get())?;
     tracked_debug!("PiPNN leaf build in {:.2?}", start.elapsed());
     // Final pruning cuts each candidate list in place.
     let start = Instant::now();
-    let graph = finalization::prune_overfull(candidates, data, &config.prune);
+    let graph = kernels.prune(candidates, &config.prune)?;
     tracked_debug!("PiPNN final pruning in {:.2?}", start.elapsed());
     Ok(graph)
 }
@@ -922,6 +921,15 @@ mod construction_tests {
         }
     }
 
+    #[rstest::rstest]
+    fn pruning_rejects_thresholds_outside_the_alpha_rounds(
+        #[values(1.0_f32.next_down(), f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN)]
+        alpha: f32,
+    ) {
+        let error = partition_policy().alpha(alpha).build().unwrap_err();
+        assert!(matches!(error, ConfigError::Alpha(a) if a.to_bits() == alpha.to_bits()));
+    }
+
     #[test]
     fn sampling_fraction_endpoints_are_accepted() {
         // The smallest positive fraction and the inclusive upper bound are valid.
@@ -1008,6 +1016,61 @@ mod construction_tests {
         );
     }
 
+    #[derive(Debug)]
+    struct UnreadableRows(usize);
+
+    impl Dataset for UnreadableRows {
+        fn nrows(&self) -> usize {
+            self.0
+        }
+
+        fn dimensions(&self) -> usize {
+            1
+        }
+
+        fn metric(&self) -> Metric {
+            Metric::L2
+        }
+
+        fn gather(&self, ids: &[u32], _: rowmajor::Mut<'_, f32>) -> ANNResult<()> {
+            Err(ANNError::message(format!("cannot read {} rows", ids.len())))
+        }
+
+        fn distance(&self, _: u32, _: u32) -> f32 {
+            unreachable!("a failed gather must stop the build before pruning")
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_backend_rejects_point_counts_that_exceed_the_graph_id_range() {
+        let count = u32::MAX as usize + 1;
+        let rows = UnreadableRows(count);
+        let error = rows.backend().input.point_count().unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<DatasetError>(),
+            Some(&DatasetError::TooManyPoints(count))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::leaders(3, "cannot read 3 rows")]
+    #[case::leaf(5, "cannot read 5 rows")]
+    fn the_build_returns_the_first_gather_error(#[case] c_max: usize, #[case] expected: &str) {
+        // A split samples three leaders. A single leaf needs all five rows.
+        let rows = UnreadableRows(5);
+        let config = partition_policy()
+            .p_samp(0.5)
+            .c_max(nz(c_max))
+            .build()
+            .unwrap();
+
+        let error = build_graph(rows.backend(), &config).unwrap_err();
+
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
     #[test]
     fn an_empty_dataset_axis_is_rejected_before_building() {
         // Each shape has one empty axis; validation must reject it before a kernel runs.
@@ -1028,6 +1091,34 @@ mod construction_tests {
                 "{error}"
             );
         }
+    }
+
+    #[rstest::rstest]
+    fn a_dataset_object_keeps_global_ids_across_overlapping_leaves(#[values(1, 3)] threads: usize) {
+        // Each point joins itself and its nearest leader. The nontrivial leaves
+        // are [0, 1], [0, 1, 2] and [2, 3]. Degree one keeps the closest ID.
+        let rows = Rows::new(
+            rowmajor::Ref::column_vector(&[0.0_f32, 1.0, 4.0, 10.0]),
+            Metric::L2,
+        );
+        let data: &dyn Dataset = &rows;
+        let config = Config::builder(nz(1))
+            .c_max(nz(3))
+            .p_samp(1.0)
+            .fanout(vec![nz(2)])
+            .leaf_k(nz(2))
+            .seed(1290)
+            .build()
+            .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+
+        let graph = pool.install(|| build_graph(data, &config)).unwrap();
+
+        let actual: Vec<Vec<u32>> = graph.into_iter().map(Vec::from).collect();
+        assert_eq!(actual, [[1], [0], [1], [2]]);
     }
 
     #[test]
