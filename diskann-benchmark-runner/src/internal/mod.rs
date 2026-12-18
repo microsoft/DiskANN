@@ -19,3 +19,11 @@ where
     let reader = std::io::BufReader::new(file);
     Ok(serde_json::from_reader(reader)?)
 }
+
+/// Deserialize a value from a JSON value.
+pub(crate) fn from_value<T>(value: &serde_json::Value) -> anyhow::Result<T>
+where
+    T: for<'a> serde::Deserialize<'a>,
+{
+    Ok(T::deserialize(value)?)
+}

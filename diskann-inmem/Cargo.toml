@@ -25,7 +25,7 @@ thiserror = { workspace = true }
 diskann-quantization = { workspace = true, optional = true, default-features = false }
 
 # Integration Test Dependencies
-diskann-benchmark-runner = { workspace = true, optional = true, features = ["ux-tools"] }
+diskann-benchmark-runner = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
@@ -52,7 +52,6 @@ diskann-utils = { workspace = true, features = ["testing"] }
 diskann = { workspace = true, features = ["testing"] }
 rand = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
-tempfile = { workspace = true }
 
 [[bin]]
 name = "integration-test"
@@ -81,6 +80,7 @@ integration-test = [
     "dep:anyhow",
     "dep:rand",
     "diskann-utils/testing",
+    "diskann-benchmark-runner/testing",
 ]
 
 # `diskann` has some built-in algorithms for batch routine that use `tokio` for task
