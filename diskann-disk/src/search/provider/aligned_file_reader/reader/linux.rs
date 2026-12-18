@@ -55,18 +55,11 @@ impl LinuxAlignedFileReader {
         ring: &mut IoUring,
         identifier: u64,
     ) -> Result<(), ANNError> {
+        let offset = aligned_read.offset();
         let buf = aligned_read.aligned_buf_mut();
         // SAFETY: `AlignedRead` guarantees alignment and the caller keeps `buf` live until
         // the corresponding CQE is reaped in `read`.
-        unsafe {
-            Self::push_read_sqe(
-                ring,
-                identifier,
-                aligned_read.offset(),
-                buf.as_mut_ptr(),
-                buf.len(),
-            )
-        }
+        unsafe { Self::push_read_sqe(ring, identifier, offset, buf.as_mut_ptr(), buf.len()) }
     }
 
     unsafe fn push_read_sqe(

@@ -21,15 +21,14 @@ pub type SearchPredicate<'a> = Box<dyn Fn(&u32) -> bool + Send + Sync + 'a>;
 
 /// Top-level disk search mode.
 ///
-/// Three variants encode the algorithm + filter combination:
+/// Variants encode the algorithm and filter combination:
 ///
 /// * `FlatScan` — brute-force linear scan, with or without an inline filter.
 /// * `Graph` — plain greedy beam search; the optional filter is applied as a
 ///   hard post-filter during reranking (no traversal-time effect).
-/// * `PipelinedGraph` — PipeANN-Dyn fine-grained pipelined disk graph search
-///   with dynamic in-flight width control; eliminates lock-step beam barriers
-///   while avoiding early speculative I/O waste. Optional hard post-filter is
-///   applied during reranking.
+/// * `PipelinedGraph` — the same greedy traversal as `Graph`, with an accessor
+///   that refills free I/O slots and expands completed reads without waiting for
+///   the entire beam. The optional hard post-filter is applied during reranking.
 /// * `InlineFilter` — label-filtered graph search; the predicate is consulted
 ///   at visit time (not just during rerank). `adaptive_l = Some(_)` grows the
 ///   beam mid-search if the observed match specificity is low.

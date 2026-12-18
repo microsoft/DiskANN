@@ -151,6 +151,11 @@ pub trait SearchAccessor: HasId + Send {
     /// No specification is made on the traversal order of `ids`, the computation order of
     /// the leaf elements, nor the order in which `pred` is evaluated.
     ///
+    /// In best-first search, advancing `ids` marks a candidate visited. Consume only
+    /// candidates that can be expanded or scheduled. A pipelined accessor may return
+    /// neighbors for earlier submissions and leave work for later calls (see
+    /// [`Self::has_pending`]). Without pending work, consume at least one available ID.
+    ///
     /// Additionally, there is **no** strict requirement that all `j` discovered during the
     /// traversal need to be processed, though "dropping" too many candidates silently will
     /// adversely affect the quality of traversal.
@@ -233,7 +238,16 @@ pub trait SearchAccessor: HasId + Send {
         None
     }
 
-    /// Indicate that search should terminate as soon as possible.
+    /// Whether previous calls to [`Self::expand_beam`] still have results to process.
+    ///
+    /// Best-first search keeps calling `expand_beam` while this is true, even with
+    /// an empty iterator. Make progress on outstanding work in that case; do not
+    /// wait for new candidates. Synchronous accessors have no pending work.
+    fn has_pending(&self) -> bool {
+        false
+    }
+
+    /// Stop accepting new candidates. Best-first search still processes pending work.
     ///
     /// The provided implementation always returns `false`.
     fn terminate_early(&mut self) -> bool {

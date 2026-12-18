@@ -28,7 +28,7 @@ use diskann::{
         },
         search_output_buffer::{self, BufferState, IdDistanceAssociatedData},
     },
-    neighbor::{self, Neighbor, NeighborPriorityQueue},
+    neighbor::{self, Neighbor},
     utils::{IntoUsize, VectorRepr},
 };
 use diskann_providers::storage::StorageReadProvider;
@@ -619,6 +619,8 @@ where
         HashMap<u32, DistanceCacheEntry<Data::AssociatedDataType, Data::VectorDataType>>,
     pq_scratch: PQScratch,
     vertex_provider: VP,
+    load_ids: Vec<u32>,
+    neighbor_ids: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -656,6 +658,8 @@ where
             distance_cache: HashMap::new(),
             pq_scratch,
             vertex_provider,
+            load_ids: Vec::new(),
+            neighbor_ids: Vec::with_capacity(args.graph_degree),
         })
     }
 
@@ -709,6 +713,12 @@ where
     }
 }
 
+#[derive(Clone, Copy)]
+struct Pipeline {
+    width: usize,
+    max_width: usize,
+}
+
 pub struct DiskAccessor<'a, Data, VP>
 where
     Data: GraphDataType<VectorIdType = u32>,
@@ -721,6 +731,7 @@ where
     cache_indexed_vectors: bool,
     postprocess_filter: PostprocessStrategy<'a>,
     flat_scan_filter: Option<IdFilter<'a>>,
+    pipeline: Option<Pipeline>,
 }
 
 impl<Data, VP> DiskAccessor<'_, Data, VP>
@@ -822,42 +833,35 @@ where
     fn expand_beam<Itr, P, F>(
         &mut self,
         ids: Itr,
-        mut pred: P,
-        mut f: F,
+        pred: P,
+        f: F,
     ) -> impl std::future::Future<Output = ANNResult<()>> + Send
     where
         Itr: Iterator<Item = Self::Id> + Send,
         P: glue::HybridPredicate<Self::Id> + Send + Sync,
         F: FnMut(Self::Id, f32) + Send,
     {
-        let result = (|| {
-            let io_limit = self.provider.search_io_limit - self.io_tracker.io_count();
-            let load_ids: Box<[_]> = ids.take(io_limit).collect();
+        let remaining = self
+            .provider
+            .search_io_limit
+            .saturating_sub(self.io_tracker.io_count());
+        std::future::ready(self.expand_step(ids.take(remaining), pred, f))
+    }
 
-            self.ensure_loaded(&load_ids)?;
-            let mut ids = Vec::new();
-            for i in load_ids {
-                ids.clear();
-                ids.extend(
-                    self.scratch
-                        .vertex_provider
-                        .get_adjacency_list(&i)?
-                        .iter()
-                        .copied()
-                        .filter(|id| pred.eval_mut(id)),
-                );
+    fn has_pending(&self) -> bool {
+        self.pipeline.is_some() && self.scratch.vertex_provider.in_flight_count() != 0
+    }
 
-                self.pq_distances(&ids, &mut |dist, id| f(id, dist))?;
-            }
+    fn max_degree_hint(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.scratch.neighbor_ids.capacity())
+    }
 
-            Ok(())
-        })();
-
-        std::future::ready(result)
+    async fn num_starting_points(&mut self) -> ANNResult<usize> {
+        Ok(1)
     }
 
     fn terminate_early(&mut self) -> bool {
-        self.io_tracker.io_count() > self.provider.search_io_limit
+        self.io_tracker.io_count() >= self.provider.search_io_limit
     }
 }
 
@@ -899,6 +903,7 @@ where
             cache_indexed_vectors: strategy.cache_indexed_vectors,
             postprocess_filter: strategy.postprocess_filter,
             flat_scan_filter: None,
+            pipeline: None,
         })
     }
 
@@ -907,226 +912,133 @@ where
         self
     }
 
-    fn ensure_loaded(&mut self, ids: &[u32]) -> Result<(), ANNError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let scratch = &mut self.scratch;
-        let timer = Instant::now();
-        ensure_vertex_loaded(&mut scratch.vertex_provider, ids)?;
-        IOTracker::add_time(
-            &self.io_tracker.io_time_us,
-            timer.elapsed().as_micros() as u64,
-        );
-        self.io_tracker.add_io_count(ids.len());
-        for id in ids {
-            let vector = scratch.vertex_provider.get_vector(id)?;
-            let distance = self
-                .provider
-                .distance_comparer
-                .evaluate_similarity(self.query, vector);
-            let associated_data = *scratch.vertex_provider.get_associated_data(id)?;
-            let indexed_vector = self.cache_indexed_vectors.then(|| Box::from(vector));
-            scratch
-                .distance_cache
-                .insert(*id, (distance, associated_data, indexed_vector));
+    fn prepare_pipeline(&mut self, beam_width: NonZeroUsize) -> ANNResult<()> {
+        // Matches the native aligned readers' queue depth.
+        let max_width = beam_width.get().min(128);
+        self.scratch.vertex_provider.prepare_pipeline(max_width)?;
+        self.pipeline = Some(Pipeline {
+            width: 1,
+            max_width,
+        });
+        Ok(())
+    }
+
+    fn finish_pipeline(&mut self) -> ANNResult<()> {
+        if self.pipeline.take().is_some() {
+            self.scratch.vertex_provider.drain_pipeline()?;
         }
         Ok(())
     }
 
-    /// Execute fine-grained pipelined disk graph search, overlapping asynchronous vertex
-    /// loads with CPU PQ neighbor evaluation while progressively ramping in-flight width
-    /// from `1` up to `max_width`.
-    fn pipelined_search(
+    fn expand_step(
         &mut self,
-        l_value: usize,
-        max_width: usize,
-    ) -> ANNResult<(graph::algorithms::SearchStats, NeighborPriorityQueue<u32>)> {
-        // Matches `MAX_IO_CONCURRENCY` in Linux/Windows aligned readers.
-        const MAX_PIPELINE_CONCURRENCY: usize = 128;
-
-        let max_width = max_width.clamp(1, MAX_PIPELINE_CONCURRENCY);
-        let max_degree = self
-            .provider
-            .graph_header
-            .max_degree::<Data::VectorDataType>()
-            .unwrap_or(32);
-
-        self.scratch.vertex_provider.prepare_pipeline(max_width)?;
-
-        let mut best = NeighborPriorityQueue::new(l_value + 1);
-        let mut visited =
-            hashbrown::HashSet::with_capacity(max_degree.saturating_mul(l_value).max(64));
-
-        let start_vertex_id = self.provider.graph_header.metadata().medoid as u32;
-        visited.insert(start_vertex_id);
-        let mut cmps: u32 = 0;
-        self.pq_distances(&[start_vertex_id], |dist, id| {
-            best.insert(Neighbor::new(id, dist));
-            cmps += 1;
-        })?;
-
-        let mut hops: u32 = 0;
-        let mut cur_width: usize = 1;
-
-        let mut unvisited_nbrs: Vec<u32> = Vec::with_capacity(max_degree);
-        let mut pq_neighbors: Vec<Neighbor<u32>> = Vec::with_capacity(max_degree);
-        let mut cached_ready: Vec<u32> = Vec::with_capacity(max_width);
-
-        let expand_node = |this: &mut Self,
-                           vid: u32,
-                           visited: &mut hashbrown::HashSet<u32>,
-                           best: &mut NeighborPriorityQueue<u32>,
-                           unvisited_nbrs: &mut Vec<u32>,
-                           pq_neighbors: &mut Vec<Neighbor<u32>>,
-                           cmps: &mut u32,
-                           hops: &mut u32,
-                           cur_width: &mut usize|
-         -> ANNResult<()> {
-            let vector = this.scratch.vertex_provider.get_vector(&vid)?;
-            let exact_dist = this
-                .provider
-                .distance_comparer
-                .evaluate_similarity(this.query, vector);
-            let associated_data = *this.scratch.vertex_provider.get_associated_data(&vid)?;
-            let indexed_vector = this.cache_indexed_vectors.then(|| Box::from(vector));
-            this.scratch
-                .distance_cache
-                .insert(vid, (exact_dist, associated_data, indexed_vector));
-
-            unvisited_nbrs.clear();
-            for &nb in this.scratch.vertex_provider.get_adjacency_list(&vid)? {
-                if visited.insert(nb) {
-                    unvisited_nbrs.push(nb);
-                }
+        ids: impl Iterator<Item = u32>,
+        mut pred: impl glue::HybridPredicate<u32>,
+        mut f: impl FnMut(u32, f32),
+    ) -> ANNResult<()> {
+        if let Some(mut pipeline) = self.pipeline {
+            let first = self.submit_and_wait(ids, pipeline.width)?;
+            // Finish the rest of this micro-batch before refilling. Never wait for
+            // a second batch while the caller could be updating the frontier.
+            let mut ready = Some(first);
+            while let Some(id) = ready {
+                self.expand_vertex(id, &mut pred, &mut f)?;
+                pipeline.width = (pipeline.width * 2).min(pipeline.max_width);
+                ready = self.scratch.vertex_provider.try_pop_ready_vertex()?;
             }
-
-            pq_neighbors.clear();
-            if !unvisited_nbrs.is_empty() {
-                this.pq_distances(unvisited_nbrs, |dist, id| {
-                    pq_neighbors.push(Neighbor::new(id, dist));
-                })?;
-                *cmps += pq_neighbors.len() as u32;
-                best.batch_insert(pq_neighbors);
+            self.pipeline = Some(pipeline);
+        } else {
+            let scratch = &mut *self.scratch;
+            scratch.load_ids.clear();
+            scratch.load_ids.extend(ids);
+            let timer = Instant::now();
+            ensure_vertex_loaded(&mut scratch.vertex_provider, &scratch.load_ids)?;
+            IOTracker::add_time(
+                &self.io_tracker.io_time_us,
+                timer.elapsed().as_micros() as u64,
+            );
+            self.io_tracker.add_io_count(scratch.load_ids.len());
+            for i in 0..scratch.load_ids.len() {
+                self.expand_vertex(self.scratch.load_ids[i], &mut pred, &mut f)?;
             }
+        }
+        Ok(())
+    }
 
-            *hops += 1;
-            *cur_width = (*cur_width).saturating_mul(2).min(max_width);
-            Ok(())
-        };
-
-        let loop_result: ANNResult<()> = (|| {
-            loop {
-                while let Some(vid) = cached_ready.pop() {
-                    expand_node(
-                        self,
-                        vid,
-                        &mut visited,
-                        &mut best,
-                        &mut unvisited_nbrs,
-                        &mut pq_neighbors,
-                        &mut cmps,
-                        &mut hops,
-                        &mut cur_width,
-                    )?;
+    /// Fill only free slots. A cache hit can immediately improve the next choice
+    /// of candidates; flush preceding misses but do not wait for them.
+    fn submit_and_wait(&mut self, ids: impl Iterator<Item = u32>, width: usize) -> ANNResult<u32> {
+        let provider = &mut self.scratch.vertex_provider;
+        let slots = width.saturating_sub(provider.in_flight_count());
+        let mut submitted = false;
+        let mut cached = None;
+        for id in ids.take(slots) {
+            let timer = Instant::now();
+            let outcome = provider.submit_vertex(id)?;
+            self.io_tracker.add_io_count(1);
+            match outcome {
+                SubmitOutcome::Cached(id) => {
+                    cached = Some(id);
+                    break;
                 }
-
-                while let Some(vid) = self.scratch.vertex_provider.try_pop_ready_vertex()? {
-                    expand_node(
-                        self,
-                        vid,
-                        &mut visited,
-                        &mut best,
-                        &mut unvisited_nbrs,
-                        &mut pq_neighbors,
-                        &mut cmps,
-                        &mut hops,
-                        &mut cur_width,
-                    )?;
-                }
-
-                let mut submitted_any = false;
-                while self.scratch.vertex_provider.in_flight_count() < cur_width
-                    && self.io_tracker.io_count() < self.provider.search_io_limit
-                {
-                    let Some(next) = best.closest_notvisited() else {
-                        break;
-                    };
-                    let vid = *next.id();
-                    let submit_timer = Instant::now();
-                    let outcome = self.scratch.vertex_provider.submit_vertex(vid)?;
-                    match outcome {
-                        SubmitOutcome::Cached(cached_vid) => {
-                            self.io_tracker.add_io_count(1);
-                            cached_ready.push(cached_vid);
-                            // Expand cached hits immediately so subsequent disk submissions
-                            // benefit from their neighbors without speculative waste.
-                            break;
-                        }
-                        SubmitOutcome::Pending => {
-                            IOTracker::add_time(
-                                &self.io_tracker.io_time_us,
-                                submit_timer.elapsed().as_micros() as u64,
-                            );
-                            self.io_tracker.add_io_count(1);
-                            submitted_any = true;
-                        }
-                    }
-                }
-
-                if submitted_any {
-                    let timer = Instant::now();
-                    self.scratch.vertex_provider.flush_pipeline()?;
+                SubmitOutcome::Pending => {
                     IOTracker::add_time(
                         &self.io_tracker.io_time_us,
                         timer.elapsed().as_micros() as u64,
                     );
+                    submitted = true;
                 }
-
-                if !cached_ready.is_empty() {
-                    continue;
-                }
-
-                if self.scratch.vertex_provider.in_flight_count() == 0 {
-                    break;
-                }
-
-                let timer = Instant::now();
-                let completed_vid = self.scratch.vertex_provider.wait_next_vertex()?;
-                IOTracker::add_time(
-                    &self.io_tracker.io_time_us,
-                    timer.elapsed().as_micros() as u64,
-                );
-
-                expand_node(
-                    self,
-                    completed_vid,
-                    &mut visited,
-                    &mut best,
-                    &mut unvisited_nbrs,
-                    &mut pq_neighbors,
-                    &mut cmps,
-                    &mut hops,
-                    &mut cur_width,
-                )?;
             }
+        }
+        if submitted {
+            let timer = Instant::now();
+            provider.flush_pipeline()?;
+            IOTracker::add_time(
+                &self.io_tracker.io_time_us,
+                timer.elapsed().as_micros() as u64,
+            );
+        }
+        if let Some(id) = cached {
+            return Ok(id);
+        }
+        let timer = Instant::now();
+        let id = provider.wait_next_vertex()?;
+        IOTracker::add_time(
+            &self.io_tracker.io_time_us,
+            timer.elapsed().as_micros() as u64,
+        );
+        Ok(id)
+    }
+
+    fn expand_vertex(
+        &mut self,
+        id: u32,
+        pred: &mut impl glue::HybridPredicate<u32>,
+        f: &mut impl FnMut(u32, f32),
+    ) -> ANNResult<()> {
+        let scratch = &mut *self.scratch;
+        let vector = scratch.vertex_provider.get_vector(&id)?;
+        let distance = self
+            .provider
+            .distance_comparer
+            .evaluate_similarity(self.query, vector);
+        let data = *scratch.vertex_provider.get_associated_data(&id)?;
+        let indexed_vector = self.cache_indexed_vectors.then(|| Box::from(vector));
+        scratch
+            .distance_cache
+            .insert(id, (distance, data, indexed_vector));
+
+        let adjacent = scratch.vertex_provider.get_adjacency_list(&id)?;
+        let mut neighbors = std::mem::take(&mut scratch.neighbor_ids);
+        neighbors.clear();
+        neighbors.extend(adjacent.iter().copied().filter(|n| pred.eval_mut(n)));
+        let result = if neighbors.is_empty() {
             Ok(())
-        })();
-
-        // Always drain any remaining in-flight reads before returning or propagating an error.
-        let drain_result = self.scratch.vertex_provider.drain_pipeline();
-        loop_result?;
-        drain_result?;
-
-        Ok((
-            graph::algorithms::SearchStats {
-                cmps,
-                hops,
-                result_count: 0,
-                range_search_second_round: false,
-            },
-            best,
-        ))
+        } else {
+            self.pq_distances(&neighbors, |dist, n| f(n, dist))
+        };
+        self.scratch.neighbor_ids = neighbors;
+        result
     }
 }
 
@@ -1136,6 +1048,10 @@ where
     VP: VertexProvider<Data>,
 {
     fn drop(&mut self) {
+        // A cancelled search must not return scratch with outstanding reads to the pool.
+        if let Err(error) = self.finish_pipeline() {
+            tracing::warn!(%error, "failed to drain cancelled disk search");
+        }
         self.scratch.distance_cache.clear();
     }
 }
@@ -1540,7 +1456,7 @@ where
                 )
                 .await?
             }
-            SearchMode::Graph { filter } => {
+            SearchMode::Graph { filter } | SearchMode::PipelinedGraph { filter } => {
                 let strategy = self.search_strategy(
                     &io_tracker,
                     filter
@@ -1552,36 +1468,21 @@ where
                     .map_err(|e| diskann_error!(ErrorKind::IndexError, e))?;
 
                 let mut accessor = DiskAccessor::new(&self.provider, query, &strategy)?;
+                if matches!(mode, SearchMode::PipelinedGraph { .. }) {
+                    accessor.prepare_pipeline(knn_search.beam_width())?;
+                }
                 let post_process = accessor.default_post_processor();
 
-                graph::search::Search::search(
+                let search = graph::search::Search::search(
                     knn_search,
                     &mut accessor,
                     post_process,
                     &mut result_output_buffer,
                 )
-                .await?
-            }
-            SearchMode::PipelinedGraph { filter } => {
-                let strategy = self.search_strategy(
-                    &io_tracker,
-                    filter
-                        .as_deref()
-                        .map_or(PostprocessStrategy::AcceptAll, PostprocessStrategy::Apply),
-                    cache_indexed_vectors,
-                );
-                let knn_search = Knn::new(l, beam_width)
-                    .map_err(|e| diskann_error!(ErrorKind::IndexError, e))?;
-
-                let mut accessor = DiskAccessor::new(&self.provider, query, &strategy)?;
-                let post_process = accessor.default_post_processor();
-                let (mut stats, best) = accessor
-                    .pipelined_search(knn_search.l_value().get(), knn_search.beam_width().get())?;
-                let result_count = post_process
-                    .post_process(&mut accessor, best.iter(), &mut result_output_buffer)
-                    .await
-                    .into_ann_result()?;
-                stats.result_count = result_count as u32;
+                .await;
+                let drain = accessor.finish_pipeline();
+                let stats = search?;
+                drain?;
                 stats
             }
             SearchMode::InlineFilter { filter, adaptive_l } => {
@@ -3218,6 +3119,7 @@ mod disk_provider_tests {
             .collect::<Vec<_>>();
 
         let query_stats = strategy.io_tracker;
+        assert_eq!(visited_ids.len(), query_stats.io_count());
         //Verify the IO limit was respected
         assert!(
             query_stats.io_count() <= io_limit,
@@ -3353,6 +3255,60 @@ mod disk_provider_tests {
     }
 
     #[tokio::test]
+    async fn pipelined_accessor_refills_free_slots_and_drains_after_a_failed_submission() {
+        use diskann::graph::glue::SearchAccessor;
+
+        let storage = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
+        let engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
+            CreateDiskIndexSearcherParams {
+                pq_pivot_file_path: TEST_PQ_PIVOT,
+                pq_compressed_file_path: TEST_PQ_COMPRESSED,
+                index_path: TEST_INDEX,
+                index_path_prefix: TEST_INDEX_PREFIX,
+                ..Default::default()
+            },
+            &storage,
+        );
+        let tracker = IOTracker::default();
+        let strategy = engine.search_strategy(&tracker, PostprocessStrategy::AcceptAll, false);
+        let mut accessor = DiskAccessor::new(&engine.provider, &[1f32; 128], &strategy).unwrap();
+        let width = NonZeroUsize::new(4).unwrap();
+        accessor.prepare_pipeline(width).unwrap();
+        let mut seen = hashbrown::HashSet::new();
+        let mut ids = 0..10;
+
+        // The virtual reader returns exactly one completion per wait. At width 4
+        // the second and later refills can only pull one candidate at a time.
+        for (count, outstanding) in [(1, 0), (3, 1), (6, 3), (7, 3)] {
+            accessor
+                .expand_beam(ids.by_ref(), glue::NotInMut::new(&mut seen), |_, _| {})
+                .await
+                .unwrap();
+            assert_eq!(tracker.io_count(), count);
+            assert_eq!(
+                accessor.scratch.vertex_provider.in_flight_count(),
+                outstanding
+            );
+            assert_eq!(accessor.scratch.distance_cache.len(), count - outstanding);
+        }
+
+        // A failed read must not strand the other three requests in pooled scratch.
+        let bad_id = 1_000_000;
+        let result = accessor
+            .expand_beam(
+                [bad_id].into_iter(),
+                glue::NotInMut::new(&mut seen),
+                |_, _| {},
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(accessor.has_pending());
+        accessor.finish_pipeline().unwrap();
+        assert_eq!(accessor.scratch.vertex_provider.in_flight_count(), 0);
+        assert_eq!(tracker.io_count(), 7);
+    }
+
+    #[tokio::test]
     async fn test_pipeann_dyn_filtered_and_io_limit() {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
 
@@ -3415,6 +3371,14 @@ mod disk_provider_tests {
             limited.stats.query_statistics.total_io_operations
         );
         assert_eq!(limited.stats.result_count, 5);
+        assert_eq!(
+            limited.stats.query_statistics.search_hops as usize,
+            io_limit
+        );
+        assert_eq!(
+            limited.stats.query_statistics.total_io_operations as usize,
+            io_limit
+        );
     }
 
     #[test]

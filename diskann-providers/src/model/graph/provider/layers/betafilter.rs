@@ -234,6 +234,14 @@ where
             on_neighbors(id, filter.apply(id, distance))
         })
     }
+
+    fn has_pending(&self) -> bool {
+        self.inner.has_pending()
+    }
+
+    fn terminate_early(&mut self) -> bool {
+        self.inner.terminate_early()
+    }
 }
 ///////////
 // Tests //
