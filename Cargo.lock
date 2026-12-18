@@ -660,7 +660,6 @@ dependencies = [
 name = "diskann-disk"
 version = "0.64.0"
 dependencies = [
- "anyhow",
  "approx",
  "bincode",
  "bytemuck",
@@ -674,7 +673,6 @@ dependencies = [
  "diskann-quantization",
  "diskann-utils",
  "diskann-vector",
- "futures-util",
  "gungraun",
  "half",
  "hashbrown 0.16.1",
@@ -686,7 +684,6 @@ dependencies = [
  "rayon",
  "rstest",
  "serde",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
