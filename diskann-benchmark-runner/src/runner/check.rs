@@ -10,64 +10,24 @@ use crate::{
     runner::{Sink, Source},
 };
 
-//-----//
-// Run //
-//-----//
+//----------//
+// Skeleton //
+//----------//
 
+/// Print an example tolerance file.
 #[derive(Debug)]
-pub struct Run<'a> {
-    tolerances: Source<'a>,
-    input: Source<'a>,
-    search_root: Option<&'a Path>,
-    before: Source<'a>,
-    after: Source<'a>,
-    output: Sink<'a>,
-}
+pub(crate) struct Skeleton;
 
-impl<'a> Run<'a> {
-    pub fn new(
-        tolerances: Source<'a>,
-        input: Source<'a>,
-        before: Source<'a>,
-        after: Source<'a>,
-        output: Sink<'a>,
-    ) -> Self {
-        Self {
-            tolerances,
-            input,
-            search_root: None,
-            before,
-            after,
-            output,
-        }
-    }
+impl Skeleton {
+    pub(crate) fn run(self, mut stream: &mut dyn crate::Output) -> anyhow::Result<()> {
+        let message = "Skeleton tolerance file.\n\n\
+                       Each tolerance is paired with an input that is structurally\n\
+                       matched with an entry in the corresponding `--input-file`.\n\n\
+                       This allow a single tolerance entry to be applied to multiple\n\
+                       benchmark runs as long as this structural mapping is unambiguous.\n";
 
-    /// Resolve relative `search_directories` entries in the benchmark input against `root`.
-    ///
-    /// Absolute entries, search order, and `output_directory` are unchanged.
-    pub fn with_search_root(mut self, root: &'a Path) -> Self {
-        self.search_root = Some(root);
-        self
-    }
-
-    pub fn run(
-        self,
-        registry: &crate::Registry,
-        stream: &mut dyn crate::Output,
-    ) -> anyhow::Result<()> {
-        let Self {
-            tolerances,
-            input,
-            search_root,
-            before,
-            after,
-            output,
-        } = self;
-
-        let checks = internal::regression::Checks::new(tolerances, input, search_root, registry)?;
-
-        let jobs = checks.jobs(before, after)?;
-        jobs.run(stream, output)?;
+        writeln!(stream, "{}", message)?;
+        writeln!(stream, "{}", internal::regression::Raw::example())?;
         Ok(())
     }
 }
@@ -76,6 +36,7 @@ impl<'a> Run<'a> {
 // Tolerances //
 //------------//
 
+/// List the registered tolerance kinds, or describe a single kind.
 #[derive(Debug)]
 pub(crate) struct Tolerances<'a> {
     inner: TolerancesInner<'a>,
@@ -94,6 +55,7 @@ impl<'a> Tolerances<'a> {
         }
     }
 
+    /// Run the job.
     pub(crate) fn run(
         self,
         registry: &crate::Registry,
@@ -164,14 +126,20 @@ enum TolerancesInner<'a> {
 // Verify //
 //--------//
 
+/// Verify that a tolerance file parses and unambiguously matches the jobs in an input,
+/// without running any checks.
 #[derive(Debug)]
 pub(crate) struct Verify<'a> {
+    /// Source for the tolerances JSON.
     tolerances: Source<'a>,
+    /// Source for the benchmark input JSON.
     input: Source<'a>,
+    /// Prefix for the `search_directories` in `input.
     search_root: Option<&'a Path>,
 }
 
 impl<'a> Verify<'a> {
+    /// Create a new [`Verify`].
     pub(crate) fn new(
         tolerances: Source<'a>,
         input: Source<'a>,
@@ -184,6 +152,7 @@ impl<'a> Verify<'a> {
         }
     }
 
+    /// Run the job.
     pub(crate) fn run(self, registry: &crate::Registry) -> anyhow::Result<()> {
         let Self {
             tolerances,
@@ -191,6 +160,80 @@ impl<'a> Verify<'a> {
             search_root,
         } = self;
         let _ = internal::regression::Checks::new(tolerances, input, search_root, registry)?;
+        Ok(())
+    }
+}
+
+//-----//
+// Run //
+//-----//
+
+/// Check `after` results against `before` using tolerances matched to the jobs in `input`.
+#[derive(Debug)]
+pub(crate) struct Run<'a> {
+    /// Source for the tolerances JSON.
+    tolerances: Source<'a>,
+    /// Source for the benchmark input JSON.
+    input: Source<'a>,
+    /// Prefix for the `search_directories` in `input.
+    search_root: Option<&'a Path>,
+    /// Source for the generate results that serve as the baseline.
+    before: Source<'a>,
+    /// Source for the generate results that are compared against the baseline.
+    after: Source<'a>,
+    /// Where to send output.
+    output: Sink<'a>,
+}
+
+impl<'a> Run<'a> {
+    // Create a new [`Run`].
+    pub(crate) fn new(
+        tolerances: Source<'a>,
+        input: Source<'a>,
+        before: Source<'a>,
+        after: Source<'a>,
+        output: Sink<'a>,
+    ) -> Self {
+        Self {
+            tolerances,
+            input,
+            search_root: None,
+            before,
+            after,
+            output,
+        }
+    }
+
+    /// Resolve relative `search_directories` entries in the benchmark input against `root`.
+    ///
+    /// Absolute entries, search order, and `output_directory` are unchanged.
+    pub(crate) fn with_search_root(mut self, root: &'a Path) -> Self {
+        self.search_root = Some(root);
+        self
+    }
+
+    /// Run all checks, writing their outcomes to `stream` and a JSON report to `output`.
+    ///
+    /// The report is written even if checks fail. Returns an error if any check fails
+    /// or errors.
+    pub(crate) fn run(
+        self,
+        registry: &crate::Registry,
+        stream: &mut dyn crate::Output,
+    ) -> anyhow::Result<()> {
+        let Self {
+            tolerances,
+            input,
+            search_root,
+            before,
+            after,
+            output,
+        } = self;
+
+        let checks = internal::regression::Checks::new(tolerances, input, search_root, registry)?;
+
+        let jobs = checks.jobs(before, after)?;
+        jobs.run(stream, output)?;
         Ok(())
     }
 }

@@ -7,15 +7,18 @@
 // Source //
 //--------//
 
+/// Where structured JSON is loaded from.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Source<'a> {
+    /// Load from a file.
     File(&'a std::path::Path),
+    /// Use an already loaded value.
     Value(&'a serde_json::Value),
 }
 
 impl Source<'_> {
-    /// An interternal `Clone` method to avoid committing to `Clone` on the public enum.
+    /// An internal `Clone` method to avoid committing to `Clone` on the public enum.
     pub(crate) fn internal_clone(&self) -> Self {
         match self {
             Self::File(path) => Self::File(path),
@@ -36,7 +39,7 @@ impl Source<'_> {
 
     /// Return a diagnostic to help when there's an error.
     ///
-    /// For files, this prints "file \"file/name\"". For values, this prints "value".
+    /// For files, this prints "file \"file/name\"". For values, this prints "direct value".
     pub(crate) fn diagnostic(&self) -> Diagnostic<'_> {
         match self {
             Self::File(path) => Diagnostic::File(path.display()),
@@ -45,6 +48,7 @@ impl Source<'_> {
     }
 }
 
+/// Describes a [`Source`] in error messages.
 pub(crate) enum Diagnostic<'a> {
     File(std::path::Display<'a>),
     Value,
@@ -63,15 +67,18 @@ impl std::fmt::Display for Diagnostic<'_> {
 // Sink //
 //------//
 
+/// Where structured results are written.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Sink<'a> {
+    /// Discard. Results are only available in memory.
     Null,
+    /// Write to this file, replacing any existing contents.
     File(&'a std::path::Path),
 }
 
 impl Sink<'_> {
-    /// An interternal `Clone` method to avoid committing to `Clone` on the public enum.
+    /// An internal `Clone` method to avoid committing to `Clone` on the public enum.
     pub(crate) fn internal_clone(&self) -> Self {
         match self {
             Self::Null => Self::Null,

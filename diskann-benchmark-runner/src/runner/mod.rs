@@ -3,151 +3,23 @@
  * Licensed under the MIT license.
  */
 
-//! The benchmark runner.
+//! Command implementations behind [`crate::App`].
 //!
-//! This is convertible from [`crate::App`], but offers a slightly righer interface for use
-//! in tests.
+//! Unlike the CLI, these operate on [`Source`]s and [`Sink`]s, allowing inputs and results
+//! to stay in memory. This is what the `testing` helpers build on.
 
 use std::{io::Write, path::Path};
 
 pub mod check;
 mod io;
 
-pub use io::{Sink, Source};
+pub(crate) use io::{Sink, Source};
 
-//-----//
-// Run //
-//-----//
+//---------//
+// Results //
+//---------//
 
-#[derive(Debug)]
-pub struct Run<'a> {
-    input: Source<'a>,
-    output: Sink<'a>,
-    search_root: Option<&'a Path>,
-    allow_debug: bool,
-}
-
-impl<'a> Run<'a> {
-    pub fn new(input: Source<'a>, output: Sink<'a>, allow_debug: bool) -> Self {
-        Self {
-            input,
-            output,
-            search_root: None,
-            allow_debug,
-        }
-    }
-
-    /// Resolve relative `search_directories` entries against `root`.
-    ///
-    /// Absolute entries, search order, and `output_directory` are unchanged.
-    pub fn with_search_root(mut self, root: &'a Path) -> Self {
-        self.search_root = Some(root);
-        self
-    }
-
-    pub fn run(
-        self,
-        registry: &crate::Registry,
-        mut stream: &mut dyn crate::Output,
-    ) -> anyhow::Result<Results> {
-        use crate::{
-            Checkpoint,
-            jobs::{self, Jobs},
-            utils::fmt::Banner,
-        };
-
-        let Self {
-            input,
-            output,
-            search_root,
-            allow_debug,
-        } = self;
-
-        // Parse and validate the input.
-        let run = Jobs::load(input, search_root, registry)?;
-        preflight(&run, registry, stream)?;
-
-        // Check for debug mode before running benchmarks.
-        // This check is placed after the dry-run early return since dry-run doesn't
-        // actually execute benchmarks and thus won't produce misleading performance results.
-        check_debug_mode(allow_debug)?;
-
-        // The collection of output results for each run.
-        let mut results = Results::new();
-
-        // Now - we've verified the integrity of all the jobs we want to run and that
-        // each job can match an associated benchmark.
-        //
-        // All that's left is to actually run the benchmarks.
-        //
-        // We incrementally build the partial results as each run completes.
-        // First, we serialize all the inputs to ensure that if there is a serialization
-        // error, this is thrown before we waste anyone's time.
-        let jobs = run.jobs();
-        let serialized = jobs
-            .iter()
-            .map(|job| {
-                Ok(serde_json::to_value(jobs::Unprocessed::new(
-                    job.tag().into(),
-                    job.serialize()?,
-                ))?)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        for (i, (job, input)) in std::iter::zip(jobs.iter(), serialized.into_iter()).enumerate() {
-            let prefix: &str = if i != 0 { "\n\n" } else { "" };
-            writeln!(
-                stream,
-                "{}{}",
-                prefix,
-                Banner::new(&format!("Running Job {} of {}", i + 1, jobs.len()))
-            )?;
-
-            // Run the specified job.
-            let checkpoint =
-                Checkpoint::new(results.for_checkpoint(), &input, output.internal_clone());
-            let r = registry.call(job, checkpoint, stream)?;
-
-            // Collect the results
-            results.push(crate::result::RawResult::new(input, r));
-
-            // Save everything.
-            match output.internal_clone() {
-                Sink::Null => {}
-                Sink::File(path) => crate::result::atomic_save(path, results.for_checkpoint())?,
-            }
-        }
-
-        Ok(results)
-    }
-
-    pub(crate) fn dry_run(
-        self,
-        registry: &crate::Registry,
-        mut stream: &mut dyn crate::Output,
-    ) -> anyhow::Result<()> {
-        use crate::jobs::Jobs;
-
-        let Self {
-            input,
-            output: _,
-            search_root,
-            allow_debug: _,
-        } = self;
-
-        // Parse and validate the input.
-        let run = Jobs::load(input, search_root, registry)?;
-        preflight(&run, registry, stream)?;
-
-        writeln!(
-            stream,
-            "Success - skipping running benchmarks because \"--dry-run\" was used."
-        )?;
-
-        Ok(())
-    }
-}
-
+/// The results of a benchmark run, one entry per job in input order.
 #[derive(Debug)]
 pub struct Results(Vec<crate::result::RawResult>);
 
@@ -164,14 +36,20 @@ impl Results {
         &self.0
     }
 
+    /// Return the number of results.
+    #[cfg(any(test, feature = "testing"))]
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
+    /// Return `true` only if `self.len() == 0`.
+    #[cfg(any(test, feature = "testing"))]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// Convert to the same JSON written to an output file by the CLI.
+    #[cfg(any(test, feature = "testing"))]
     pub fn into_value(self) -> serde_json::Value {
         // NOTE: This needs to be kept in-sync with the Checkpoint's serialization so that
         // saving the returned `serde_json::Value` produces the same result as a checkpointed
@@ -188,45 +66,6 @@ impl Results {
                 .collect(),
         )
     }
-}
-
-fn preflight(
-    run: &crate::jobs::Jobs,
-    registry: &crate::Registry,
-    mut stream: &mut dyn crate::Output,
-) -> anyhow::Result<()> {
-    // Check if we have a match for each benchmark.
-    for job in run.jobs().iter() {
-        const MAX_METHODS: usize = 3;
-        if let Err(mismatches) = registry.debug(job, MAX_METHODS) {
-            let repr = serde_json::to_string_pretty(&job.serialize()?)?;
-
-            writeln!(
-                stream,
-                "Could not find a match for the following input:\n\n{}\n",
-                repr
-            )?;
-            writeln!(stream, "{}", mismatches)?;
-
-            return Err(anyhow::Error::msg(
-                "could not find a benchmark for all inputs",
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-/// Check if we're running in debug mode and error if not allowed.
-fn check_debug_mode(allow_debug: bool) -> anyhow::Result<()> {
-    // Unit tests are treated as debug mode to ensure consistent behavior across builds.
-    if cfg!(any(test, debug_assertions)) && !allow_debug {
-        anyhow::bail!(
-            "Benchmarking in debug mode produces misleading performance results.\n\
-             Please compile in release mode or use the --allow-debug flag to bypass this check."
-        );
-    }
-    Ok(())
 }
 
 //--------//
@@ -257,6 +96,7 @@ impl<'a> Inputs<'a> {
         }
     }
 
+    /// Run the job.
     pub(crate) fn run(
         self,
         registry: &crate::Registry,
@@ -309,7 +149,7 @@ impl<'a> Inputs<'a> {
                 }
             }
             InputInner::Describe(describe) => {
-                if let Some(input) = registry.input(&describe) {
+                if let Some(input) = registry.input(describe) {
                     let repr = jobs::Unprocessed::format_input(input)?;
                     writeln!(
                         output,
@@ -353,6 +193,7 @@ impl Benchmarks {
         Self { all }
     }
 
+    /// Run the job.
     pub(crate) fn run(
         self,
         registry: &crate::Registry,
@@ -401,6 +242,201 @@ impl Benchmarks {
 
         Ok(())
     }
+}
+
+//----------//
+// Skeleton //
+//----------//
+
+/// Print an example benchmark input file.
+#[derive(Debug)]
+pub(crate) struct Skeleton;
+
+impl Skeleton {
+    pub(crate) fn run(self, mut stream: &mut dyn crate::Output) -> anyhow::Result<()> {
+        writeln!(stream, "Skeleton input file:")?;
+        writeln!(stream, "{}", crate::jobs::Jobs::example()?)?;
+        Ok(())
+    }
+}
+
+//-----//
+// Run //
+//-----//
+
+/// Run all jobs in a benchmark input.
+#[derive(Debug)]
+pub(crate) struct Run<'a> {
+    input: Source<'a>,
+    output: Sink<'a>,
+    search_root: Option<&'a Path>,
+    allow_debug: bool,
+}
+
+impl<'a> Run<'a> {
+    /// Results are checkpointed to `output` after each job. If `allow_debug` is `false`,
+    /// running (but not dry-running) in a debug build is an error.
+    pub(crate) fn new(input: Source<'a>, output: Sink<'a>, allow_debug: bool) -> Self {
+        Self {
+            input,
+            output,
+            search_root: None,
+            allow_debug,
+        }
+    }
+
+    /// Resolve relative `search_directories` entries against `root`.
+    ///
+    /// Absolute entries, search order, and `output_directory` are unchanged.
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_search_root(mut self, root: &'a Path) -> Self {
+        self.search_root = Some(root);
+        self
+    }
+
+    /// Run every job, writing progress and benchmark output to `stream`.
+    ///
+    /// All jobs are parsed and matched against `registry` before any are run.
+    pub(crate) fn run(
+        self,
+        registry: &crate::Registry,
+        mut stream: &mut dyn crate::Output,
+    ) -> anyhow::Result<Results> {
+        use crate::{
+            Checkpoint,
+            jobs::{self, Jobs},
+            utils::fmt::Banner,
+        };
+
+        let Self {
+            input,
+            output,
+            search_root,
+            allow_debug,
+        } = self;
+
+        // Parse and validate the input.
+        let run = Jobs::load(input, search_root, registry)?;
+        preflight(&run, registry, stream)?;
+
+        // Check for debug mode before running benchmarks.
+        check_debug_mode(allow_debug)?;
+
+        // The collection of output results for each run.
+        let mut results = Results::new();
+
+        // Now - we've verified the integrity of all the jobs we want to run and that
+        // each job can match an associated benchmark.
+        //
+        // All that's left is to actually run the benchmarks.
+        //
+        // We incrementally build the partial results as each run completes.
+        // First, we serialize all the inputs to ensure that if there is a serialization
+        // error, this is thrown before we waste anyone's time.
+        let jobs = run.jobs();
+        let serialized = jobs
+            .iter()
+            .map(|job| {
+                Ok(serde_json::to_value(jobs::Unprocessed::new(
+                    job.tag().into(),
+                    job.serialize()?,
+                ))?)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        for (i, (job, input)) in std::iter::zip(jobs.iter(), serialized).enumerate() {
+            let prefix: &str = if i != 0 { "\n\n" } else { "" };
+            writeln!(
+                stream,
+                "{}{}",
+                prefix,
+                Banner::new(&format!("Running Job {} of {}", i + 1, jobs.len()))
+            )?;
+
+            // Run the specified job.
+            let checkpoint =
+                Checkpoint::new(results.for_checkpoint(), &input, output.internal_clone());
+            let r = registry.call(job, checkpoint, stream)?;
+
+            // Collect the results
+            results.push(crate::result::RawResult::new(input, r));
+
+            // Save everything.
+            match output.internal_clone() {
+                Sink::Null => {}
+                Sink::File(path) => crate::result::atomic_save(path, results.for_checkpoint())?,
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Parse and match all jobs without running them. Nothing is written to `output`.
+    pub(crate) fn dry_run(
+        self,
+        registry: &crate::Registry,
+        mut stream: &mut dyn crate::Output,
+    ) -> anyhow::Result<()> {
+        use crate::jobs::Jobs;
+
+        let Self {
+            input,
+            output: _,
+            search_root,
+            allow_debug: _,
+        } = self;
+
+        // Parse and validate the input.
+        let run = Jobs::load(input, search_root, registry)?;
+        preflight(&run, registry, stream)?;
+
+        writeln!(
+            stream,
+            "Success - skipping running benchmarks because \"--dry-run\" was used."
+        )?;
+
+        Ok(())
+    }
+}
+
+/// Ensure every job matches a benchmark, writing mismatch diagnostics to `stream` if not.
+fn preflight(
+    run: &crate::jobs::Jobs,
+    registry: &crate::Registry,
+    mut stream: &mut dyn crate::Output,
+) -> anyhow::Result<()> {
+    // Check if we have a match for each benchmark.
+    for job in run.jobs().iter() {
+        const MAX_METHODS: usize = 3;
+        if let Err(mismatches) = registry.debug(job, MAX_METHODS) {
+            let repr = serde_json::to_string_pretty(&job.serialize()?)?;
+
+            writeln!(
+                stream,
+                "Could not find a match for the following input:\n\n{}\n",
+                repr
+            )?;
+            writeln!(stream, "{}", mismatches)?;
+
+            return Err(anyhow::Error::msg(
+                "could not find a benchmark for all inputs",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Check if we're running in debug mode and error if not allowed.
+fn check_debug_mode(allow_debug: bool) -> anyhow::Result<()> {
+    // Unit tests are treated as debug mode to ensure consistent behavior across builds.
+    if cfg!(any(test, debug_assertions)) && !allow_debug {
+        anyhow::bail!(
+            "Benchmarking in debug mode produces misleading performance results.\n\
+             Please compile in release mode or use the --allow-debug flag to bypass this check."
+        );
+    }
+    Ok(())
 }
 
 ///////////
