@@ -52,7 +52,6 @@ diskann-utils = { workspace = true, features = ["testing"] }
 diskann = { workspace = true, features = ["testing"] }
 rand = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
-tempfile = { workspace = true }
 
 [[bin]]
 name = "integration-test"

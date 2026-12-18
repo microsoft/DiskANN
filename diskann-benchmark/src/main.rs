@@ -14,17 +14,28 @@ mod inputs;
 mod multi_vector;
 mod utils;
 
-use diskann_benchmark_runner as runner;
+use diskann_benchmark_runner as dbr;
 
 fn main() -> Result<(), anyhow::Error> {
     let cli = Cli::parse();
-    let mut output = runner::output::default();
+    let mut output = dbr::output::default();
     cli.run(&mut output)
+}
+
+fn registry() -> anyhow::Result<dbr::Registry> {
+    let mut registry = dbr::Registry::new();
+    exhaustive::register_benchmarks(&mut registry)?;
+    disk_index::register_benchmarks(&mut registry)?;
+    flat::register_benchmarks(&mut registry)?;
+    index::register_benchmarks(&mut registry)?;
+    filters::register_benchmarks(&mut registry)?;
+    multi_vector::register_benchmarks(&mut registry)?;
+    Ok(registry)
 }
 
 /// The top-level CLI for the benchmark binary.
 ///
-/// We have some additional arguments on top of [`runner::App`] for performance warnings.
+/// We have some additional arguments on top of [`dbr::App`] for performance warnings.
 #[derive(Debug, clap::Parser)]
 struct Cli {
     /// Suppress compilation target related performance warnings.
@@ -32,7 +43,7 @@ struct Cli {
     quiet: bool,
 
     #[command(flatten)]
-    app: runner::App,
+    app: dbr::App,
 }
 
 // This controls printing of a banner warning if the benchmark tool is compiled for the
@@ -46,31 +57,23 @@ impl Cli {
         <Self as clap::Parser>::parse()
     }
 
-    fn run(&self, output: &mut dyn runner::Output) -> anyhow::Result<()> {
+    fn run(&self, output: &mut dyn dbr::Output) -> anyhow::Result<()> {
         self.check_target(output)?;
 
         // Collect benchmarks.
-        let mut registry = runner::Registry::new();
-        exhaustive::register_benchmarks(&mut registry)?;
-        disk_index::register_benchmarks(&mut registry)?;
-        flat::register_benchmarks(&mut registry)?;
-        index::register_benchmarks(&mut registry)?;
-        filters::register_benchmarks(&mut registry)?;
-        multi_vector::register_benchmarks(&mut registry)?;
-
-        self.app.run(&registry, output)
+        self.app.run(&registry()?, output)
     }
 
     #[cfg(test)]
-    fn from_commands(commands: runner::app::Commands, quiet: bool) -> Self {
+    fn from_commands(commands: dbr::app::Commands, quiet: bool) -> Self {
         Self {
             quiet,
-            app: runner::App::from_commands(commands),
+            app: dbr::App::from_commands(commands),
         }
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn check_target(&self, mut output: &mut dyn runner::Output) -> anyhow::Result<()> {
+    fn check_target(&self, mut output: &mut dyn dbr::Output) -> anyhow::Result<()> {
         use diskann_wide::Architecture;
         use std::io::Write;
 
@@ -102,7 +105,7 @@ WARNING
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn check_target(&self, mut output: &mut dyn runner::Output) -> anyhow::Result<()> {
+    fn check_target(&self, mut output: &mut dyn dbr::Output) -> anyhow::Result<()> {
         use std::io::Write;
         if !self.quiet {
             let message = r#"
@@ -122,7 +125,7 @@ WARNING
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    fn check_target(&self, mut _output: &mut dyn runner::Output) -> anyhow::Result<()> {
+    fn check_target(&self, mut _output: &mut dyn dbr::Output) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -133,36 +136,26 @@ WARNING
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Context;
-    use serde::{Deserialize, Serialize};
-    use serde_json::Value;
-
     use super::*;
 
-    use diskann_benchmark_runner::{app::Commands, output::Memory};
+    use std::path::Path;
 
+    use diskann_benchmark_runner::{app::Commands, output::Memory, testing::run_example};
+    use diskann_utils::assert_contains;
+
+    #[cfg(any(feature = "disk-index", feature = "bftree"))]
     fn load_from_file<T>(path: &std::path::Path) -> T
     where
-        T: for<'a> Deserialize<'a>,
+        T: for<'a> serde::Deserialize<'a>,
     {
         let file = std::fs::File::open(path).unwrap();
         let reader = std::io::BufReader::new(file);
         serde_json::from_reader(reader).unwrap()
     }
 
+    #[cfg(any(feature = "disk-index", feature = "bftree"))]
     fn value_from_file(path: &std::path::Path) -> serde_json::Value {
         load_from_file(path)
-    }
-
-    fn save_to_file<T>(path: &std::path::Path, value: &T)
-    where
-        T: Serialize + ?Sized,
-    {
-        if path.exists() {
-            panic!("path {} already exists!", path.display());
-        }
-        let buffer = std::fs::File::create(path).unwrap();
-        serde_json::to_writer_pretty(buffer, value).unwrap();
     }
 
     // The directory containing the benchmark executable.
@@ -180,108 +173,55 @@ mod tests {
         project_directory().parent().unwrap().to_path_buf()
     }
 
-    // This operats on a raw JSON like
-    // ```json
-    // {
-    //     "search_directories": [
-    //         "string",
-    //         "string",
-    //     ],
-    //     // the rest
-    // }
-    // ```
-    // and prefixes the `root` path to all string entries in `search_directories`.
-    fn prefix_search_directories(raw: &mut serde_json::Value, root: &std::path::Path) {
-        let key = "search_directories";
-        if let serde_json::Value::Object(obj) = raw {
-            let value = obj
-                .get_mut(key)
-                .expect("key \"search-directories\" should exist");
-            if let serde_json::Value::Array(directories) = value {
-                for value in directories.iter_mut() {
-                    if let serde_json::Value::String(dir) = value {
-                        *dir = root.join(&dir).to_str().unwrap().into();
-                    }
-                }
-            } else {
-                panic!("Expected an Array - got {}", raw);
-            }
-        } else {
-            panic!("Expected an Object - got {}", raw);
-        }
-    }
-
     #[cfg(feature = "disk-index")]
-    fn prefix_output_directory(raw: &mut Value, root: &std::path::Path) {
+    fn prefix_output_directory(raw: &mut serde_json::Value, root: &std::path::Path) {
         let directory = match raw.get("output_directory") {
-            None | Some(Value::Null) => root.to_path_buf(),
-            Some(Value::String(directory)) => root.join(directory),
+            None | Some(serde_json::Value::Null) => root.to_path_buf(),
+            Some(serde_json::Value::String(directory)) => root.join(directory),
             Some(value) => panic!("Expected a String or null for output_directory - got {value}"),
         };
         raw["output_directory"] = directory.to_str().unwrap().into();
     }
 
-    // Retrieve the number of jobs in the raw input JSON.
-    //
-    // The format is
-    // ```json
-    // {
-    //     "jobs": [
-    //        // jobs
-    //     ],
-    //     // other keys
-    // }
-    // ```
-    // Panics if the value is not in the expected format.
-    fn num_jobs(raw: &serde_json::Value) -> usize {
-        let key = "jobs";
-        if let serde_json::Value::Object(object) = raw {
-            let value = object.get(key).expect("key \"jobs\" should exist");
-            if let serde_json::Value::Array(array) = value {
-                array.len()
-            } else {
-                panic!("Expected an Array - got {}", raw);
-            }
-        } else {
-            panic!("Expected an Object - got {}", raw);
-        }
+    /// Run the test pointed to by `path` and the expected success. This will parse the
+    /// benchmark input at `path` and run the associated benchmarks.
+    ///
+    /// The intention is for use of feature gated benchmarks. If `should_succeed == false`,
+    /// then we check that the benchmark fails and that the error message contains the
+    /// associated feature.
+    ///
+    /// Otherwise, we assert that it succeeds and that at least one benchmark was actually
+    /// executed.
+    fn gated_test(path: &Path, should_succeed: bool, feature: &str) {
+        let registry = registry().unwrap();
+        let results = run_example(&registry, path, &root_directory());
+        check_results(results, should_succeed, feature);
     }
 
-    fn run_integration_test(mut raw: serde_json::Value) {
-        // First, parse and modify the input file to establish paths relative to the
-        // directory building the dispatcher.
-        // let mut raw = serde_json::from_str(json_string).unwrap();
-        prefix_search_directories(&mut raw, &root_directory());
-
-        let tempdir = tempfile::tempdir().unwrap();
-
-        let input_path = tempdir.path().join("input.json");
-        save_to_file(&input_path, &raw);
-
-        let output_path = tempdir.path().join("output.json");
-        assert!(!output_path.exists());
-
-        // Run the example program.
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        cli.run(&mut output).unwrap();
-        println!(
-            "output = {}",
-            String::from_utf8(output.into_inner()).unwrap()
-        );
-
-        // Check that the results file is generated.
-        assert!(output_path.exists());
-
-        let results: Vec<Value> = load_from_file(&output_path);
-        assert_eq!(results.len(), num_jobs(&raw));
+    fn check_results(
+        result: anyhow::Result<dbr::runner::Results>,
+        expected_success: bool,
+        feature: &str,
+    ) -> Option<dbr::runner::Results> {
+        match result {
+            Ok(results) => {
+                if expected_success {
+                    assert!(!results.is_empty(), "empty benchmarks should not be run");
+                    Some(results)
+                } else {
+                    panic!("test for feature {feature} succeeded when success was not expected");
+                }
+            }
+            Err(err) => {
+                if expected_success {
+                    panic!("test for feature {feature} failed unexpectedly\n\n{err:#}");
+                } else {
+                    // Ensure that the formatted error message contains the requested feature.
+                    assert_contains!(format!("{err:#}"), format!("\"{feature}\""));
+                    None
+                }
+            }
+        }
     }
 
     /////////////////////////
@@ -290,8 +230,14 @@ mod tests {
 
     #[test]
     fn flat_search_integration() {
-        let raw = value_from_file(&example_directory().join("flat-index.json"));
-        run_integration_test(raw);
+        let results = run_example(
+            &registry().unwrap(),
+            &example_directory().join("flat-index.json"),
+            &root_directory(),
+        )
+        .unwrap();
+
+        assert!(!results.is_empty());
     }
 
     ////////////////////////////
@@ -299,42 +245,47 @@ mod tests {
     ////////////////////////////
 
     #[test]
-    #[cfg(feature = "bftree")]
     fn graph_index_bftree_integration() {
-        let raw = value_from_file(&example_directory().join("graph-index-bftree.json"));
-        run_integration_test(raw);
+        gated_test(
+            &example_directory().join("graph-index-bftree.json"),
+            cfg!(feature = "bftree"),
+            "bftree",
+        );
     }
 
     #[test]
-    #[cfg(feature = "bftree")]
     fn graph_index_bftree_spherical_integration() {
-        let raw = value_from_file(&example_directory().join("graph-index-bftree-spherical.json"));
-        run_integration_test(raw);
+        gated_test(
+            &example_directory().join("graph-index-bftree-spherical.json"),
+            cfg!(feature = "bftree"),
+            "bftree",
+        );
     }
 
     #[test]
-    #[cfg(feature = "bftree")]
     fn graph_index_bftree_stream_integration() {
-        let raw = value_from_file(&example_directory().join("graph-index-bftree-stream.json"));
-        run_integration_test(raw);
+        gated_test(
+            &example_directory().join("graph-index-bftree-stream.json"),
+            cfg!(feature = "bftree"),
+            "bftree",
+        );
     }
 
     #[test]
     #[cfg(feature = "bftree")]
     fn graph_index_bftree_save_load_roundtrip() {
-        let mut raw = value_from_file(&example_directory().join("graph-index-bftree.json"));
-        run_bftree_save_roundtrip(&mut raw);
+        let raw = value_from_file(&example_directory().join("graph-index-bftree.json"));
+        let (_tempdir, save_path) = run_bftree_save_roundtrip(raw);
 
         // Verify the saved index can be loaded back.
         use diskann_bftree::{BfTreeProvider, NoStore};
         use diskann_providers::storage::{FileStorageProvider, LoadWith};
 
-        let save_prefix = extract_save_path(&raw);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _loaded: BfTreeProvider<f32, NoStore> = rt
             .block_on(<BfTreeProvider<f32, NoStore>>::load_with(
                 &FileStorageProvider,
-                &save_prefix,
+                &save_path.to_str().unwrap().to_owned(),
             ))
             .expect("saved full-precision bftree index should load back");
     }
@@ -342,35 +293,33 @@ mod tests {
     #[test]
     #[cfg(feature = "bftree")]
     fn graph_index_bftree_spherical_save_load_roundtrip() {
-        let mut raw =
-            value_from_file(&example_directory().join("graph-index-bftree-spherical.json"));
-        run_bftree_save_roundtrip(&mut raw);
+        let raw = value_from_file(&example_directory().join("graph-index-bftree-spherical.json"));
+        let (_tempdir, save_path) = run_bftree_save_roundtrip(raw);
 
         // Verify the saved index can be loaded back.
         use diskann_bftree::{quant::QuantVectorProvider, BfTreeProvider};
         use diskann_providers::storage::{FileStorageProvider, LoadWith};
 
-        let save_prefix = extract_save_path(&raw);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _loaded: BfTreeProvider<f32, QuantVectorProvider> = rt
             .block_on(<BfTreeProvider<f32, QuantVectorProvider>>::load_with(
                 &FileStorageProvider,
-                &save_prefix,
+                &save_path.to_str().unwrap().to_owned(),
             ))
             .expect("saved spherical bftree index should load back");
     }
 
     /// Run a bftree benchmark with `save_path` injected into the build config.
     ///
-    /// Mutates `raw` in place so the caller can extract the save path afterward.
+    /// Returns [`tempfile::TempDir`] to keep the temporary directory alive in the caller's
+    /// context.
+    ///
+    /// FIXME: This is embarassing
     #[cfg(feature = "bftree")]
-    fn run_bftree_save_roundtrip(raw: &mut serde_json::Value) {
-        prefix_search_directories(raw, &root_directory());
-
+    fn run_bftree_save_roundtrip(
+        mut raw: serde_json::Value,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
         let tempdir = tempfile::tempdir().unwrap();
-        // Leak the tempdir so files survive past this function for the caller's load step.
-        let tempdir = Box::leak(Box::new(tempdir));
-
         let save_prefix = tempdir.path().join("bftree_roundtrip");
         let save_prefix_str = save_prefix.to_str().unwrap();
         raw["jobs"][0]["content"]["build"]["save_path"] =
@@ -389,29 +338,8 @@ mod tests {
             }
         }
 
-        let input_path = tempdir.path().join("input.json");
-        save_to_file(&input_path, raw);
-
-        let output_path = tempdir.path().join("output.json");
-
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-        cli.run(&mut output).unwrap();
-    }
-
-    /// Extract the save_path from a mutated raw JSON value.
-    #[cfg(feature = "bftree")]
-    fn extract_save_path(raw: &serde_json::Value) -> String {
-        raw["jobs"][0]["content"]["build"]["save_path"]
-            .as_str()
-            .expect("save_path should be set")
-            .to_string()
+        dbr::testing::run_value(&registry().unwrap(), &raw, &root_directory()).unwrap();
+        (tempdir, save_prefix)
     }
 
     //---------------//
@@ -426,66 +354,8 @@ mod tests {
         ];
 
         for path in paths {
-            let tempdir = tempfile::tempdir().unwrap();
-            let output_path = tempdir.path().join("output.json");
-            assert!(!output_path.exists());
-
-            let modified_input_path = tempdir.path().join("input.json");
-
-            let mut raw = value_from_file(&path);
-            prefix_search_directories(&mut raw, &root_directory());
-            save_to_file(&modified_input_path, &raw);
-
-            run_inmem_integration(&modified_input_path, &output_path)
+            gated_test(&path, cfg!(feature = "inmem2"), "inmem2");
         }
-    }
-
-    #[cfg(feature = "inmem2")]
-    fn run_inmem_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-
-        let context = || format!("while processing {}", input_path.display());
-
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        cli.run(&mut output).with_context(context).unwrap();
-        println!(
-            "output = {}",
-            String::from_utf8(output.into_inner())
-                .with_context(context)
-                .unwrap()
-        );
-
-        // Check that the results file is generated.
-        assert!(output_path.exists());
-    }
-
-    #[cfg(not(feature = "inmem2"))]
-    fn run_inmem_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-        let context = || format!("while processing {}", input_path.display());
-
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        let err = cli.run(&mut output).with_context(context).unwrap_err();
-        let msg = format!("{:?}", err);
-        println!("err = {msg}");
-        assert!(msg.contains("feature \"inmem2\""));
-
-        // The output file should not have been created because we failed the test.
-        assert!(!output_path.exists());
     }
 
     ////////////////////////////
@@ -494,62 +364,11 @@ mod tests {
 
     #[test]
     fn minmax_quantization_integration() {
-        let path = example_directory().join("minmax-exhaustive.json");
-        let tempdir = tempfile::tempdir().unwrap();
-        let output_path = tempdir.path().join("output.json");
-        assert!(!output_path.exists());
-
-        let modified_input_path = tempdir.path().join("input.json");
-
-        let mut raw = value_from_file(&path);
-        prefix_search_directories(&mut raw, &root_directory());
-        save_to_file(&modified_input_path, &raw);
-
-        run_minmax_integration(&modified_input_path, &output_path)
-    }
-
-    #[cfg(feature = "minmax-quantization")]
-    fn run_minmax_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        cli.run(&mut output).unwrap();
-        println!(
-            "output = {}",
-            String::from_utf8(output.into_inner()).unwrap()
+        gated_test(
+            &example_directory().join("minmax-exhaustive.json"),
+            cfg!(feature = "minmax-quantization"),
+            "minmax-quantization",
         );
-
-        // Check that the results file is generated.
-        assert!(output_path.exists());
-    }
-
-    #[cfg(not(feature = "minmax-quantization"))]
-    fn run_minmax_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        let err = cli.run(&mut output).unwrap_err();
-        println!("err = {:?}", err);
-
-        let output = String::from_utf8(output.into_inner()).unwrap();
-        assert!(output.contains("feature \"minmax-quantization\""));
-        println!("output = {}", output);
-
-        // The output file should not have been created because we failed the test.
-        assert!(!output_path.exists());
     }
 
     ////////////////////////////
@@ -558,65 +377,11 @@ mod tests {
 
     #[test]
     fn spherical_quantization_intergration() {
-        let input_paths = [example_directory().join("spherical-exhaustive.json")];
-
-        for input_path in input_paths {
-            let tempdir = tempfile::tempdir().unwrap();
-            let output_path = tempdir.path().join("output.json");
-            assert!(!output_path.exists());
-
-            let modified_input_path = tempdir.path().join("input.json");
-
-            let mut raw = value_from_file(&input_path);
-            prefix_search_directories(&mut raw, &root_directory());
-            save_to_file(&modified_input_path, &raw);
-
-            run_spherical_integration(&modified_input_path, &output_path)
-        }
-    }
-
-    #[cfg(feature = "spherical-quantization")]
-    fn run_spherical_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        cli.run(&mut output).unwrap();
-        println!(
-            "output = {}",
-            String::from_utf8(output.into_inner()).unwrap()
+        gated_test(
+            &example_directory().join("spherical-exhaustive.json"),
+            cfg!(feature = "spherical-quantization"),
+            "spherical-quantization",
         );
-
-        // Check that the results file is generated.
-        assert!(output_path.exists());
-    }
-
-    #[cfg(not(feature = "spherical-quantization"))]
-    fn run_spherical_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        let err = cli.run(&mut output).unwrap_err();
-        println!("err = {:?}", err);
-
-        let output = String::from_utf8(output.into_inner()).unwrap();
-        println!("output = {}", output);
-        assert!(output.contains("feature \"spherical-quantization\""));
-
-        // The output file should not have been created because we failed the test.
-        assert!(!output_path.exists());
     }
 
     ///////////////////
@@ -625,8 +390,14 @@ mod tests {
 
     #[test]
     fn label_index_integration() {
-        let raw = value_from_file(&example_directory().join("metadata-index.json"));
-        run_integration_test(raw);
+        let results = run_example(
+            &registry().unwrap(),
+            &example_directory().join("metadata-index.json"),
+            &root_directory(),
+        )
+        .unwrap();
+
+        assert!(!results.is_empty());
     }
 
     /// Filtered disk search end-to-end: drives the disk-index backend through
@@ -635,33 +406,15 @@ mod tests {
     #[cfg(feature = "disk-index")]
     fn disk_index_filter_integration() {
         let mut raw = value_from_file(&example_directory().join("disk-index-filter.json"));
-        prefix_search_directories(&mut raw, &root_directory());
-
         let tempdir = tempfile::tempdir().unwrap();
-
         prefix_output_directory(&mut raw, tempdir.path());
 
         std::fs::create_dir_all(raw["output_directory"].as_str().unwrap()).unwrap();
-        let input_path = tempdir.path().join("disk-index-filter.json");
-        save_to_file(&input_path, &raw);
-        let output_path = tempdir.path().join("output.json");
 
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-        let result = cli.run(&mut output);
-        let output_str = String::from_utf8(output.into_inner()).unwrap();
-        println!("output = {}", output_str);
-        result.expect("disk-index-filter run failed");
+        let results = dbr::testing::run_value(&registry().unwrap(), &raw, &root_directory())
+            .expect("disk-index-filter run failed");
 
-        assert!(output_path.exists());
-        let results: Vec<Value> = load_from_file(&output_path);
-        assert_eq!(results.len(), num_jobs(&raw));
+        assert!(!results.is_empty(), "empty benchmarks should not be run",);
     }
 
     //////////////////////////
@@ -670,65 +423,11 @@ mod tests {
 
     #[test]
     fn product_quantization_intergration() {
-        let input_paths = [example_directory().join("product-exhaustive.json")];
-
-        for input_path in input_paths {
-            let tempdir = tempfile::tempdir().unwrap();
-            let output_path = tempdir.path().join("output.json");
-            assert!(!output_path.exists());
-
-            let modified_input_path = tempdir.path().join("input.json");
-
-            let mut raw = value_from_file(&input_path);
-            prefix_search_directories(&mut raw, &root_directory());
-            save_to_file(&modified_input_path, &raw);
-
-            run_product_integration(&modified_input_path, &output_path)
-        }
-    }
-
-    #[cfg(feature = "product-quantization")]
-    fn run_product_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        cli.run(&mut output).unwrap();
-        println!(
-            "output = {}",
-            String::from_utf8(output.into_inner()).unwrap()
+        gated_test(
+            &example_directory().join("product-exhaustive.json"),
+            cfg!(feature = "product-quantization"),
+            "product-quantization",
         );
-
-        // Check that the results file is generated.
-        assert!(output_path.exists());
-    }
-
-    #[cfg(not(feature = "product-quantization"))]
-    fn run_product_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        let err = cli.run(&mut output).unwrap_err();
-        println!("err = {:?}", err);
-
-        let output = String::from_utf8(output.into_inner()).unwrap();
-        assert!(output.contains("feature \"product-quantization\""));
-        println!("output = {}", output);
-
-        // The output file should not have been created because we failed the test.
-        assert!(!output_path.exists());
     }
 
     ///////////////////
@@ -737,62 +436,11 @@ mod tests {
 
     #[test]
     fn multi_vector_integration() {
-        let path = example_directory().join("multi-vector.json");
-        let tempdir = tempfile::tempdir().unwrap();
-        let output_path = tempdir.path().join("output.json");
-        assert!(!output_path.exists());
-
-        let modified_input_path = tempdir.path().join("input.json");
-
-        let mut raw = value_from_file(&path);
-        prefix_search_directories(&mut raw, &root_directory());
-        save_to_file(&modified_input_path, &raw);
-
-        run_multi_vector_integration(&modified_input_path, &output_path)
-    }
-
-    #[cfg(feature = "multi-vector")]
-    fn run_multi_vector_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        cli.run(&mut output).unwrap();
-        println!(
-            "output = {}",
-            String::from_utf8(output.into_inner()).unwrap()
+        gated_test(
+            &example_directory().join("multi-vector.json"),
+            cfg!(feature = "multi-vector"),
+            "multi-vector",
         );
-
-        // Check that the results file is generated.
-        assert!(output_path.exists());
-    }
-
-    #[cfg(not(feature = "multi-vector"))]
-    fn run_multi_vector_integration(input_path: &std::path::Path, output_path: &std::path::Path) {
-        let command = Commands::Run {
-            input_file: input_path.to_owned(),
-            output_file: output_path.to_owned(),
-            dry_run: false,
-            allow_debug: true,
-        };
-        let cli = Cli::from_commands(command, true);
-        let mut output = Memory::new();
-
-        let err = cli.run(&mut output).unwrap_err();
-        println!("err = {:?}", err);
-
-        let output = String::from_utf8(output.into_inner()).unwrap();
-        assert!(output.contains("feature \"multi-vector\""));
-        println!("output = {}", output);
-
-        // The output file should not have been created because we failed the test.
-        assert!(!output_path.exists());
     }
 
     #[test]
@@ -803,7 +451,7 @@ mod tests {
             .join("perf_test_inputs")
             .join("multi-vector-tolerance.json");
 
-        let command = Commands::Check(diskann_benchmark_runner::app::Check::Verify {
+        let command = Commands::Check(dbr::app::Check::Verify {
             tolerances: tolerance_path,
             input_file: input_path,
         });
