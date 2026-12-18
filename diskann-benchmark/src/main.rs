@@ -410,7 +410,11 @@ mod tests {
         let results = dbr::testing::run_value(&registry().unwrap(), &raw, &root_directory())
             .expect("disk-index-filter run failed");
 
-        assert!(!results.is_empty(), "empty benchmarks should not be run",);
+        assert_eq!(
+            results.len(),
+            2,
+            "expected both graph and flat search results"
+        );
     }
 
     //////////////////////////

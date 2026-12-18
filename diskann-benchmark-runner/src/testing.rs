@@ -86,8 +86,8 @@ fn run_example_inner(
 /// `tolerance`. The baseline is only replaced if this check succeeds; otherwise, any
 /// existing baseline is left untouched.
 ///
-/// Relative search directories are resolved against `search_root`, which is scrubbed from
-/// fresh results before comparison or saving.
+/// Relative search directories are resolved against `search_root`. If it is absolute, its
+/// path prefix is removed from matching strings in fresh results before comparison or saving.
 ///
 /// # Errors
 ///
@@ -95,7 +95,7 @@ fn run_example_inner(
 ///
 /// * Not regenerating and `baseline` does not exist. The error includes a hint for how to
 ///   regenerate it.
-/// * The benchmark run fails.
+/// * The benchmark run fails or produces no results.
 /// * The regression check fails or reports a regression.
 /// * Writing the regenerated baseline fails.
 ///
@@ -136,15 +136,20 @@ fn run_regression_inner(
     // Run the benchmark, capturing its output in `memory`. Results are kept in memory and
     // not written to a file.
     let mut memory = Memory::new();
-    let mut results = match Run::new(Source::File(input), Sink::Null, true)
+    let results = match Run::new(Source::File(input), Sink::Null, true)
         .with_search_root(search_root)
         .run(registry, &mut memory)
     {
-        Ok(results) => results.into_value(),
+        Ok(results) => results,
         Err(err) => return Err(with_output(err, "Benchmark run failed", memory)),
     };
+    anyhow::ensure!(
+        !results.is_empty(),
+        "no benchmark results for {}",
+        input.display()
+    );
+    let mut results = results.into_value();
 
-    // Remove machine specific paths and try to canonicalize directory formatting.
     crate::ux::scrub_all(&mut results, search_root, "");
 
     // If we're regenerating, then compare the fresh results with themselves.
@@ -334,6 +339,31 @@ mod tests {
             false,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn regression_rejects_empty_results_without_replacing_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.json");
+        let tolerance = dir.path().join("tolerances.json");
+        let baseline = dir.path().join("baseline.json");
+        fs::write(&input, crate::jobs::Jobs::example().unwrap()).unwrap();
+        fs::write(&tolerance, crate::internal::regression::Raw::example()).unwrap();
+        fs::write(&baseline, "previous baseline").unwrap();
+
+        for regenerate in [false, true] {
+            let err = run_regression_inner(
+                &Registry::new(),
+                &input,
+                &tolerance,
+                &baseline,
+                dir.path(),
+                regenerate,
+            )
+            .unwrap_err();
+            assert_contains!(format!("{err:#}"), "no benchmark results");
+        }
+        assert_eq!(fs::read_to_string(&baseline).unwrap(), "previous baseline");
     }
 
     #[test]

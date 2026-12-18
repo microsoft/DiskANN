@@ -5,7 +5,6 @@
 
 //! A moderately functional utility for making simple benchmarking CLI applications.
 
-pub mod benchmark;
 mod checker;
 mod features;
 mod internal;
@@ -16,6 +15,7 @@ mod result;
 mod runner;
 
 pub mod app;
+pub mod benchmark;
 pub mod files;
 pub mod input;
 pub mod output;
@@ -39,6 +39,6 @@ pub mod test;
 #[doc(hidden)]
 pub mod testing;
 
-#[cfg(any(test, feature = "ux-tools"))]
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod ux;

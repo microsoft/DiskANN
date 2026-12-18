@@ -9,8 +9,7 @@
 
 /// Where structured JSON is loaded from.
 #[derive(Debug)]
-#[non_exhaustive]
-pub enum Source<'a> {
+pub(crate) enum Source<'a> {
     /// Load from a file.
     File(&'a std::path::Path),
     /// Use an already loaded value.
@@ -69,8 +68,7 @@ impl std::fmt::Display for Diagnostic<'_> {
 
 /// Where structured results are written.
 #[derive(Debug)]
-#[non_exhaustive]
-pub enum Sink<'a> {
+pub(crate) enum Sink<'a> {
     /// Discard. Results are only available in memory.
     Null,
     /// Write to this file, replacing any existing contents.

@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-use std::sync::LazyLock;
+use std::{path::Path, sync::LazyLock};
 
 /// Normalize a string for comparison.
 ///
@@ -27,15 +27,36 @@ pub fn scrub_path(s: String, path: &std::path::Path, replacement: &str) -> Strin
         .replace("\\", "/")
 }
 
-/// Apply [`scrub_path`] to every string value in a JSON tree, leaving object keys unchanged.
+/// Replace an absolute path prefix in JSON string values, matching whole path components.
+///
+/// Nonempty suffixes are written with a leading `/` and `/` separators. Relative prefixes,
+/// unmatched strings, and object keys are left unchanged.
 #[doc(hidden)]
-pub fn scrub_all(value: &mut serde_json::Value, path: &std::path::Path, replacement: &str) {
+pub fn scrub_all(value: &mut serde_json::Value, path: &Path, replacement: &str) {
     use serde_json::Value;
+
+    if !path.is_absolute() {
+        return;
+    }
 
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         match value {
-            Value::String(s) => *s = scrub_path(std::mem::take(s), path, replacement),
+            Value::String(s) => {
+                if let Ok(suffix) = Path::new(s.as_str()).strip_prefix(path)
+                    && let Some(suffix) = suffix.to_str()
+                {
+                    let mut scrubbed = String::with_capacity(replacement.len() + suffix.len() + 1);
+                    scrubbed.push_str(replacement);
+                    if !suffix.is_empty() {
+                        for component in suffix.split(std::path::is_separator) {
+                            scrubbed.push('/');
+                            scrubbed.push_str(component);
+                        }
+                    }
+                    *s = scrubbed;
+                }
+            }
             Value::Array(values) => pending.extend(values),
             Value::Object(object) => pending.extend(object.values_mut()),
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -113,16 +134,45 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn scrub_all_reaches_nested_values_but_not_keys() {
+    fn scrub_all_matches_absolute_path_prefixes_in_values_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("machine");
+        let key = root.join("dataset");
+        let nested = root.join("files").join("second");
+        let sibling = root.with_file_name("machine-old").join("file");
+        let embedded = format!("loaded {}", nested.display());
         let mut value = json!({
-            "/machine/dataset": ["/machine/first", {"file": "/machine/second"}, null, true, 3],
+            key.to_str().unwrap(): [
+                root.to_str().unwrap(),
+                {"file": nested.to_str().unwrap()},
+                sibling.to_str().unwrap(),
+                embedded,
+                r"\d+\.\d+",
+                null,
+            ],
         });
 
-        super::scrub_all(&mut value, Path::new("/machine"), "$ROOT");
+        super::scrub_all(&mut value, &root, "$ROOT");
 
         assert_eq!(
             value,
-            json!({"/machine/dataset": ["$ROOT/first", {"file": "$ROOT/second"}, null, true, 3]})
+            json!({
+                key.to_str().unwrap(): [
+                    "$ROOT",
+                    {"file": "$ROOT/files/second"},
+                    sibling.to_str().unwrap(),
+                    embedded,
+                    r"\d+\.\d+",
+                    null,
+                ],
+            })
         );
+    }
+
+    #[test]
+    fn scrub_all_ignores_relative_prefixes() {
+        let expected = json!(["v1.2", "./relative/file"]);
+        let mut value = expected.clone();
+        super::scrub_all(&mut value, Path::new("."), "");
+        assert_eq!(value, expected);
     }
 }
