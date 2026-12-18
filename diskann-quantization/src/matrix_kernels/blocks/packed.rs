@@ -313,19 +313,6 @@ impl<'a, T, const SZ: usize, const PACK: usize> Panel<'a, T, SZ, PACK> {
     pub(in crate::matrix_kernels) const fn k(&self) -> Bound {
         self.k
     }
-
-    /// Return the number of elements spanned by one pack.
-    pub(in crate::matrix_kernels) const fn pack_stride(&self) -> Elements<T> {
-        Elements::new(SZ * PACK)
-    }
-
-    /// Return the number of packs in `self`.
-    ///
-    /// `k` must be equal to the contraction dimension tracked by [`Self::k`].
-    pub(in crate::matrix_kernels) fn packs(&self, k: DimK) -> usize {
-        bounds::check_eq!(self.k, k.value());
-        padded_k::<PACK>(k.value().get()) / PACK
-    }
 }
 
 #[cfg(test)]
@@ -382,14 +369,11 @@ mod tests {
         assert_eq!(view.blocks().get(), nrows.div_ceil(SZ), "{ctx}");
         assert_eq!(view.k().value(), ncols, "{ctx}");
 
-        let dim_k = DimK::from_bound(view.k());
         let mut blocks = 0;
 
         view.checked_visit_panels(|panel, block| {
             let block = block.value();
             assert_eq!(block, blocks, "{ctx}");
-            assert_eq!(panel.packs(dim_k), padded / PACK, "{ctx}");
-            assert_eq!(panel.pack_stride().value(), SZ * PACK, "{ctx}");
 
             let flat = panel.checked_as_std_slice();
             assert_eq!(flat.len(), SZ * padded, "{ctx}");

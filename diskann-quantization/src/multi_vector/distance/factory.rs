@@ -20,7 +20,7 @@ use diskann_wide::arch::x86_64::{V3, V4};
 use thiserror::Error;
 
 use super::fallback::FallbackKernel;
-use super::isa::{MaxSimIsa, NotSupported, dispatch_isa};
+use super::isa::{MaxSimIsa, NotSupported, RuntimeArch, dispatch_isa};
 use super::kernel::{Erase, MaxSimKernel};
 use super::max_sim::MaxSimError;
 use crate::matrix_kernels as mk;
@@ -161,70 +161,6 @@ where
         // packed blocks in `a`.
         let mut driver = unsafe {
             mk::maxsim::packed_f32_x_unpacked_f16::Driver::new(
-                self.arch,
-                a,
-                b,
-                scores,
-                k,
-                mk::Cache::detect(),
-            )
-        };
-
-        mk::Drive::drive(&mut driver);
-
-        scores.iter_mut().for_each(|s| *s = -*s);
-
-        Ok(())
-    }
-}
-
-impl<A, Q, const GROUP: usize, const NR: usize, const PACK: usize> MaxSimKernel<i8>
-    for Prepared<A, BlockTransposed<Q, GROUP, PACK>, NR>
-where
-    Q: Copy + Send + Sync + std::fmt::Debug,
-    A: mk::maxsim::packed_i8_x_unpacked_i8::PrepareB<AElem = Q> + Architecture,
-    for<'a> mk::maxsim::packed_i8_x_unpacked_i8::Driver<'a, A, GROUP, NR, PACK>: mk::Drive,
-{
-    fn nrows(&self) -> usize {
-        self.prepared.nrows()
-    }
-
-    fn compute_max_sim(
-        &self,
-        doc: MatRef<'_, Standard<i8>>,
-        scores: &mut [i32],
-    ) -> Result<(), MaxSimError> {
-        if scores.len() != self.nrows() {
-            return Err(MaxSimError::InvalidBufferLength(scores.len(), self.nrows()));
-        }
-
-        if doc.vector_dim() != self.prepared.ncols() {
-            return Err(MaxSimError::UnequalDim(
-                doc.vector_dim(),
-                self.prepared.ncols(),
-            ));
-        }
-
-        let Some(k) = NonZeroUsize::new(self.prepared.ncols()).map(mk::DimK::new) else {
-            scores.fill(if doc.num_vectors() == 0 { i32::MAX } else { 0 });
-            return Ok(());
-        };
-
-        let Some(a) = mk::blocks::packed::View::from_block_transposed(self.prepared.as_view())
-        else {
-            return Ok(());
-        };
-
-        let Some(b) = mk::blocks::unpacked::View::from_matrix_view(doc.as_matrix_view()) else {
-            scores.fill(i32::MAX);
-            return Ok(());
-        };
-
-        // SAFETY: The dimension check establishes that `a.k() == b.k() == k`.
-        // The length check establishes that `scores` occupies exactly the
-        // packed blocks in `a`.
-        let mut driver = unsafe {
-            mk::maxsim::packed_i8_x_unpacked_i8::Driver::new(
                 self.arch,
                 a,
                 b,
@@ -510,80 +446,6 @@ impl<E: Erase<half::f16>>
     }
 }
 
-// ───── i8 Target1 impls ─────
-
-impl<E: Erase<i8>>
-    diskann_wide::arch::Target1<
-        Scalar,
-        Result<E::Output, BuildMaxSimError>,
-        MatRef<'_, Standard<i8>>,
-    > for BuildAndErase<E>
-{
-    fn run(
-        self,
-        arch: Scalar,
-        query: MatRef<'_, Standard<i8>>,
-    ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared = BlockTransposed::<i8, 8, 2>::try_from_matrix_view(query.as_matrix_view())?;
-        Ok(self.0.erase(Prepared {
-            arch,
-            prepared,
-            _packing: Pack::<2>,
-        }))
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-impl<E: Erase<i8>>
-    diskann_wide::arch::Target1<V3, Result<E::Output, BuildMaxSimError>, MatRef<'_, Standard<i8>>>
-    for BuildAndErase<E>
-{
-    fn run(self, arch: V3, query: MatRef<'_, Standard<i8>>) -> Result<E::Output, BuildMaxSimError> {
-        // `PrepareB for V3` expects the query widened to `i16`.
-        let prepared = pack_mapped::<_, _, 16, 2>(query, |v| i16::from(*v))?;
-        Ok(self.0.erase(Prepared {
-            arch,
-            prepared,
-            _packing: Pack::<6>,
-        }))
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-impl<E: Erase<i8>>
-    diskann_wide::arch::Target1<V4, Result<E::Output, BuildMaxSimError>, MatRef<'_, Standard<i8>>>
-    for BuildAndErase<E>
-{
-    fn run(self, arch: V4, query: MatRef<'_, Standard<i8>>) -> Result<E::Output, BuildMaxSimError> {
-        // `PrepareB for V4` expects the query packed as `x + 128` in `u8`.
-        let prepared = pack_mapped::<_, _, 32, 4>(query, |v| (*v as u8) ^ 0x80)?;
-        Ok(self.0.erase(Prepared {
-            arch,
-            prepared,
-            _packing: Pack::<6>,
-        }))
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl<E: Erase<i8>>
-    diskann_wide::arch::Target1<Neon, Result<E::Output, BuildMaxSimError>, MatRef<'_, Standard<i8>>>
-    for BuildAndErase<E>
-{
-    fn run(
-        self,
-        arch: Neon,
-        query: MatRef<'_, Standard<i8>>,
-    ) -> Result<E::Output, BuildMaxSimError> {
-        let prepared = BlockTransposed::<i8, 8, 4>::try_from_matrix_view(query.as_matrix_view())?;
-        Ok(self.0.erase(Prepared {
-            arch,
-            prepared,
-            _packing: Pack::<6>,
-        }))
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────
 //  MaxSimElement — sealed trait gating accepted element types.
 // ─────────────────────────────────────────────────────────────────────────
@@ -662,9 +524,6 @@ impl MaxSimElement for half::f16 {
     }
 }
 
-/// Largest `i8` dimension for which every inner product fits in `i32`.
-const MAX_I8_DIM: usize = (i32::MAX / (128 * 128)) as usize;
-
 impl MaxSimElement for i8 {
     type Score = i32;
     const NO_MATCH: i32 = i32::MAX;
@@ -674,19 +533,22 @@ impl MaxSimElement for i8 {
         query: MatRef<'_, Standard<i8>>,
         erase: E,
     ) -> Result<E::Output, BuildMaxSimError> {
-        if query.vector_dim() > MAX_I8_DIM {
+        if query.vector_dim() > mk::signed::MAX_K {
             return Err(BuildMaxSimError::DimTooLarge(
                 query.vector_dim(),
-                MAX_I8_DIM,
+                mk::signed::MAX_K,
             ));
         }
 
-        dispatch_isa!(
-            isa,
-            BuildAndErase(erase),
-            query,
+        mk::plan::select!(
+            RuntimeArch::resolve(isa)?,
+            mk::plan::Input::Signed,
+            |tile| {
+                let packed = mk::signed::Packed::new(tile, query.as_matrix_view())?;
+                Ok(erase.erase(packed))
+            },
             Ok(erase.erase(ReferenceKernel::new(query, reference_scores_i8))),
-        )?
+        )
     }
 }
 
