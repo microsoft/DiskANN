@@ -26,6 +26,14 @@ use rayon::iter::IntoParallelIterator;
 use tracing::debug;
 use tracing::info;
 
+#[cfg(feature = "pipnn")]
+use {
+    super::pipnn::PipnnBuildElement,
+    diskann::graph::{AdjacencyList, pipnn::Config as PipnnConfig},
+    diskann_utils::views::rowmajor::{self, Matrix},
+    diskann_vector::distance::Metric,
+};
+
 use crate::{
     build::builder::{
         backend::{Backend, BuildElement},
@@ -62,7 +70,7 @@ where
     Data: GraphDataType<VectorIdType = u32>,
     StorageProvider: StorageReadProvider<Reader: Send> + StorageWriteProvider + 'static,
 {
-    /// Stores the configuration; all input processing happens in `build`.
+    /// Stores the configuration without processing the input.
     pub fn new(
         storage_provider: &'a StorageProvider,
         config: DiskIndexBuildConfig<GraphConfig>,
@@ -204,10 +212,9 @@ where
 }
 
 #[cfg(feature = "pipnn")]
-impl<Data, StorageProvider>
-    DiskIndexBuilder<'_, Data, StorageProvider, diskann::graph::pipnn::Config>
+impl<Data, StorageProvider> DiskIndexBuilder<'_, Data, StorageProvider, PipnnConfig>
 where
-    Data: GraphDataType<VectorIdType = u32, VectorDataType: super::pipnn::PipnnBuildElement>,
+    Data: GraphDataType<VectorIdType = u32, VectorDataType: PipnnBuildElement>,
     StorageProvider: StorageReadProvider<Reader: Send> + StorageWriteProvider + 'static,
 {
     /// Builds search-PQ, the PiPNN graph, and the disk layout.
@@ -215,8 +222,25 @@ where
     /// # Errors
     /// Returns compression, graph-construction, or storage errors.
     pub fn build(&mut self) -> ANNResult<()> {
+        self.build_pipnn_with(|data, metric, config| {
+            Data::VectorDataType::build_graph(data.as_view(), metric, config)
+        })
+    }
+
+    // Only the graph step varies. Search-PQ, the start ID, and the disk layout
+    // must all refer to the original file, even when ranking uses other codes.
+    pub(super) fn build_pipnn_with(
+        &self,
+        build_graph: impl FnOnce(
+            rowmajor::Owned<Data::VectorDataType>,
+            Metric,
+            &PipnnConfig,
+        ) -> ANNResult<Vec<AdjacencyList<u32>>>
+        + Send,
+    ) -> ANNResult<()> {
         let data_path = self.index_writer.get_dataset_file();
         let metadata = load_metadata_from_file(self.storage_provider, &data_path)?;
+        let metric = self.config.common.metric;
         let graph = &self.config.graph;
         info!(
             "Starting index build: algorithm=PiPNN R={} c_max={} leaf_k={} T={}",
@@ -233,13 +257,12 @@ where
             )?
             .id();
             super::pipnn::build_inmem_index::<Data::VectorDataType, _>(
-                self.config.common.metric,
                 start_id,
-                graph,
                 &data_path,
                 &self.index_writer.get_mem_index_file(),
                 self.storage_provider,
                 pool,
+                |data| build_graph(data, metric, graph),
             )
         })
     }

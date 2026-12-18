@@ -135,6 +135,8 @@ struct Leaf<E: Compensation> {
     pairs: PairBuffers<E>,
     distances: rowmajor::Resizable<f32>,
     kth: Vec<f32>,
+    #[cfg(target_arch = "x86_64")]
+    top2: super::fused::Top2,
 }
 
 impl<E: Compensation> Leaf<E> {
@@ -143,6 +145,8 @@ impl<E: Compensation> Leaf<E> {
             pairs: PairBuffers::new(),
             distances: rowmajor::Resizable::new(),
             kth: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            top2: super::fused::Top2::default(),
         }
     }
 
@@ -159,6 +163,26 @@ impl<E: Compensation> Leaf<E> {
         self.kth.clear();
         let product = self.pairs.pack(codes, scoring, ids, ids)?;
         let k = output.ncols();
+        #[cfg(target_arch = "x86_64")]
+        if k == 2 && !A::Vector::EMULATED {
+            // Compact comparison masks leave room for both endpoint
+            // trackers. Full-vector masks compete with the score vectors.
+            if <A::Vector as SIMDVector>::Mask::ISBITS {
+                super::fused::select(arch, &product, output, &mut self.top2);
+                return Ok(());
+            }
+            let slots = output.into_mut_slice().as_chunks_mut::<2>().0;
+            self.kth
+                .resize(ids.len().next_multiple_of(LANES), f32::INFINITY);
+            for first in (0..ids.len()).step_by(LANES) {
+                let end = (first + LANES).min(ids.len());
+                let strip = product
+                    .window(first..end, 0..end)
+                    .store(arch, &mut self.distances)?;
+                super::fused::select_strip(arch, first, strip, slots, &mut self.kth);
+            }
+            return Ok(());
+        }
         let slots = output.into_mut_slice();
         slots.fill(Candidate::EMPTY);
         self.kth.resize(ids.len(), f32::INFINITY);

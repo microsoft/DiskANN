@@ -84,6 +84,7 @@ proptest.workspace = true
 default = []
 perf_test = ["dep:opentelemetry"]
 pipnn = ["diskann/pipnn"]
+pipnn-quantized = ["pipnn", "diskann/pipnn-quantized"]
 experimental_diversity_search = [
     "diskann/experimental_diversity_search",
     "diskann-providers/experimental_diversity_search",
