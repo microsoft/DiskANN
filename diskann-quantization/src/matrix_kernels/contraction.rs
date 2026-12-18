@@ -119,6 +119,23 @@ impl<A: Architecture> Dot<A, 16, 4> for ByteQuads {
     }
 }
 
+/// One row broadcast contributes to all P column panels at this depth.
+#[inline(always)]
+pub(crate) fn byte_tile<A: Architecture, const R: usize, const P: usize>(
+    arch: A,
+    rows: rowmajor::Ref<'_, i8>,
+    panels: rowmajor::Ref<'_, [u8; 64]>,
+) -> [[A::i32x16; P]; R] {
+    let columns: [_; P] = std::array::from_fn(|p| panels.row(p));
+    product::<A, ByteQuads, 16, 4, P, R>(
+        arch,
+        #[inline(always)]
+        |q| columns.map(|column| A::u8x64::from_array(arch, column[q])),
+        rows,
+        [[A::i32x16::default(arch); P]; R],
+    )
+}
+
 /// Pairs of widened coordinates avoid saturation for two unsigned byte inputs.
 pub(crate) struct WordPairs;
 

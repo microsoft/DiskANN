@@ -637,6 +637,12 @@ pub enum CompressionError {
     #[error("input contains NaN")]
     InputContainsNaN,
 
+    #[error("the transform mapped a non-centroid direction to zero")]
+    ZeroTransformedNorm,
+
+    #[error("the lattice scale must be finite and positive, except that the centroid permits zero")]
+    InvalidScale,
+
     #[error("expected source vector to have length {expected}")]
     SourceDimensionMismatch { expected: usize },
 
@@ -687,6 +693,7 @@ impl FinishCompressing for DataMut<'_, 1> {
         transformed_norm: f32,
         _: ScopedAllocator<'_>,
     ) -> Result<(), CompressionError> {
+        assert_eq!(self.len(), transformed.len());
         // Compute signed quantized vector (-1 or 1)
         // and also populate the unsigned bit representation in `into` output vector.
         let mut quant_raw_inner_product = 0.0f32;
@@ -695,9 +702,11 @@ impl FinishCompressing for DataMut<'_, 1> {
             let bit: u8 = if r > 0.0 { 1 } else { 0 };
 
             quant_raw_inner_product += r.abs();
-            bit_sum += <u8 as Into<u32>>::into(bit);
+            // Do not let a long vector wrap back into the metadata range.
+            bit_sum = bit_sum.saturating_add(u32::from(bit));
 
-            // SAFETY: From check 1, we know that `i < into.len()`.
+            // SAFETY: The lengths agree and each sign fits one bit. A larger
+            // index would write past the buffer. A wider code could corrupt adjacent bits.
             unsafe { self.vector_mut().set_unchecked(i, bit) };
         });
 
@@ -885,42 +894,27 @@ where
     }
 }
 
-impl<const NBITS: usize, A> CompressIntoWith<&[f32], DataMut<'_, NBITS>, ScopedAllocator<'_>>
-    for SphericalQuantizer<A>
-where
-    A: Allocator,
-    Unsigned: Representation<NBITS>,
-    for<'a> DataMut<'a, NBITS>: FinishCompressing,
-{
-    type Error = CompressionError;
+struct TransformedData<'a> {
+    source: Preprocessed<'a>,
+    vector: Poly<[f32], ScopedAllocator<'a>>,
+    norm: f32,
+}
 
-    /// Compress the input vector `from` into the bitslice `into`.
-    ///
-    /// # Error
-    ///
-    /// Returns an error if
-    /// * The input contains `NaN`.
-    /// * `from.len() != self.dim()`: Vector to be compressed must have the same
-    ///   dimensionality as the quantizer.
-    /// * `into.len() != self.output_dim()`: Compressed vector must have the same
-    ///   dimensionality as the output of the distance-preserving transform. Importantely,
-    ///   this **may** be different than `self.dim()` and should be retrieved from
-    ///   `self.output_dim()`.
-    fn compress_into_with(
+impl<A: Allocator> SphericalQuantizer<A> {
+    // Both scale selection and encoding must use the same centered direction.
+    // The centroid has no direction and needs no transform scratch.
+    fn transform_data<'a>(
         &self,
         from: &[f32],
-        mut into: DataMut<'_, NBITS>,
-        allocator: ScopedAllocator<'_>,
-    ) -> Result<(), Self::Error> {
-        let input_dim = self.shift.len();
+        into_len: usize,
+        allocator: ScopedAllocator<'a>,
+    ) -> Result<Option<TransformedData<'a>>, CompressionError> {
         let output_dim = self.output_dim();
-        check_dims(input_dim, output_dim, from.len(), into.len())?;
+        check_dims(self.input_dim(), output_dim, from.len(), into_len)?;
 
         let mut preprocessed = self.preprocess(from, allocator)?;
-
         if preprocessed.shifted_norm == 0.0 {
-            into.set_meta(DataMeta::default());
-            return Ok(());
+            return Ok(None);
         }
 
         let mut transformed = Poly::broadcast(0.0f32, output_dim, allocator)?;
@@ -960,8 +954,137 @@ where
             (FastL2Norm).evaluate(&*transformed)
         };
 
-        into.finish_compressing(&preprocessed, &transformed, transformed_norm, allocator)?;
-        Ok(())
+        Ok(Some(TransformedData {
+            source: preprocessed,
+            vector: transformed,
+            norm: transformed_norm,
+        }))
+    }
+
+    fn lattice_data<'a, const NBITS: usize>(
+        &self,
+        from: &[f32],
+        into_len: usize,
+        allocator: ScopedAllocator<'a>,
+    ) -> Result<Option<TransformedData<'a>>, CompressionError> {
+        const {
+            assert!(
+                matches!(NBITS, 2 | 4 | 8),
+                "prescribed scales require 2-, 4-, or 8-bit data"
+            );
+        }
+        let data = self.transform_data(from, into_len, allocator)?;
+        // Subsampling can erase a nonzero residual. Do not include its
+        // undefined scale in a shared estimate or divide by its zero norm.
+        if data.as_ref().is_some_and(|d| d.norm == 0.0) {
+            return Err(CompressionError::ZeroTransformedNorm);
+        }
+        Ok(data)
+    }
+
+    /// Find the maximum-cosine lattice scale for a unit transformed direction.
+    ///
+    /// For 2-, 4-, and 8-bit data, average these scales across a sample to
+    /// obtain a shared scale for [`Self::compress_at_scale`]. The centroid
+    /// contributes zero. This scale is independent of [`Self::pre_scale`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a compression error for an invalid input, a scratch allocation
+    /// failure, or an unrepresentable scale. Returns [`CompressionError::ZeroTransformedNorm`]
+    /// if the transform discards the entire direction of a non-centroid vector.
+    pub fn optimal_scale<const NBITS: usize>(
+        &self,
+        from: &[f32],
+        allocator: ScopedAllocator<'_>,
+    ) -> Result<f32, CompressionError>
+    where
+        Unsigned: Representation<NBITS>,
+    {
+        let Some(data) = self.lattice_data::<NBITS>(from, self.output_dim(), allocator)? else {
+            return Ok(0.0);
+        };
+        // The search scales the transformed vector, not its unit direction.
+        let scale =
+            maximize_cosine_similarity(&data.vector, AsNonZero::<NBITS>::NON_ZERO, allocator)?;
+        positive_lattice_scale(scale * data.norm)
+    }
+
+    /// Compress 2-, 4-, or 8-bit data without a per-vector lattice search.
+    ///
+    /// `scale` applies to the unit transformed direction, as in [`Self::optimal_scale`].
+    /// The encoder computes the correction from the actual rounded codes. As in
+    /// ordinary compression, the centroid resets only the metadata, not the code bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressionError::InvalidScale`] if the scale is negative or
+    /// non-finite, or if the multiplier for a non-centroid vector is not finite
+    /// and positive. Only the centroid accepts zero. A projection that erases
+    /// a non-centroid direction returns [`CompressionError::ZeroTransformedNorm`].
+    /// Input, dimension, allocation, and metadata errors match [`CompressIntoWith`].
+    pub fn compress_at_scale<const NBITS: usize>(
+        &self,
+        from: &[f32],
+        mut into: DataMut<'_, NBITS>,
+        scale: f32,
+        allocator: ScopedAllocator<'_>,
+    ) -> Result<(), CompressionError>
+    where
+        Unsigned: Representation<NBITS>,
+    {
+        if !scale.is_finite() || scale < 0.0 {
+            return Err(CompressionError::InvalidScale);
+        }
+        let Some(data) = self.lattice_data::<NBITS>(from, into.len(), allocator)? else {
+            into.set_meta(DataMeta::default());
+            return Ok(());
+        };
+        let multiplier = positive_lattice_scale(scale / data.norm)?;
+        encode_at_scale(into, &data.source, &data.vector, data.norm, multiplier)
+    }
+}
+
+fn positive_lattice_scale(scale: f32) -> Result<f32, CompressionError> {
+    if scale.is_finite() && scale > 0.0 {
+        Ok(scale)
+    } else {
+        Err(CompressionError::InvalidScale)
+    }
+}
+
+impl<const NBITS: usize, A> CompressIntoWith<&[f32], DataMut<'_, NBITS>, ScopedAllocator<'_>>
+    for SphericalQuantizer<A>
+where
+    A: Allocator,
+    Unsigned: Representation<NBITS>,
+    for<'a> DataMut<'a, NBITS>: FinishCompressing,
+{
+    type Error = CompressionError;
+
+    /// Compress the input vector `from` into the bitslice `into`.
+    ///
+    /// # Error
+    ///
+    /// Returns an error if
+    /// * The input contains `NaN`.
+    /// * `from.len() != self.dim()`: Vector to be compressed must have the same
+    ///   dimensionality as the quantizer.
+    /// * `into.len() != self.output_dim()`: Compressed vector must have the same
+    ///   dimensionality as the output of the distance-preserving transform. Importantely,
+    ///   this **may** be different than `self.dim()` and should be retrieved from
+    ///   `self.output_dim()`.
+    fn compress_into_with(
+        &self,
+        from: &[f32],
+        mut into: DataMut<'_, NBITS>,
+        allocator: ScopedAllocator<'_>,
+    ) -> Result<(), Self::Error> {
+        let Some(data) = self.transform_data(from, into.len(), allocator)? else {
+            into.set_meta(DataMeta::default());
+            return Ok(());
+        };
+        into.finish_compressing(&data.source, &data.vector, data.norm, allocator)
     }
 }
 
@@ -971,7 +1094,7 @@ impl<const NBITS: usize> AsNonZero<NBITS> {
 }
 
 fn compress_via_maximum_cosine<const NBITS: usize>(
-    mut data: DataMut<'_, NBITS>,
+    data: DataMut<'_, NBITS>,
     preprocessed: &Preprocessed<'_>,
     transformed: &[f32],
     transformed_norm: f32,
@@ -980,12 +1103,21 @@ fn compress_via_maximum_cosine<const NBITS: usize>(
 where
     Unsigned: Representation<NBITS>,
 {
-    assert_eq!(data.len(), transformed.len());
+    let scale = maximize_cosine_similarity(transformed, AsNonZero::<NBITS>::NON_ZERO, allocator)?;
+    encode_at_scale(data, preprocessed, transformed, transformed_norm, scale)
+}
 
-    // Find the value we will use to multiply `transformed` to round it to the lattice
-    // element that has the maximum cosine-similarity.
-    let optimal_scale =
-        maximize_cosine_similarity(transformed, AsNonZero::<NBITS>::NON_ZERO, allocator)?;
+fn encode_at_scale<const NBITS: usize>(
+    mut data: DataMut<'_, NBITS>,
+    preprocessed: &Preprocessed<'_>,
+    transformed: &[f32],
+    transformed_norm: f32,
+    scale: f32,
+) -> Result<(), CompressionError>
+where
+    Unsigned: Representation<NBITS>,
+{
+    assert_eq!(data.len(), transformed.len());
 
     let domain = Unsigned::domain_const::<NBITS>();
     let min = *domain.start() as f32;
@@ -995,17 +1127,18 @@ where
     let mut self_inner_product = 0.0f32;
     let mut bit_sum = 0u32;
     for (i, t) in transformed.iter().enumerate() {
-        let v = (*t * optimal_scale + offset).clamp(min, max).round();
+        let v = (*t * scale + offset).clamp(min, max).round();
         let dv = v - offset;
         self_inner_product = dv.mul_add(*t, self_inner_product);
 
         let v = v as u8;
-        bit_sum += <u8 as Into<u32>>::into(v);
+        // DataMeta rejects sums above u16::MAX. Preserve that error even
+        // when the sum of the rounded codes exceeds u32::MAX.
+        bit_sum = bit_sum.saturating_add(u32::from(v));
 
-        // SAFETY: We have checked that `data.len() == transformed.len()`, so this access
-        // is in-bounds.
-        //
-        // Further, by construction, `v` is encodable by the `Unsigned`.
+        // SAFETY: Equal lengths keep the index in bounds. Clamping keeps each
+        // code in the unsigned domain. An invalid index would write past the
+        // buffer. An oversized code could overwrite adjacent bits.
         unsafe { data.vector_mut().set_unchecked(i, v) };
     }
 
@@ -2425,6 +2558,248 @@ mod tests {
             test_quantizer::<3, 3, Dense>(&setup, &mut rng);
             test_quantizer::<4, 4, Dense>(&setup, &mut rng);
             test_quantizer::<8, 8, Dense>(&setup, &mut rng);
+        }
+    }
+
+    mod prescribed_scale {
+        use super::*;
+        use crate::algorithms::transforms::DoubleHadamard;
+
+        fn unshifted(dim: usize) -> SphericalQuantizer {
+            SphericalQuantizer::generate(
+                Poly::broadcast(0.0, dim, GlobalAllocator).unwrap(),
+                1.0,
+                TransformKind::Null,
+                SupportedMetric::SquaredL2,
+                None,
+                &mut StdRng::seed_from_u64(1749),
+                GlobalAllocator,
+            )
+            .unwrap()
+        }
+
+        fn first_axis_projection() -> SphericalQuantizer {
+            // With positive signs the two Hadamard passes cancel. Subsampling
+            // then retains the first coordinate and multiplies it by sqrt(2).
+            let signs = || Poly::broadcast(0, 2, GlobalAllocator).unwrap();
+            let transform = DoubleHadamard::try_from_parts(
+                signs(),
+                signs(),
+                Some(Poly::broadcast(0, 1, GlobalAllocator).unwrap()),
+            )
+            .unwrap();
+            SphericalQuantizer {
+                transform: Transform::DoubleHadamard(transform),
+                ..unshifted(2)
+            }
+        }
+
+        fn compare_with_search<const BITS: usize>(q: &SphericalQuantizer, from: &[f32])
+        where
+            Unsigned: Representation<BITS>,
+            for<'a> DataMut<'a, BITS>: FinishCompressing,
+        {
+            let dim = q.output_dim();
+            let alloc = ScopedAllocator::global();
+            let mut searched = vec![0x5a; DataMut::<BITS>::canonical_bytes(dim)];
+            let mut prescribed = searched.clone();
+            q.compress_into_with(
+                from,
+                DataMut::<BITS>::from_canonical_front_mut(&mut searched, dim).unwrap(),
+                alloc,
+            )
+            .unwrap();
+
+            let scale = q.optimal_scale::<BITS>(from, alloc).unwrap();
+            q.compress_at_scale(
+                from,
+                DataMut::<BITS>::from_canonical_front_mut(&mut prescribed, dim).unwrap(),
+                scale,
+                alloc,
+            )
+            .unwrap();
+            assert_eq!(
+                prescribed,
+                searched,
+                "{BITS} bits, input={}, output={dim}, metric={:?}",
+                from.len(),
+                q.metric(),
+            );
+        }
+
+        #[test]
+        fn optimal_scale_reproduces_searched_codes_and_metadata() {
+            let mut rng = StdRng::seed_from_u64(1749);
+            for dim in [1_usize, 3, 4, 5, 127, 128, 384] {
+                let data =
+                    rowmajor::Owned::<f32>::from_fn(4, dim, |_| StandardNormal.sample(&mut rng));
+                for metric in [
+                    SupportedMetric::SquaredL2,
+                    SupportedMetric::InnerProduct,
+                    SupportedMetric::Cosine,
+                ] {
+                    for target_dim in [
+                        TargetDim::Natural,
+                        TargetDim::Override(NonZeroUsize::new(dim.div_ceil(2)).unwrap()),
+                    ] {
+                        let q = SphericalQuantizer::train(
+                            data.as_view(),
+                            TransformKind::DoubleHadamard { target_dim },
+                            metric,
+                            PreScale::ReciprocalMeanNorm,
+                            &mut rng,
+                            GlobalAllocator,
+                        )
+                        .unwrap();
+                        for from in data.rows() {
+                            compare_with_search::<2>(&q, from);
+                            compare_with_search::<4>(&q, from);
+                            compare_with_search::<8>(&q, from);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn changing_scale_recomputes_codes_and_their_correction() {
+            let q = unshifted(2);
+            let mut data = Data::<2, _>::new_boxed(2);
+            // The unit direction is [0, 1]. The two-bit offset is 1.5.
+            // The second centered code is 0.5 or 1.5. Divide the residual
+            // norm (2) by that code to obtain the inner product correction.
+            for (scale, second, correction, sum) in [(0.25, 2, 4.0, 4), (1.0, 3, 4.0 / 3.0, 5)] {
+                q.compress_at_scale(
+                    &[0.0, 2.0],
+                    data.reborrow_mut(),
+                    scale,
+                    ScopedAllocator::global(),
+                )
+                .unwrap();
+                assert_eq!(data.vector().get(0).unwrap(), 2);
+                assert_eq!(data.vector().get(1).unwrap(), second);
+                assert_eq!(data.meta(), DataMeta::new(correction, 4.0, sum).unwrap());
+            }
+        }
+
+        #[test]
+        fn scale_uses_the_unit_direction_after_subsampling() {
+            let q = first_axis_projection();
+            let alloc = ScopedAllocator::global();
+            let from = [1.0, 2.0];
+            // The projection has length sqrt(2/5), but its unit direction is [1].
+            // Allow the rounding of the scale search's division and rescaling.
+            let unit = unshifted(1).optimal_scale::<2>(&[1.0], alloc).unwrap();
+            let scale = q.optimal_scale::<2>(&from, alloc).unwrap();
+            assert!((scale - unit).abs() <= 2.0 * f32::EPSILON * unit);
+
+            // Without normalization the second rounding threshold is not crossed.
+            let mut data = Data::<2, _>::new_boxed(1);
+            q.compress_at_scale(&from, data.reborrow_mut(), 1.125, alloc)
+                .unwrap();
+            assert_eq!(data.vector().get(0).unwrap(), 3);
+            assert_eq!(
+                data.meta(),
+                DataMeta::new(5.0f32.sqrt() / 1.5, 5.0, 3).unwrap()
+            );
+        }
+
+        #[test]
+        fn centroid_accepts_zero_scale_and_resets_only_metadata() {
+            let q = first_axis_projection();
+            let alloc = ScopedAllocator::global();
+            let mut data = Data::<4, _>::new_boxed(1);
+            data.set_meta(DataMeta::new(1.0, 2.0, 7).unwrap());
+            data.vector_mut().set(0, 7).unwrap();
+            let scale = q.optimal_scale::<4>(&[0.0, 0.0], alloc).unwrap();
+            assert_eq!(scale, 0.0);
+            q.compress_at_scale(&[0.0, 0.0], data.reborrow_mut(), scale, alloc)
+                .unwrap();
+            assert_eq!(data.meta(), DataMeta::default());
+            assert_eq!(data.vector().get(0).unwrap(), 7);
+        }
+
+        #[test]
+        fn erased_non_centroid_direction_has_no_scale_or_encoding() {
+            let q = first_axis_projection();
+            let alloc = ScopedAllocator::global();
+            let mut data = Data::<4, _>::new_boxed(1);
+            let from = [0.0, 1.0];
+            assert_eq!(
+                q.optimal_scale::<4>(&from, alloc),
+                Err(CompressionError::ZeroTransformedNorm)
+            );
+            assert_eq!(
+                q.compress_at_scale(&from, data.reborrow_mut(), 1.0, alloc),
+                Err(CompressionError::ZeroTransformedNorm)
+            );
+        }
+
+        #[test]
+        fn invalid_scale_leaves_the_destination_unchanged() {
+            let q = first_axis_projection();
+            let original = vec![0x5a; DataMut::<4>::canonical_bytes(1)];
+            let mut record = original.clone();
+            // The projected norm is less than one, so f32::MAX overflows
+            // when converted to the multiplier for the transformed vector.
+            for scale in [
+                0.0,
+                -0.0,
+                -1.0,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+            ] {
+                let into = DataMut::<4>::from_canonical_front_mut(&mut record, 1).unwrap();
+                assert_eq!(
+                    q.compress_at_scale(&[1.0, 2.0], into, scale, ScopedAllocator::global()),
+                    Err(CompressionError::InvalidScale),
+                    "scale={scale}"
+                );
+                assert_eq!(record, original);
+            }
+        }
+
+        #[test]
+        fn scale_apis_report_input_output_and_scratch_errors() {
+            let q = first_axis_projection();
+            let alloc = ScopedAllocator::global();
+            assert_eq!(
+                q.optimal_scale::<4>(&[1.0], alloc),
+                Err(CompressionError::SourceDimensionMismatch { expected: 2 })
+            );
+            let mut data = Data::<4, _>::new_boxed(2);
+            assert_eq!(
+                q.compress_at_scale(&[1.0, 2.0], data.reborrow_mut(), 1.0, alloc),
+                Err(CompressionError::DestinationDimensionMismatch { expected: 1 })
+            );
+            assert_eq!(
+                q.optimal_scale::<4>(&[1.0, f32::NAN], alloc),
+                Err(CompressionError::InputContainsNaN)
+            );
+            assert_eq!(
+                q.optimal_scale::<4>(&[1.0, 2.0], ScopedAllocator::new(&test_util::AlwaysFails)),
+                Err(CompressionError::AllocatorError(AllocatorError))
+            );
+        }
+
+        #[test]
+        fn prescribed_codes_must_fit_the_metadata_sum() {
+            let q = unshifted(512);
+            let mut data = Data::<8, _>::new_boxed(512);
+            // Each coordinate rounds to 128. The sum exceeds u16::MAX by one.
+            assert_eq!(
+                q.compress_at_scale(
+                    &[1.0; 512],
+                    data.reborrow_mut(),
+                    1.0,
+                    ScopedAllocator::global()
+                ),
+                Err(CompressionError::EncodingError(DataMetaError::BitSum {
+                    value: 65_536
+                }))
+            );
         }
     }
 
