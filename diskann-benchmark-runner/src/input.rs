@@ -252,7 +252,7 @@ pub(crate) mod internal {
             serialized: &serde_json::Value,
             checker: &mut Checker,
         ) -> anyhow::Result<Any> {
-            let raw = <T::Raw as serde::Deserialize<'_>>::deserialize(serialized)?;
+            let raw: T::Raw = serde_path_to_error::deserialize(serialized)?;
             Ok(Any::new(T::from_raw(raw, checker)?))
         }
         fn example(&self) -> anyhow::Result<serde_json::Value> {

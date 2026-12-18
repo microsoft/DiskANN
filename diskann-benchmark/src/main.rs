@@ -168,6 +168,12 @@ mod tests {
         project_directory().join("example")
     }
 
+    // The directory containing test tolerances and baselines
+    #[cfg(feature = "inmem2")]
+    fn test_directory() -> std::path::PathBuf {
+        project_directory().join("test")
+    }
+
     // The directories containing input data in the example inputs.
     fn root_directory() -> std::path::PathBuf {
         project_directory().parent().unwrap().to_path_buf()
@@ -343,11 +349,21 @@ mod tests {
     //---------------//
 
     #[test]
+    #[cfg(feature = "inmem2")]
+    fn inmem_regression() {
+        let test_dir = test_directory().join("graph");
+        dbr::testing::run_regression(
+            &registry().unwrap(),
+            &example_directory().join("inmem2.json"),
+            &test_dir.join("inmem2-tolerance.json"),
+            &test_dir.join("inmem2-baseline.json"),
+            &root_directory()
+        ).unwrap();
+    }
+
+    #[test]
     fn inmem_integration() {
-        let paths = [
-            example_directory().join("inmem2.json"),
-            example_directory().join("inmem2-stream-small.json"),
-        ];
+        let paths = [example_directory().join("inmem2-stream-small.json")];
 
         for path in paths {
             gated_test(&path, cfg!(feature = "inmem2"), "inmem2");
