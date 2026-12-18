@@ -340,15 +340,11 @@ where
 mod tests {
     use super::*;
 
-    use std::{
-        marker::PhantomData,
-    };
+    use std::marker::PhantomData;
 
     use diskann::neighbor::Neighbor;
 
-    use crate::search::{
-        Setup,
-    };
+    use crate::search::Setup;
 
     fn hash(x: usize) -> usize {
         use std::hash::{Hash, Hasher};
@@ -371,9 +367,9 @@ mod tests {
     fn make_counts(count: IdCount, num_queries: usize) -> Vec<usize> {
         match count {
             IdCount::Fixed(fixed) => vec![fixed.get(); num_queries],
-            IdCount::Dynamic(_) => {
-                (0..num_queries).map(|q| hash(q) % DYNAMIC_UNBOUNDED_LIMIT).collect()
-            }
+            IdCount::Dynamic(_) => (0..num_queries)
+                .map(|q| hash(q) % DYNAMIC_UNBOUNDED_LIMIT)
+                .collect(),
         }
     }
 

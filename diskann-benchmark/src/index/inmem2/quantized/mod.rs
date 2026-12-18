@@ -121,7 +121,7 @@ where
         }
 
         let build = inmem2::benchmark::build::Config::from_raw(build, data.distance())?;
-        let searches = Vec::<_>::from_raw_with(&*searches, checker)?;
+        let searches = Vec::<_>::from_raw_with(searches, checker)?;
         let quantizer = Q::from_raw(quantizer, data.distance())?;
 
         Ok(Self {

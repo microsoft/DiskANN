@@ -132,7 +132,7 @@ impl Parameters {
             *search_n
         );
 
-        for &search_l in &*search_l {
+        for &search_l in search_l {
             anyhow::ensure!(
                 search_l >= *search_n,
                 "search_l ({}) must be greater than or equal to search_n ({})",
@@ -510,7 +510,11 @@ fn format_stats_table(f: &mut dyn std::fmt::Write, stats: &[RunStats]) -> std::f
         row.insert(r.mean_hops, 6);
 
         row.insert(
-            RepetitionStats::summarize(r.reps.iter(), Computation::QPS, Some(&mut buf)),
+            RepetitionStats::summarize(
+                r.reps.iter(),
+                Computation::QueriesPerSecond,
+                Some(&mut buf),
+            ),
             7,
         );
 

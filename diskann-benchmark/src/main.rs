@@ -357,8 +357,9 @@ mod tests {
             &example_directory().join("inmem2.json"),
             &test_dir.join("inmem2-tolerance.json"),
             &test_dir.join("inmem2-baseline.json"),
-            &root_directory()
-        ).unwrap();
+            &root_directory(),
+        )
+        .unwrap();
     }
 
     #[test]

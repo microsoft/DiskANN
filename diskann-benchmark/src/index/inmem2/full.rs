@@ -87,7 +87,7 @@ impl FromRawWith for BuildAndSearch {
 
         let data = inmem2::common::Data::from_raw_with(data, checker.as_deref_mut())?;
         let build = inmem2::benchmark::build::Config::from_raw(build, data.distance())?;
-        let searches = Vec::<_>::from_raw_with(&*searches, checker)?;
+        let searches = Vec::<_>::from_raw_with(searches, checker)?;
 
         Ok(Self {
             data,

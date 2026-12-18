@@ -88,12 +88,12 @@ impl RepetitionStats {
         };
 
         match computation {
-            Computation::QPS => {
+            Computation::QueriesPerSecond => {
                 scratch.clear();
                 scratch.extend(itr.into_iter().map(|r| r.qps));
                 Summary {
-                    mean: dbr::utils::percentiles::mean(&scratch).ok(),
-                    max: dbr::utils::percentiles::max_f64(&scratch).ok(),
+                    mean: dbr::utils::percentiles::mean(scratch).ok(),
+                    max: dbr::utils::percentiles::max_f64(scratch).ok(),
                     units: "",
                 }
             }
@@ -101,8 +101,8 @@ impl RepetitionStats {
                 scratch.clear();
                 scratch.extend(itr.into_iter().map(|r| r.mean_latency));
                 Summary {
-                    mean: dbr::utils::percentiles::mean(&scratch).ok(),
-                    max: dbr::utils::percentiles::max_f64(&scratch).ok(),
+                    mean: dbr::utils::percentiles::mean(scratch).ok(),
+                    max: dbr::utils::percentiles::max_f64(scratch).ok(),
                     units: "us",
                 }
             }
@@ -110,8 +110,8 @@ impl RepetitionStats {
                 scratch.clear();
                 scratch.extend(itr.into_iter().map(|r| r.p99_latency.as_f64()));
                 Summary {
-                    mean: dbr::utils::percentiles::mean(&scratch).ok(),
-                    max: dbr::utils::percentiles::max_f64(&scratch).ok(),
+                    mean: dbr::utils::percentiles::mean(scratch).ok(),
+                    max: dbr::utils::percentiles::max_f64(scratch).ok(),
                     units: "us",
                 }
             }
@@ -121,7 +121,7 @@ impl RepetitionStats {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Computation {
-    QPS,
+    QueriesPerSecond,
     MeanLatency,
     P99Latency,
 }
