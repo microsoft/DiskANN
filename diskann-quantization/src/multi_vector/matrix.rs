@@ -424,6 +424,16 @@ impl std::fmt::Display for Overflow {
 
 impl std::error::Error for Overflow {}
 
+impl From<diskann_utils::views::block_transposed::LayoutError> for Overflow {
+    fn from(err: diskann_utils::views::block_transposed::LayoutError) -> Self {
+        Self {
+            nrows: err.nrows(),
+            ncols: err.ncols(),
+            elsize: err.elsize(),
+        }
+    }
+}
+
 /// Error types for [`Standard`].
 #[derive(Debug, Clone, Copy, Error)]
 #[non_exhaustive]
@@ -706,11 +716,6 @@ impl<T: ReprOwned> Mat<T> {
 
     /// Return the base pointer for the [`Mat`].
     pub fn as_raw_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
-    }
-
-    /// Return a mutable base pointer for the [`Mat`].
-    pub(crate) fn as_raw_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
     }
 }
@@ -1065,11 +1070,6 @@ impl<'a, T: ReprMut> MatMut<'a, T> {
 
     /// Return the base pointer for the [`MatMut`].
     pub fn as_raw_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
-    }
-
-    /// Return a mutable base pointer for the [`MatMut`].
-    pub(crate) fn as_raw_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
     }
 }

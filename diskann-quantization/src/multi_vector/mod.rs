@@ -51,11 +51,9 @@
 //! assert_eq!(scores[1], -1.0);
 //! ```
 
-pub mod block_transposed;
 pub mod distance;
 pub(crate) mod matrix;
 
-pub use block_transposed::{BlockTransposed, BlockTransposedMut, BlockTransposedRef};
 pub use distance::{
     BoxErase, BuildMaxSimError, Chamfer, Erase, MaxSim, MaxSimElement, MaxSimError, MaxSimIsa,
     MaxSimKernel, NotSupported, ProjectedEigen, QueryMatRef, build_max_sim,

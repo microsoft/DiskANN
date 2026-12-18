@@ -7,6 +7,7 @@ use diskann_utils::{
     strided::Strided,
     views::{
         self,
+        block_transposed::{self, BlockTransposed},
         rowmajor::{self, Matrix, MatrixMut},
     },
 };
@@ -18,7 +19,6 @@ use crate::{
     Parallelism,
     algorithms::kmeans::{self, common::square_norm},
     cancel::Cancelation,
-    multi_vector::BlockTransposed,
     product::tables::BasicTable,
     random::{BoxedRngBuilder, RngBuilder},
 };
@@ -136,14 +136,12 @@ impl TrainQuantizer for LightPQTrainingParameters {
                 })?;
 
                 // Allocate scratch data structures.
-                let transpose =
-                    BlockTransposed::<f32, 16>::try_from_strided(view).map_err(|err| {
-                        PQTrainingError {
-                            chunk: i,
-                            of: schema.len(),
-                            dim: range.len(),
-                            kind: PQTrainingErrorKind::InternalError(Box::new(err)),
-                        }
+                let transpose = block_transposed::Owned::<f32, 16>::try_from_strided(view)
+                    .map_err(|err| PQTrainingError {
+                        chunk: i,
+                        of: schema.len(),
+                        dim: range.len(),
+                        kind: PQTrainingErrorKind::InternalError(Box::new(err)),
                     })?;
                 let norms: Vec<f32> = view.rows().map(square_norm).collect();
                 let mut centers =

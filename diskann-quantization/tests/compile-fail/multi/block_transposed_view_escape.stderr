@@ -1,0 +1,8 @@
+error[E0515]: cannot return value referencing local variable `matrix`
+  --> tests/compile-fail/multi/block_transposed_view_escape.rs:10:5
+   |
+10 |     matrix.as_view()
+   |     ------^^^^^^^^^^
+   |     |
+   |     returns a value referencing data owned by the current function
+   |     `matrix` is borrowed here
