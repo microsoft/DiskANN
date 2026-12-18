@@ -600,7 +600,7 @@ impl Quantized {
     fn create_accessor<'a>(
         &'a self,
         query: &'a [f32],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
         args: AccessorArgs,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
@@ -620,40 +620,27 @@ impl Quantized {
             )));
         }
 
-        let make_objects = |cons: &'a Cons<Intrusive, Optional<Simple>>,
-                            guard: epoch::ReadGuard<'a>|
-         -> ANNResult<_> {
-            // This will result in some wasted work if `expand_beam` errors, but that should
-            // be a relatively rare occurrence.
-            let rerank_if_enabled = !insert;
-            let post_process = rerank_if_enabled
-                .then(|| {
-                    self.reranker
-                        .post_process(query, &guard, cons.second(), &counters)
-                })
-                .flatten();
+        let cons = self.store.slots();
 
-            let kind = if insert {
-                inner::ExpandBeamKind::Insert
-            } else {
-                inner::ExpandBeamKind::Query
-            };
+        // This will result in some wasted work if `expand_beam` errors, but that should
+        // be a relatively rare occurrence.
+        let rerank_if_enabled = !insert;
+        let post_process = rerank_if_enabled
+            .then(|| {
+                self.reranker
+                    .post_process(query, &guard, cons.second(), &counters)
+            })
+            .flatten();
 
-            let expand_beam = self.quantizer.expand_beam(
-                query,
-                cons.first().reader(guard),
-                self.lookahead,
-                kind,
-            )?;
-
-            Ok((expand_beam, post_process))
+        let kind = if insert {
+            inner::ExpandBeamKind::Insert
+        } else {
+            inner::ExpandBeamKind::Query
         };
 
-        // Use the provided guard if present.
-        let (expand_beam, post_process) = match guard {
-            Some(guard) => make_objects(self.store.slots(), guard)?,
-            None => self.store.read_guard(make_objects)??,
-        };
+        let expand_beam =
+            self.quantizer
+                .expand_beam(query, cons.first().reader(guard), self.lookahead, kind)?;
 
         Ok(crate::index::accessors::Search::new(
             self.store.neighbors(),
@@ -674,14 +661,14 @@ repr::internal::macros::representation!(Quantized);
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Quantized`].
-    for<'a> cons::Exclusive<intrusive::Exclusive<'a>, Option<simple::Exclusive<'a>>>
+    Cons<Intrusive, Optional<Simple>>
 );
 
 impl<'a> repr::private::Search<'a, &'a [f32]> for Quantized {
     fn search_accessor(
         &'a self,
         query: &'a [f32],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
         self.create_accessor(query, guard, counters, AccessorArgs { insert: false })
@@ -742,27 +729,31 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
     fn insert_search_accessor(
         &'a self,
         query: &'a [f32],
-        guard: Option<epoch::ReadGuard<'a>>,
+        guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
-        self.create_accessor(query, guard, counters, AccessorArgs { insert: true })
+        self.create_accessor(
+            query,
+            guard.read_guard().share(),
+            counters,
+            AccessorArgs { insert: true },
+        )
     }
 
     fn prune_accessor(
         &'a self,
+        guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
-    ) -> ANNResult<crate::index::accessors::Prune<'a>> {
+    ) -> crate::index::accessors::Prune<'a> {
         let reader = self
             .store
-            .write_guard(|slots, guard| slots.first().reader(guard.into_read_guard()))?;
+            .slots()
+            .first()
+            .reader(guard.read_guard().share());
 
         let prune = self.quantizer.prune(reader);
 
-        Ok(crate::index::accessors::Prune::new(
-            prune,
-            self.store.neighbors(),
-            counters,
-        ))
+        crate::index::accessors::Prune::new(prune, self.store.neighbors(), counters)
     }
 }
 
@@ -1212,7 +1203,7 @@ mod tests {
                 .unwrap();
             let reader = quantized
                 .store
-                .read_guard(|slots, guard| slots.first().reader(guard))
+                .with_read_guard(|slots, guard| slots.first().reader(guard))
                 .unwrap();
             for (id, point) in std::iter::zip(at, start_points.rows()) {
                 let mut expected = [0u8; 2];
@@ -1341,14 +1332,16 @@ mod tests {
         let i3_deleted = LogicalId(8);
         let s3_deleted = reference.slot_id_for(i3_deleted);
 
-        repr::private::Representation::retire(quantized, s3_deleted.value()).unwrap();
-        reference.delete(i3_deleted);
-
         let i4_deleted = LogicalId(4);
         let s4_deleted = reference.slot_id_for(i4_deleted);
 
-        repr::private::Representation::retire(quantized, s4_deleted.value()).unwrap();
-        reference.delete(i4_deleted);
+        {
+            let guard = quantized.store.write_guard().unwrap();
+            for (id, slot) in [(i3_deleted, s3_deleted), (i4_deleted, s4_deleted)] {
+                repr::private::Representation::retire(quantized, &guard, slot.value()).unwrap();
+                reference.delete(id);
+            }
+        }
 
         // Extract values.
         let v0 = &reference[i0];
@@ -1378,10 +1371,11 @@ mod tests {
         // Insert
         {
             let counters = Counters::new();
+            let guard = repr::private::Representation::write_guard(quantized).unwrap();
             let mut sa = repr::private::Insert::insert_search_accessor(
                 quantized,
                 insert_vector.as_slice(),
-                None,
+                &guard,
                 counters.local(),
             )
             .unwrap();
@@ -1407,7 +1401,7 @@ mod tests {
             let mut sa = repr::private::Search::search_accessor(
                 quantized,
                 query_vector.as_slice(),
-                None,
+                repr::private::Representation::read_guard(quantized).unwrap(),
                 counters.local(),
             )
             .unwrap();
@@ -1467,9 +1461,9 @@ mod tests {
                 ((s2, s2), v22),
             ]);
 
+            let guard = repr::private::Representation::write_guard(quantized).unwrap();
             let counters = Counters::new();
-            let mut pa =
-                repr::private::Insert::prune_accessor(quantized, counters.local()).unwrap();
+            let mut pa = repr::private::Insert::prune_accessor(quantized, &guard, counters.local());
 
             test_prune(
                 pa.get_prune(),
@@ -1650,9 +1644,13 @@ mod tests {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
 
         let counters = Counters::new();
-        let err =
-            repr::private::Search::search_accessor(&quantized, &[1.0], None, counters.local())
-                .unwrap_err();
+        let err = repr::private::Search::search_accessor(
+            &quantized,
+            &[1.0],
+            repr::private::Representation::read_guard(&quantized).unwrap(),
+            counters.local(),
+        )
+        .unwrap_err();
 
         assert_contains!(
             err.to_string(),
@@ -1672,7 +1670,12 @@ mod tests {
 
         // Free up one slot.
         let slot = quantized.start_point_ids.end();
-        repr::private::Representation::retire(&quantized, slot).unwrap();
+        repr::private::Representation::retire(
+            &quantized,
+            &quantized.store.write_guard().unwrap(),
+            slot,
+        )
+        .unwrap();
 
         // Insert something that is incompressible.
         let err =

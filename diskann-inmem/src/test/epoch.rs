@@ -168,7 +168,7 @@ fn read_job(
 
     loop {
         let mut reads = Vec::<&Data>::new();
-        let guard = registry.retire().unwrap();
+        let guard = registry.write_guard().unwrap();
         if guard.test_epoch() >= stop_at {
             break;
         }
@@ -179,7 +179,7 @@ fn read_job(
 
                 let sample: f64 = rng.sample(StandardUniform);
                 if sample < retire_rate && slot.retire() {
-                    guard.retire(i as u32);
+                    registry.enqueue_retired(&guard, i as u32);
                     active.fetch_sub(1, Ordering::Release);
 
                     std::thread::yield_now();

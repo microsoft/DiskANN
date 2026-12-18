@@ -125,7 +125,7 @@ mod tests {
         let counters = Counters::new();
         let mut reranker = Reranker::new(
             store
-                .read_guard(|simple, guard| simple.reader(guard))
+                .with_read_guard(|simple, guard| simple.reader(guard))
                 .unwrap(),
             repr::test::TestQueryDistance::new(&[-1.0]),
             counters.local(),
@@ -164,9 +164,10 @@ mod tests {
         // is happening. Not a perfect test: `thread::scope` already synchronizes.
         std::thread::scope(|s| {
             s.spawn(|| {
+                let guard = store.write_guard().unwrap();
                 for id in (0..10).step_by(2) {
                     store
-                        .retire(map.slot_id_for(LogicalId(id)).value().into_usize())
+                        .retire(&guard, map.slot_id_for(LogicalId(id)).value().into_usize())
                         .unwrap()
                 }
             });
