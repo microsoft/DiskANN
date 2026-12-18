@@ -311,8 +311,6 @@ mod tests {
     ///
     /// Returns [`tempfile::TempDir`] to keep the temporary directory alive in the caller's
     /// context.
-    ///
-    /// FIXME: This is embarrassing
     #[cfg(feature = "bftree")]
     fn run_bftree_save_roundtrip(
         mut raw: serde_json::Value,

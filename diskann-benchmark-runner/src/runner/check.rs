@@ -134,7 +134,7 @@ pub(crate) struct Verify<'a> {
     tolerances: Source<'a>,
     /// Source for the benchmark input JSON.
     input: Source<'a>,
-    /// Prefix for the `search_directories` in `input.
+    /// Prefix for the `search_directories` in `input`.
     search_root: Option<&'a Path>,
 }
 
@@ -175,7 +175,7 @@ pub(crate) struct Run<'a> {
     tolerances: Source<'a>,
     /// Source for the benchmark input JSON.
     input: Source<'a>,
-    /// Prefix for the `search_directories` in `input.
+    /// Prefix for the `search_directories` in `input`.
     search_root: Option<&'a Path>,
     /// Source for the generate results that serve as the baseline.
     before: Source<'a>,
