@@ -4,7 +4,6 @@
  */
 
 pub mod defaults;
-pub mod experimental;
 
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 
@@ -210,9 +209,6 @@ pub struct Config {
 
     /// Whether to attempt graph saturation after all prunes.
     saturate_after_prune: bool,
-
-    /// Experimental fields.
-    experimental_insert_retry: Option<experimental::InsertRetry>,
 }
 
 trait ToNonZeroUsize {
@@ -333,7 +329,6 @@ impl Config {
             max_minibatch_par,
             intra_batch_candidates,
             saturate_after_prune,
-            experimental_insert_retry: builder.insert_retry,
         };
         Ok(config)
     }
@@ -380,10 +375,6 @@ impl Config {
 
     pub fn saturate_after_prune(&self) -> bool {
         self.saturate_after_prune
-    }
-
-    pub fn experimental_insert_retry(&self) -> Option<&experimental::InsertRetry> {
-        self.experimental_insert_retry.as_ref()
     }
 
     //---------------//
@@ -579,9 +570,6 @@ pub struct Builder {
     max_minibatch_par: Option<usize>,
     intra_batch_candidates: Option<IntraBatchCandidates>,
     saturate_after_prune: Option<bool>,
-
-    /// Experimental additions.
-    insert_retry: Option<experimental::InsertRetry>,
 }
 
 impl Builder {
@@ -623,7 +611,6 @@ impl Builder {
             max_minibatch_par: None,
             intra_batch_candidates: None,
             saturate_after_prune: None,
-            insert_retry: None,
         }
     }
 
@@ -709,12 +696,6 @@ impl Builder {
     /// Configure whether the adjacency lists are saturated after every pruning step.
     pub fn saturate_after_prune(&mut self, to_saturate: bool) -> &mut Self {
         self.saturate_after_prune = Some(to_saturate);
-        self
-    }
-
-    /// Enable the experimental insert retry algorithm.
-    pub fn insert_retry(&mut self, insert_retry: experimental::InsertRetry) -> &mut Self {
-        self.insert_retry = Some(insert_retry);
         self
     }
 
@@ -825,7 +806,6 @@ mod tests {
             config.saturate_after_prune(),
             defaults::SATURATE_AFTER_PRUNE
         );
-        assert!(config.experimental_insert_retry().is_none());
     }
 
     #[test]
@@ -1217,22 +1197,6 @@ mod tests {
 
             assert_eq!(config.saturate_after_prune(), i);
         }
-    }
-
-    #[test]
-    fn test_experimental() {
-        let retry = experimental::InsertRetry::new(
-            NonZeroU32::new(3).unwrap(),
-            NonZeroU32::new(10).unwrap(),
-            true,
-        );
-        let config = Builder::new_with(10, SLACK, 10, PruneKind::TriangleInequality, |b| {
-            b.insert_retry(retry.clone());
-        })
-        .build()
-        .unwrap();
-
-        assert_eq!(config.experimental_insert_retry().unwrap(), &retry);
     }
 
     //------------//
