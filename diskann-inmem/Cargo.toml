@@ -81,6 +81,7 @@ integration-test = [
     "dep:anyhow",
     "dep:rand",
     "diskann-utils/testing",
+    "diskann-benchmark-runner/testing",
 ]
 
 # `diskann` has some built-in algorithms for batch routine that use `tokio` for task
