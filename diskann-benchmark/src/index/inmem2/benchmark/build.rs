@@ -32,7 +32,10 @@ use diskann_vector::{self as dv};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    index::inmem2::Index,
+    index::inmem2::{
+        common::{RegressionCheck, RegressionOptions},
+        Index,
+    },
     utils::{nz, progress::Progress},
 };
 
@@ -522,20 +525,26 @@ impl Tolerance {
         let dto::Tolerance { build_time } = *raw;
         Self { build_time }
     }
+}
 
-    pub(in crate::index::inmem2) fn check(&self, old: &Stats, new: &Stats) -> Report {
+impl RegressionCheck<Stats> for Tolerance {
+    fn regression_check(&self, old: &Stats, new: &Stats, options: RegressionOptions) -> Report {
         let Self { build_time } = self;
+        let RegressionOptions { timed } = options;
+
         let mut builder = Report::builder();
         builder.push("vectors", Report::equal(old.inserted, new.inserted));
-        builder.push(
-            "build_time (s)",
-            Report::lower_is_better(
-                build_time,
-                old.total_time.as_seconds(),
-                new.total_time.as_seconds(),
-                FmtSpec::new().with_precision(3),
-            ),
-        );
+        if timed {
+            builder.push(
+                "build_time (s)",
+                Report::lower_is_better(
+                    build_time,
+                    old.total_time.as_seconds(),
+                    new.total_time.as_seconds(),
+                    FmtSpec::new().with_precision(3),
+                ),
+            );
+        }
         builder.finish()
     }
 }

@@ -84,7 +84,7 @@ pub(in crate::index::inmem2) mod dto {
     #[serde(deny_unknown_fields)]
     pub(in crate::index::inmem2) struct Streaming {
         pub(super) build: inmem2::benchmark::build::dto::Config,
-        pub(super) search: inmem2::benchmark::knn::dto::StreamingKnn,
+        pub(super) search: inmem2::benchmark::search::knn::dto::StreamingKnn,
         pub(super) runbook: RunBook,
     }
 
@@ -92,7 +92,7 @@ pub(in crate::index::inmem2) mod dto {
         pub(in crate::index::inmem2) fn example() -> Self {
             Self {
                 build: inmem2::benchmark::build::dto::Config::example(),
-                search: inmem2::benchmark::knn::dto::StreamingKnn::example(),
+                search: inmem2::benchmark::search::knn::dto::StreamingKnn::example(),
                 runbook: RunBook::example(),
             }
         }
@@ -198,7 +198,7 @@ impl std::fmt::Display for RunBook {
 #[derive(Debug)]
 pub(in crate::index::inmem2) struct Streaming {
     build: inmem2::benchmark::build::Config,
-    search: inmem2::benchmark::knn::Plan,
+    search: inmem2::benchmark::search::knn::Plan,
     runbook: RunBook,
 }
 
@@ -295,7 +295,7 @@ impl FromRawWith for Streaming {
 
         let runbook = RunBook::from_raw_with(runbook, checker)?;
         let build = inmem2::benchmark::build::Config::from_raw(build, runbook.data.distance())?;
-        let search = inmem2::benchmark::knn::Plan::from_streaming(search)?;
+        let search = inmem2::benchmark::search::knn::Plan::from_streaming(search)?;
 
         Ok(Self {
             runbook,
@@ -381,7 +381,7 @@ impl<T> Runner<T> {
 pub(in crate::index::inmem2) struct Engine<'a, R> {
     build: inmem2::benchmark::build::Engine<R>,
     num_threads: NonZeroUsize,
-    search: &'a inmem2::benchmark::knn::Plan,
+    search: &'a inmem2::benchmark::search::knn::Plan,
 }
 
 impl<R> Engine<'_, R> {
@@ -580,7 +580,7 @@ impl std::fmt::Display for DeleteStats {
 #[derive(Debug, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::index::inmem2) enum Step {
-    Search(inmem2::benchmark::knn::Stats),
+    Search(inmem2::benchmark::search::knn::Stats),
     Insert(inmem2::benchmark::build::Stats),
     Replace {
         delete: DeleteStats,

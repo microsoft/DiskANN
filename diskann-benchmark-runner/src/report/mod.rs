@@ -147,6 +147,17 @@ impl Report {
         Check::equal(old, new).into()
     }
 
+    /// Assert that either
+    ///
+    /// * `old` and `new` are both `None`.
+    /// * `old` and `new` are both `Some` and the contained values are equal.
+    pub fn options_equal<T>(old: Option<T>, new: Option<T>) -> Self
+    where
+        T: std::fmt::Display + Serialize + PartialEq + 'static,
+    {
+        Check::options_equal(old, new).into()
+    }
+
     /// Construct a new [`Report`] using [`tolerance::EqualWithTolerance`].
     ///
     /// ```
@@ -768,6 +779,45 @@ impl Check {
             Self::new(Equal(old))
         } else {
             Self::new(NotEqual { old, new })
+        }
+    }
+
+    /// Assert that either
+    ///
+    /// * `old` and `new` are both `None`.
+    /// * `old` and `new` are both `Some` and the contained values are equal.
+    ///
+    /// See also: [`Report::options_equal`].
+    pub fn options_equal<T>(old: Option<T>, new: Option<T>) -> Self
+    where
+        T: std::fmt::Display + Serialize + PartialEq + 'static,
+    {
+        enum Transition<T> {
+            Old(T),
+            New(T),
+        }
+
+        impl<T> std::fmt::Display for Transition<T>
+        where
+            T: std::fmt::Display,
+        {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Self::Old(value) => {
+                        write!(f, "old value was {} but new is missing", value)
+                    }
+                    Self::New(value) => {
+                        write!(f, "old value was missing but new is {}", value)
+                    }
+                }
+            }
+        }
+
+        match (old, new) {
+            (Some(old), Some(new)) => Self::equal(old, new),
+            (Some(old), None) => Self::error(Transition::Old(old)),
+            (None, Some(new)) => Self::error(Transition::New(new)),
+            (None, None) => Self::info("none"),
         }
     }
 

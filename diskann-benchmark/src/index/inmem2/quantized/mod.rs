@@ -12,6 +12,7 @@ use std::{io::Write, marker::PhantomData, sync::Arc};
 use diskann_benchmark_runner::{
     self as dbr,
     report::{Finished, Report},
+    utils::fmt::Delimit,
 };
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::{self, Matrix};
@@ -71,7 +72,7 @@ pub(super) mod dto {
     pub(in crate::index::inmem2) struct BuildAndSearch<Q> {
         pub(super) data: inmem2::common::dto::Data,
         pub(super) build: inmem2::benchmark::build::dto::Config,
-        pub(super) search: inmem2::benchmark::knn::dto::Knn,
+        pub(super) searches: Vec<inmem2::benchmark::search::dto::Search>,
         pub(super) quantizer: Q,
     }
 
@@ -80,7 +81,7 @@ pub(super) mod dto {
             Self {
                 data: inmem2::common::dto::Data::example(),
                 build: inmem2::benchmark::build::dto::Config::example(),
-                search: inmem2::benchmark::knn::dto::Knn::example(),
+                searches: inmem2::benchmark::search::dto::Search::examples(),
                 quantizer,
             }
         }
@@ -91,7 +92,7 @@ pub(super) mod dto {
 struct BuildAndSearch<Q> {
     data: inmem2::common::Data,
     build: inmem2::benchmark::build::Config,
-    search: inmem2::benchmark::knn::Knn,
+    searches: Vec<inmem2::benchmark::search::Search>,
     quantizer: Q,
     // The raw input.
     raw: serde_json::Value,
@@ -110,7 +111,7 @@ where
         let dto::BuildAndSearch {
             data,
             build,
-            search,
+            searches,
             quantizer,
         } = raw;
 
@@ -120,13 +121,13 @@ where
         }
 
         let build = inmem2::benchmark::build::Config::from_raw(build, data.distance())?;
-        let search = inmem2::benchmark::knn::Knn::from_raw_with(search, checker)?;
+        let searches = Vec::<_>::from_raw_with(&*searches, checker)?;
         let quantizer = Q::from_raw(quantizer, data.distance())?;
 
         Ok(Self {
             data,
             build,
-            search,
+            searches,
             quantizer,
             raw: serde_json::to_value(raw)?,
         })
@@ -141,7 +142,7 @@ where
         let Self {
             data,
             build,
-            search,
+            searches,
             quantizer,
             raw: _,
         } = self;
@@ -150,7 +151,10 @@ where
 
         kv.push("data", &data);
         kv.push("build", &build);
-        kv.push("search", &search);
+
+        let searches = Delimit::new(searches.iter(), "\n");
+        kv.push("searches", &searches);
+
         let quantizer_key = format!("quantizer ({})", Q::KIND);
         kv.push(&quantizer_key, &quantizer);
         kv.fmt(f)
@@ -227,7 +231,7 @@ where
             data,
             &input.data,
             &input.build,
-            &input.search,
+            &input.searches,
             output,
         )
     }
@@ -239,9 +243,11 @@ fn run_quantized(
     dataset: Arc<rowmajor::Owned<f32>>,
     data: &inmem2::common::Data,
     build: &inmem2::benchmark::build::Config,
-    search: &inmem2::benchmark::knn::Knn,
+    searches: &[inmem2::benchmark::search::Search],
     output: &mut dyn dbr::Output,
 ) -> anyhow::Result<inmem2::benchmark::BuildAndSearchStats> {
+    use crate::index::inmem2::benchmark::search::{Results, Search};
+
     let start = diskann::graph::StartPointStrategy::Medoid.compute(dataset.as_view())?;
     let config = di::repr::Quantized::config(
         backend,
@@ -257,7 +263,22 @@ fn run_quantized(
 
     // Run benchmarks.
     let build = engine.build(dataset, Some(output))?;
-    let search = search.search::<f32, _>(engine.index(), Some(output))?;
+    let search = searches
+        .iter()
+        .map(|s| -> anyhow::Result<Results> {
+            let results: Results = match s {
+                Search::Knn(knn) => knn.search::<f32, _>(engine.index(), Some(output))?.into(),
+                Search::FilteredInline(inline) => inline
+                    .search::<f32, _>(engine.index(), Some(output))?
+                    .into(),
+                Search::FilteredMultihop(multihop) => multihop
+                    .search::<f32, _>(engine.index(), Some(output))?
+                    .into(),
+            };
+
+            Ok(results)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     Ok(inmem2::benchmark::BuildAndSearchStats { build, search })
 }

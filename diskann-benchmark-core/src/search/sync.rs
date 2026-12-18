@@ -5,9 +5,12 @@
 
 //! A synchronous, Rayon-based version of [`crate::search`].
 //!
-//! One large difference between this and the asynchronous API is the looser lifetime
-//! requirements on implementations of [`Search`]. [`super::Search`] must be `'static` to be
-//! passed between Tokio tasks whereas the synchronous API does not have this limitation.
+//! A large difference between this and the asynchronous API is the execution model.
+//! The synchronous [`Search`] trait receives by mutable reference, using [`Search::split_at`]
+//! to partition the query space across multiple threads. This allows, amongst other things,
+//! inplace operation on mutable slices.
+//!
+//! Additionally, `Search` is not required to be `'static`.
 
 use std::num::NonZeroUsize;
 
@@ -17,7 +20,7 @@ use diskann_utils::{
     future::AsyncFriendly,
     views::rowmajor::{self, MatrixMut},
 };
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
 
 use crate::{
     internal,
@@ -36,7 +39,7 @@ use crate::{
 ///
 /// This trait is used in conjunction with [`search`] and [`search_all`]. See the
 /// documentation of those methods for more details.
-pub trait Search: Sync {
+pub trait Search: Send + Sized {
     /// The identifier for the type returned by search. These are canonically the
     /// unique IDs associated with indexed vectors.
     type Id: Id;
@@ -60,13 +63,50 @@ pub trait Search: Sync {
     /// Perform a search for the query identified by `index` using `parameters`. The
     /// results must be written into `buffer`. Customized output is returned.
     fn search<O>(
-        &self,
+        &mut self,
         parameters: &Self::Parameters,
         buffer: &mut O,
         index: usize,
     ) -> ANNResult<Self::Output>
     where
         O: graph::SearchOutputBuffer<Self::Id> + Send;
+
+    /// Divide the searcher into to at an index.
+    ///
+    /// The first will search over the queries in positions `[0, mid)` (excluding `mid`
+    /// itself) and the second will contain all queries in positions
+    /// `[mid, self.num_queries())` (excluding `num_queries` itself).
+    ///
+    /// Both returned searches should keep the same query order and number their queries
+    /// beginning at 0. Either may be empty.
+    ///
+    /// It may be assumed that `mid <= self.num_queries()`.
+    fn split_at(self, mid: usize) -> ANNResult<(Self, Self)>;
+}
+
+/// Construct a [`Search`] to be further partitioned for multi-threaded work.
+///
+/// This is used in the grouped search methods [`search_all`] and [`search_all_with`].
+pub trait MakeSearch {
+    /// See: [`Search::Id`].
+    type Id: Id;
+
+    /// See: [`Search::Parameters`].
+    type Parameters: Sync + Clone;
+
+    /// See: [`Search::Output`].
+    type Output: AsyncFriendly;
+
+    /// The type of the [`Search`] created.
+    type Search<'a>: Search<Id = Self::Id, Parameters = Self::Parameters, Output = Self::Output>
+    where
+        Self: 'a;
+
+    /// Create a new [`Search`].
+    ///
+    /// Each time this is called, the yielded searcher should be fresh so that multiple
+    /// repititions of search yield meaningful results.
+    fn make_search(&mut self) -> Self::Search<'_>;
 }
 
 ///////////////
@@ -86,14 +126,29 @@ pub trait Search: Sync {
 ///
 /// [`search_all`], [`search_all_with`].
 pub fn search<S>(
-    search: &S,
+    search: S,
     parameters: &S::Parameters,
     ntasks: NonZeroUsize,
 ) -> anyhow::Result<SearchResults<S::Id, S::Output>>
 where
     S: Search,
 {
-    let results = search_inner::<S::Id>(&Bundle::new(search, parameters), ntasks)?;
+    // Partition the searcher.
+    let mut current = search;
+    let mut searchers = Vec::new();
+    for range in async_tools::PartitionIter::new(current.num_queries(), ntasks) {
+        let (first, rest) = current.split_at(range.len())?;
+        searchers.push(Bundle::new(first, parameters));
+        current = rest;
+    }
+
+    // Run search over the partitions.
+    let mut inner: Vec<_> = searchers
+        .iter_mut()
+        .map(|x| -> &mut dyn SearchInner<S::Id> { x })
+        .collect();
+
+    let results = search_inner(&mut inner)?;
     Ok(SearchResults::new(results))
 }
 
@@ -104,16 +159,16 @@ where
 ///
 /// [`search`], [`search_all_with`].
 pub fn search_all<S, Itr, A>(
-    object: &S,
+    factory: S,
     parameters: Itr,
     aggregator: A,
 ) -> anyhow::Result<Vec<A::Output>>
 where
-    S: Search,
+    S: MakeSearch,
     Itr: IntoIterator<Item = Run<S::Parameters>>,
     A: Aggregate<S::Parameters, S::Id, S::Output>,
 {
-    search_all_with(object, parameters, aggregator, identity)
+    search_all_with(factory, parameters, aggregator, identity)
 }
 
 fn identity<T>(x: T) -> T {
@@ -130,13 +185,13 @@ fn identity<T>(x: T) -> T {
 ///
 /// [`search`], [`search_all`].
 pub fn search_all_with<S, Itr, A>(
-    object: &S,
+    mut factory: S,
     parameters: Itr,
     mut aggregator: A,
     mut on_builder: impl FnMut(rayon::ThreadPoolBuilder) -> rayon::ThreadPoolBuilder,
 ) -> anyhow::Result<Vec<A::Output>>
 where
-    S: Search,
+    S: MakeSearch,
     Itr: IntoIterator<Item = Run<S::Parameters>>,
     A: Aggregate<S::Parameters, S::Id, S::Output>,
 {
@@ -147,7 +202,11 @@ where
         let reps: usize = run.setup().reps.into();
         let raw = (0..reps)
             .map(|_| -> anyhow::Result<_> {
-                pool.install(|| search(object, run.parameters(), run.setup().tasks))
+                let searcher = factory.make_search();
+                let parameters = run.parameters();
+                let num_tasks = run.setup().tasks;
+
+                pool.install(move || search(searcher, parameters, num_tasks))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
@@ -162,36 +221,25 @@ where
 ///////////
 
 /// The inner search method is only parameterized by the ID type to minimize monomorphization.
-fn search_inner<I>(
-    search: &dyn SearchInner<Id = I>,
-    ntasks: NonZeroUsize,
-) -> anyhow::Result<BatchResultsInner<I>>
+fn search_inner<I>(search: &mut [&mut dyn SearchInner<I>]) -> anyhow::Result<BatchResultsInner<I>>
 where
     I: Id,
 {
     let start = std::time::Instant::now();
-    let num_queries = search.num_queries();
-    let task_results = (0..ntasks.get())
-        .into_par_iter()
-        .map(|task| -> anyhow::Result<_> {
-            let range = async_tools::partition(num_queries, ntasks, task)?;
-            Ok(search.search_batch(range)?)
-        })
+    let task_results = search
+        .par_iter_mut()
+        .map(|s| -> anyhow::Result<_> { Ok(s.search_batch()?) })
         .collect::<anyhow::Result<_>>()?;
 
     let end_to_end_latency: MicroSeconds = start.elapsed().into();
     Ok(BatchResultsInner::new(end_to_end_latency, task_results))
 }
 
-trait SearchInner: Sync {
-    type Id: Id;
-
-    fn num_queries(&self) -> usize;
-
-    fn search_batch(
-        &self,
-        range: std::ops::Range<usize>,
-    ) -> ANNResult<SearchResultsInner<Self::Id>>;
+trait SearchInner<I>: Send
+where
+    I: Id,
+{
+    fn search_batch(&mut self) -> ANNResult<SearchResultsInner<I>>;
 }
 
 #[derive(Debug)]
@@ -199,7 +247,7 @@ struct Bundle<'a, T>
 where
     T: Search,
 {
-    search: &'a T,
+    search: T,
     parameters: &'a T::Parameters,
 }
 
@@ -207,27 +255,26 @@ impl<'a, T> Bundle<'a, T>
 where
     T: Search,
 {
-    fn new(search: &'a T, parameters: &'a T::Parameters) -> Self {
+    fn new(search: T, parameters: &'a T::Parameters) -> Self {
         Self { search, parameters }
     }
 
     fn search_batch_fixed(
-        &self,
-        range: std::ops::Range<usize>,
+        &mut self,
         num_ids: NonZeroUsize,
     ) -> ANNResult<SearchResultsInner<T::Id>> {
-        let mut lengths = Vec::with_capacity(range.len());
-        let mut ids =
-            rowmajor::Owned::try_from_fn(range.len(), num_ids.into(), |_| T::Id::default())?;
+        let len = self.search.num_queries();
+        let mut lengths = Vec::with_capacity(len);
+        let mut ids = rowmajor::Owned::try_from_fn(len, num_ids.into(), |_| T::Id::default())?;
 
-        let mut latencies = Vec::<MicroSeconds>::with_capacity(range.len());
-        let mut outputs = Vec::<T::Output>::with_capacity(range.len());
+        let mut latencies = Vec::<MicroSeconds>::with_capacity(len);
+        let mut outputs = Vec::<T::Output>::with_capacity(len);
 
-        for (ids, index) in std::iter::zip(ids.rows_mut(), range) {
+        for (position, ids) in ids.rows_mut().enumerate() {
             let mut buffer = internal::buffer::Buffer::slice(ids);
 
             let start = std::time::Instant::now();
-            let output = self.search.search(self.parameters, &mut buffer, index)?;
+            let output = self.search.search(self.parameters, &mut buffer, position)?;
             lengths.push(buffer.current_len());
 
             latencies.push(start.elapsed().into());
@@ -242,22 +289,23 @@ where
     }
 
     fn search_batch_dynamic(
-        &self,
-        range: std::ops::Range<usize>,
+        &mut self,
         hint: Option<NonZeroUsize>,
     ) -> ANNResult<SearchResultsInner<T::Id>> {
-        let mut ids = Vec::with_capacity(range.len());
-        let mut latencies = Vec::<MicroSeconds>::with_capacity(range.len());
-        let mut outputs = Vec::<T::Output>::with_capacity(range.len());
+        let len = self.search.num_queries();
+
+        let mut ids = Vec::with_capacity(len);
+        let mut latencies = Vec::<MicroSeconds>::with_capacity(len);
+        let mut outputs = Vec::<T::Output>::with_capacity(len);
 
         let hint = hint.map(|i| i.into()).unwrap_or(0);
 
-        for index in range {
+        for position in 0..len {
             let mut these_ids = Vec::with_capacity(hint);
             let mut buffer = internal::buffer::Buffer::vector(&mut these_ids);
 
             let start = std::time::Instant::now();
-            let output = self.search.search(self.parameters, &mut buffer, index)?;
+            let output = self.search.search(self.parameters, &mut buffer, position)?;
             latencies.push(start.elapsed().into());
 
             ids.push(these_ids);
@@ -272,23 +320,14 @@ where
     }
 }
 
-impl<S> SearchInner for Bundle<'_, S>
+impl<S> SearchInner<S::Id> for Bundle<'_, S>
 where
     S: Search,
 {
-    type Id = S::Id;
-
-    fn num_queries(&self) -> usize {
-        self.search.num_queries()
-    }
-
-    fn search_batch(
-        &self,
-        range: std::ops::Range<usize>,
-    ) -> ANNResult<SearchResultsInner<Self::Id>> {
+    fn search_batch(&mut self) -> ANNResult<SearchResultsInner<S::Id>> {
         match self.search.id_count(self.parameters) {
-            IdCount::Fixed(num_ids) => self.search_batch_fixed(range, num_ids),
-            IdCount::Dynamic(hint) => self.search_batch_dynamic(range, hint),
+            IdCount::Fixed(num_ids) => self.search_batch_fixed(num_ids),
+            IdCount::Dynamic(hint) => self.search_batch_dynamic(hint),
         }
     }
 }
@@ -303,63 +342,167 @@ mod tests {
 
     use std::{
         marker::PhantomData,
-        sync::{
-            MutexGuard,
-            atomic::{AtomicUsize, Ordering::Relaxed},
-        },
     };
+
+    use diskann::neighbor::Neighbor;
 
     use crate::search::{
         Setup,
-        api::tests::{Aggregator, IdHash, TestSearch},
     };
 
-    #[derive(Debug)]
-    struct SyncNotSend<'a> {
-        calls: &'a AtomicUsize,
-        _not_send: PhantomData<MutexGuard<'a, ()>>,
+    fn hash(x: usize) -> usize {
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = std::hash::DefaultHasher::new();
+        x.hash(&mut hasher);
+        hasher.finish() as usize
     }
 
-    impl<'a> SyncNotSend<'a> {
-        fn new(calls: &'a AtomicUsize) -> Self {
+    const DYNAMIC_UNBOUNDED_LIMIT: usize = 10;
+
+    fn count_upper_bound(count: IdCount) -> usize {
+        match count {
+            IdCount::Fixed(value) => value.get(),
+            IdCount::Dynamic(_) => DYNAMIC_UNBOUNDED_LIMIT,
+        }
+    }
+
+    // Create a vector of the number of IDs to populate for each query.
+    fn make_counts(count: IdCount, num_queries: usize) -> Vec<usize> {
+        match count {
+            IdCount::Fixed(fixed) => vec![fixed.get(); num_queries],
+            IdCount::Dynamic(_) => {
+                (0..num_queries).map(|q| hash(q) % DYNAMIC_UNBOUNDED_LIMIT).collect()
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct Searcher<'a> {
+        // The number of times a particular slot has been visited.
+        calls: &'a mut [usize],
+        // The number of items to return.
+        counts: &'a [usize],
+        // The ID count to return.
+        //
+        // This has some coupling with `counts` in that we expect `counts` to not exceed the
+        // upper bound provided by `id_count`.
+        id_count: IdCount,
+
+        _not_send: PhantomData<std::cell::Cell<()>>,
+    }
+
+    impl<'a> Searcher<'a> {
+        fn new(calls: &'a mut [usize], counts: &'a [usize], id_count: IdCount) -> Self {
+            let upper = count_upper_bound(id_count);
+            assert!(counts.iter().all(|&c| c <= upper));
             Self {
                 calls,
+                counts,
+                id_count,
                 _not_send: PhantomData,
             }
         }
     }
 
-    impl IdHash for SyncNotSend<'_> {
-        fn id_hash(&self, a: usize, b: usize) -> usize {
-            self.calls.fetch_add(1, Relaxed);
-            crate::search::api::tests::hash(a, b)
-        }
-    }
-
-    impl Search for TestSearch<SyncNotSend<'_>> {
-        type Id = String;
-        type Parameters = IdCount;
+    impl Search for Searcher<'_> {
+        type Id = usize;
+        type Parameters = usize;
         type Output = usize;
 
         fn num_queries(&self) -> usize {
-            <TestSearch<SyncNotSend<'_>>>::num_queries(self)
+            self.counts.len()
         }
 
-        fn id_count(&self, parameters: &IdCount) -> IdCount {
-            *parameters
+        fn id_count(&self, _: &usize) -> IdCount {
+            self.id_count
         }
 
         fn search<O>(
-            &self,
-            params: &IdCount,
+            &mut self,
+            base: &usize,
             buffer: &mut O,
             index: usize,
         ) -> ANNResult<Self::Output>
         where
             O: graph::SearchOutputBuffer<Self::Id> + Send,
         {
-            Ok(self.search_inner(params, buffer, index))
+            let count = self.counts[index];
+            let set = buffer.extend((0..count).map(|i| Neighbor::new(i + base, i as f32)));
+            assert_eq!(set, count);
+            self.calls[index] += 1;
+            Ok(count)
         }
+
+        fn split_at(self, mid: usize) -> ANNResult<(Self, Self)> {
+            let (calls_lo, calls_hi) = self.calls.split_at_mut(mid);
+            let (counts_lo, counts_hi) = self.counts.split_at(mid);
+
+            Ok((
+                Self::new(calls_lo, counts_lo, self.id_count),
+                Self::new(calls_hi, counts_hi, self.id_count),
+            ))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Maker<'a> {
+        calls: &'a mut [usize],
+        counts: &'a [usize],
+        id_count: IdCount,
+    }
+
+    impl<'a> Maker<'a> {
+        fn new(calls: &'a mut [usize], counts: &'a [usize], id_count: IdCount) -> Self {
+            Self {
+                calls,
+                counts,
+                id_count,
+            }
+        }
+    }
+
+    impl MakeSearch for Maker<'_> {
+        type Id = usize;
+        type Parameters = usize;
+        type Output = usize;
+        type Search<'a>
+            = Searcher<'a>
+        where
+            Self: 'a;
+
+        fn make_search(&mut self) -> Self::Search<'_> {
+            Searcher::new(self.calls, self.counts, self.id_count)
+        }
+    }
+
+    fn check_calls(calls: &[usize], expected: usize) {
+        for (i, calls) in calls.iter().enumerate() {
+            assert_eq!(*calls, expected, "calls mismatch at index {}", i);
+        }
+    }
+
+    fn check_results(counts: &[usize], base: usize, mut results: SearchResults<usize, usize>) {
+        let num_queries = counts.len();
+
+        assert_eq!(results.latencies().len(), num_queries);
+        assert_eq!(results.latencies_mut().len(), num_queries);
+
+        let rows = results.ids().as_rows();
+        assert_eq!(rows.nrows(), num_queries);
+        for (i, count) in counts.iter().enumerate() {
+            let row = rows.row(i);
+            assert_eq!(row.len(), *count, "incorrect length for output row {}", i);
+
+            for (j, id) in row.iter().enumerate() {
+                assert_eq!(*id, j + base, "mismatch for query {} at position {}", i, j);
+            }
+        }
+
+        assert_eq!(results.output(), counts);
+
+        let output = results.take_output();
+        assert_eq!(output, counts);
     }
 
     // This test sweeps across a wide variety of threads, tasks, and behavior.
@@ -367,10 +510,7 @@ mod tests {
     // We use hashing to generate deterministic but non-uniform results.
     #[test]
     fn test_search() {
-        let calls = AtomicUsize::new(0);
         for num_queries in [3, 4, 5] {
-            let searcher = TestSearch::new(num_queries, SyncNotSend::new(&calls));
-
             for num_threads in 1..6 {
                 let pool = crate::rayon::runtime(NonZeroUsize::new(num_threads).unwrap()).unwrap();
 
@@ -381,16 +521,64 @@ mod tests {
                         IdCount::Dynamic(Some(NonZeroUsize::new(4).unwrap())),
                         IdCount::Dynamic(None),
                     ] {
+                        let mut calls = vec![0usize; num_queries];
+                        let counts = make_counts(id_count, num_queries);
+                        let base = 7;
+
                         let results = pool
-                            .install(|| search(&searcher, &id_count, num_tasks))
+                            .install(|| {
+                                search(
+                                    Searcher::new(&mut calls, &counts, id_count),
+                                    &base,
+                                    num_tasks,
+                                )
+                            })
                             .unwrap();
 
-                        searcher.check(&id_count, results);
+                        check_calls(&calls, 1);
+                        check_results(&counts, base, results);
                     }
                 }
             }
         }
-        assert_ne!(calls.load(Relaxed), 0);
+    }
+
+    #[derive(Debug)]
+    struct Aggregator<'a> {
+        // The expected number of results per-query.
+        counts: &'a [usize],
+        // A count for the number of times `aggregate` was called.
+        called: &'a mut usize,
+    }
+
+    impl<'a> Aggregator<'a> {
+        fn new(counts: &'a [usize], called: &'a mut usize) -> Self {
+            Self { counts, called }
+        }
+    }
+
+    impl Aggregate<usize, usize, usize> for Aggregator<'_> {
+        type Output = usize;
+
+        fn aggregate(
+            &mut self,
+            run: Run<usize>,
+            results: Vec<SearchResults<usize, usize>>,
+        ) -> anyhow::Result<Self::Output> {
+            assert_eq!(
+                results.len(),
+                run.setup().reps.get(),
+                "the incorrect number of results was returned",
+            );
+
+            for result in results {
+                check_results(self.counts, *run.parameters(), result);
+            }
+
+            let count = *self.called;
+            *self.called += 1;
+            Ok(hash(count))
+        }
     }
 
     #[test]
@@ -401,73 +589,83 @@ mod tests {
             IdCount::Dynamic(None),
         ];
 
-        let seed = 0x2f1b462446d1f225;
-        let calls = AtomicUsize::new(0);
+        let bases = [1, 7, 11];
 
-        for num_queries in [3, 4, 5] {
-            let searcher = TestSearch::new(num_queries, SyncNotSend::new(&calls));
+        let reps = NonZeroUsize::new(2).unwrap();
 
-            let iter = itertools::iproduct!((1..6), (1..6), (2..3), counts,).map(
-                |(threads, tasks, reps, parameters)| {
-                    Run::new(
-                        parameters,
-                        Setup {
-                            threads: NonZeroUsize::new(threads).unwrap(),
-                            tasks: NonZeroUsize::new(tasks).unwrap(),
-                            reps: NonZeroUsize::new(reps).unwrap(),
+        for id_count in counts {
+            for num_queries in [3, 4, 5] {
+                let iter = itertools::iproduct!((1..6), (1..6), bases).map(
+                    |(threads, tasks, parameters)| {
+                        Run::new(
+                            parameters,
+                            Setup {
+                                threads: NonZeroUsize::new(threads).unwrap(),
+                                tasks: NonZeroUsize::new(tasks).unwrap(),
+                                reps,
+                            },
+                        )
+                    },
+                );
+
+                // `search_all`
+                {
+                    let mut aggregator_calls = 0usize;
+                    let mut calls = vec![0usize; num_queries];
+                    let counts = make_counts(id_count, num_queries);
+
+                    let aggregator = Aggregator::new(&counts, &mut aggregator_calls);
+
+                    let len = iter.size_hint().0;
+                    let results = search_all(
+                        Maker::new(&mut calls, &counts, id_count),
+                        iter.clone(),
+                        aggregator,
+                    )
+                    .unwrap();
+
+                    assert_eq!(results.len(), len);
+                    assert_eq!(aggregator_calls, len);
+
+                    for (i, r) in results.into_iter().enumerate() {
+                        assert_eq!(r, hash(i), "mismatch for result {}", i);
+                    }
+
+                    check_calls(&calls, len * reps.get());
+                }
+
+                // `search_all_with`
+                {
+                    let mut aggregator_calls = 0usize;
+                    let mut calls = vec![0usize; num_queries];
+                    let counts = make_counts(id_count, num_queries);
+
+                    let aggregator = Aggregator::new(&counts, &mut aggregator_calls);
+
+                    let len = iter.size_hint().0;
+                    let mut builder_calls = 0usize;
+                    let results = search_all_with(
+                        Maker::new(&mut calls, &counts, id_count),
+                        iter,
+                        aggregator,
+                        |b| {
+                            builder_calls += 1;
+                            b
                         },
                     )
-                },
-            );
+                    .unwrap();
 
-            // `search_all`
-            {
-                let mut called = 0usize;
-                let aggregator = Aggregator::new(&searcher, seed, &mut called);
+                    assert_eq!(results.len(), len);
+                    assert_eq!(aggregator_calls, len);
+                    assert_eq!(builder_calls, len);
 
-                let len = iter.size_hint().0;
-                let results = search_all(&searcher, iter.clone(), aggregator).unwrap();
+                    for (i, r) in results.into_iter().enumerate() {
+                        assert_eq!(r, hash(i), "mismatch for result {}", i);
+                    }
 
-                assert_eq!(results.len(), len);
-                assert_eq!(called, len);
-
-                for (i, r) in results.into_iter().enumerate() {
-                    assert_eq!(
-                        r,
-                        crate::search::api::tests::hash(seed, i),
-                        "mismatch for result {}",
-                        i
-                    );
-                }
-            }
-
-            // `search_all_with`
-            {
-                let mut called = 0usize;
-                let aggregator = Aggregator::new(&searcher, seed, &mut called);
-
-                let len = iter.size_hint().0;
-                let mut builder_calls = 0usize;
-                let results = search_all_with(&searcher, iter, aggregator, |b| {
-                    builder_calls += 1;
-                    b
-                })
-                .unwrap();
-
-                assert_eq!(results.len(), len);
-                assert_eq!(called, len);
-                assert_eq!(builder_calls, len);
-
-                for (i, r) in results.into_iter().enumerate() {
-                    assert_eq!(
-                        r,
-                        crate::search::api::tests::hash(seed, i),
-                        "mismatch for result {}",
-                        i
-                    );
+                    check_calls(&calls, len * reps.get());
                 }
             }
         }
-        assert_ne!(calls.load(Relaxed), 0);
     }
 }

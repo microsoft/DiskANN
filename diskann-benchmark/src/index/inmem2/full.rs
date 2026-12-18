@@ -8,7 +8,10 @@ use std::io::Write;
 use diskann_benchmark_runner::{
     self as dbr,
     report::Finished,
-    utils::{datatype::AsDataType, fmt::Quote},
+    utils::{
+        datatype::AsDataType,
+        fmt::{Delimit, Quote},
+    },
 };
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::Matrix;
@@ -42,7 +45,7 @@ mod dto {
     pub(super) struct BuildAndSearch {
         pub(super) data: inmem2::common::dto::Data,
         pub(super) build: inmem2::benchmark::build::dto::Config,
-        pub(super) search: inmem2::benchmark::knn::dto::Knn,
+        pub(super) searches: Vec<inmem2::benchmark::search::dto::Search>,
     }
 
     impl BuildAndSearch {
@@ -50,7 +53,7 @@ mod dto {
             Self {
                 data: inmem2::common::dto::Data::example(),
                 build: inmem2::benchmark::build::dto::Config::example(),
-                search: inmem2::benchmark::knn::dto::Knn::example(),
+                searches: inmem2::benchmark::search::dto::Search::examples(),
             }
         }
     }
@@ -64,7 +67,7 @@ mod dto {
 struct BuildAndSearch {
     data: inmem2::common::Data,
     build: inmem2::benchmark::build::Config,
-    search: inmem2::benchmark::knn::Knn,
+    searches: Vec<inmem2::benchmark::search::Search>,
     // The raw input.
     raw: serde_json::Value,
 }
@@ -79,17 +82,17 @@ impl FromRawWith for BuildAndSearch {
         let dto::BuildAndSearch {
             data,
             build,
-            search,
+            searches,
         } = raw;
 
         let data = inmem2::common::Data::from_raw_with(data, checker.as_deref_mut())?;
         let build = inmem2::benchmark::build::Config::from_raw(build, data.distance())?;
-        let search = inmem2::benchmark::knn::Knn::from_raw_with(search, checker)?;
+        let searches = Vec::<_>::from_raw_with(&*searches, checker)?;
 
         Ok(Self {
             data,
             build,
-            search,
+            searches,
             raw: serde_json::to_value(raw)?,
         })
     }
@@ -100,13 +103,15 @@ impl std::fmt::Display for BuildAndSearch {
         let Self {
             data,
             build,
-            search,
+            searches,
             raw: _,
         } = self;
         let mut kv = dbr::utils::fmt::KeyValue::new();
         kv.push("data", &data);
         kv.push("build", &build);
-        kv.push("search", &search);
+
+        let searches = Delimit::new(searches.iter(), "\n");
+        kv.push("searches", &searches);
         write!(f, "{}", kv)
     }
 }
@@ -172,6 +177,8 @@ where
         _checkpoint: dbr::Checkpoint<'_>,
         mut output: &mut dyn dbr::Output,
     ) -> anyhow::Result<Self::Output> {
+        use crate::index::inmem2::benchmark::search::{Results, Search};
+
         writeln!(output, "{}\n", input)?;
 
         // Load data.
@@ -188,7 +195,23 @@ where
 
         let engine = input.build.engine(config)?;
         let build = engine.build(data, Some(output))?;
-        let search = input.search.search::<T, _>(engine.index(), Some(output))?;
+        let search = input
+            .searches
+            .iter()
+            .map(|s| -> anyhow::Result<Results> {
+                let results: Results = match s {
+                    Search::Knn(knn) => knn.search::<T, _>(engine.index(), Some(output))?.into(),
+                    Search::FilteredInline(inline) => {
+                        inline.search::<T, _>(engine.index(), Some(output))?.into()
+                    }
+                    Search::FilteredMultihop(multihop) => multihop
+                        .search::<T, _>(engine.index(), Some(output))?
+                        .into(),
+                };
+
+                Ok(results)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         Ok(Self::Output { build, search })
     }
