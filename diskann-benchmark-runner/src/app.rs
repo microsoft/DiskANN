@@ -57,13 +57,11 @@
 //! 3. Validate the tolerance file with `check verify`.
 //! 4. Compare the two output files with `check run`.
 
-use std::{io::Write, path::PathBuf};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
 use crate::{
-    internal,
-    jobs::Jobs,
     output::Output,
     registry,
     runner::{Sink, Source},
@@ -185,7 +183,7 @@ impl App {
     pub fn run(
         &self,
         registry: &registry::Registry,
-        mut output: &mut dyn Output,
+        output: &mut dyn Output,
     ) -> anyhow::Result<()> {
         match &self.command {
             // The CLI ensures that `describe` and `all` are mutually exclusive.
@@ -203,8 +201,7 @@ impl App {
                 crate::runner::Benchmarks::print(*all).run(registry, output)?;
             }
             Commands::Skeleton => {
-                writeln!(output, "Skeleton input file:")?;
-                writeln!(output, "{}", Jobs::example()?)?;
+                (crate::runner::Skeleton).run(output)?;
             }
             // Run the benchmarks
             Commands::Run {
@@ -236,20 +233,10 @@ impl App {
         &self,
         check: &Check,
         registry: &registry::Registry,
-        mut output: &mut dyn Output,
+        output: &mut dyn Output,
     ) -> anyhow::Result<()> {
         match check {
-            Check::Skeleton => {
-                let message = "Skeleton tolerance file.\n\n\
-                               Each tolerance is paired with an input that is structurally\n\
-                               matched with an entry in the corresponding `--input-file`.\n\n\
-                               This allow a single tolerance entry to be applied to multiple\n\
-                               benchmark runs as long as this structural mapping is unambiguous.\n";
-
-                writeln!(output, "{}", message)?;
-                writeln!(output, "{}", internal::regression::Raw::example())?;
-                Ok(())
-            }
+            Check::Skeleton => (crate::runner::check::Skeleton).run(output),
             Check::Tolerances { describe } => {
                 let runner = match describe {
                     Some(name) => crate::runner::check::Tolerances::describe(name),
@@ -344,6 +331,7 @@ mod tests {
 
     use std::{
         ffi::OsString,
+        io::Write,
         path::{Path, PathBuf},
     };
 

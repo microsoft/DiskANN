@@ -199,10 +199,10 @@ mod tests {
     }
 
     fn check_results(
-        result: anyhow::Result<dbr::runner::Results>,
+        result: anyhow::Result<dbr::testing::Results>,
         expected_success: bool,
         feature: &str,
-    ) -> Option<dbr::runner::Results> {
+    ) -> Option<dbr::testing::Results> {
         match result {
             Ok(results) => {
                 if expected_success {

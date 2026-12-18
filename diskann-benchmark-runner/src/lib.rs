@@ -12,6 +12,9 @@ mod internal;
 mod jobs;
 mod result;
 
+// NOTE: If this module becomes public, revisit the `Results` reexport in `testing`.
+mod runner;
+
 pub mod app;
 pub mod files;
 pub mod input;
@@ -19,9 +22,6 @@ pub mod output;
 pub mod registry;
 pub mod report;
 pub mod utils;
-
-#[doc(hidden)]
-pub mod runner;
 
 pub use app::App;
 pub use benchmark::Benchmark;
