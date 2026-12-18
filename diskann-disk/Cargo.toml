@@ -25,12 +25,10 @@ diskann-linalg = { workspace = true }
 diskann-quantization = { workspace = true, features = ["rayon"] }
 
 # Shared dependencies from main diskann crate
-anyhow.workspace = true
 bincode.workspace = true
 bytemuck.workspace = true
 byteorder.workspace = true
 cfg-if.workspace = true
-futures-util = { workspace = true, default-features = false }
 hashbrown.workspace = true
 half = { workspace = true, features = ["bytemuck", "num-traits"] }
 rand.workspace = true
@@ -38,7 +36,6 @@ rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tracing.workspace = true
-vfs = { workspace = true }
 
 # Optional dependencies
 opentelemetry = { workspace = true, optional = true }
@@ -66,7 +63,6 @@ features = [
 
 [dev-dependencies]
 rstest.workspace = true
-tempfile.workspace = true
 vfs.workspace = true
 diskann-providers = { workspace = true, default-features = false, features = [
     "testing",
@@ -76,7 +72,6 @@ diskann-utils = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["full"] }
 criterion.workspace = true
 gungraun.workspace = true
-diskann = { workspace = true }
 approx.workspace = true
 proptest.workspace = true
 
