@@ -180,6 +180,7 @@ impl App {
         Self { command }
     }
 
+    /// Run the application using the registered inputs and benchmarks.
     pub fn run(
         &self,
         registry: &registry::Registry,

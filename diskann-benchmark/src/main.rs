@@ -202,12 +202,11 @@ mod tests {
         result: anyhow::Result<dbr::testing::Results>,
         expected_success: bool,
         feature: &str,
-    ) -> Option<dbr::testing::Results> {
+    ) {
         match result {
             Ok(results) => {
                 if expected_success {
                     assert!(!results.is_empty(), "empty benchmarks should not be run");
-                    Some(results)
                 } else {
                     panic!("test for feature {feature} succeeded when success was not expected");
                 }
@@ -218,7 +217,6 @@ mod tests {
                 } else {
                     // Ensure that the formatted error message contains the requested feature.
                     assert_contains!(format!("{err:#}"), format!("\"{feature}\""));
-                    None
                 }
             }
         }
@@ -314,7 +312,7 @@ mod tests {
     /// Returns [`tempfile::TempDir`] to keep the temporary directory alive in the caller's
     /// context.
     ///
-    /// FIXME: This is embarassing
+    /// FIXME: This is embarrassing
     #[cfg(feature = "bftree")]
     fn run_bftree_save_roundtrip(
         mut raw: serde_json::Value,

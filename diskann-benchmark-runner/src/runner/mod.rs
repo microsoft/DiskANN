@@ -72,7 +72,7 @@ impl Results {
 // Inputs //
 //--------//
 
-/// List the kind of input formats available for ingestion.
+/// List or describe the registered input formats.
 #[derive(Debug)]
 pub(crate) struct Inputs<'a> {
     inner: InputInner<'a>,
@@ -81,8 +81,7 @@ pub(crate) struct Inputs<'a> {
 impl<'a> Inputs<'a> {
     /// Print the registered inputs.
     ///
-    /// If `all == true`, then print all inputs including those that are feature gated will
-    /// be printed.
+    /// If `all` is `true`, include feature-gated inputs.
     pub(crate) fn print(all: bool) -> Self {
         Self {
             inner: InputInner::Print { all },
@@ -157,7 +156,6 @@ impl<'a> Inputs<'a> {
                         describe
                     )?;
                     writeln!(output, "{}", serde_json::to_string_pretty(&repr)?)?;
-                    return Ok(());
                 } else {
                     writeln!(output, "No input found for \"{}\"", describe)?;
                 }
@@ -178,17 +176,16 @@ enum InputInner<'a> {
 // Benchmarks //
 //------------//
 
-/// List the availble benchmarks.
+/// List the registered benchmarks.
 #[derive(Debug)]
 pub(crate) struct Benchmarks {
     all: bool,
 }
 
 impl Benchmarks {
-    /// Print the registered inputs.
+    /// Print the registered benchmarks.
     ///
-    /// If `all == true`, then print all inputs including those that are feature gated will
-    /// be printed.
+    /// If `all` is `true`, include feature-gated benchmarks.
     pub(crate) fn print(all: bool) -> Self {
         Self { all }
     }
@@ -288,7 +285,7 @@ impl<'a> Run<'a> {
     /// Resolve relative `search_directories` entries against `root`.
     ///
     /// Absolute entries, search order, and `output_directory` are unchanged.
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn with_search_root(mut self, root: &'a Path) -> Self {
         self.search_root = Some(root);
         self

@@ -207,6 +207,7 @@ impl<'a> Run<'a> {
     /// Resolve relative `search_directories` entries in the benchmark input against `root`.
     ///
     /// Absolute entries, search order, and `output_directory` are unchanged.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn with_search_root(mut self, root: &'a Path) -> Self {
         self.search_root = Some(root);
         self
