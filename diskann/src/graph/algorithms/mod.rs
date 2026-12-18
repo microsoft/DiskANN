@@ -31,6 +31,9 @@ pub mod inplace_delete;
 
 pub mod batch;
 
+#[cfg(test)]
+mod tests;
+
 /// Statistics collected during a search operation.
 ///
 /// This struct provides detailed metrics about the search process, including
@@ -122,27 +125,43 @@ where
     let mut neighbors =
         Vec::with_capacity(accessor.max_degree_hint().map(|v| v.get()).unwrap_or(32));
 
-    while scratch.best.has_notvisited_node() && !accessor.terminate_early() {
-        scratch.beam_nodes.clear();
-
-        while scratch.beam_nodes.len() < beam_width.get()
-            && let Some(closest_node) = scratch.best.closest_notvisited()
-        {
-            search_record.record(closest_node, scratch.hops, scratch.cmps);
-            scratch.beam_nodes.push(*closest_node.id());
+    let mut width = beam_width.get();
+    loop {
+        let pending = accessor.has_pending();
+        let candidates = scratch.best.has_notvisited_node();
+        if width != 0 && candidates && accessor.terminate_early() {
+            width = 0;
+        }
+        if !pending && (width == 0 || !candidates) {
+            break;
         }
 
-        neighbors.clear();
+        // closest_notvisited marks its result visited. Leave unused slots in the queue
+        // so that neighbors from this expansion can outrank them on the next iteration.
+        let mut consumed = 0;
+        let ids = std::iter::from_fn(|| {
+            let next = scratch.best.closest_notvisited()?;
+            search_record.record(next, scratch.hops, scratch.cmps);
+            consumed += 1;
+            Some(*next.id())
+        })
+        .take(width);
+
         accessor
             .expand_beam(
-                scratch.beam_nodes.iter().copied(),
+                ids,
                 glue::NotInMut::new(&mut scratch.visited),
                 |id, distance| neighbors.push(Neighbor::new(id, distance)),
             )
             .await?;
 
+        if !pending && consumed == 0 {
+            return Err(crate::ANNError::message(
+                "expand_beam consumed no candidates and had no pending work",
+            ));
+        }
         scratch.cmps += neighbors.len() as u32;
-        scratch.hops += scratch.beam_nodes.len() as u32;
+        scratch.hops += consumed;
 
         // The predicate ensures that the contents of `neighbors` are unique.
         //

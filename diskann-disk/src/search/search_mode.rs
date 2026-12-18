@@ -21,11 +21,14 @@ pub type SearchPredicate<'a> = Box<dyn Fn(&u32) -> bool + Send + Sync + 'a>;
 
 /// Top-level disk search mode.
 ///
-/// Three variants encode the algorithm + filter combination:
+/// Variants encode the algorithm and filter combination:
 ///
 /// * `FlatScan` — brute-force linear scan, with or without an inline filter.
 /// * `Graph` — plain greedy beam search; the optional filter is applied as a
 ///   hard post-filter during reranking (no traversal-time effect).
+/// * `PipelinedGraph` — the same greedy traversal as `Graph`, with an accessor
+///   that refills free I/O slots and expands completed reads without waiting for
+///   the entire beam. The optional hard post-filter is applied during reranking.
 /// * `InlineFilter` — label-filtered graph search; the predicate is consulted
 ///   at visit time (not just during rerank). `adaptive_l = Some(_)` grows the
 ///   beam mid-search if the observed match specificity is low.
@@ -39,6 +42,10 @@ pub enum SearchMode<'a> {
     },
 
     Graph {
+        filter: Option<SearchPredicate<'a>>,
+    },
+
+    PipelinedGraph {
         filter: Option<SearchPredicate<'a>>,
     },
 
@@ -81,6 +88,23 @@ impl<'a> SearchMode<'a> {
         F: Fn(&u32) -> bool + Send + Sync + 'a,
     {
         Self::Graph {
+            filter: Some(Box::new(predicate)),
+        }
+    }
+
+    /// PipeANN-Dyn fine-grained pipelined graph search with dynamic in-flight
+    /// concurrency; no filter.
+    pub fn pipelined_graph() -> Self {
+        Self::PipelinedGraph { filter: None }
+    }
+
+    /// PipeANN-Dyn pipelined graph search with a hard post-filter applied
+    /// during reranking.
+    pub fn pipelined_graph_filtered<F>(predicate: F) -> Self
+    where
+        F: Fn(&u32) -> bool + Send + Sync + 'a,
+    {
+        Self::PipelinedGraph {
             filter: Some(Box::new(predicate)),
         }
     }
@@ -178,6 +202,21 @@ mod tests {
                 assert!(!p(&6));
             }
             _ => panic!("expected Graph with filter"),
+        }
+    }
+
+    #[test]
+    fn pipelined_graph_constructors() {
+        let mode = SearchMode::pipelined_graph();
+        assert!(matches!(mode, SearchMode::PipelinedGraph { filter: None }));
+
+        let filtered = SearchMode::pipelined_graph_filtered(|id| *id == 9);
+        match &filtered {
+            SearchMode::PipelinedGraph { filter: Some(p) } => {
+                assert!(p(&9));
+                assert!(!p(&8));
+            }
+            _ => panic!("expected PipelinedGraph with filter"),
         }
     }
 

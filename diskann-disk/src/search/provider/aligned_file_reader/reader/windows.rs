@@ -6,13 +6,16 @@ use std::{ptr, thread, time::Duration};
 
 use diskann::{ANNError, ANNResult};
 
-use crate::search::provider::aligned_file_reader::{
-    A512, AlignedRead,
-    platform::{
-        DWORD, FileHandle, IOCompletionPort, IOContext, OVERLAPPED, ULONG_PTR,
-        get_queued_completion_status, read_file_to_slice,
+use crate::{
+    error::{ErrorKind, diskann_error},
+    search::provider::aligned_file_reader::{
+        A512, AlignedRead,
+        platform::{
+            DWORD, FileHandle, IOCompletionPort, IOContext, OVERLAPPED, ULONG_PTR,
+            get_queued_completion_status, read_file_to_slice,
+        },
+        traits::AlignedFileReader,
     },
-    traits::AlignedFileReader,
 };
 
 pub const MAX_IO_CONCURRENCY: usize = 128;
@@ -29,18 +32,36 @@ pub const ASYNC_IO_COMPLETION_CHECK_INTERVAL: Duration = Duration::from_micros(5
 /// cargo bench --bench bench_main -p diskann -- --baseline prior_to_change
 pub struct WindowsAlignedFileReader {
     io_context: IOContext,
+    // Heap-pinned OVERLAPPED slots so each slot's pointer stays stable across `submit_read`
+    // and `wait_any` (IOCP returns the exact `OVERLAPPED*` passed to `ReadFile`).
+    overlapped_slots: Box<[OVERLAPPED]>,
 }
+
+// SAFETY: All I/O methods require `&mut self`, so `overlapped_slots` is never accessed
+// concurrently by multiple Rust threads.
+unsafe impl Send for WindowsAlignedFileReader {}
+// SAFETY: `&WindowsAlignedFileReader` exposes no interior mutability over `overlapped_slots`.
+unsafe impl Sync for WindowsAlignedFileReader {}
 
 impl WindowsAlignedFileReader {
     pub fn new(fname: &str) -> ANNResult<Self> {
         let mut io_context = IOContext::new();
         tracing::debug!("Creating file handle for {}", fname);
+        // SAFETY: `FileHandle::new` opens `fname` read-only with overlapped direct I/O.
         io_context.file_handle = unsafe { FileHandle::new(fname) }?;
 
         // Create a io completion port for the file handle, later it will be used to get the completion status.
         io_context.io_completion_port = IOCompletionPort::new(&io_context.file_handle, None, 0, 0)?;
 
-        Ok(WindowsAlignedFileReader { io_context })
+        // SAFETY: Win32 `OVERLAPPED` is a POD struct where all-zero is a valid initial state.
+        let overlapped_slots =
+            vec![unsafe { std::mem::zeroed::<OVERLAPPED>() }; MAX_IO_CONCURRENCY]
+                .into_boxed_slice();
+
+        Ok(WindowsAlignedFileReader {
+            io_context,
+            overlapped_slots,
+        })
     }
 }
 
@@ -54,9 +75,6 @@ impl AlignedFileReader for WindowsAlignedFileReader {
     fn read(&mut self, read_requests: &mut [AlignedRead<u8, A512>]) -> ANNResult<()> {
         let n_requests = read_requests.len();
         let n_batches = n_requests.div_ceil(MAX_IO_CONCURRENCY);
-        let ctx = &self.io_context;
-        let mut overlapped_in_out =
-            vec![unsafe { std::mem::zeroed::<OVERLAPPED>() }; MAX_IO_CONCURRENCY];
 
         for batch_idx in 0..n_batches {
             let batch_start = MAX_IO_CONCURRENCY * batch_idx;
@@ -65,9 +83,18 @@ impl AlignedFileReader for WindowsAlignedFileReader {
             for j in 0..batch_size {
                 let req = &mut read_requests[batch_start + j];
                 let offset = req.offset();
-                let os = &mut overlapped_in_out[j];
+                let os = &mut self.overlapped_slots[j];
 
-                unsafe { read_file_to_slice(&ctx.file_handle, req.aligned_buf_mut(), os, offset) }?;
+                // SAFETY: `req`'s buffer and `self.overlapped_slots[j]` stay live and unmoved
+                // until all `batch_size` completions are reaped in the loop below.
+                unsafe {
+                    read_file_to_slice(
+                        &self.io_context.file_handle,
+                        req.aligned_buf_mut(),
+                        os,
+                        offset,
+                    )
+                }?;
             }
 
             let mut n_read: DWORD = 0;
@@ -75,9 +102,10 @@ impl AlignedFileReader for WindowsAlignedFileReader {
             let mut completion_key: ULONG_PTR = 0;
             let mut lp_os: *mut OVERLAPPED = ptr::null_mut();
             while n_complete < batch_size as u64 {
+                // SAFETY: `io_completion_port` is valid and all out-pointers are stack-owned.
                 match unsafe {
                     get_queued_completion_status(
-                        &ctx.io_completion_port,
+                        &self.io_context.io_completion_port,
                         &mut n_read,
                         &mut completion_key,
                         &mut lp_os,
@@ -97,6 +125,65 @@ impl AlignedFileReader for WindowsAlignedFileReader {
         }
 
         Ok(())
+    }
+
+    unsafe fn submit_read(
+        &mut self,
+        slot_id: usize,
+        offset: u64,
+        buf: *mut u8,
+        len: usize,
+    ) -> ANNResult<()> {
+        if slot_id >= self.overlapped_slots.len() {
+            return Err(diskann_error!(
+                ErrorKind::IndexError,
+                "slot_id {slot_id} exceeds MAX_IO_CONCURRENCY ({MAX_IO_CONCURRENCY})"
+            ));
+        }
+        // SAFETY: Upheld by the `AlignedFileReader::submit_read` trait contract.
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+        let os = &mut self.overlapped_slots[slot_id] as *mut OVERLAPPED;
+        // SAFETY: `os` points into heap-pinned `self.overlapped_slots` and `slot_id` is idle.
+        unsafe { read_file_to_slice(&self.io_context.file_handle, slice, os, offset) }?;
+        Ok(())
+    }
+
+    fn wait_any(&mut self) -> ANNResult<usize> {
+        let mut n_read: DWORD = 0;
+        let mut completion_key: ULONG_PTR = 0;
+        let mut lp_os: *mut OVERLAPPED = ptr::null_mut();
+        loop {
+            // SAFETY: `io_completion_port` is valid and all out-pointers are stack-owned.
+            match unsafe {
+                get_queued_completion_status(
+                    &self.io_context.io_completion_port,
+                    &mut n_read,
+                    &mut completion_key,
+                    &mut lp_os,
+                    IO_COMPLETION_TIMEOUT,
+                )
+            } {
+                Ok(true) => {
+                    let base = self.overlapped_slots.as_ptr() as usize;
+                    let completed = lp_os as usize;
+                    let stride = std::mem::size_of::<OVERLAPPED>();
+                    if completed >= base
+                        && (completed - base).is_multiple_of(stride)
+                        && (completed - base) / stride < self.overlapped_slots.len()
+                    {
+                        return Ok((completed - base) / stride);
+                    }
+                    return Err(diskann_error!(
+                        ErrorKind::IndexError,
+                        "IOCP returned an OVERLAPPED pointer outside WindowsAlignedFileReader slots"
+                    ));
+                }
+                Ok(false) => {
+                    thread::sleep(ASYNC_IO_COMPLETION_CHECK_INTERVAL);
+                }
+                Err(error) => return Err(ANNError::from(error)),
+            }
+        }
     }
 }
 
@@ -300,6 +387,52 @@ mod tests {
 
         let result = reader.read(&mut []);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_pipelined_submit_and_wait_any() {
+        let mut reader = WindowsAlignedFileReader::new(&test_index_path()).unwrap();
+        let read_length = DEFAULT_DISK_SECTOR_LEN;
+        let num_slots = 6;
+        let mut aligned_mem =
+            Poly::broadcast(0u8, read_length * num_slots, AlignedAllocator::A512).unwrap();
+
+        for slot in 0..num_slots {
+            let offset = (slot * read_length) as u64;
+            let buf_ptr = unsafe { aligned_mem.as_mut_ptr().add(slot * read_length) };
+            // SAFETY: `aligned_mem` is 512-byte aligned, each slot is disjoint, and
+            // `aligned_mem` stays live until all `num_slots` completions are reaped below.
+            unsafe {
+                reader
+                    .submit_read(slot, offset, buf_ptr, read_length)
+                    .unwrap();
+            }
+        }
+        reader.flush_submissions().unwrap();
+
+        let mut seen = vec![false; num_slots];
+        for _ in 0..num_slots {
+            let done_slot = reader.wait_any().unwrap();
+            assert!(
+                !seen[done_slot],
+                "duplicate completion for slot {done_slot}"
+            );
+            seen[done_slot] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
+
+        let mut file = File::open(test_index_path()).unwrap();
+        for slot in 0..num_slots {
+            let mut expected = vec![0u8; read_length];
+            file.seek(SeekFrom::Start((slot * read_length) as u64))
+                .unwrap();
+            file.read_exact(&mut expected).unwrap();
+            assert_eq!(
+                expected.as_slice(),
+                &aligned_mem[slot * read_length..(slot + 1) * read_length],
+                "pipelined read mismatch at slot {slot}"
+            );
+        }
     }
 
     fn reconstruct_disk_meta(buffer: &[u8]) -> Vec<u64> {

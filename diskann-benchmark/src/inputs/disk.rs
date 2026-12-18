@@ -93,6 +93,8 @@ impl AdaptiveL {
 pub(crate) struct DiskSearchMode {
     pub(crate) is_flat_search: bool,
     #[serde(default)]
+    pub(crate) pipelined: bool,
+    #[serde(default)]
     pub(crate) adaptive_l: Option<AdaptiveL>,
 }
 
@@ -114,32 +116,37 @@ impl DiskSearchMode {
 
         match (
             self.is_flat_search,
+            self.pipelined,
             has_vector_filters,
             post_processor,
             adaptive_l,
         ) {
-            (true, false, _, _) => SearchMode::flat(),
-            (true, true, _, _) => {
+            (true, _, false, _, _) => SearchMode::flat(),
+            (true, _, true, _, _) => {
                 SearchMode::flat_filtered(move |vid: &u32| vector_filter.contains(vid))
             }
-            (false, false, Some(TopkPostProcessor::DeterminantDiversity(params)), _) => {
+            (false, _, false, Some(TopkPostProcessor::DeterminantDiversity(params)), _) => {
                 SearchMode::diverse_graph(*params)
             }
-            (false, true, Some(TopkPostProcessor::DeterminantDiversity(params)), _) => {
+            (false, _, true, Some(TopkPostProcessor::DeterminantDiversity(params)), _) => {
                 SearchMode::diverse_graph_filtered(
                     move |vid: &u32| vector_filter.contains(vid),
                     *params,
                 )
             }
-            (false, false, None, Some(adaptive_l)) => {
+            (false, _, false, None, Some(adaptive_l)) => {
                 SearchMode::inline_filter(|_| true, Some(adaptive_l))
             }
-            (false, true, None, Some(adaptive_l)) => SearchMode::inline_filter(
+            (false, _, true, None, Some(adaptive_l)) => SearchMode::inline_filter(
                 move |vid: &u32| vector_filter.contains(vid),
                 Some(adaptive_l),
             ),
-            (false, false, None, None) => SearchMode::graph(),
-            (false, true, None, None) => {
+            (false, true, false, None, None) => SearchMode::pipelined_graph(),
+            (false, true, true, None, None) => {
+                SearchMode::pipelined_graph_filtered(move |vid: &u32| vector_filter.contains(vid))
+            }
+            (false, false, false, None, None) => SearchMode::graph(),
+            (false, false, true, None, None) => {
                 SearchMode::graph_filtered(move |vid: &u32| vector_filter.contains(vid))
             }
         }
@@ -149,6 +156,11 @@ impl DiskSearchMode {
         if let Some(adaptive_l) = self.adaptive_l.as_mut() {
             adaptive_l.validate(checker)?;
         }
+        if self.pipelined && (self.is_flat_search || self.adaptive_l.is_some()) {
+            anyhow::bail!(
+                "pipelined disk search cannot be combined with flat search or adaptive_l"
+            );
+        }
         Ok(())
     }
 }
@@ -156,7 +168,13 @@ impl DiskSearchMode {
 #[cfg(feature = "disk-index")]
 impl fmt::Display for DiskSearchMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let base = if self.is_flat_search { "flat" } else { "graph" };
+        let base = if self.is_flat_search {
+            "flat"
+        } else if self.pipelined {
+            "graph + pipeann-dyn"
+        } else {
+            "graph"
+        };
         if self.adaptive_l.is_some() {
             write!(f, "{} + adaptive-l", base)
         } else {
@@ -379,6 +397,7 @@ impl Example for DiskIndexOperation {
             #[cfg(feature = "disk-index")]
             search_mode: DiskSearchMode {
                 is_flat_search: false,
+                pipelined: false,
                 adaptive_l: None,
             },
             #[cfg(feature = "disk-index")]
