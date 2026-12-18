@@ -15,8 +15,6 @@ pub use disk_index_writer::DiskIndexWriter;
 
 pub mod quant;
 
-pub mod api;
-
 use std::io::{self, BufReader};
 
 use diskann_providers::storage::StorageReadProvider;
