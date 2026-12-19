@@ -36,6 +36,7 @@ pub(in crate::index::inmem2) mod dto {
     }
 }
 
+/// Paths to the data and query labels in `diskann-label-filter`'s JSONL format.
 #[derive(Debug)]
 struct Labels {
     queries: InputFile,
