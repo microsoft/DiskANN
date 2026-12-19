@@ -93,7 +93,7 @@ pub(in crate::index::inmem2) mod dto {
     inmem2::benchmark::search::dto_tolerance!();
 }
 
-/// Parameters for a single instance of inlint filtered search.
+/// Parameters for a single instance of multihop-filtered search.
 #[derive(Debug, Clone)]
 pub(in crate::index::inmem2) struct Parameters {
     multihop: graph::search::filtered::MultihopFilterSearch,
@@ -147,8 +147,7 @@ impl Parameters {
     }
 }
 
-/// A flattened and validated list of parameters for which a range of inline filter
-/// searches be run.
+/// A flattened and validated list of parameters for a range of multihop-filtered searches.
 #[derive(Debug)]
 pub(in crate::index::inmem2) struct Plan {
     sweep: Vec<dbc::search::Run<Parameters>>,
@@ -319,7 +318,7 @@ impl<'b> dbc::search::sync::MakeSearch for Searcher<'_, 'b> {
 // Multihop //
 //////////////
 
-/// A prepared Knn search with queries and groundtruth on disk.
+/// A prepared multihop-filtered search with queries and groundtruth on disk.
 #[derive(Debug)]
 pub(in crate::index::inmem2) struct Multihop {
     queries: InputFile,
