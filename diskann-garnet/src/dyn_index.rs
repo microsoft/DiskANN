@@ -7,6 +7,7 @@ use std::num::NonZeroUsize;
 
 use crate::{
     SearchResults,
+    future::poll_once,
     garnet::{Context, GarnetError, GarnetId, Term},
     provider::{GarnetProvider, GarnetProviderError},
 };
@@ -139,39 +140,36 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.run(async {
-            let _pending = self.reserve_external_id(id)?;
+        let _pending = self.reserve_external_id(id)?;
 
-            let data = bytemuck::cast_slice::<u8, T>(data);
-            let guard = self.set_element(context, id, (data, attrs))?;
-            let mut insert = self.insert_access(context, data)?;
-            algorithms::insert::insert(&mut insert, self.graph_config(), guard.id()).await?;
+        let data = bytemuck::cast_slice::<u8, T>(data);
+        let guard = self.set_element(context, id, (data, attrs))?;
+        let mut insert = self.insert_access(context, data)?;
 
-            guard.complete();
-            Ok(())
-        })
+        let work = algorithms::insert::insert(&mut insert, self.graph_config(), guard.id());
+        poll_once(work)?;
+
+        guard.complete();
+        Ok(())
     }
 
     fn set_attributes(&self, context: &Context, id: &GarnetId, data: &[u8]) -> ANNResult<()> {
         if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.run(async {
-            let _pending = self.reserve_external_id(id)?;
-            self.set_attributes(context, id, data)
-                .map_err(|error| error.into())
-        })
+        let _pending = self.reserve_external_id(id)?;
+        self.set_attributes(context, id, data)
+            .map_err(|error| error.into())
     }
 
     fn delete_attributes(&self, context: &Context, id: &GarnetId) -> ANNResult<()> {
         if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.run(async {
-            let _pending = self.reserve_external_id(id)?;
-            self.delete_attributes(context, id)
-                .map_err(|error| error.into())
-        })
+
+        let _pending = self.reserve_external_id(id)?;
+        self.delete_attributes(context, id)
+            .map_err(|error| error.into())
     }
 
     fn search_vector(
@@ -185,12 +183,11 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
 
-        self.run(async {
-            let query = bytemuck::cast_slice::<u8, T>(data);
-            let mut search = self.search_accessor(context, query)?;
-            let post_process = search.default_post_processor();
-            <_ as search::Search<_>>::search(params, &mut search, post_process, output).await
-        })
+        let query = bytemuck::cast_slice::<u8, T>(data);
+        let mut search = self.search_accessor(context, query)?;
+        let post_process = search.default_post_processor();
+        let future = <_ as search::Search<_>>::search(params, &mut search, post_process, output);
+        poll_once(future)
     }
 
     fn search_element(
@@ -203,15 +200,14 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.run(async {
-            // Look up internal ID
-            let iid = self.to_internal_id(context, id)?;
-            let data = self.get_full_vector(context, iid)?;
-            let mut search = self.search_accessor(context, &data)?;
-            let post_process = search.default_post_processor();
+        // Look up internal ID
+        let iid = self.to_internal_id(context, id)?;
+        let data = self.get_full_vector(context, iid)?;
+        let mut search = self.search_accessor(context, &data)?;
+        let post_process = search.default_post_processor();
 
-            <_ as search::Search<_>>::search(params, &mut search, post_process, output).await
-        })
+        let future = <_ as search::Search<_>>::search(params, &mut search, post_process, output);
+        poll_once(future)
     }
 
     fn filtered_search_vector(
@@ -224,18 +220,18 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         if !self.disable_import(context) {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
-        self.run(async {
-            let query = bytemuck::cast_slice::<u8, T>(data);
-            let mut search = self.search_accessor(context, query)?;
-            let post_process = search.default_post_processor();
-            <_ as search::FilteredSearch<_>>::filtered_search(
-                params,
-                &mut search,
-                post_process,
-                output,
-            )
-            .await
-        })
+
+        let query = bytemuck::cast_slice::<u8, T>(data);
+        let mut search = self.search_accessor(context, query)?;
+        let post_process = search.default_post_processor();
+        let future = <_ as search::FilteredSearch<_>>::filtered_search(
+            params,
+            &mut search,
+            post_process,
+            output,
+        );
+
+        poll_once(future)
     }
 
     fn filtered_search_element(
@@ -249,21 +245,20 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
         // Look up internal ID
-        self.run(async {
-            let iid = self.to_internal_id(context, id)?;
-            let data = self.get_full_vector(context, iid)?;
+        let iid = self.to_internal_id(context, id)?;
+        let data = self.get_full_vector(context, iid)?;
 
-            let mut search = self.search_accessor(context, &data)?;
-            let post_process = search.default_post_processor();
+        let mut search = self.search_accessor(context, &data)?;
+        let post_process = search.default_post_processor();
 
-            <_ as search::FilteredSearch<_>>::filtered_search(
-                params,
-                &mut search,
-                post_process,
-                output,
-            )
-            .await
-        })
+        let future = <_ as search::FilteredSearch<_>>::filtered_search(
+            params,
+            &mut search,
+            post_process,
+            output,
+        );
+
+        poll_once(future)
     }
 
     fn remove(&self, context: &Context, id: &GarnetId) -> ANNResult<()> {
@@ -293,24 +288,23 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         //    with inplace-delete. This is not a major concern since inplace-delete will not
         //    form edges to `id` - but this could result in silently dropping some otherwise
         //    valid edges.
-        self.run(async {
-            let _pending = self.reserve_external_id(id)?;
-            let internal_id = self.to_internal_id(context, id)?;
+        let _pending = self.reserve_external_id(id)?;
+        let internal_id = self.to_internal_id(context, id)?;
 
-            let kind = TwoHopAndOneHop {
-                replacements: REPLACEMENTS,
-            };
+        let kind = TwoHopAndOneHop {
+            replacements: REPLACEMENTS,
+        };
 
-            let mut access = self.inplace_delete_access(context)?;
-            let mut workspace = Workspace::new();
+        let mut access = self.inplace_delete_access(context)?;
+        let mut workspace = Workspace::new();
 
-            // Mark this entry as deleted. The inplace delete algorithm will be best-effort
-            // to patch around the delete.
-            self.delete(context, id)?;
-            workspace
-                .two_hop_and_one_hop(&mut access, &kind, self.graph_config(), internal_id)
-                .await
-        })
+        // Mark this entry as deleted. The inplace delete algorithm will be best-effort
+        // to patch around the delete.
+        self.delete(context, id)?;
+        let future =
+            workspace.two_hop_and_one_hop(&mut access, &kind, self.graph_config(), internal_id);
+
+        poll_once(future)
     }
 
     fn approximate_count(&self, context: &Context) -> ANNResult<u64> {

@@ -319,44 +319,6 @@ impl Drop for InsertGuard {
     }
 }
 
-/// `diskann-garnet` has a limited number of actual suspension points
-/// (e.g. [`GarnetProvider::reserve_external_id`]). While these still exist, an actual
-/// runtime is needed to support resumption.
-///
-/// Always creating a new owned runtime runs afoul of `tokio::test` since runtimes cannot
-/// be dropped in asynchronous contexts. While these suspension points still exist, we need
-/// a way to either use an owned runtime or a handle to the current, scoped runtime.
-///
-/// This enum provides that functionality. In release builds, the single variant enum has
-/// no overhead relative to the contained item. However in test builds, we have the
-/// capability of using the current runtime instead.
-#[derive(Debug)]
-pub(crate) enum Runtime {
-    Owned(tokio::runtime::Runtime),
-}
-
-impl Runtime {
-    /// Construct a new [`Runtime`] using [`tokio::runtime::Builder::new_current_thread`].
-    pub(crate) fn new_current_thread() -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        Self::Owned(runtime)
-    }
-
-    /// Run the future to completion, blocking the current thread.
-    ///
-    /// See: [`tokio::runtime::Runtime::block_on`].
-    fn block_on<F>(&self, fut: F) -> F::Output
-    where
-        F: core::future::Future,
-    {
-        match self {
-            Self::Owned(runtime) => runtime.block_on(fut),
-        }
-    }
-}
-
 /// The Garnet DataProvider implementation.
 pub(crate) struct GarnetProvider<T: VectorRepr> {
     /// Dimension of the full precision vectors
@@ -412,8 +374,6 @@ pub(crate) struct GarnetProvider<T: VectorRepr> {
     start_point_quant_cache: DashMap<u32, Poly<[u8], AlignToEight>, foldhash::fast::RandomState>,
     /// Free space map to track internal IDs
     fsm: Arc<FreeSpaceMap>,
-    /// Runtime used to execute futures.
-    runtime: Runtime,
     _phantom: PhantomData<T>,
 }
 
@@ -431,7 +391,6 @@ impl<T: VectorRepr> GarnetProvider<T> {
         graph_config: diskann::graph::Config,
         callbacks: Callbacks,
         context: &Context,
-        runtime: Runtime,
     ) -> Result<Self, GarnetProviderError> {
         let parallelism = std::thread::available_parallelism().unwrap().get() * 2;
         let id_buffer_pool =
@@ -681,17 +640,9 @@ impl<T: VectorRepr> GarnetProvider<T> {
             start_point_cache,
             start_point_quant_cache,
             neighbor_cache,
-            runtime,
             fsm: Arc::new(fsm),
             _phantom: PhantomData,
         })
-    }
-
-    pub(crate) fn run<F>(&self, fut: F) -> F::Output
-    where
-        F: core::future::Future,
-    {
-        self.runtime.block_on(fut)
     }
 
     /// Reserve `id` to prevent concurrent operations.
@@ -3049,7 +3000,7 @@ mod tests {
         },
         provider::{
             DEFAULT_START_POINT_ID, GarnetProvider, GarnetProviderError, QUANT_STATE_KEY,
-            RESERVATION_RETRY_LIMIT, Runtime,
+            RESERVATION_RETRY_LIMIT,
         },
         quantization::{GarnetQuantizer, Spherical1Bit},
         test_utils::{LOGS, Store, q8_state_with_identity_transform},
@@ -3080,7 +3031,6 @@ mod tests {
             graph_config(10, Metric::L2),
             store.callbacks(),
             &ctx,
-            Runtime::new_current_thread(),
         )
         .unwrap();
 
@@ -3458,7 +3408,6 @@ mod tests {
             graph_config(10, Metric::L2),
             ParallelContext::callbacks(),
             &ctx,
-            Runtime::new_current_thread(),
         )
         .unwrap();
         for (term, value) in [
@@ -4100,7 +4049,6 @@ mod tests {
             graph_config(10, Metric::L2),
             store.callbacks(),
             &ctx,
-            Runtime::new_current_thread(),
         )
         .unwrap();
 
@@ -4302,7 +4250,6 @@ mod tests {
                 graph_config(10, Metric::L2),
                 store.callbacks(),
                 &ctx,
-                Runtime::new_current_thread(),
             )
             .unwrap();
             let id = GarnetId::from(bytemuck::bytes_of(&42u32));
@@ -4435,7 +4382,6 @@ mod tests {
             graph_config(10, Metric::L2),
             store.callbacks(),
             &ctx,
-            Runtime::new_current_thread(),
         )
         .unwrap();
         provider.maybe_set_start_point(&ctx, &[1.0, -1.0]).unwrap();
@@ -4490,7 +4436,6 @@ mod tests {
                         graph_config(10, Metric::L2),
                         store.callbacks(),
                         &ctx,
-                        Runtime::new_current_thread(),
                     )
                     .unwrap()
                 };
@@ -4584,7 +4529,6 @@ mod tests {
                 graph_config(10, Metric::L2),
                 store.callbacks(),
                 &ctx,
-                Runtime::new_current_thread(),
             )
             .unwrap();
             let quantizer = provider.quantizer().unwrap();
@@ -4639,7 +4583,6 @@ mod tests {
                 graph_config(10, Metric::L2),
                 store.callbacks(),
                 &ctx,
-                Runtime::new_current_thread(),
             )
             .unwrap();
             let mut neighbors = [0u32; 11];
@@ -4704,7 +4647,6 @@ mod tests {
             config,
             callbacks,
             ctx,
-            Runtime::new_current_thread(),
         )
         .unwrap()
     }
@@ -4725,7 +4667,6 @@ mod tests {
                         graph_config(10, Metric::L2),
                         store.callbacks(),
                         &ctx,
-                        Runtime::new_current_thread(),
                     )
                     .unwrap()
                 };
