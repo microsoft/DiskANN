@@ -52,6 +52,7 @@ mod ffi_recall_tests;
 mod ffi_tests;
 mod fsm;
 mod garnet;
+mod oneshot;
 mod provider;
 mod quantization;
 #[cfg(test)]

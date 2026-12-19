@@ -48,13 +48,13 @@ use std::{
 };
 use strum::VariantArray;
 use thiserror::Error;
-use tokio::sync::watch;
 
 use crate::{
     SearchResults, VectorQuantType,
     alloc::AlignToEight,
     fsm::{FreeSpaceMap, FsmError},
     garnet::{Callbacks, Context, GarnetError, GarnetId, Term},
+    oneshot::Sender,
     quantization::{
         self, DynDistanceComputer, DynQueryComputer, GarnetQuantizer, GarnetQuantizerError,
     },
@@ -194,13 +194,44 @@ impl Drop for BackfillGuard {
 }
 
 pub(crate) struct ExternalIdGuard<'a> {
-    pending: &'a DashMap<u64, watch::Sender<()>, foldhash::fast::RandomState>,
+    pending: &'a DashMap<u64, Option<Sender>, foldhash::fast::RandomState>,
     id_hash: u64,
+}
+
+#[cfg(test)]
+impl ExternalIdGuard<'_> {
+    /// Wait until the requested number of receivers are waiting.
+    ///
+    /// The timeout provides a means of aborting if the test gets messed up and the requested
+    /// number of readers never materializes. Hitting the time out results in a panic.
+    fn until_waiting(&mut self, receivers: usize, timeout: std::time::Duration) {
+        if receivers == 0 {
+            return;
+        }
+
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(kv) = self.pending.get(&self.id_hash)
+                && let Some(sender) = kv.value()
+                && sender.estimate_number_of_receivers() >= receivers
+            {
+                return;
+            }
+
+            if std::time::Instant::now() > deadline {
+                panic!("timed out while waiting for {} receivers", receivers);
+            }
+
+            std::thread::yield_now();
+        }
+    }
 }
 
 impl Drop for ExternalIdGuard<'_> {
     fn drop(&mut self) {
-        self.pending.remove(&self.id_hash);
+        if let Some((_, Some(sender))) = self.pending.remove(&self.id_hash) {
+            sender.finish();
+        }
     }
 }
 
@@ -302,8 +333,6 @@ impl Drop for InsertGuard {
 #[derive(Debug)]
 pub(crate) enum Runtime {
     Owned(tokio::runtime::Runtime),
-    #[cfg(test)]
-    Handle(tokio::runtime::Handle),
 }
 
 impl Runtime {
@@ -315,14 +344,6 @@ impl Runtime {
         Self::Owned(runtime)
     }
 
-    /// Construct a new [`Runtime`] using a handle to the current [`tokio::runtime::Runtime`].
-    ///
-    /// See: [`tokio::runtime::Handle::current`].
-    #[cfg(test)]
-    fn in_current_runtime() -> Self {
-        Self::Handle(tokio::runtime::Handle::current())
-    }
-
     /// Run the future to completion, blocking the current thread.
     ///
     /// See: [`tokio::runtime::Runtime::block_on`].
@@ -332,8 +353,6 @@ impl Runtime {
     {
         match self {
             Self::Owned(runtime) => runtime.block_on(fut),
-            #[cfg(test)]
-            Self::Handle(handle) => handle.block_on(fut),
         }
     }
 }
@@ -355,7 +374,7 @@ pub(crate) struct GarnetProvider<T: VectorRepr> {
     graph_config: diskann::graph::Config,
     /// Garnet storage engine callbacks
     callbacks: Callbacks,
-    pending_external_ids: DashMap<u64, watch::Sender<()>, foldhash::fast::RandomState>,
+    pending_external_ids: DashMap<u64, Option<Sender>, foldhash::fast::RandomState>,
     /// The quantizer the index will use, or None if NOQUANT is used.
     quantizer: Option<Box<dyn GarnetQuantizer>>,
     /// Tracks whether the index is ready to operate fully quantized.
@@ -675,27 +694,47 @@ impl<T: VectorRepr> GarnetProvider<T> {
         self.runtime.block_on(fut)
     }
 
-    pub(crate) async fn reserve_external_id(
+    /// Reserve `id` to prevent concurrent operations.
+    ///
+    /// We avoid allocating in the common case by storing an `Option<Sender>` in the
+    /// `DashMap` with the following meaning:
+    ///
+    /// * No entry for `id` means the item is not reserved.
+    /// * An entry with `None` means `id` is reserved but there are no waiters. If a reserving
+    ///   thread seed `None`, it must replace it with `Some(Sender)`.
+    ///
+    ///   [`ExternalIdGuard`]'s drop logic will be correct in either case. With `None`, there
+    ///   are no waiters. With `Some`, the waiters will be notified.
+    /// * An entry with `Some(Sender)` needs to wait on the corresponding `Receiver`.
+    pub(crate) fn reserve_external_id(
         &self,
         id: &GarnetId,
     ) -> Result<ExternalIdGuard<'_>, GarnetProviderError> {
         let id_hash = self.pending_external_ids.hasher().hash_one(&id[..]);
         for retry in 0..=RESERVATION_RETRY_LIMIT {
-            let mut receiver = match self.pending_external_ids.entry(id_hash) {
+            let receiver = match self.pending_external_ids.entry(id_hash) {
                 dashmap::mapref::entry::Entry::Occupied(_) if retry == RESERVATION_RETRY_LIMIT => {
                     break;
                 }
-                dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().subscribe(),
+                // If occupied either enter the queue or register the thread as a waiter.
+                dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                    if let Some(sender) = entry.get() {
+                        sender.receiver()
+                    } else {
+                        let (sender, receiver) = crate::oneshot::channel();
+                        entry.insert(Some(sender));
+                        receiver
+                    }
+                }
                 dashmap::mapref::entry::Entry::Vacant(entry) => {
-                    let (sender, _) = watch::channel(());
-                    entry.insert(sender);
+                    entry.insert(None);
                     return Ok(ExternalIdGuard {
                         pending: &self.pending_external_ids,
                         id_hash,
                     });
                 }
             };
-            let _ = receiver.changed().await;
+            receiver.wait();
         }
         Err(GarnetProviderError::ReservationRetryLimit)
     }
@@ -2981,7 +3020,11 @@ mod tests {
         hash::BuildHasher,
         mem,
         ops::Range,
-        sync::{Arc, atomic::Ordering, mpsc},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -3821,11 +3864,7 @@ mod tests {
         let id_hash = provider.pending_external_ids.hasher().hash_one(&id[..]);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if provider
-                .pending_external_ids
-                .get(&id_hash)
-                .is_some_and(|sender| sender.receiver_count() > 0)
-            {
+            if provider.pending_external_ids.get(&id_hash).is_some() {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -4039,10 +4078,17 @@ mod tests {
         concurrent_insert_outcomes(true, true);
     }
 
-    #[tokio::test]
-    async fn pending_external_ids_serialize_and_wake_waiters() {
-        use std::{future::Future, pin::pin, task::Poll};
-
+    /// This test works by acquiring ownership of a particular ID, and then spawning around
+    /// [`RESERVATION_RETRY_LIMIT`] additional threads.
+    ///
+    /// We wait until all spawned threads are waiting before dropping the original owner.
+    /// The rest of the threads will then content on the same ID, with one thread winning
+    /// and the others losing on each round.
+    ///
+    /// In each round, we have to ensure that all the other threads are indeed waiting before
+    /// proceeding.
+    #[test]
+    fn external_id_reservation_retry_limit() {
         let store = Store::new();
         let ctx = Context::new(0);
         let provider = GarnetProvider::<f32>::new(
@@ -4054,113 +4100,90 @@ mod tests {
             graph_config(10, Metric::L2),
             store.callbacks(),
             &ctx,
-            Runtime::in_current_runtime(),
+            Runtime::new_current_thread(),
         )
         .unwrap();
-        let id = GarnetId::from(&b"same"[..]);
-        let other_id = GarnetId::from(&b"other"[..]);
-        let id_hash = provider.pending_external_ids.hasher().hash_one(&id[..]);
-        let receiver_count = || {
-            provider
-                .pending_external_ids
-                .get(&id_hash)
-                .unwrap()
-                .receiver_count()
-        };
-        // Reserve one ID and register two waiters; a different ID remains available.
-        let owner = provider.reserve_external_id(&id).await.unwrap();
-        assert_eq!(receiver_count(), 0);
-        let mut second = pin!(provider.reserve_external_id(&id));
-        let mut third = pin!(provider.reserve_external_id(&id));
-        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(second.as_mut().poll(&mut task).is_pending());
-        assert!(third.as_mut().poll(&mut task).is_pending());
-        assert_eq!(receiver_count(), 2);
-        drop(provider.reserve_external_id(&other_id).await.unwrap());
 
-        // Release owners in turn; only one waiter can hold the ID at a time.
-        drop(owner);
-        let Poll::Ready(Ok(second_owner)) = second.as_mut().poll(&mut task) else {
-            panic!("second waiter did not acquire the released ID");
-        };
-        assert!(third.as_mut().poll(&mut task).is_pending());
-        assert_eq!(receiver_count(), 1);
-        drop(second_owner);
-        drop(third.await.unwrap());
-        assert!(provider.pending_external_ids.is_empty());
-
-        // Cancelling a waiter removes its subscription without releasing the owner's ID.
-        let owner = provider.reserve_external_id(&id).await.unwrap();
-        let mut cancelled = Box::pin(provider.reserve_external_id(&id));
-        assert!(cancelled.as_mut().poll(&mut task).is_pending());
-        assert_eq!(receiver_count(), 1);
-        drop(cancelled);
-        assert_eq!(receiver_count(), 0);
-        drop(owner);
-        drop(provider.reserve_external_id(&id).await.unwrap());
-        assert!(provider.pending_external_ids.is_empty());
-    }
-
-    #[tokio::test]
-    async fn external_id_reservation_retry_limit() {
-        use std::{future::Future, pin::pin, task::Poll};
-
-        let store = Store::new();
-        let ctx = Context::new(0);
-        let provider = GarnetProvider::<f32>::new(
-            2,
-            VectorQuantType::NoQuant,
-            Metric::L2,
-            10,
-            DEFAULT_START_POINT_ID,
-            graph_config(10, Metric::L2),
-            store.callbacks(),
-            &ctx,
-            Runtime::in_current_runtime(),
-        )
-        .unwrap();
         let id = GarnetId::from(&b"contended"[..]);
-        let id_hash = provider.pending_external_ids.hasher().hash_one(&id[..]);
-        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
 
-        // Exercise both acquisition and continued contention on the final allowed retry.
-        for acquire_on_last_retry in [false, true] {
-            let mut owner = provider.reserve_external_id(&id).await.unwrap();
-            let mut waiter = pin!(provider.reserve_external_id(&id));
-            assert!(waiter.as_mut().poll(&mut task).is_pending());
+        let num_attempts = RESERVATION_RETRY_LIMIT + 1;
+        let workers = num_attempts + 1;
 
-            // Reacquire the ID before polling the waiter to force repeated contention.
-            for _ in 1..RESERVATION_RETRY_LIMIT {
-                drop(owner);
-                owner = provider.reserve_external_id(&id).await.unwrap();
-                assert!(waiter.as_mut().poll(&mut task).is_pending());
+        // Indicate which threads have succeeded in acquiring the ID guard.
+        let succeeded: Vec<AtomicBool> = std::iter::repeat_with(AtomicBool::default)
+            .take(workers)
+            .collect();
+
+        let worker = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let held = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    // If we fail to acquire ownership due to retry limit, this is fine.
+                    // We just don't mark the `succeeded` entry.
+                    let mut owner = match provider.reserve_external_id(&id) {
+                        Ok(owner) => owner,
+                        Err(GarnetProviderError::ReservationRetryLimit) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Err(err) => panic!("unexpected error: {err:?}"),
+                    };
+
+                    assert!(
+                        !held.swap(true, Ordering::Relaxed),
+                        "expected just one owner"
+                    );
+
+                    // This thread has now succeeded.
+                    let worker = worker.fetch_add(1, Ordering::Relaxed);
+
+                    let previous = succeeded[worker].swap(true, Ordering::Relaxed);
+                    assert!(!previous, "another thread set the slot for {worker}");
+
+                    // With this scheme, only up to `RESERVATION_RETRY_LIMIT` threads can
+                    // succeed. This keeps us from waiting unnecessarily for a thread that
+                    // is never going to finish.
+                    let timeout = Duration::from_secs(5);
+                    if worker < RESERVATION_RETRY_LIMIT {
+                        owner.until_waiting(num_attempts - worker, timeout);
+                    } else {
+                        let deadline = Instant::now() + timeout;
+                        while failed.load(Ordering::Relaxed) == 0 {
+                            assert!(Instant::now() < deadline, "timed out waiting for failure");
+                            thread::yield_now();
+                        }
+                    }
+
+                    held.swap(false, Ordering::Relaxed);
+
+                    // implicit `drop(owner)`
+                });
             }
+        });
 
-            drop(owner);
-            if acquire_on_last_retry {
-                let Poll::Ready(Ok(guard)) = waiter.as_mut().poll(&mut task) else {
-                    panic!("last reservation retry did not acquire the released ID");
-                };
-                drop(guard);
-            } else {
-                // Exhaustion removes the waiter but leaves the current owner's reservation.
-                let owner = provider.reserve_external_id(&id).await.unwrap();
-                assert!(matches!(
-                    waiter.as_mut().poll(&mut task),
-                    Poll::Ready(Err(GarnetProviderError::ReservationRetryLimit))
-                ));
-                assert_eq!(
-                    provider
-                        .pending_external_ids
-                        .get(&id_hash)
-                        .unwrap()
-                        .receiver_count(),
-                    0
-                );
-                drop(owner);
-            }
-            assert!(provider.pending_external_ids.is_empty());
-        }
+        let num_succeeded = succeeded
+            .iter()
+            .filter(|c| c.load(Ordering::Relaxed))
+            .count();
+
+        assert_eq!(
+            num_succeeded,
+            workers - 1,
+            "expected all but one thread to succeed",
+        );
+
+        assert!(provider.pending_external_ids.is_empty());
+
+        // Two different IDs can be held at a time.
+        let g0 = provider.reserve_external_id(&id).unwrap();
+        let g1 = provider
+            .reserve_external_id(&GarnetId::from(&b"uncontended"[..]))
+            .unwrap();
+
+        drop((g0, g1));
     }
 
     #[test]
@@ -4200,7 +4223,7 @@ mod tests {
             let internal_id = provider.to_internal_id(&ctx, &id).unwrap();
 
             // Hold the ID reservation and verify the mutation waits until it is released.
-            let owner = provider.run(provider.reserve_external_id(&id)).unwrap();
+            let owner = provider.reserve_external_id(&id).unwrap();
             thread::scope(|scope| {
                 let task = scope.spawn(|| match mutation {
                     Mutation::SetAttributes => {

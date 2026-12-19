@@ -140,7 +140,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
         self.run(async {
-            let _pending = self.reserve_external_id(id).await?;
+            let _pending = self.reserve_external_id(id)?;
 
             let data = bytemuck::cast_slice::<u8, T>(data);
             let guard = self.set_element(context, id, (data, attrs))?;
@@ -157,7 +157,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
         self.run(async {
-            let _pending = self.reserve_external_id(id).await?;
+            let _pending = self.reserve_external_id(id)?;
             self.set_attributes(context, id, data)
                 .map_err(|error| error.into())
         })
@@ -168,7 +168,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
             return Err(GarnetProviderError::Garnet(GarnetError::Write).into());
         }
         self.run(async {
-            let _pending = self.reserve_external_id(id).await?;
+            let _pending = self.reserve_external_id(id)?;
             self.delete_attributes(context, id)
                 .map_err(|error| error.into())
         })
@@ -294,7 +294,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         //    form edges to `id` - but this could result in silently dropping some otherwise
         //    valid edges.
         self.run(async {
-            let _pending = self.reserve_external_id(id).await?;
+            let _pending = self.reserve_external_id(id)?;
             let internal_id = self.to_internal_id(context, id)?;
 
             let kind = TwoHopAndOneHop {
