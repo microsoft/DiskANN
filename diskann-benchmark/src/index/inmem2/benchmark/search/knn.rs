@@ -13,9 +13,9 @@
 //! externally, [`Plan`] can be used to queue up a collection of operating points, with
 //! [`Plan::search`] running the parameter sweep.
 
-use std::{io::Write, num::NonZeroUsize, sync::Arc};
+use std::{io::Write, num::NonZeroUsize};
 
-use diskann::{utils::IntoUsize, ANNResult};
+use diskann::ANNResult;
 use diskann_benchmark_core::{self as dbc};
 use diskann_benchmark_runner::{
     self as dbr,
@@ -24,13 +24,18 @@ use diskann_benchmark_runner::{
         tolerance::{FmtSpec, MaxAbsoluteDecrease, MaxRelativeDecrease},
         Check, Report,
     },
-    utils::MicroSeconds,
+    utils::{nonempty, NonEmpty},
 };
 use diskann_inmem::{self as di};
 use diskann_utils::views::rowmajor::{self, Matrix};
 
 use crate::{
-    index::inmem2::{common::FromRawWith, Index},
+    index::inmem2::{
+        self,
+        benchmark::search::common::{Computation, Counters, RepetitionStats},
+        common::{FromRawWith, RegressionCheck, RegressionOptions},
+        Index,
+    },
     utils::nz,
 };
 
@@ -50,7 +55,7 @@ pub(in crate::index::inmem2) mod dto {
     #[serde(deny_unknown_fields)]
     pub(super) struct Sweep {
         pub(super) search_n: NonZeroUsize,
-        pub(super) search_l: Vec<NonZeroUsize>,
+        pub(super) search_l: NonEmpty<NonZeroUsize>,
         pub(super) recall_k: NonZeroUsize,
     }
 
@@ -60,8 +65,8 @@ pub(in crate::index::inmem2) mod dto {
         pub(super) queries: InputFile,
         pub(super) groundtruth: InputFile,
         pub(super) reps: NonZeroUsize,
-        pub(super) num_threads: Vec<NonZeroUsize>,
-        pub(super) runs: Vec<Sweep>,
+        pub(super) num_threads: NonEmpty<NonZeroUsize>,
+        pub(super) runs: NonEmpty<Sweep>,
     }
 
     impl Knn {
@@ -71,21 +76,21 @@ pub(in crate::index::inmem2) mod dto {
             nz!(SEARCH_N = 10);
             nz!(RECALL_K = 10);
 
-            let search_l: Vec<_> = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+            let search_l: NonEmpty<_> = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
                 .map(|v| NonZeroUsize::new(v).expect("it's not zero"))
-                .into_iter()
-                .collect();
+                .into();
 
             Self {
                 queries: InputFile::new("path/to/queries"),
                 groundtruth: InputFile::new("path/to/groundtruth"),
                 reps: REPS,
-                num_threads: vec![NUM_THREADS],
-                runs: vec![Sweep {
+                num_threads: [NUM_THREADS].into(),
+                runs: [Sweep {
                     search_n: SEARCH_N,
                     search_l,
                     recall_k: RECALL_K,
-                }],
+                }]
+                .into(),
             }
         }
     }
@@ -94,8 +99,8 @@ pub(in crate::index::inmem2) mod dto {
     #[serde(deny_unknown_fields)]
     pub(in crate::index::inmem2) struct StreamingKnn {
         pub(super) reps: NonZeroUsize,
-        pub(super) num_threads: Vec<NonZeroUsize>,
-        pub(super) runs: Vec<Sweep>,
+        pub(super) num_threads: NonEmpty<NonZeroUsize>,
+        pub(super) runs: NonEmpty<Sweep>,
     }
 
     impl StreamingKnn {
@@ -105,43 +110,25 @@ pub(in crate::index::inmem2) mod dto {
             nz!(SEARCH_N = 10);
             nz!(RECALL_K = 10);
 
-            let search_l: Vec<_> = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+            let search_l: NonEmpty<_> = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
                 .map(|v| NonZeroUsize::new(v).expect("it's not zero"))
-                .into_iter()
-                .collect();
+                .into();
 
             Self {
                 reps: REPS,
-                num_threads: vec![NUM_THREADS],
-                runs: vec![Sweep {
+                num_threads: [NUM_THREADS].into(),
+                runs: [Sweep {
                     search_n: SEARCH_N,
                     search_l,
                     recall_k: RECALL_K,
-                }],
+                }]
+                .into(),
             }
         }
     }
 
-    #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub(in crate::index::inmem2) struct Tolerance {
-        /// The amount of decrease in QPS that is acceptable.
-        pub(super) qps: MaxRelativeDecrease,
-        /// The amount of decrease in recall that is acceptable.
-        pub(super) recall: MaxAbsoluteDecrease,
-    }
-
-    impl Tolerance {
-        pub(in crate::index::inmem2) fn example() -> Self {
-            const QPS: MaxRelativeDecrease = MaxRelativeDecrease::new(0.05).unwrap();
-            const RECALL: MaxAbsoluteDecrease = MaxAbsoluteDecrease::try_from_f64(0.01).unwrap();
-
-            Self {
-                qps: QPS,
-                recall: RECALL,
-            }
-        }
-    }
+    // Tolerance //
+    inmem2::benchmark::search::dto_tolerance!();
 }
 
 /// Parameters for a single instance of KNN search and recall computation.
@@ -172,27 +159,14 @@ impl Plan {
     /// [`diskann::graph::search::Knn`] structs are accepted.
     fn new(
         reps: NonZeroUsize,
-        num_threads: &[NonZeroUsize],
-        runs: &[dto::Sweep],
+        num_threads: nonempty::Slice<'_, NonZeroUsize>,
+        runs: nonempty::Slice<'_, dto::Sweep>,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !num_threads.is_empty(),
-            "search thread counts cannot be empty"
-        );
-        anyhow::ensure!(!runs.is_empty(), "search runs cannot be empty");
-
         let mut sweep = Vec::new();
         let mut max_recall_k = NonZeroUsize::MIN;
 
         for &threads in num_threads {
             for (position, run) in runs.iter().enumerate() {
-                anyhow::ensure!(
-                    !run.search_l.is_empty(),
-                    "run {} of {} has no search windows",
-                    position + 1,
-                    runs.len(),
-                );
-
                 if run.recall_k > run.search_n {
                     anyhow::bail!(
                         "run {} of {} has recall_k ({}) greater than search_n ({})",
@@ -246,7 +220,7 @@ impl Plan {
             num_threads,
             runs,
         } = streaming;
-        Self::new(*reps, num_threads, runs)
+        Self::new(*reps, num_threads.into(), runs.into())
     }
 
     /// Run each search point in `self` over `index` aggregating all results.
@@ -271,20 +245,21 @@ impl Plan {
             groundtruth.nrows(),
         );
 
+        let read = index.read()?;
         let searcher = Searcher {
-            index: index.read()?,
+            index: &read,
             queries,
         };
 
         let raw = dbc::search::sync::search_all(
-            &searcher,
+            searcher,
             self.sweep.iter().cloned(),
-            Aggregator::new(groundtruth, dbc::recall::GroundTruthMode::Fixed),
+            Aggregator::new(groundtruth),
         )?;
 
         let stats = Stats(raw);
         if let Some(mut output) = output {
-            writeln!(output, "{}", stats)?;
+            writeln!(output, "-- KNN --\n{}", stats)?;
         }
 
         Ok(stats)
@@ -321,6 +296,86 @@ impl std::fmt::Display for Plan {
     }
 }
 
+////////////
+// Search //
+////////////
+
+/// New-type adaptor for [`dbc::search::Search`].
+struct Searcher<'a, R, T> {
+    index: &'a di::index::Read<'a, R, u32>,
+    queries: rowmajor::Ref<'a, T>,
+}
+
+impl<R, T> dbc::search::sync::Search for Searcher<'_, R, T>
+where
+    R: for<'a> di::repr::Search<Query<'a> = &'a [T]>,
+    T: Sync,
+{
+    type Id = u32;
+    type Parameters = Parameters;
+    type Output = Counters;
+
+    fn num_queries(&self) -> usize {
+        self.queries.nrows()
+    }
+
+    fn id_count(&self, parameters: &Parameters) -> dbc::search::IdCount {
+        dbc::search::IdCount::Fixed(parameters.num_neighbors)
+    }
+
+    fn search<B>(
+        &mut self,
+        parameters: &Parameters,
+        buffer: &mut B,
+        index: usize,
+    ) -> ANNResult<Counters>
+    where
+        B: diskann::graph::SearchOutputBuffer<u32> + Send,
+    {
+        let stats = self
+            .index
+            .search(self.queries.row(index), parameters.knn, buffer)?;
+        Ok(Counters::new(&stats))
+    }
+
+    fn split_at(self, mid: usize) -> ANNResult<(Self, Self)> {
+        let Self { index, queries } = self;
+        let lo = Self {
+            index,
+            queries: queries.into_subview(0..mid).unwrap(),
+        };
+
+        let hi = Self {
+            index,
+            queries: queries.into_subview(mid..queries.nrows()).unwrap(),
+        };
+
+        Ok((lo, hi))
+    }
+}
+
+impl<R, T> dbc::search::sync::MakeSearch for Searcher<'_, R, T>
+where
+    R: for<'a> di::repr::Search<Query<'a> = &'a [T]>,
+    T: Sync,
+{
+    type Id = u32;
+    type Parameters = Parameters;
+    type Output = Counters;
+
+    type Search<'a>
+        = Searcher<'a, R, T>
+    where
+        Self: 'a;
+
+    fn make_search(&mut self) -> Self::Search<'_> {
+        Searcher {
+            index: self.index,
+            queries: self.queries,
+        }
+    }
+}
+
 /////////
 // Knn //
 /////////
@@ -334,12 +389,11 @@ pub(in crate::index::inmem2) struct Knn {
 }
 
 impl Knn {
-    fn queries_arc<T>(&self) -> anyhow::Result<Arc<rowmajor::Owned<T>>>
+    fn queries<T>(&self) -> anyhow::Result<rowmajor::Owned<T>>
     where
         T: bytemuck::Pod,
     {
         crate::utils::datafiles::load_dataset(crate::utils::datafiles::BinFile(&self.queries))
-            .map(Arc::new)
     }
 
     fn groundtruth(&self) -> anyhow::Result<rowmajor::Owned<u32>> {
@@ -359,7 +413,7 @@ impl Knn {
         T: bytemuck::Pod + Sync,
         R: for<'a> di::repr::Search<Query<'a> = &'a [T]>,
     {
-        let queries = self.queries_arc::<T>()?;
+        let queries = self.queries::<T>()?;
         let groundtruth = self.groundtruth()?;
         self.plan
             .search(index, queries.as_view(), &groundtruth, output)
@@ -386,7 +440,7 @@ impl FromRawWith for Knn {
             groundtruth.resolve(checker)?;
         }
 
-        let plan = Plan::new(*reps, num_threads, runs)?;
+        let plan = Plan::new(*reps, num_threads.into(), runs.into())?;
 
         Ok(Self {
             queries,
@@ -412,64 +466,6 @@ impl std::fmt::Display for Knn {
     }
 }
 
-////////////
-// Search //
-////////////
-
-#[derive(Debug, Clone, Copy)]
-pub(in crate::index::inmem2) struct Counters {
-    cmps: usize,
-    hops: usize,
-}
-
-impl Counters {
-    fn new(stats: &diskann::graph::algorithms::SearchStats) -> Self {
-        Self {
-            cmps: stats.cmps.into_usize(),
-            hops: stats.hops.into_usize(),
-        }
-    }
-}
-
-/// New-type adaptor for [`dbc::search::Search`].
-struct Searcher<'a, R, T> {
-    index: di::index::Read<'a, R, u32>,
-    queries: rowmajor::Ref<'a, T>,
-}
-
-impl<R, T> dbc::search::sync::Search for Searcher<'_, R, T>
-where
-    R: for<'a> di::repr::Search<Query<'a> = &'a [T]>,
-    T: Sync,
-{
-    type Id = u32;
-    type Parameters = Parameters;
-    type Output = Counters;
-
-    fn num_queries(&self) -> usize {
-        self.queries.nrows()
-    }
-
-    fn id_count(&self, parameters: &Parameters) -> dbc::search::IdCount {
-        dbc::search::IdCount::Fixed(parameters.num_neighbors)
-    }
-
-    fn search<B>(
-        &self,
-        parameters: &Parameters,
-        buffer: &mut B,
-        index: usize,
-    ) -> ANNResult<Counters>
-    where
-        B: diskann::graph::SearchOutputBuffer<u32> + Send,
-    {
-        let stats = self
-            .index
-            .search(self.queries.row(index), parameters.knn, buffer)?;
-        Ok(Counters::new(&stats))
-    }
-}
-
 ///////////
 // Stats //
 ///////////
@@ -485,8 +481,6 @@ impl std::fmt::Display for Stats {
 }
 
 fn format_stats_table(f: &mut dyn std::fmt::Write, stats: &[RunStats]) -> std::fmt::Result {
-    use crate::utils::MaybeDisplay;
-
     if stats.is_empty() {
         return Ok(());
     }
@@ -502,6 +496,8 @@ fn format_stats_table(f: &mut dyn std::fmt::Write, stats: &[RunStats]) -> std::f
         "p99 Latency",
         "Recall",
         "Threads",
+        "Tasks",
+        "Beam Width",
     ];
 
     let mut table = dbr::utils::fmt::Table::new(header, stats.len());
@@ -516,40 +512,29 @@ fn format_stats_table(f: &mut dyn std::fmt::Write, stats: &[RunStats]) -> std::f
         row.insert(r.mean_cmps, 3);
         row.insert(r.mean_hops, 4);
 
-        buf.clear();
-        buf.extend(r.reps.iter().map(|r| r.qps));
         row.insert(
-            format!(
-                "{:.1} ({:.1})",
-                MaybeDisplay(dbr::utils::percentiles::mean(&buf), "missing"),
-                MaybeDisplay(dbr::utils::percentiles::max_f64(&buf), "missing"),
+            RepetitionStats::summarize(
+                r.reps.iter(),
+                Computation::QueriesPerSecond,
+                Some(&mut buf),
             ),
             5,
         );
 
-        buf.clear();
-        buf.extend(r.reps.iter().map(|r| r.mean_latency));
         row.insert(
-            format!(
-                "{:.1}us ({:.1}us)",
-                MaybeDisplay(dbr::utils::percentiles::mean(&buf), "missing"),
-                MaybeDisplay(dbr::utils::percentiles::max_f64(&buf), "missing"),
-            ),
+            RepetitionStats::summarize(r.reps.iter(), Computation::MeanLatency, Some(&mut buf)),
             6,
         );
 
-        buf.clear();
-        buf.extend(r.reps.iter().map(|r| r.p99_latency.as_f64()));
         row.insert(
-            format!(
-                "{:.1}us ({:.1})",
-                MaybeDisplay(dbr::utils::percentiles::mean(&buf), "missing"),
-                MaybeDisplay(dbr::utils::percentiles::max_f64(&buf), "missing"),
-            ),
+            RepetitionStats::summarize(r.reps.iter(), Computation::P99Latency, Some(&mut buf)),
             7,
         );
+
         row.insert(format!("{:3}", r.recall.average), 8);
-        row.insert(r.num_tasks, 9);
+        row.insert(r.num_threads, 9);
+        row.insert(r.num_tasks, 10);
+        row.insert(r.beam_width, 11);
     });
 
     write!(f, "{}", table)
@@ -557,20 +542,12 @@ fn format_stats_table(f: &mut dyn std::fmt::Write, stats: &[RunStats]) -> std::f
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RepetitionStats {
-    qps: f64,
-    end_to_end_latency: MicroSeconds,
-    mean_latency: f64,
-    p90_latency: MicroSeconds,
-    p99_latency: MicroSeconds,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(in crate::index::inmem2) struct RunStats {
+    num_threads: usize,
     num_tasks: usize,
     search_n: usize,
     search_l: usize,
+    beam_width: usize,
     recall_k: usize,
     reps: Vec<RepetitionStats>,
     recall: crate::utils::recall::RecallMetrics,
@@ -578,17 +555,13 @@ pub(in crate::index::inmem2) struct RunStats {
     mean_hops: f64,
 }
 
-struct Aggregator<'a> {
+pub(super) struct Aggregator<'a> {
     groundtruth: &'a dyn dbc::recall::Rows<u32>,
-    mode: dbc::recall::GroundTruthMode,
 }
 
 impl<'a> Aggregator<'a> {
-    fn new(
-        groundtruth: &'a dyn dbc::recall::Rows<u32>,
-        mode: dbc::recall::GroundTruthMode,
-    ) -> Self {
-        Self { groundtruth, mode }
+    pub(super) fn new(groundtruth: &'a dyn dbc::recall::Rows<u32>) -> Self {
+        Self { groundtruth }
     }
 }
 
@@ -600,8 +573,16 @@ impl dbc::search::Aggregate<Parameters, u32, Counters> for Aggregator<'_> {
         run: dbc::search::Run<Parameters>,
         mut results: Vec<dbc::search::SearchResults<u32, Counters>>,
     ) -> anyhow::Result<RunStats> {
-        let setup = run.setup();
-        let knn: &Parameters = run.parameters();
+        let dbc::search::Setup {
+            threads,
+            tasks,
+            reps: _,
+        } = run.setup();
+        let Parameters {
+            knn,
+            num_neighbors,
+            recall_k,
+        } = run.parameters();
 
         // Compute the recall using just the first result.
         let recall = match results.first() {
@@ -609,48 +590,27 @@ impl dbc::search::Aggregate<Parameters, u32, Counters> for Aggregator<'_> {
                 self.groundtruth,
                 None,
                 first.ids().as_rows(),
-                knn.recall_k.get(),
-                knn.num_neighbors.get(),
-                self.mode,
+                recall_k.get(),
+                num_neighbors.get(),
+                dbc::recall::GroundTruthMode::Fixed,
             )?,
             None => anyhow::bail!("Results must be non-empty"),
         };
 
-        let num_queries = recall.num_queries as f64;
-        let mut reps = Vec::with_capacity(results.len());
-        results.iter_mut().try_for_each(|r| -> anyhow::Result<()> {
-            let percentiles = dbr::utils::percentiles::compute_percentiles(r.latencies_mut())?;
-            let end_to_end_latency = r.end_to_end_latency();
-            let qps = num_queries / end_to_end_latency.as_seconds();
-            let rep = RepetitionStats {
-                qps,
-                end_to_end_latency,
-                mean_latency: percentiles.mean,
-                p90_latency: percentiles.p90,
-                p99_latency: percentiles.p99,
-            };
+        let reps: Vec<_> = results
+            .iter_mut()
+            .map(RepetitionStats::new)
+            .collect::<anyhow::Result<_>>()?;
 
-            reps.push(rep);
-            Ok(())
-        })?;
-
-        let mean_cmps = dbc::utils::average_all(
-            results
-                .iter()
-                .flat_map(|r| r.output().iter().map(|o| o.cmps)),
-        );
-
-        let mean_hops = dbc::utils::average_all(
-            results
-                .iter()
-                .flat_map(|r| r.output().iter().map(|o| o.hops)),
-        );
+        let (mean_cmps, mean_hops) = Counters::average_all(&results);
 
         Ok(RunStats {
-            num_tasks: setup.tasks.get(),
-            search_n: knn.num_neighbors.get(),
-            search_l: knn.knn.l_value().get(),
-            recall_k: knn.recall_k.get(),
+            num_threads: threads.get(),
+            num_tasks: tasks.get(),
+            search_n: num_neighbors.get(),
+            search_l: knn.l_value().get(),
+            beam_width: knn.beam_width().get(),
+            recall_k: recall_k.get(),
             reps,
             recall: crate::utils::recall::RecallMetrics::from(&recall),
             mean_cmps,
@@ -674,8 +634,11 @@ impl Tolerance {
         let dto::Tolerance { qps, recall } = *raw;
         Self { qps, recall }
     }
+}
 
-    pub(in crate::index::inmem2) fn check(&self, old: &Stats, new: &Stats) -> Report {
+impl RegressionCheck<Stats> for Tolerance {
+    fn regression_check(&self, old: &Stats, new: &Stats, options: RegressionOptions) -> Report {
+        let RegressionOptions { timed } = options;
         let Stats(old) = old;
         let Stats(new) = new;
 
@@ -687,30 +650,71 @@ impl Tolerance {
             ));
         }
 
-        let Self { qps, recall } = self;
+        let Self {
+            qps,
+            recall: recall_tolerance,
+        } = self;
         let qps_spec = FmtSpec::new().with_precision(0);
         let recall_spec = FmtSpec::new().with_precision(4);
 
-        let headers = ["L", "K", "N", "Thr", "QPS (max)", "Recall"];
+        let headers = [
+            "L",
+            "K",
+            "N",
+            "Threads",
+            "Tasks",
+            "Beam Width",
+            "Queries",
+            "QPS (max)",
+            "Recall",
+        ];
         let mut table = Report::table(headers);
         for (old, new) in std::iter::zip(old.iter(), new.iter()) {
-            let mut row = table.new_row();
-            row.push(Check::equal(old.search_l, new.search_l));
-            row.push(Check::equal(old.recall_k, new.recall_k));
-            row.push(Check::equal(old.search_n, new.search_n));
-            row.push(Check::equal(old.num_tasks, new.num_tasks));
-
-            // We expect these fields to be non-empty. If they are empty, we receive 0.0,
-            // which gets propagated to the check and results in an error.
-            let old_qps = old.reps.iter().fold(0.0f64, |max, s| max.max(s.qps));
-            let new_qps = new.reps.iter().fold(0.0f64, |max, s| max.max(s.qps));
-            row.push(Check::higher_is_better(qps, old_qps, new_qps, qps_spec));
-
-            // Recall
-            row.push(Check::higher_is_better(
+            let RunStats {
+                num_threads,
+                num_tasks,
+                search_n,
+                search_l,
+                beam_width,
+                recall_k,
+                reps,
                 recall,
+                mean_cmps: _,
+                mean_hops: _,
+            } = new;
+
+            let crate::utils::recall::RecallMetrics {
+                recall_k: _,
+                recall_n: _,
+                num_queries,
+                average,
+            } = recall;
+
+            let mut row = table.new_row();
+            row.push(Check::equal(old.search_l, *search_l));
+            row.push(Check::equal(old.recall_k, *recall_k));
+            row.push(Check::equal(old.search_n, *search_n));
+            row.push(Check::equal(old.num_threads, *num_threads));
+            row.push(Check::equal(old.num_tasks, *num_tasks));
+            row.push(Check::equal(old.beam_width, *beam_width));
+            row.push(Check::equal(old.recall.num_queries, *num_queries));
+
+            if old.reps.is_empty() {
+                row.push(Check::error("no repetitions found for the previous run"));
+            } else if reps.is_empty() {
+                row.push(Check::error("no repetitions found for the current run"));
+            } else if !timed {
+                row.push(Check::info("skipped"));
+            } else {
+                let old_qps = old.reps.iter().fold(0.0f64, |max, s| max.max(s.qps()));
+                let new_qps = reps.iter().fold(0.0f64, |max, s| max.max(s.qps()));
+                row.push(Check::higher_is_better(qps, old_qps, new_qps, qps_spec));
+            }
+
+            row.push(Check::higher_is_better(
+                recall_tolerance,
                 old.recall.average,
-                new.recall.average,
+                *average,
                 recall_spec,
             ));
 
@@ -748,16 +752,16 @@ mod tests {
         let runs = [
             dto::Sweep {
                 search_n: TEN,
-                search_l: vec![to_nz(20), to_nz(30)],
+                search_l: [to_nz(20), to_nz(30)].into(),
                 recall_k: TWO,
             },
             dto::Sweep {
                 search_n: FOUR,
-                search_l: vec![to_nz(40)],
+                search_l: [to_nz(40)].into(),
                 recall_k: FOUR,
             },
         ];
-        let plan = Plan::new(REPS, &[ONE, FOUR], &runs).unwrap();
+        let plan = Plan::new(REPS, (&[ONE, FOUR]).into(), (&runs).into()).unwrap();
         let actual: Vec<_> = plan
             .sweep
             .iter()
