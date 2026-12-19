@@ -108,7 +108,7 @@ pub(in crate::index::inmem2) mod dto {
     inmem2::benchmark::search::dto_tolerance!();
 }
 
-/// Parameters for a single instance of inlint filtered search.
+/// Parameters for a single instance of inline-filtered search.
 #[derive(Debug, Clone)]
 pub(in crate::index::inmem2) struct Parameters {
     inline: graph::search::filtered::InlineFilterSearch,
@@ -170,8 +170,7 @@ impl Parameters {
     }
 }
 
-/// A flattened and validated list of parameters for which a range of inline filter
-/// searches be run.
+/// A flattened and validated list of parameters for a range of inline-filtered searches.
 #[derive(Debug)]
 pub(in crate::index::inmem2) struct Plan {
     sweep: Vec<dbc::search::Run<Parameters>>,
@@ -351,7 +350,7 @@ impl<'b> dbc::search::sync::MakeSearch for Searcher<'_, 'b> {
 // Inline //
 ////////////
 
-/// A prepared Knn search with queries and groundtruth on disk.
+/// A prepared inline-filtered search with queries and groundtruth on disk.
 #[derive(Debug)]
 pub(in crate::index::inmem2) struct Inline {
     queries: InputFile,
