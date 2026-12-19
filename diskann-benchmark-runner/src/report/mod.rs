@@ -1200,6 +1200,51 @@ mod tests {
     }
 
     #[test]
+    fn test_options_equal() {
+        let cases = [
+            (None, None, Status::Pass, "none", serde_json::json!("none")),
+            (
+                Some(1),
+                Some(1),
+                Status::Pass,
+                "1",
+                serde_json::json!({ "old": 1, "new": 1, "status": "PASS" }),
+            ),
+            (
+                Some(1),
+                Some(2),
+                Status::Fail,
+                "(old) 1 != (new) 2 | FAIL",
+                serde_json::json!({ "old": 1, "new": 2, "status": "FAIL" }),
+            ),
+            (
+                Some(1),
+                None,
+                Status::Fail,
+                "old value was 1 but new is missing | FAIL",
+                serde_json::json!({ "error": "old value was 1 but new is missing", "status": "FAIL" }),
+            ),
+            (
+                None,
+                Some(2),
+                Status::Fail,
+                "old value was missing but new is 2 | FAIL",
+                serde_json::json!({ "error": "old value was missing but new is 2", "status": "FAIL" }),
+            ),
+        ];
+
+        for (old, new, status, rendered, serialized) in cases {
+            let report = Report::options_equal(old, new);
+            assert_eq!(report.status(), status, "{old:?} -> {new:?}");
+            assert_eq!(report.to_string(), rendered);
+            assert_eq!(
+                serde_json::to_value(&report).unwrap(),
+                serde_json::json!({ "Check": serialized }),
+            );
+        }
+    }
+
+    #[test]
     fn test_check_error() {
         let cases = [
             (

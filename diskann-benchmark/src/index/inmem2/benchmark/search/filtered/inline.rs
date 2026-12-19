@@ -3,6 +3,9 @@
  * Licensed under the MIT license.
  */
 
+//! Tools for setting up and runing [`diskann::graph::search::filtered::inline`] filtered
+//! search.
+
 use std::{io::Write, num::NonZeroUsize};
 
 use anyhow::Context;
@@ -45,7 +48,7 @@ pub(in crate::index::inmem2) mod dto {
         pub(super) scale_factor: f64,
     }
 
-    /// A sweep retrieving [`Self::search_n`] nearest neighbors during Knn search. All
+    /// A sweep retrieving [`Self::search_n`] nearest neighbors during filtered search. All
     /// values of [`Self::search_l`] will be used sequentially. Afterward, [`Self::recall_k`]
     /// will be used to compute the `K-recall-at-N` for all search results.
     #[derive(Debug, Serialize, Deserialize)]
@@ -114,6 +117,8 @@ pub(in crate::index::inmem2) struct Parameters {
 }
 
 impl Parameters {
+    /// Flatten all values within a [`dto::Sweep`] into an ordered sequence of [`Self`] and
+    /// provide each instance to `f`.
     fn flatten<F>(raw: &dto::Sweep, mut f: F) -> anyhow::Result<()>
     where
         F: FnMut(Self),
@@ -280,6 +285,11 @@ impl std::fmt::Display for Plan {
 // Search //
 ////////////
 
+/// Our search time does not include the time needed to build the filtered searches. This
+/// lets us more accurately measure the performance of filtered search without this additional
+/// overhead.
+///
+/// TODO: The time needed to generate [`di::index::Filtered`] should still be reported somewhere.
 #[derive(Debug)]
 struct Searcher<'a, 'b> {
     filtered: &'a mut [di::index::Filtered<'b, u32>],
