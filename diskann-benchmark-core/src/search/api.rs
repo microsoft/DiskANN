@@ -597,7 +597,7 @@ pub(super) mod tests {
 
     // We intentionally do not derive `Clone` to ensure that it is not needed
     // in the implementations.
-    #[derive(Debug, Clone)]
+    #[derive(Debug)]
     pub(in crate::search) struct TestSearch<H> {
         queries: usize,
         // A hash function to determine the number and value of returned IDs.
