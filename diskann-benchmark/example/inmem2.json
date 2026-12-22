@@ -11,7 +11,7 @@
           "alpha": 1.2,
           "l_build": 100,
           "max_degree": 32,
-          "num_threads": 4,
+          "num_threads": 2,
           "pruned_degree": 28,
           "insert": "single"
         },
@@ -20,27 +20,106 @@
           "data_type": "float32",
           "distance": "squared_l2"
         },
-        "search": {
-          "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
-          "num_threads": [
-            4
-          ],
-          "queries": "disk_index_sample_query_10pts.fbin",
-          "reps": 3,
-          "runs": [
-            {
-              "recall_k": 10,
-              "search_l": [
-                10,
-                20,
-                30,
-                40,
-                50
-              ],
-              "search_n": 10
+        "searches": [
+          {
+            "knn": {
+              "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
             }
-          ]
-        }
+          },
+          {
+            "filtered-inline": {
+              "groundtruth": "gt_small_filter.bin",
+              "labels": {
+                "data": "data.256.label.jsonl",
+                "queries": "query.10.label.jsonl"
+              },
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "adaptive_l": {
+                    "sample_count": 10,
+                    "scale_factor": 16.0
+                  },
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
+            }
+          },
+          {
+            "filtered-inline": {
+              "groundtruth": "gt_small_filter.bin",
+              "labels": {
+                "data": "data.256.label.jsonl",
+                "queries": "query.10.label.jsonl"
+              },
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "adaptive_l": null,
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
+            }
+          },
+          {
+            "filtered-multihop": {
+              "groundtruth": "gt_small_filter.bin",
+              "labels": {
+                "data": "data.256.label.jsonl",
+                "queries": "query.10.label.jsonl"
+              },
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "max_two_hop_candidates": 10,
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
+            }
+          },
+          {
+            "filtered-multihop": {
+              "groundtruth": "gt_small_filter.bin",
+              "labels": {
+                "data": "data.256.label.jsonl",
+                "queries": "query.10.label.jsonl"
+              },
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "max_two_hop_candidates": null,
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
+            }
+          }
+        ]
       }
     },
     {
@@ -50,12 +129,12 @@
           "alpha": 1.2,
           "l_build": 100,
           "max_degree": 32,
-          "num_threads": 4,
+          "num_threads": 2,
           "pruned_degree": 28,
           "insert": {
             "multi": {
               "batch_size": 16,
-              "intra_batch_candidates": 4
+              "intra_batch_candidates": 2
             }
           }
         },
@@ -64,27 +143,25 @@
           "data_type": "float32",
           "distance": "squared_l2"
         },
-        "search": {
-          "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
-          "num_threads": [
-            4
-          ],
-          "queries": "disk_index_sample_query_10pts.fbin",
-          "reps": 3,
-          "runs": [
-            {
-              "recall_k": 10,
-              "search_l": [
-                10,
-                20,
-                30,
-                40,
-                50
+        "searches": [
+          {
+            "knn": {
+              "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
+              "num_threads": [
+                2
               ],
-              "search_n": 10
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
             }
-          ]
-        }
+          }
+        ]
       }
     },
     {
@@ -94,7 +171,7 @@
           "alpha": 1.2,
           "l_build": 100,
           "max_degree": 32,
-          "num_threads": 4,
+          "num_threads": 2,
           "pruned_degree": 28,
           "insert": "single"
         },
@@ -107,27 +184,23 @@
           "bits": "four",
           "seed": 42
         },
-        "search": {
-          "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
-          "num_threads": [
-            4
-          ],
-          "queries": "disk_index_sample_query_10pts.fbin",
-          "reps": 3,
-          "runs": [
-            {
-              "recall_k": 10,
-              "search_l": [
-                10,
-                20,
-                30,
-                40,
-                50
-              ],
-              "search_n": 10
+        "searches": [
+          {
+            "knn": {
+              "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
             }
-          ]
-        }
+          }
+        ]
       }
     },
     {
@@ -137,7 +210,7 @@
           "alpha": 1.2,
           "l_build": 100,
           "max_degree": 32,
-          "num_threads": 4,
+          "num_threads": 2,
           "pruned_degree": 28,
           "insert": "single"
         },
@@ -150,29 +223,25 @@
           "chunks": 32,
           "centers": 32,
           "seed": 1,
-          "num_threads": 4
+          "num_threads": 2
         },
-        "search": {
-          "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
-          "num_threads": [
-            4
-          ],
-          "queries": "disk_index_sample_query_10pts.fbin",
-          "reps": 3,
-          "runs": [
-            {
-              "recall_k": 10,
-              "search_l": [
-                10,
-                20,
-                30,
-                40,
-                50
-              ],
-              "search_n": 10
+        "searches": [
+          {
+            "knn": {
+              "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
             }
-          ]
-        }
+          }
+        ]
       }
     },
     {
@@ -182,7 +251,7 @@
           "alpha": 1.2,
           "l_build": 100,
           "max_degree": 32,
-          "num_threads": 4,
+          "num_threads": 2,
           "pruned_degree": 28,
           "insert": "single"
         },
@@ -195,27 +264,106 @@
           "std": 1.5,
           "bits": "eight"
         },
-        "search": {
-          "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
-          "num_threads": [
-            4
-          ],
-          "queries": "disk_index_sample_query_10pts.fbin",
-          "reps": 3,
-          "runs": [
-            {
-              "recall_k": 10,
-              "search_l": [
-                10,
-                20,
-                30,
-                40,
-                50
-              ],
-              "search_n": 10
+        "searches": [
+          {
+            "knn": {
+              "groundtruth": "disk_index_10pts_idx_uint32_exact_ground_truth.bin",
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
             }
-          ]
-        }
+          },
+          {
+            "filtered-inline": {
+              "groundtruth": "gt_small_filter.bin",
+              "labels": {
+                "data": "data.256.label.jsonl",
+                "queries": "query.10.label.jsonl"
+              },
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "adaptive_l": {
+                    "sample_count": 10,
+                    "scale_factor": 16.0
+                  },
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
+            }
+          },
+          {
+            "filtered-inline": {
+              "groundtruth": "gt_small_filter.bin",
+              "labels": {
+                "data": "data.256.label.jsonl",
+                "queries": "query.10.label.jsonl"
+              },
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "adaptive_l": null,
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
+            }
+          },
+          {
+            "filtered-multihop": {
+              "groundtruth": "gt_small_filter.bin",
+              "labels": {
+                "data": "data.256.label.jsonl",
+                "queries": "query.10.label.jsonl"
+              },
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "max_two_hop_candidates": 10,
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
+            }
+          },
+          {
+            "filtered-multihop": {
+              "groundtruth": "gt_small_filter.bin",
+              "labels": {
+                "data": "data.256.label.jsonl",
+                "queries": "query.10.label.jsonl"
+              },
+              "num_threads": [2],
+              "queries": "disk_index_sample_query_10pts.fbin",
+              "reps": 1,
+              "runs": [
+                {
+                  "max_two_hop_candidates": null,
+                  "recall_k": 10,
+                  "search_l": [10, 20],
+                  "search_n": 10
+                }
+              ]
+            }
+          }
+        ]
       }
     }
   ]

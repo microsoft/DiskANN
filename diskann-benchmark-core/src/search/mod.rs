@@ -122,7 +122,8 @@
 //!
 //! When the "sync" feature is enabled, the [`sync`] module provides a synchronous version
 //! of this interface while sharing similar setup and result aggregation.
-//! The search object and parameters are borrowed and do not need to be `'static`.
+//! Synchronous searchers are passed by value and split into partitions; search parameters are
+//! borrowed. Searchers may themselves borrow data and need not be `'static`.
 //!
 //! # Batch Execution
 //!

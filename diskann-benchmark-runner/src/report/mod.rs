@@ -147,6 +147,17 @@ impl Report {
         Check::equal(old, new).into()
     }
 
+    /// Assert that either
+    ///
+    /// * `old` and `new` are both `None`.
+    /// * `old` and `new` are both `Some` and the contained values are equal.
+    pub fn options_equal<T>(old: Option<T>, new: Option<T>) -> Self
+    where
+        T: std::fmt::Display + Serialize + PartialEq + 'static,
+    {
+        Check::options_equal(old, new).into()
+    }
+
     /// Construct a new [`Report`] using [`tolerance::EqualWithTolerance`].
     ///
     /// ```
@@ -771,6 +782,45 @@ impl Check {
         }
     }
 
+    /// Assert that either
+    ///
+    /// * `old` and `new` are both `None`.
+    /// * `old` and `new` are both `Some` and the contained values are equal.
+    ///
+    /// See also: [`Report::options_equal`].
+    pub fn options_equal<T>(old: Option<T>, new: Option<T>) -> Self
+    where
+        T: std::fmt::Display + Serialize + PartialEq + 'static,
+    {
+        enum Transition<T> {
+            Old(T),
+            New(T),
+        }
+
+        impl<T> std::fmt::Display for Transition<T>
+        where
+            T: std::fmt::Display,
+        {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Self::Old(value) => {
+                        write!(f, "old value was {} but new is missing", value)
+                    }
+                    Self::New(value) => {
+                        write!(f, "old value was missing but new is {}", value)
+                    }
+                }
+            }
+        }
+
+        match (old, new) {
+            (Some(old), Some(new)) => Self::equal(old, new),
+            (Some(old), None) => Self::error(Transition::Old(old)),
+            (None, Some(new)) => Self::error(Transition::New(new)),
+            (None, None) => Self::info("none"),
+        }
+    }
+
     /// Construct a new [`Check`] using [`tolerance::EqualWithTolerance`].
     ///
     /// See also: [`Report::equal_with_tolerance`].
@@ -1146,6 +1196,51 @@ mod tests {
             assert_eq!(check.render(FmtContext::Tree), tree);
             assert_eq!(check.render(FmtContext::Table), table);
             assert_eq!(serde_json::to_value(&check).unwrap(), serialized);
+        }
+    }
+
+    #[test]
+    fn test_options_equal() {
+        let cases = [
+            (None, None, Status::Pass, "none", serde_json::json!("none")),
+            (
+                Some(1),
+                Some(1),
+                Status::Pass,
+                "1",
+                serde_json::json!({ "old": 1, "new": 1, "status": "PASS" }),
+            ),
+            (
+                Some(1),
+                Some(2),
+                Status::Fail,
+                "(old) 1 != (new) 2 | FAIL",
+                serde_json::json!({ "old": 1, "new": 2, "status": "FAIL" }),
+            ),
+            (
+                Some(1),
+                None,
+                Status::Fail,
+                "old value was 1 but new is missing | FAIL",
+                serde_json::json!({ "error": "old value was 1 but new is missing", "status": "FAIL" }),
+            ),
+            (
+                None,
+                Some(2),
+                Status::Fail,
+                "old value was missing but new is 2 | FAIL",
+                serde_json::json!({ "error": "old value was missing but new is 2", "status": "FAIL" }),
+            ),
+        ];
+
+        for (old, new, status, rendered, serialized) in cases {
+            let report = Report::options_equal(old, new);
+            assert_eq!(report.status(), status, "{old:?} -> {new:?}");
+            assert_eq!(report.to_string(), rendered);
+            assert_eq!(
+                serde_json::to_value(&report).unwrap(),
+                serde_json::json!({ "Check": serialized }),
+            );
         }
     }
 

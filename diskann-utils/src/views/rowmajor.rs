@@ -206,24 +206,7 @@ pub unsafe trait Matrix {
 
     /// Return a view over the rows in `rows`, or `None` when the range is invalid.
     fn subview(&self, rows: std::ops::Range<usize>) -> Option<Ref<'_, Self::Element>> {
-        if rows.start > rows.end || rows.end > self.nrows() {
-            return None;
-        }
-
-        let ncols = self.ncols();
-        // SAFETY: `rows.start <= self.nrows()`, so the validated parent layout makes the
-        // offset representable and places it within or one past the matrix span. Pointer
-        // arithmetic within that span preserves non-nullness.
-        let ptr =
-            unsafe { NonNull::new_unchecked(self.as_ptr().add(rows.start * ncols).cast_mut()) };
-        // SAFETY: The selected rows are a subset of the validated parent layout, with the
-        // same column count.
-        let layout = unsafe { Layout::new_unchecked(rows.end - rows.start, ncols) };
-        Some(Ref {
-            ptr,
-            layout,
-            _lifetime: PhantomData,
-        })
+        self.as_view().into_subview(rows)
     }
 
     /// Return an iterator that divides the matrix into sub-matrices with (up to)
@@ -1382,12 +1365,22 @@ impl<'a, T> Ref<'a, T> {
         }
     }
 
+    /// Return a `Ref` containing the indicated rows with the lifetime `'a` if `range` is
+    /// in-bounds.
+    pub fn into_subview(self, rows: std::ops::Range<usize>) -> Option<Ref<'a, T>> {
+        if rows.start > rows.end || rows.end > self.nrows() {
+            None
+        } else {
+            // SAFETY: We checked that `rows.start <= rows.end` and `rows.end <= self.nrows()`.
+            Some(unsafe { Self::into_subview_unchecked(self, rows) })
+        }
+    }
+
     /// Return a `Ref` containing the indicated rows with the lifetime `'a`.
     ///
     /// # Safety
     ///
     /// `rows.start <= rows.end` and `rows.end <= self.nrows()`.
-    #[cfg(feature = "rayon")]
     unsafe fn into_subview_unchecked(self, rows: std::ops::Range<usize>) -> Ref<'a, T> {
         debug_assert!(rows.start <= rows.end);
         debug_assert!(rows.end <= self.nrows());
