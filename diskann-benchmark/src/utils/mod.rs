@@ -5,11 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(
-    feature = "disk-index",
-    feature = "inmem2",
-    feature = "multi-vector"
-))]
+#[cfg(any(feature = "disk-index", feature = "inmem2", feature = "multi-vector"))]
 use diskann_benchmark_runner::{
     benchmark::Score,
     utils::datatype::{AsDataType, DataType},
@@ -21,18 +17,10 @@ pub(crate) mod filters;
 pub(crate) mod progress;
 pub(crate) mod recall;
 
-#[cfg(any(
-    feature = "disk-index",
-    feature = "inmem2",
-    feature = "multi-vector"
-))]
+#[cfg(any(feature = "disk-index", feature = "inmem2", feature = "multi-vector"))]
 const DATA_TYPE_MISMATCH: u32 = 1000;
 
-#[cfg(any(
-    feature = "disk-index",
-    feature = "inmem2",
-    feature = "multi-vector"
-))]
+#[cfg(any(feature = "disk-index", feature = "inmem2", feature = "multi-vector"))]
 pub(crate) fn match_data_type<T>(score: &mut Score, data_type: DataType)
 where
     T: AsDataType,
