@@ -8,7 +8,7 @@
 use std::num::NonZeroUsize;
 
 use diskann::{ANNError, ANNResult, utils::VectorRepr};
-use diskann_inmem::{self as di, repr::quantized};
+use diskann_inmem::repr::quantized;
 use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann_providers::{
     common::MinMaxElement,
@@ -20,258 +20,129 @@ use diskann_quantization::{
     algorithms::transforms::{TargetDim, TransformKind},
     alloc::GlobalAllocator,
     scalar::train::ScalarQuantizationParameters,
-    spherical::{PreScale, SphericalQuantizer, SupportedMetric},
+    spherical::{PreScale, SphericalQuantizer, SupportedMetric, iface},
 };
 use diskann_utils::views::rowmajor;
+use diskann_vector::distance::Metric;
 use tracing::info;
 
 use crate::{
     QuantizationType, SphericalBits,
-    build::builder::inmem_builder::{self, CreateBuilder},
+    build::builder::inmem_builder::{GraphInput, InmemRunner},
     build::configuration::CommonBuildConfig,
     error::{ErrorKind, diskann_error},
 };
 
-/// Backend build compatibility for "full precision" element types.
+/// Element types supported by the disk Vamana builder.
 ///
-/// # Support Matrix
-///
-/// * The types [`f32`], [`half::f16`], [`u8`], and [`i8`] support all variants of
-///   [`QuantizationType`].
-///
-/// * [`MinMaxElement`] supports all variants of [`QuantizationType`] except for
-///   [`QuantizationType::FP`]. This makes [`MinMaxElement`] suitable as a **source** for
-///   index builds, but not a native type for index builds.
-///
-/// # Side Effects
-///
-/// Training vectors are read from `data_path` with `Self` as the element type.
-///
-/// There are occasionaly side-effects as a result of training depending on `quantization`.
-///
-/// * [`QuantizationType::PQ`]: The quantizer is saved according to [`PQPathNames`].
-/// * [`QuantizationType::SQ`]: The quantizer is saved according to [`SQStorage`].
-/// * All other types: No current side-effects.
-pub trait BuildElement: std::fmt::Debug + Sized + Send + Sync + 'static {
-    fn backend<P>(
-        quantization: &QuantizationType,
-        config: &CommonBuildConfig,
-        num_points: usize,
-        data_path: &str,
-        index_path_prefix: &str,
-        storage_provider: &P,
-    ) -> ANNResult<Backend<Self>>
+/// `f32`, [`half::f16`], `u8`, and `i8` support all variants of [`QuantizationType`].
+/// [`MinMaxElement`] supports all variants except [`QuantizationType::FP`].
+#[expect(private_bounds)]
+pub trait BuildElement: VectorRepr + Sealed {}
+
+impl<T: Sealed> BuildElement for T {}
+
+pub(super) trait Sealed: VectorRepr {
+    type Backend;
+
+    fn backend(quantizer: Option<QuantizedBackend>, metric: Metric) -> ANNResult<Self::Backend>;
+
+    fn build_graph<P>(
+        runner: &InmemRunner<'_, Self, P>,
+        input: GraphInput<'_, Self, P>,
+    ) -> ANNResult<()>
     where
-        P: StorageReadProvider + StorageWriteProvider;
+        P: StorageReadProvider<Reader: Send> + StorageWriteProvider;
 }
 
-/// An opaque backend for creating in-memory index builders.
-#[derive(Debug)]
-pub struct Backend<T> {
-    factory: Box<dyn CreateBuilder<T>>,
+pub(super) enum FullOrQuantized {
+    Full(Metric),
+    Quantized(QuantizedBackend),
 }
 
-impl<T> Backend<T> {
-    /// Construct a new [`Backend`] using [`BuildElement`].
-    pub fn new<P>(
-        quantization: &QuantizationType,
-        config: &CommonBuildConfig,
-        num_points: usize,
-        data_path: &str,
-        index_path_prefix: &str,
-        storage_provider: &P,
-    ) -> ANNResult<Self>
-    where
-        T: BuildElement,
-        P: StorageReadProvider + StorageWriteProvider,
-    {
-        T::backend(
-            quantization,
-            config,
-            num_points,
-            data_path,
-            index_path_prefix,
-            storage_provider,
-        )
-    }
+pub(super) enum QuantizedBackend {
+    Product {
+        quantizer: quantized::product::Product,
+        cache_capacity: Option<NonZeroUsize>,
+    },
+    Scalar1Bit(quantized::scalar::Scalar<1>),
+    Spherical1Bit(quantized::spherical::Spherical<iface::Impl<1>>),
+}
 
-    /// Construct an [`inmem_builder::InmemIndexBuilder`] from the configuration with the
-    /// requested start point.
-    pub(super) fn builder(
-        &self,
-        graph: diskann::graph::Config,
-        provider: inmem_builder::Config,
-        start: inmem_builder::StartPoint<T>,
-    ) -> ANNResult<Box<dyn inmem_builder::InmemIndexBuilder<T>>>
-    where
-        T: 'static,
-    {
-        self.factory.create_builder(graph, provider, start)
-    }
-
-    fn from_factory<U>(factory: U) -> Self
-    where
-        U: CreateBuilder<T>,
-    {
-        Self {
-            factory: Box::new(factory),
+impl QuantizedBackend {
+    pub(super) fn for_build(&self) -> quantized::Backend {
+        match self {
+            // Share the trained tables, but give each graph its own distance table cache.
+            Self::Product {
+                quantizer,
+                cache_capacity,
+            } => quantized::Backend::new(quantizer.share(*cache_capacity)),
+            Self::Scalar1Bit(q) => quantized::Backend::new(q.clone()),
+            Self::Spherical1Bit(q) => quantized::Backend::new(q.clone()),
         }
     }
 }
 
-//----------------//
-// Full Precision //
-//----------------//
-
 macro_rules! full_precision {
-    ($T:ty) => {
-        impl BuildElement for $T {
-            fn backend<P>(
-                quantization: &QuantizationType,
-                config: &CommonBuildConfig,
-                num_points: usize,
-                data_path: &str,
-                index_path_prefix: &str,
-                storage_provider: &P,
-            ) -> ANNResult<Backend<$T>>
+    ($t:ty) => {
+        impl Sealed for $t {
+            type Backend = FullOrQuantized;
+
+            fn backend(
+                quantizer: Option<QuantizedBackend>,
+                metric: Metric,
+            ) -> ANNResult<Self::Backend> {
+                Ok(match quantizer {
+                    Some(q) => FullOrQuantized::Quantized(q),
+                    None => FullOrQuantized::Full(metric),
+                })
+            }
+
+            fn build_graph<P>(
+                runner: &InmemRunner<'_, Self, P>,
+                input: GraphInput<'_, Self, P>,
+            ) -> ANNResult<()>
             where
-                P: StorageReadProvider + StorageWriteProvider {
-                full_precision::<$T, _>(
-                    quantization,
-                    config,
-                    num_points,
-                    data_path,
-                    index_path_prefix,
-                    storage_provider,
-                )
+                P: StorageReadProvider<Reader: Send> + StorageWriteProvider,
+            {
+                match runner.backend {
+                    FullOrQuantized::Full(metric) => runner.full(*metric, input),
+                    FullOrQuantized::Quantized(q) => runner.quantized(q, input),
+                }
             }
         }
     };
-    ($($Ts:ty),+ $(,)?) => {
-        $(full_precision!($Ts);)+
+    ($($ts:ty),+ $(,)?) => {
+        $(full_precision!($ts);)+
     };
 }
 
 full_precision!(f32, half::f16, u8, i8);
 
-fn full_precision<T, P>(
-    quantization: &QuantizationType,
-    config: &CommonBuildConfig,
-    num_points: usize,
-    data_path: &str,
-    index_path_prefix: &str,
-    storage_provider: &P,
-) -> ANNResult<Backend<T>>
-where
-    T: VectorRepr + di::repr::FullPrecision,
-    P: StorageReadProvider + StorageWriteProvider,
-{
-    match train_quantizer::<T, _>(
-        quantization,
-        config,
-        num_points,
-        data_path,
-        index_path_prefix,
-        storage_provider,
-    )? {
-        Some(backend) => Ok(backend),
-        None => Ok(Backend::from_factory(inmem_builder::FullPrecision::new(
-            config.metric,
-        ))),
-    }
-}
-
-//--------//
-// MinMax //
-//--------//
-
-impl<const N: usize> BuildElement for MinMaxElement<N>
+impl<const N: usize> Sealed for MinMaxElement<N>
 where
     Self: VectorRepr,
 {
-    fn backend<P>(
-        quantization: &QuantizationType,
-        config: &CommonBuildConfig,
-        num_points: usize,
-        data_path: &str,
-        index_path_prefix: &str,
-        storage_provider: &P,
-    ) -> ANNResult<Backend<Self>>
-    where
-        P: StorageReadProvider + StorageWriteProvider,
-    {
-        match train_quantizer::<Self, _>(
-            quantization,
-            config,
-            num_points,
-            data_path,
-            index_path_prefix,
-            storage_provider,
-        )? {
-            Some(backend) => Ok(backend),
-            None => Err(diskann_error!(
+    type Backend = QuantizedBackend;
+
+    fn backend(quantizer: Option<QuantizedBackend>, _: Metric) -> ANNResult<Self::Backend> {
+        quantizer.ok_or_else(|| {
+            diskann_error!(
                 ErrorKind::IndexError,
                 "full-precision builds are not supported for minmax-{}",
                 N
-            )),
-        }
+            )
+        })
     }
-}
 
-//----------//
-// Adaptors //
-//----------//
-
-// Here, we take advantage of [`quantized::spherical::Spherical`] being cloneable to create
-// a new [`quantized::Backend`].
-impl<Q> inmem_builder::QuantizedBackend for quantized::spherical::Spherical<Q>
-where
-    quantized::spherical::Spherical<Q>:
-        quantized::IntoBackend + std::fmt::Debug + Send + Sync + 'static,
-{
-    fn quantized_backend(&self) -> quantized::Backend {
-        <Self as quantized::IntoBackend>::into_backend(self.clone())
-    }
-}
-
-// Here, we take advantage of [`quantized::scalar::Scalar`] being cloneable to create
-// a new [`quantized::Backend`].
-impl<const N: usize> inmem_builder::QuantizedBackend for quantized::scalar::Scalar<N>
-where
-    quantized::scalar::Scalar<N>: quantized::IntoBackend,
-{
-    fn quantized_backend(&self) -> quantized::Backend {
-        <Self as quantized::IntoBackend>::into_backend(self.clone())
-    }
-}
-
-/// A custom wrapper for [`quantized::product::Product`] that externally tracks the cache
-/// capacity to avoid the initial allocation in the other-wise unused base
-/// [`inmem_builder::QuantizedBackend`].
-#[derive(Debug)]
-struct Product {
-    quantizer: quantized::product::Product,
-    // The number of distance tables to reserve space for.
-    //
-    // Should be sized to the expected number of threads.
-    cache_capacity: Option<NonZeroUsize>,
-}
-
-impl Product {
-    fn new(quantizer: quantized::product::Product, cache_capacity: Option<NonZeroUsize>) -> Self {
-        Self {
-            quantizer,
-            cache_capacity,
-        }
-    }
-}
-
-// Create a new [`quantized::product::Product`] with its own distance table cache.
-//
-// The size of the cache is derived from the original struct.
-impl inmem_builder::QuantizedBackend for Product {
-    fn quantized_backend(&self) -> quantized::Backend {
-        <_ as quantized::IntoBackend>::into_backend(self.quantizer.share(self.cache_capacity))
+    fn build_graph<P>(
+        runner: &InmemRunner<'_, Self, P>,
+        input: GraphInput<'_, Self, P>,
+    ) -> ANNResult<()>
+    where
+        P: StorageReadProvider<Reader: Send> + StorageWriteProvider,
+    {
+        runner.quantized(runner.backend, input)
     }
 }
 
@@ -279,17 +150,17 @@ impl inmem_builder::QuantizedBackend for Product {
 // Train //
 ///////////
 
-/// Train the requested quantizer and package into a [`quantized::Backend`].
+/// Train once for all shards. PQ and SQ also persist their training output.
 ///
 /// Returns `None` if `quantization` is [`QuantizationType::FP`].
-fn train_quantizer<T, StorageProvider>(
+pub(super) fn train_quantizer<T, StorageProvider>(
     quantization: &QuantizationType,
     config: &CommonBuildConfig,
     num_points: usize,
     data_path: &str,
     index_path_prefix: &str,
     storage_provider: &StorageProvider,
-) -> ANNResult<Option<Backend<T>>>
+) -> ANNResult<Option<QuantizedBackend>>
 where
     T: VectorRepr,
     StorageProvider: StorageReadProvider + StorageWriteProvider,
@@ -330,11 +201,10 @@ where
             let quantizer =
                 quantized::product::Product::new(table.into_table(), config.metric.into(), None)?;
 
-            let backend = Product::new(quantizer, NonZeroUsize::new(config.num_threads));
-
-            Ok(Some(Backend::from_factory(inmem_builder::Quantized::new(
-                backend,
-            ))))
+            Ok(Some(QuantizedBackend::Product {
+                quantizer,
+                cache_capacity: NonZeroUsize::new(config.num_threads),
+            }))
         }
         QuantizationType::SQ {
             nbits,
@@ -372,9 +242,7 @@ where
             let quantizer =
                 quantized::scalar::Scalar::<1>::new(quantizer, config.metric.try_into()?);
 
-            Ok(Some(Backend::from_factory(inmem_builder::Quantized::new(
-                quantizer,
-            ))))
+            Ok(Some(QuantizedBackend::Scalar1Bit(quantizer)))
         }
         QuantizationType::Spherical(SphericalBits::One) => {
             let metric: SupportedMetric = config.metric.try_into().map_err(ANNError::new)?;
@@ -400,9 +268,7 @@ where
                 quantizer.as_quantizer_impl::<1>().map_err(ANNError::new)?,
             );
 
-            Ok(Some(Backend::from_factory(inmem_builder::Quantized::new(
-                quantizer,
-            ))))
+            Ok(Some(QuantizedBackend::Spherical1Bit(quantizer)))
         }
     }
 }

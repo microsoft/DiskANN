@@ -6,38 +6,68 @@
 use std::{
     io::{Seek, Write},
     num::NonZeroUsize,
+    sync::Mutex,
 };
 
 use diskann::{
     ANNError, ANNResult,
-    utils::{IntoUsize, VectorRepr},
+    graph::Config,
+    utils::{IntoUsize, VectorRepr, async_tools},
 };
 use diskann_inmem::{
     self as di,
     index::buildonly,
-    num::{Capacity, MaxDegree},
+    num::{Capacity, MaxDegree, Range},
+    repr::{self, quantized},
 };
-
+use diskann_providers::{
+    storage::{StorageReadProvider, StorageWriteProvider},
+    utils::{ParallelIteratorInPool, RayonThreadPoolRef, VectorDataIterator},
+};
 use diskann_utils::views::rowmajor::{self, Matrix};
-use tracing::debug;
+use diskann_vector::distance::Metric;
+use rayon::iter::IntoParallelIterator;
+use tracing::{debug, info};
 
+use super::{
+    backend::{QuantizedBackend, Sealed},
+    build::start_point_from_medoid,
+};
 use crate::error::{ErrorKind, diskann_error};
 
-/// Configuration for the in-memory builder.
-#[derive(Debug, Clone)]
-pub(super) struct Config {
-    pub(super) non_frozen_points: usize,
+pub(super) struct InmemRunner<'a, T: Sealed, P> {
+    pub(super) backend: &'a T::Backend,
+    pub(super) num_threads: usize,
     pub(super) prefetch_lookahead: Option<NonZeroUsize>,
-    pub(super) num_threads: NonZeroUsize,
+    pub(super) seed: Option<u64>,
+    pub(super) storage_provider: &'a P,
+    pub(super) pool: RayonThreadPoolRef<'a>,
 }
 
-impl Config {
-    pub(super) fn new(
+/// Inputs specific to one graph, either the whole dataset or one shard.
+pub(super) struct GraphInput<'a, T: VectorRepr, P: StorageReadProvider> {
+    graph: Config,
+    capacity: Capacity,
+    num_threads: NonZeroUsize,
+    vectors: VectorDataIterator<P, T>,
+    medoid: Vec<T>,
+    start_ids: Range,
+    save_path: &'a str,
+}
+
+impl<T, P> InmemRunner<'_, T, P>
+where
+    T: Sealed,
+    P: StorageReadProvider<Reader: Send> + StorageWriteProvider,
+{
+    pub(super) fn build(
+        &self,
+        graph: Config,
         num_points: usize,
-        num_threads: usize,
-        prefetch_lookahead: Option<NonZeroUsize>,
-    ) -> ANNResult<Self> {
-        let num_threads = NonZeroUsize::new(num_threads)
+        data_path: &str,
+        save_path: &str,
+    ) -> ANNResult<()> {
+        let num_threads = NonZeroUsize::new(self.num_threads)
             .or_else(|| std::thread::available_parallelism().ok())
             .ok_or_else(|| {
                 diskann_error!(
@@ -51,290 +81,139 @@ impl Config {
                 "expected dataset to contain at least 1 point"
             )
         })?;
-        Ok(Self {
-            non_frozen_points,
-            prefetch_lookahead,
-            num_threads,
+        // Only the disk layout step needs the associated data stream.
+        let vectors = VectorDataIterator::new(data_path, None, self.storage_provider)?;
+        let (medoid, start_id) =
+            start_point_from_medoid(data_path, self.seed, self.storage_provider)?;
+        let start_ids = Range::start_plus(start_id, 1)
+            .ok_or_else(|| ANNError::message("start point ID should not be u32::MAX"))?;
+        T::build_graph(
+            self,
+            GraphInput {
+                graph,
+                capacity: Capacity::new(non_frozen_points),
+                num_threads,
+                vectors,
+                medoid,
+                start_ids,
+                save_path,
+            },
+        )
+    }
+
+    pub(super) fn full(&self, metric: Metric, input: GraphInput<'_, T, P>) -> ANNResult<()>
+    where
+        T: repr::FullPrecision,
+    {
+        let full = repr::Full::config(
+            input.capacity,
+            MaxDegree::new(input.graph.max_degree().get()),
+            metric,
+            rowmajor::Ref::row_vector(&input.medoid).to_rowmajor_owned(),
+        )?
+        .prefetch(self.prefetch_lookahead)
+        .store(store_config(input.num_threads))
+        .locate_start_point_ids_at(input.start_ids)?;
+
+        self.run(input, full, |index, id, vector| {
+            index.write()?.insert(vector, id)
         })
     }
-}
 
-/// The start point for an inmem build.
-#[derive(Debug)]
-pub(crate) struct StartPoint<T> {
-    data: Vec<T>,
-    id: u32,
-}
-
-impl<T> StartPoint<T> {
-    /// Construct a new singular start point containing `data`.
-    pub(crate) fn new(data: Vec<T>, id: u32) -> Self {
-        Self { data, id }
-    }
-
-    /// Return the data for the start point.
-    pub(crate) fn data(&self) -> &[T] {
-        &self.data
-    }
-
-    /// Return the `id` associated with this start point.
-    pub(crate) fn id(&self) -> u32 {
-        self.id
-    }
-}
-
-/// A factory method for creating an [`InmemIndexBuilder`].
-///
-/// Factories are needed to support sharded builds where many smaller-scale builders are
-/// used with all results merged at the end. A factory allows all sub-builds to use similar
-/// settings.
-pub(super) trait CreateBuilder<T>: std::fmt::Debug + Send + Sync + 'static {
-    /// Crate a [`InmemIndexBuilder`] with the graph and provider configurations.
-    ///
-    /// The [`StartPoint`] will be eagerly inserted into the memory for the builder and
-    /// will be used as the graph start point.
-    fn create_builder(
+    pub(super) fn quantized(
         &self,
-        graph: diskann::graph::Config,
-        provider: Config,
-        start: StartPoint<T>,
-    ) -> ANNResult<Box<dyn InmemIndexBuilder<T>>>;
-}
-
-pub(super) trait WriteSeek: Write + Seek {}
-impl<T> WriteSeek for T where T: Write + Seek {}
-
-/// Builder facade for in memory index construction and persistence.
-///
-/// Thread safety:
-///
-/// Implementors must be `Send` and `Sync`. Methods can be called from many tasks.
-pub(super) trait InmemIndexBuilder<T: Sized>: Send + Sync {
-    /// Return the total capacity of the provider, **including** start points.
-    fn capacity(&self) -> usize;
-
-    /// Insert a vector with a `id`.
-    ///
-    /// The slice must match the underlying vector type.
-    fn insert_vector(&self, id: u32, vector: &[T]) -> ANNResult<()>;
-
-    /// Prune the built graph over `[range.start, range.end)`.
-    fn final_prune(&self, range: core::ops::Range<u32>) -> ANNResult<()>;
-
-    /// Write the graph into `io`.
-    fn save_graph_mut(&mut self, io: &mut dyn WriteSeek) -> ANNResult<()>;
-
-    /// Count the number of nodes in the graph reachable from the given `start_points`.
-    ///
-    /// This function has a large memory footprint for large graphs and should not be called
-    /// frequently. This is mainly for analysis and sanity tests.
-    #[cfg(debug_assertions)]
-    fn count_reachable_nodes(&mut self) -> usize;
-}
-
-////////////////////
-// Full Precision //
-////////////////////
-
-/// A [`CreateBuilder`] dispatching to [`di::repr::Full`].
-///
-/// This is compatible with [`di::repr::FullPrecision`] element types.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct FullPrecision {
-    metric: diskann_vector::distance::Metric,
-}
-
-impl FullPrecision {
-    /// Construct a new [`FullPrecision`] with `metric`.
-    pub(super) fn new(metric: diskann_vector::distance::Metric) -> Self {
-        Self { metric }
-    }
-}
-
-impl<T> CreateBuilder<T> for FullPrecision
-where
-    T: di::repr::FullPrecision,
-{
-    fn create_builder(
-        &self,
-        graph: diskann::graph::Config,
-        provider: Config,
-        start: StartPoint<T>,
-    ) -> ANNResult<Box<dyn InmemIndexBuilder<T>>> {
-        let Self { metric } = *self;
-
-        let Config {
-            non_frozen_points,
-            num_threads,
-            prefetch_lookahead,
-        } = provider;
-
-        let start_point_ids = di::num::Range::start_plus(start.id(), 1)
-            .ok_or_else(|| ANNError::message("start point ID should not be u32::MAX"))?;
-
-        let full = di::repr::Full::config(
-            Capacity::new(non_frozen_points),
-            MaxDegree::new(graph.max_degree().get()),
-            metric,
-            rowmajor::Ref::row_vector(start.data()).to_rowmajor_owned(),
-        )?
-        .prefetch(prefetch_lookahead)
-        .store(store_config(num_threads))
-        .locate_start_point_ids_at(start_point_ids)?;
-
-        let index = Index {
-            index: buildonly::Index::new(full, graph)?,
-            start_id: start.id(),
+        backend: &QuantizedBackend,
+        input: GraphInput<'_, T, P>,
+    ) -> ANNResult<()> {
+        let backend = backend.for_build();
+        let start_point = {
+            let data = T::as_f32(&input.medoid).map_err(ANNError::new)?;
+            rowmajor::Ref::row_vector(&data).to_rowmajor_owned()
         };
+        let quantized = repr::Quantized::config(
+            backend,
+            input.capacity,
+            MaxDegree::new(input.graph.max_degree().get()),
+            start_point,
+            quantized::Rerank::None,
+        )?
+        .prefetch(self.prefetch_lookahead)
+        .store(store_config(input.num_threads))
+        .locate_start_point_ids_at(input.start_ids)?;
 
-        debug!("Set start point to medoid ID: {}", start.id());
-        Ok(Box::new(index))
-    }
-}
-
-impl<T> InmemIndexBuilder<T> for Index<di::repr::Full<T>>
-where
-    T: di::repr::FullPrecision,
-{
-    fn capacity(&self) -> usize {
-        self.index.id_limit().value().into_usize()
-    }
-
-    fn insert_vector(&self, id: u32, vector: &[T]) -> ANNResult<()> {
-        // Skip inserting the start ID since it's already in the graph.
-        if id != self.start_id {
-            self.index.write()?.insert(vector, id)?;
-        }
-        Ok(())
-    }
-
-    fn final_prune(&self, range: core::ops::Range<u32>) -> ANNResult<()> {
-        if let Some(range) = di::num::Range::new(range.start, range.end) {
-            self.index.write()?.prune_range(range)?;
-        }
-        Ok(())
-    }
-
-    fn save_graph_mut(&mut self, write: &mut dyn WriteSeek) -> ANNResult<()> {
-        save_graph(self.index.inspect_neighbors(), write, self.start_id)?;
-        Ok(())
-    }
-
-    #[cfg(debug_assertions)]
-    fn count_reachable_nodes(&mut self) -> usize {
-        count_reachable_nodes(self.index.inspect_neighbors(), self.start_id)
-    }
-}
-
-///////////////
-// Quantized //
-///////////////
-
-pub(super) trait QuantizedBackend: std::fmt::Debug + Send + Sync + 'static {
-    fn quantized_backend(&self) -> di::repr::quantized::Backend;
-}
-
-#[derive(Debug)]
-pub(super) struct Quantized<Q>(Q);
-
-impl<Q> Quantized<Q> {
-    pub(super) fn new(quantizer: Q) -> Self {
-        Self(quantizer)
-    }
-}
-
-impl<T, Q> CreateBuilder<T> for Quantized<Q>
-where
-    T: VectorRepr,
-    Q: QuantizedBackend,
-{
-    fn create_builder(
-        &self,
-        graph: diskann::graph::Config,
-        provider: Config,
-        start: StartPoint<T>,
-    ) -> ANNResult<Box<dyn InmemIndexBuilder<T>>> {
-        quantized(self.0.quantized_backend(), graph, provider, start)
-    }
-}
-
-// This merely wraps `backend` in an `InmemIndexBuilder` that uses [`VectorRepr`] to convert
-// incoming data to `f32` before passing it to `backend`.
-//
-// Technically, `VectorRepr` is way more than is strictly needed, but it's what we have
-// to work with.
-fn quantized<T>(
-    backend: di::repr::quantized::Backend,
-    graph: diskann::graph::Config,
-    provider: Config,
-    start: StartPoint<T>,
-) -> ANNResult<Box<dyn InmemIndexBuilder<T>>>
-where
-    T: VectorRepr,
-{
-    let Config {
-        non_frozen_points,
-        num_threads,
-        prefetch_lookahead,
-    } = provider;
-
-    let start_point_ids = di::num::Range::start_plus(start.id(), 1)
-        .ok_or_else(|| ANNError::message("start point ID should not be u32::MAX"))?;
-
-    let start_point_data = T::as_f32(start.data()).map_err(ANNError::new)?;
-    let quantized = di::repr::Quantized::config(
-        backend,
-        Capacity::new(non_frozen_points),
-        MaxDegree::new(graph.max_degree().get()),
-        rowmajor::Ref::row_vector(&start_point_data).to_rowmajor_owned(),
-        di::repr::quantized::Rerank::None,
-    )?
-    .prefetch(prefetch_lookahead)
-    .store(store_config(num_threads))
-    .locate_start_point_ids_at(start_point_ids)?;
-
-    let index = Index {
-        index: buildonly::Index::new(quantized, graph)?,
-        start_id: start.id(),
-    };
-
-    debug!("Set start point to medoid ID: {}", start.id());
-    Ok(Box::new(index))
-}
-
-impl<T> InmemIndexBuilder<T> for Index<di::repr::Quantized>
-where
-    T: VectorRepr,
-{
-    fn capacity(&self) -> usize {
-        self.index.id_limit().value().into_usize()
-    }
-
-    fn insert_vector(&self, id: u32, vector: &[T]) -> ANNResult<()> {
-        // Skip inserting the start ID since it's already in the graph.
-        if id != self.start_id {
+        self.run(input, quantized, |index, id, vector| {
             let vector: Box<[f32]> = (*T::as_f32(vector).map_err(ANNError::new)?).into();
-            self.index.write()?.insert(&vector, id)?;
+            index.write()?.insert(&vector, id)
+        })
+    }
+
+    fn run<R: repr::Insert>(
+        &self,
+        input: GraphInput<'_, T, P>,
+        config: impl repr::RepresentationConfig<Representation = R>,
+        insert: impl Fn(&buildonly::Index<R>, u32, &[T]) -> ANNResult<()> + Sync,
+    ) -> ANNResult<()> {
+        let mut index = buildonly::Index::new(config, input.graph)?;
+        let start_id = input.start_ids.start();
+        debug!("Set start point to medoid ID: {}", start_id);
+        drop(input.medoid);
+        let total_points = index.id_limit().value().into_usize();
+        let num_tasks = input.num_threads;
+        let iterator = Mutex::new(input.vectors.enumerate());
+        (0..num_tasks.get()).into_par_iter().try_for_each_in_pool(
+            self.pool,
+            |_| -> ANNResult<()> {
+                loop {
+                    let next = iterator
+                        .lock()
+                        .map_err(|_| {
+                            diskann_error!(
+                                ErrorKind::IndexError,
+                                "Poisoned mutex during construction"
+                            )
+                        })?
+                        .next();
+                    let Some((i, (vector, ()))) = next else { break };
+                    let id = u32_try_from(i)?;
+                    // The representation already contains the medoid.
+                    if id != start_id {
+                        insert(&index, id, &vector)?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        info!("Linked all points. Num points: #{}", total_points);
+        drop(iterator);
+
+        #[cfg(debug_assertions)]
+        {
+            // Check graph integrity even when debug logging is disabled.
+            let reachable = count_reachable_nodes(index.inspect_neighbors(), start_id);
+            debug!("Number of points reachable in the graph: {}", reachable);
         }
+
+        (0..num_tasks.get()).into_par_iter().try_for_each_in_pool(
+            self.pool,
+            |task| -> ANNResult<()> {
+                let partition = async_tools::partition(total_points, num_tasks, task)?;
+                if let Some(range) =
+                    Range::new(u32_try_from(partition.start)?, u32_try_from(partition.end)?)
+                {
+                    index.write()?.prune_range(range)?;
+                }
+                Ok(())
+            },
+        )?;
+        let writer = self.storage_provider.create_for_write(input.save_path)?;
+        save_graph(index.inspect_neighbors(), writer, start_id)?;
         Ok(())
     }
+}
 
-    fn final_prune(&self, range: core::ops::Range<u32>) -> ANNResult<()> {
-        if let Some(range) = di::num::Range::new(range.start, range.end) {
-            self.index.write()?.prune_range(range)?;
-        }
-        Ok(())
-    }
-
-    fn save_graph_mut(&mut self, write: &mut dyn WriteSeek) -> ANNResult<()> {
-        save_graph(self.index.inspect_neighbors(), write, self.start_id)?;
-        Ok(())
-    }
-
-    #[cfg(debug_assertions)]
-    fn count_reachable_nodes(&mut self) -> usize {
-        count_reachable_nodes(self.index.inspect_neighbors(), self.start_id)
-    }
+fn u32_try_from(value: usize) -> ANNResult<u32> {
+    u32::try_from(value)
+        .map_err(|_| diskann_error!(ErrorKind::IndexError, "id {value} exceeds u32::MAX"))
 }
 
 //----------//
@@ -358,25 +237,6 @@ fn store_config(num_threads: NonZeroUsize) -> di::store::Config {
     }
 
     config
-}
-
-/// A small wrapper for `DiskANNIndex` that keeps track of the construction start point.
-///
-/// The build algorithms in this crate embed the start point within data being built. Keeping
-/// the start ID bundled with the index lets us:
-///
-/// 1. Natrually skip the call to `insert_vector` for the start ID since that will cause
-///    the upstream insertion algorithm to fail.
-///
-/// 2. Save the start ID during graph serialization without requiring the caller to provide
-///    it.
-#[derive(Debug)]
-struct Index<R>
-where
-    R: di::repr::Representation,
-{
-    index: buildonly::Index<R>,
-    start_id: u32,
 }
 
 #[cfg(debug_assertions)]

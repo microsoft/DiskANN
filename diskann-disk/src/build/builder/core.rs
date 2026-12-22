@@ -29,7 +29,6 @@ use tracing::info;
 
 use crate::{
     QuantizationType, SphericalBits,
-    build::builder::{backend::Backend, build::build_inmem_index},
     build::configuration::{CommonBuildConfig, VamanaBuildConfig},
     disk_index_build_parameter::BYTES_IN_GB,
     storage::DiskIndexWriter,
@@ -79,7 +78,6 @@ where
 {
     config: &'a CommonBuildConfig,
     index_writer: &'a DiskIndexWriter,
-    backend: &'a Backend<Data::VectorDataType>,
     storage_provider: &'a StorageProvider,
     rng: diskann_providers::utils::StandardRng,
     _phantom: PhantomData<Data>,
@@ -93,13 +91,11 @@ where
     pub(super) fn new(
         config: &'a CommonBuildConfig,
         index_writer: &'a DiskIndexWriter,
-        backend: &'a Backend<Data::VectorDataType>,
         storage_provider: &'a StorageProvider,
     ) -> Self {
         Self {
             config,
             index_writer,
-            backend,
             storage_provider,
             rng: diskann_providers::utils::create_rnd_from_optional_seed(config.seed),
             _phantom: PhantomData,
@@ -111,6 +107,7 @@ where
         vamana: &VamanaBuildConfig,
         metadata: Metadata,
         pool: RayonThreadPoolRef<'_>,
+        build_shard: impl Fn(diskann::graph::Config, usize, &str, &str) -> ANNResult<()>,
     ) -> ANNResult<()> {
         let mut logger = PerfLogger::new_disk_index_build_logger();
         let dataset_file = self.index_writer.get_dataset_file();
@@ -122,7 +119,13 @@ where
         logger.log_checkpoint(BuildMergedVamanaIndexCheckpoint::PartitionData);
 
         for shard_id in 0..num_parts {
-            self.build_shard_index(vamana, &dataset_file, &merged_index_prefix, shard_id, pool)?;
+            self.build_shard_index(
+                vamana,
+                &dataset_file,
+                &merged_index_prefix,
+                shard_id,
+                &build_shard,
+            )?;
         }
         logger.log_checkpoint(BuildMergedVamanaIndexCheckpoint::BuildIndicesOnShards);
 
@@ -192,7 +195,7 @@ where
         dataset_file: &str,
         merged_index_prefix: &str,
         shard_id: usize,
-        pool: RayonThreadPoolRef<'_>,
+        build_shard: impl FnOnce(diskann::graph::Config, usize, &str, &str) -> ANNResult<()>,
     ) -> ANNResult<()> {
         let shard_base_file =
             DiskIndexWriter::get_merged_index_subshard_data_file(merged_index_prefix, shard_id);
@@ -213,25 +216,16 @@ where
         )
         .build()?;
         let metadata = load_metadata_from_file(self.storage_provider, &shard_base_file)?;
-        let provider = super::inmem_builder::Config::new(
-            metadata.npoints(),
-            self.config.num_threads,
-            vamana.prefetch_lookahead,
-        )?;
         let shard_index_file = DiskIndexWriter::get_merged_index_subshard_mem_index_file(
             merged_index_prefix,
             shard_id,
         );
 
-        build_inmem_index::<Data::VectorDataType, _>(
+        build_shard(
             graph,
-            provider,
-            self.config.seed,
-            self.backend,
+            metadata.npoints(),
             &shard_base_file,
             &shard_index_file,
-            self.storage_provider,
-            pool,
         )
     }
 
