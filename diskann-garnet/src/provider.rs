@@ -9,7 +9,6 @@ use diskann::{
     graph::{
         AdjacencyList, SearchOutputBuffer,
         adjacencylist::Empty,
-        compat::ElementStatus,
         config::defaults::MAX_OCCLUSION_SIZE,
         glue::{
             self, Accept, Decision, DefaultPostProcessor, FilteredAccessor, NeighborAccessor,
@@ -18,7 +17,7 @@ use diskann::{
         workingset::{self, map::Entry},
     },
     neighbor::Neighbor,
-    utils::VectorRepr,
+    utils::{Bool, VectorRepr},
 };
 use diskann_quantization::{
     alloc::{AllocatorError, Poly},
@@ -2015,25 +2014,19 @@ impl<T: VectorRepr> GarnetProvider<T> {
         }
     }
 
-    fn status_by_internal_id(
-        &self,
-        context: &Context,
-        id: u32,
-    ) -> Result<ElementStatus, GarnetProviderError> {
+    /// Return `true` if the element behind the internal `id` is valid for reads.
+    ///
+    /// This includes start points and all non-free IDs according to the free-space map.
+    fn is_readable(&self, context: &Context, id: u32) -> Result<Bool, GarnetProviderError> {
         if id == self.start_point_id {
             return if self.start_points_exist() {
-                Ok(ElementStatus::Valid)
+                Ok(Bool::TRUE)
             } else {
                 Err(GarnetProviderError::StartPoint)
             };
         }
-        let status = if self.fsm.is_free(context, id)? {
-            ElementStatus::Deleted
-        } else {
-            ElementStatus::Valid
-        };
 
-        Ok(status)
+        Ok(Bool::new(!self.fsm.is_free(context, id)?))
     }
 }
 
@@ -2935,12 +2928,8 @@ impl<'a, T: VectorRepr> diskann::graph::algorithms::inplace_delete::Access
         let mut result: ANNResult<()> = Ok(());
         ids.retain(|id| {
             if result.is_ok() {
-                match self
-                    .prune
-                    .provider
-                    .status_by_internal_id(self.prune.context, *id)
-                {
-                    Ok(status) => status.is_valid(),
+                match self.prune.provider.is_readable(self.prune.context, *id) {
+                    Ok(is_readable) => is_readable.get(),
                     Err(err) => {
                         result = Err(err.into());
                         false
@@ -2981,10 +2970,12 @@ mod tests {
     };
 
     use dashmap::DashMap;
-    use diskann::graph::{
-        compat::ElementStatus,
-        config::{self, defaults::GRAPH_SLACK_FACTOR},
-        search,
+    use diskann::{
+        graph::{
+            config::{self, defaults::GRAPH_SLACK_FACTOR},
+            search,
+        },
+        utils::Bool,
     };
     use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
     use diskann_vector::distance::Metric;
@@ -4414,10 +4405,8 @@ mod tests {
         provider.maybe_set_start_point(&ctx, &[1.0, -1.0]).unwrap();
         assert_eq!(provider.total_used(), 0);
         assert_eq!(
-            provider
-                .status_by_internal_id(&ctx, provider.start_point_id)
-                .unwrap(),
-            ElementStatus::Valid
+            provider.is_readable(&ctx, provider.start_point_id).unwrap(),
+            Bool::TRUE,
         );
 
         let required = Spherical1Bit::new(Metric::L2, 2).required_vectors();
@@ -4703,7 +4692,7 @@ mod tests {
                 assert!(!provider.start_points_exist());
                 assert!(!provider.vector_iid_exists(&ctx, start_point_id));
                 assert!(matches!(
-                    provider.status_by_internal_id(&ctx, start_point_id),
+                    provider.is_readable(&ctx, start_point_id),
                     Err(GarnetProviderError::StartPoint)
                 ));
                 assert!(provider.disable_import(&ctx));
@@ -4714,10 +4703,8 @@ mod tests {
                 assert_eq!(provider.max_internal_id(), 0);
                 assert!(provider.fsm.is_free(&ctx, start_point_id).is_err());
                 assert_eq!(
-                    provider
-                        .status_by_internal_id(&ctx, start_point_id)
-                        .unwrap(),
-                    ElementStatus::Valid
+                    provider.is_readable(&ctx, start_point_id).unwrap(),
+                    Bool::TRUE,
                 );
 
                 provider.maybe_set_start_point(&ctx, &[9.0, 9.0]).unwrap();
