@@ -4030,15 +4030,39 @@ mod tests {
         concurrent_insert_outcomes(true, true);
     }
 
-    /// This test works by acquiring ownership of a particular ID, and then spawning around
-    /// [`RESERVATION_RETRY_LIMIT`] additional threads.
+    /// This test works by spawning [`RESERVATION_RETRY_LIMIT`] + 2 threads that all try to
+    /// acquire ownership of a particular ID. The first thread to succeed becomes the
+    /// original owner.
     ///
-    /// We wait until all spawned threads are waiting before dropping the original owner.
-    /// The rest of the threads will then content on the same ID, with one thread winning
-    /// and the others losing on each round.
+    /// We wait until all other spawned threads are waiting before dropping the original
+    /// owner. The rest of the threads will then contend on the same ID, with one thread
+    /// winning and the others losing in each round.
     ///
     /// In each round, we have to ensure that all the other threads are indeed waiting before
     /// proceeding.
+    ///
+    /// This gets particularly tricky once the retry limit gets hit.
+    ///
+    /// Consider the following:
+    ///
+    /// Let `RESERVATION_RETRY_LIMIT = 2`, with threads 0, 1, 2, and 3. Threads are numbered
+    /// in the order in which they acquire the ID reservation guard, as in the test.
+    ///
+    /// * Round 0: Thread 0 acquires the guard and threads 1, 2, and 3 are waiting. Each
+    ///   of threads 1, 2, and 3 has used one reservation attempt.
+    ///
+    /// * Round 1: Thread 1 acquires the guard and threads 2 and 3 are waiting. The waiting
+    ///   threads have used two reservation attempts.
+    ///
+    /// * Round 2: Thread 2 acquires the guard. However, thread 3 is on its last attempt.
+    ///   On a failed last attempt, threads do not acquire a receiver. Thus, thread 2 should
+    ///   not wait for a receiver. But we need a way to know that thread 3 has attempted to
+    ///   reserve the ID and failed.
+    ///
+    /// To detect when the last thread has tried and failed to acquire an ID, we have failed
+    /// threads increment a `failed` counter. In the situation above, thread 2 knows it's the
+    /// last one to succeed within the retry limit, so it looks at the `failed` counter to
+    /// know when to proceed rather than the number of waiting receivers.
     #[test]
     fn external_id_reservation_retry_limit() {
         let store = Store::new();
@@ -4094,7 +4118,7 @@ mod tests {
                     let previous = succeeded[worker].swap(true, Ordering::Relaxed);
                     assert!(!previous, "another thread set the slot for {worker}");
 
-                    // With this scheme, only up to `RESERVATION_RETRY_LIMIT` threads can
+                    // With this scheme, only up to `RESERVATION_RETRY_LIMIT + 1` threads can
                     // succeed. This keeps us from waiting unnecessarily for a thread that
                     // is never going to finish.
                     let timeout = Duration::from_secs(5);
@@ -4108,7 +4132,7 @@ mod tests {
                         }
                     }
 
-                    held.swap(false, Ordering::Relaxed);
+                    held.store(false, Ordering::Relaxed);
 
                     // implicit `drop(owner)`
                 });

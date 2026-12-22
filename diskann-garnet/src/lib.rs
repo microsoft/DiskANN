@@ -51,7 +51,6 @@ mod ffi_recall_tests;
 #[cfg(test)]
 mod ffi_tests;
 mod fsm;
-mod future;
 mod garnet;
 mod oneshot;
 mod provider;

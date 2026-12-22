@@ -7,7 +7,6 @@ use std::num::NonZeroUsize;
 
 use crate::{
     SearchResults,
-    future::poll_once,
     garnet::{Context, GarnetError, GarnetId, Term},
     provider::{GarnetProvider, GarnetProviderError},
 };
@@ -21,6 +20,7 @@ use diskann::{
     neighbor::Neighbor,
     utils::VectorRepr,
 };
+use diskann_utils::future::poll_synchronous;
 
 /// Type-erased version of `DiskANNIndex<GarnetProvider>`.
 /// All vector data is passed as untyped byte slices.
@@ -146,8 +146,8 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         let guard = self.set_element(context, id, (data, attrs))?;
         let mut insert = self.insert_access(context, data)?;
 
-        let work = algorithms::insert::insert(&mut insert, self.graph_config(), guard.id());
-        poll_once(work)?;
+        let future = algorithms::insert::insert(&mut insert, self.graph_config(), guard.id());
+        poll_synchronous(future)?;
 
         guard.complete();
         Ok(())
@@ -187,7 +187,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         let mut search = self.search_accessor(context, query)?;
         let post_process = search.default_post_processor();
         let future = <_ as search::Search<_>>::search(params, &mut search, post_process, output);
-        poll_once(future)
+        poll_synchronous(future)
     }
 
     fn search_element(
@@ -207,7 +207,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         let post_process = search.default_post_processor();
 
         let future = <_ as search::Search<_>>::search(params, &mut search, post_process, output);
-        poll_once(future)
+        poll_synchronous(future)
     }
 
     fn filtered_search_vector(
@@ -231,7 +231,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
             output,
         );
 
-        poll_once(future)
+        poll_synchronous(future)
     }
 
     fn filtered_search_element(
@@ -258,7 +258,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
             output,
         );
 
-        poll_once(future)
+        poll_synchronous(future)
     }
 
     fn remove(&self, context: &Context, id: &GarnetId) -> ANNResult<()> {
@@ -304,7 +304,7 @@ impl<T: VectorRepr> DynIndex for GarnetProvider<T> {
         let future =
             workspace.two_hop_and_one_hop(&mut access, &kind, self.graph_config(), internal_id);
 
-        poll_once(future)
+        poll_synchronous(future)
     }
 
     fn approximate_count(&self, context: &Context) -> ANNResult<u64> {
