@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 
 use diskann::{ANNError, ANNResult, Id};
 
-/// Identifier type usable as a `BfTreeProvider` vertex id.
+/// Identifier type usable as an [`Index`](crate::Index) vertex id.
 ///
 /// This bundles the bounds the core algorithm requires of an id ([`Id`],
 /// mandated by `HasId::Id` and `DataProvider::InternalId`) with the index
@@ -156,7 +156,7 @@ impl<I: BfTreeId> ExactSizeIterator for IdRange<I> {
 
 /// Validate that a provider holding `total` ids can represent every id in `0..total`.
 ///
-/// `BfTreeProvider::iter` mints ids densely via the infallible (truncating)
+/// `Index::iter` mints ids densely via the infallible (truncating)
 /// [`BfTreeId::from_index`]; callers must guarantee the range fits in `I`. This check
 /// enforces that guarantee up front (at construction and load) so the truncating
 /// conversion can never silently wrap a real id.

@@ -3,26 +3,25 @@
  * Licensed under the MIT license.
  */
 
-//! BfTree-based data provider for DiskANN async indexes.
+//! BfTree-based DiskANN graph index.
 //!
-//! This crate provides a [`BfTree`](bf_tree::BfTree)-backed implementation of the DiskANN
-//! [`DataProvider`](diskann::graph::compat::DataProvider) trait, enabling indexes that can
+//! This crate provides a [`BfTree`](bf_tree::BfTree)-backed graph [`Index`] that can
 //! transparently spill to disk for datasets larger than available memory.
 
 pub mod id;
+pub mod index;
 pub mod neighbors;
-pub mod provider;
 pub mod quant;
 pub mod vectors;
 
 mod locks;
+mod poll;
 
 pub use id::BfTreeId;
 
-// Accessors
-pub use provider::{
-    AsVectorDtype, BfTreePaths, BfTreeProvider, BfTreeProviderParameters, CreateQuantProvider,
-    FullAccessor, GraphParams, Hidden, QuantAccessor, StartPoint, VectorDtype,
+pub use index::{
+    AsVectorDtype, BfTreePaths, CreateQuantProvider, FullAccessor, GraphParams, Index,
+    IndexParameters, QuantAccessor, QuantStore, VectorDtype,
 };
 
 pub use bf_tree::Config;
@@ -117,14 +116,6 @@ pub(crate) fn validate_record_size(
         )));
     }
     Ok(())
-}
-
-/// Metrics recorded by [`DefaultContext`](diskann::graph::compat::DefaultContext).
-#[derive(Debug, Clone)]
-#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
-pub struct ContextMetrics {
-    pub spawns: usize,
-    pub clones: usize,
 }
 
 /// An atomic call counter used for test instrumentation.

@@ -3,12 +3,15 @@
  * Licensed under the MIT license.
  */
 
+mod algorithms;
+
 use std::{
     fmt::Debug,
     future::Future,
     io::{Read, Write},
     num::NonZeroUsize,
     str::FromStr,
+    sync::Arc,
 };
 
 use diskann_quantization::{
@@ -20,17 +23,17 @@ use serde::{Deserialize, Serialize};
 use bf_tree::{BfTree, Config};
 use diskann::{
     default_post_processor,
-    error::{ErrorExt, Infallible, RankedError},
+    error::{ErrorExt, RankedError},
     graph::{
-        compat::{
-            DataProvider, DefaultContext, Delete, ElementStatus, InplaceDeleteStrategy,
-            InsertStrategy, MultiInsertStrategy, NoopGuard, PruneStrategy, SearchStrategy,
-            SetElement,
+        algorithms::{
+            batch,
+            inplace_delete::{self, InplaceDeleteMethod},
+            insert, SearchStats,
         },
-        glue::{self, Batch, CopyIds, DefaultPostProcessor},
-        strategy::{FullPrecision, Quantized},
+        glue::{self, CopyIds, DefaultPostProcessor},
+        search::Knn,
         workingset::map,
-        AdjacencyList, SearchOutputBuffer,
+        AdjacencyList, Config as GraphConfig, SearchOutputBuffer,
     },
     neighbor::{self, Neighbor},
     utils::VectorRepr,
@@ -49,60 +52,50 @@ use super::{
     vectors::VectorProvider,
     AccessError, BfTreeId, NoStore,
 };
-use crate::locks::StripedLocks;
+use crate::{locks::StripedLocks, poll::poll};
 use diskann_providers::storage::{LoadWith, SaveWith, StorageReadProvider, StorageWriteProvider};
 
-/////////////////////
-// BfTreeProvider //
-/////////////////////
+///////////
+// Index //
+///////////
 
-/// An Bf-tree based implementation of a [`DataProvider`] built around the idea of having up to
-/// two layers of vector stores: a full-precision store and an optional quantized store.
-/// This provider uses the identity mapping between external and internal vector IDs.
+/// A Bf-tree based graph index built around the idea of having up to two layers of vector
+/// stores: a full-precision store and an optional quantized store.
+///
+/// IDs supplied by callers are used directly as graph IDs. Valid IDs for insertion are
+/// `0..max_points`. The IDs `max_points..max_points + num_start_points` are reserved for the
+/// start points.
 ///
 /// # Type Parameters:
 ///
 /// * `T`: The primitive element type of the full-precision vector. This is typically some
 ///   type like `f32` or `half::f16`.
 ///
-/// * `Q`: The full type of the quant vector store. This is not constrained by a trait and
-///   rather relies on implementation for several concrete types, including:
+/// * `Q`: The quantized vector store, which also selects the strategy used for graph
+///   operations. See [`QuantStore`]:
 ///
-///   - [`QuantVectorProvider`]: A Bf-Tree based spherical quantized vector store.
-///   - [`NoStore`]: Disable quantization altogether. Note that this disables all
-///     methods reached through quantization-based [`glue::SearchAccessor`]s at compile-time.
+///   - [`NoStore`]: Search, insert, and delete operate entirely on full-precision vectors.
+///     Start points are filtered from search results.
 ///
-/// # Indexing Strategies
+///   - [`QuantVectorProvider`]: A Bf-Tree based spherical quantized vector store. Search,
+///     insert, and delete operate in the quantized space. Search results are reranked using
+///     the full-precision vectors with start points filtered out.
 ///
-/// * [`FullPrecision`]: Only retrieves data from the full-precision portion of the index.
-///   No quantized vectors are used. During search, start points are filtered from the
-///   final results.
-///
-/// * [`Quantized`]: Performs all operations (search, pruning, insert) entirely in the
-///   quantized space using spherical distance functions. Post-processing copies candidate
-///   IDs forward without reranking. Fastest option — full-precision vectors are not
-///   touched at query time.
+/// * `I`: The ID type. See [`BfTreeId`].
 ///
 /// # Examples
 ///
-/// The following code demonstrates how to instantiate and use the `BfTreeProvider` in
-/// a number of different scenarios.
+/// ## Full-Precision Only
 ///
-/// ## Full-Precision Only - No Deletes
-///
-/// This example demonstrates how to create a `BfTreeProvider` that only supports
-/// full-precision vectors.
 /// ```
-/// use diskann_bftree::provider::{
-///     BfTreeProvider, BfTreeProviderParameters
-/// };
-/// use diskann_bftree::NoStore;
+/// use diskann::graph::{self, search::Knn};
+/// use diskann_bftree::{Index, IndexParameters, NoStore};
 /// use diskann_vector::distance::Metric;
 /// use diskann_utils::views::rowmajor::{Owned, Matrix};
 /// use bf_tree::Config;
 /// use std::num::NonZeroUsize;
 ///
-/// let parameters = BfTreeProviderParameters {
+/// let parameters = IndexParameters {
 ///     max_points: 5,
 ///     num_start_points: NonZeroUsize::new(1).unwrap(),
 ///     dim: 4,
@@ -115,30 +108,45 @@ use diskann_providers::storage::{LoadWith, SaveWith, StorageReadProvider, Storag
 ///     use_snapshot: false,
 /// };
 ///
+/// let graph = graph::config::Builder::new(
+///     32,
+///     graph::config::MaxDegree::same(),
+///     10,
+///     Metric::L2.into(),
+/// )
+/// .build()
+/// .unwrap();
+///
 /// // Create a table that supports 5 points and 1 start point.
 /// let start_points = Owned::from_element(1, 4, 0.0f32);
-/// let provider = BfTreeProvider::<f32, _>::new(
-///     parameters,
-///     start_points.as_view(),
-///     NoStore,
-/// );
+/// let index = Index::<f32, _>::new(parameters, graph, start_points.as_view(), NoStore)
+///     .unwrap();
+///
+/// index.insert(0u32, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+/// index.insert(1u32, &[0.0, 1.0, 0.0, 0.0]).unwrap();
+///
+/// let mut ids = [0u32; 1];
+/// let mut distances = [0.0f32; 1];
+/// let mut output = diskann::graph::IdDistance::new(&mut ids, &mut distances);
+/// let knn = Knn::new(10, None).unwrap();
+/// index.search(&[1.0, 0.0, 0.0, 0.0], knn, &mut output).unwrap();
+/// assert_eq!(ids[0], 0);
 /// ```
 ///
 /// ## Full-Precision and Spherical Quantization
 ///
-/// To create a two-level provider with a spherical quantization-based quant vector store,
+/// To create a two-level index with a spherical quantization-based quant vector store,
 /// a `Poly<dyn Quantizer>` can be supplied for the `quant_precursor` argument, as this
 /// implements the [`CreateQuantProvider`] trait.
 /// ```
+/// use diskann::graph;
 /// use diskann_quantization::{
 ///     alloc::{GlobalAllocator},
 ///     algorithms::TransformKind,
 ///     spherical::{SphericalQuantizer, SupportedMetric, PreScale},
 /// };
 /// use diskann_utils::views::rowmajor::{Owned, Matrix};
-/// use diskann_bftree::provider::{
-///     BfTreeProvider, BfTreeProviderParameters
-/// };
+/// use diskann_bftree::{Index, IndexParameters};
 /// use diskann_vector::distance::Metric;
 /// use bf_tree::Config;
 /// use std::num::NonZeroUsize;
@@ -157,7 +165,7 @@ use diskann_providers::storage::{LoadWith, SaveWith, StorageReadProvider, Storag
 /// .as_quantizer::<1>()
 /// .unwrap();
 ///
-/// let parameters = BfTreeProviderParameters {
+/// let parameters = IndexParameters {
 ///     max_points: 5,
 ///     num_start_points: NonZeroUsize::new(1).unwrap(),
 ///     dim: 4,
@@ -170,15 +178,21 @@ use diskann_providers::storage::{LoadWith, SaveWith, StorageReadProvider, Storag
 ///     use_snapshot: false,
 /// };
 ///
+/// let graph = graph::config::Builder::new(
+///     32,
+///     graph::config::MaxDegree::same(),
+///     10,
+///     Metric::L2.into(),
+/// )
+/// .build()
+/// .unwrap();
+///
 /// // Create a table that supports 5 points and 1 start point.
 /// let start_points = Owned::from_element(1, 4, 0.0f32);
-/// let provider = BfTreeProvider::<f32, _>::new(
-///     parameters,
-///     start_points.as_view(),
-///     quantizer,
-/// );
+/// let index = Index::<f32, _>::new(parameters, graph, start_points.as_view(), quantizer)
+///     .unwrap();
 /// ```
-pub struct BfTreeProvider<T, Q = QuantVectorProvider, I = u32>
+pub struct Index<T, Q = QuantVectorProvider, I = u32>
 where
     T: VectorRepr,
     I: BfTreeId,
@@ -199,36 +213,42 @@ where
     //
     pub(super) metric: Metric,
 
+    // Configuration for the graph algorithms.
+    //
+    pub(crate) graph: GraphConfig,
+
     // Graph configuration parameters for persistence
     //
     pub(crate) graph_params: Option<GraphParams>,
 
-    // Whether CPR snapshot support is enabled for this provider's trees.
+    // Whether CPR snapshot support is enabled for this index's trees.
     pub(crate) use_snapshot: bool,
-    // Striped locks for per-vertex synchronization across all stores.
+    // Striped locks serializing writers to a vertex's records.
     //
-    // # Locking protocol
+    // Vector writes (`set`), vector deletes (`delete`), and neighbor writes (`set_neighbors`,
+    // `append_vector`, `write_neighbors`) each hold the stripe for one id for the duration of
+    // the write and never take a second stripe, so they cannot deadlock. `append_vector` reads
+    // and rewrites the list under the stripe, so concurrent appends do not lose edges.
     //
-    // Each mutating operation (`set_element`, `delete`, `write_neighbors`,
-    // `set_neighbors`, `append_vector`) acquires exactly **one** stripe lock
-    // for the target vertex ID, performs its work, and drops the guard at
-    // scope exit. No operation acquires a second lock while holding the first,
-    // so **deadlock is structurally impossible** — there is no ordering
-    // concern.
+    // Reads take no lock. Each bf-tree read returns a complete record (the old or new value,
+    // never a partial write), but there is no atomicity across records:
     //
-    // Reads (`get_neighbors`, `get_vector`) do **not** acquire the stripe
-    // lock. They rely on bf-tree's internal thread safety for reads. A reader
-    // may therefore observe a partially-updated neighbor list (e.g.,
-    // mid-append), but bf-tree guarantees the read will not crash or return
-    // corrupt memory. The DiskANN search algorithm tolerates stale neighbor
-    // reads — it is approximate by design, and momentary inconsistency
-    // affects quality briefly rather than correctness.
+    // * A vertex's full-precision vector, quantized vector, and neighbor list are separate
+    //   records in separate trees. Readers can observe any interleaving of their updates.
+    //
+    // * `set_neighbors` replaces the whole list. Callers that read a list without the stripe
+    //   and later replace it (e.g. pruning in `diskann`'s `add_edge_and_prune`) can drop an
+    //   append made to the same vertex in between.
+    //
+    // * A deleted id is indistinguishable from one that was never written. If the id is
+    //   inserted again, in-flight operations that captured it and any in-edges missed by the
+    //   delete repair silently observe the new vector.
     pub(crate) locks: StripedLocks,
 }
 
 #[derive(Debug, Clone)]
-pub struct BfTreeProviderParameters {
-    // The maximum number of valid points that provider can hold.
+pub struct IndexParameters {
+    // The maximum number of valid points that the index can hold.
     pub max_points: usize,
 
     // The number of start points (frozen points) for graph search entry.
@@ -242,7 +262,7 @@ pub struct BfTreeProviderParameters {
 
     // The physical maximum degree (maximum neighbor list capacity per vertex).
     // Callers are responsible for applying any slack factor externally before
-    // passing this value.
+    // passing this value. Must be at least the maximum degree of the graph config.
     pub max_degree: u32,
 
     // bf-tree config for vector provider.
@@ -267,30 +287,36 @@ pub struct BfTreeProviderParameters {
     pub use_snapshot: bool,
 }
 
-impl<T, Q, I> BfTreeProvider<T, Q, I>
+/// Ensure the graph's maximum degree fits within the neighbor store's capacity.
+fn validate_graph_config(graph: &GraphConfig, max_degree: u32) -> ANNResult<()> {
+    if graph.max_degree_u32().get() > max_degree {
+        return Err(ANNError::message(format!(
+            "graph config max degree ({}) exceeds the index max degree ({max_degree})",
+            graph.max_degree(),
+        )));
+    }
+    Ok(())
+}
+
+impl<T, Q, I> Index<T, Q, I>
 where
     T: VectorRepr,
+    Q: QuantStore<T, I>,
     I: BfTreeId,
 {
-    /// Construct a new data provider from empty. Callers of this are required to manually set start
+    /// Construct a new index from empty. Callers of this are required to manually set start
     /// points before performing search tasks.
-    ///
-    /// This constructor for `BfTreeProvider` should be used when building and constructing from
-    /// scratch.
-    ///
-    /// # Arguments
-    /// * `params`: An instance of [`BfTreeProviderParameters`] collecting shared
-    ///   configuration information.
-    /// * `quant_precursor`: A precursor type for the quantizer layer.
-    ///
-    /// # Type Constraints
-    /// * `Self: StartPoint<T>` - The provider must implement the `StartPoint` trait.
-    fn new_empty<TQ>(mut params: BfTreeProviderParameters, quant_precursor: TQ) -> ANNResult<Self>
+    fn new_empty<TQ>(
+        mut params: IndexParameters,
+        graph: GraphConfig,
+        quant_precursor: TQ,
+    ) -> ANNResult<Self>
     where
-        Self: StartPoint<T>,
         TQ: CreateQuantProvider<Target = Q>,
     {
-        // Force all configs to match the provider-level use_snapshot setting so the
+        validate_graph_config(&graph, params.max_degree)?;
+
+        // Force all configs to match the index-level use_snapshot setting so the
         // underlying bf-trees are always consistent with our snapshot guard.
         params
             .vector_provider_config
@@ -323,33 +349,30 @@ where
                 params.neighbor_list_provider_config,
             )?,
             metric: params.metric,
+            graph,
             graph_params: params.graph_params,
             use_snapshot: params.use_snapshot,
             locks: StripedLocks::new(),
         })
     }
 
-    /// Construct a new data provider with start points initialized.
-    ///
-    /// This is the primary constructor for `BfTreeProvider` where start points are known from the
-    /// beginning. It creates the provider and sets the start points in one operation.
+    /// Construct a new index with start points initialized.
     ///
     /// # Arguments
-    /// * `params`: An instance of [`BfTreeProviderParameters`] collecting shared
+    /// * `params`: An instance of [`IndexParameters`] collecting shared
     ///   configuration information.
+    /// * `graph`: Configuration for the graph algorithms. Its maximum degree must not
+    ///   exceed `params.max_degree`.
     /// * `start_points`: A matrix view containing the start point vectors. The number
     ///   of rows must match `params.num_start_points.get()`.
     /// * `quant_precursor`: A precursor type for the quantizer layer.
-    ///
-    /// # Type Constraints
-    /// * `Self: StartPoint<T>` - The provider must implement the `StartPoint` trait.
     pub fn new<TQ>(
-        params: BfTreeProviderParameters,
+        params: IndexParameters,
+        graph: GraphConfig,
         start_points: rowmajor::Ref<'_, T>,
         quant_precursor: TQ,
     ) -> ANNResult<Self>
     where
-        Self: StartPoint<T>,
         TQ: CreateQuantProvider<Target = Q>,
     {
         // Early validation before allocating resources
@@ -361,25 +384,174 @@ where
             )));
         }
 
-        let provider = Self::new_empty(params.clone(), quant_precursor)?;
-        provider.set_start_points(Hidden(()), start_points)?;
+        let index = Self::new_empty(params, graph, quant_precursor)?;
+        index.set_start_points(start_points)?;
         // Neighbor lists are created lazily on first write. `get_neighbors`
         // treats a bf-tree `NotFound` as an empty adjacency list, so there is no
         // need to eagerly initialize an empty list for every id up front. This
         // keeps construction O(num_start_points) instead of O(max_points),
         // which matters for billion-scale, larger-than-memory datasets.
-        Ok(provider)
+        Ok(index)
     }
 
-    // /// Return a predicate that can be applied to `Iter::filter` to remove start points
-    // /// from an iterator of neighbors.
-    // ///
-    // /// This is used during post-processing
-    // ///
-    // pub(crate) fn is_not_start_point(&self) -> impl Fn(&Neighbor<u32>) -> bool {
-    //     let range = self.full_vectors.start_point_range();
-    //     move |neighbor| !range.contains(&neighbor.id.as_index())
-    // }
+    /// Write the start point vectors and initialize their neighbor lists.
+    fn set_start_points(&self, start_points: rowmajor::Ref<'_, T>) -> ANNResult<()> {
+        let start_point_ids: Vec<I> = self.full_vectors.starting_points()?;
+        if start_points.nrows() != start_point_ids.len() {
+            return Err(ANNError::message(format!(
+                "expected start_points to contain `{}` rows, instead it has {}",
+                start_point_ids.len(),
+                start_points.nrows(),
+            )));
+        }
+
+        let mut scratch = self.neighbor_provider.scratch(&self.locks);
+        for (id, v) in std::iter::zip(start_point_ids, start_points.rows()) {
+            self.full_vectors.set_vector_sync(id.as_index(), v)?;
+            self.quant_vectors.set_vector(id, v)?;
+            scratch.write_neighbors(id, &[])?;
+        }
+
+        Ok(())
+    }
+
+    /// Insert `vector` into the index and associate it with `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `id` is out of range (or is a start point) or if `vector` cannot
+    /// be stored.
+    ///
+    /// Inserting an `id` that is already present overwrites its vector data and adds
+    /// new edges, but does not remove existing edges.
+    pub fn insert(&self, id: I, vector: &[T]) -> ANNResult<()> {
+        self.set(id, vector)?;
+        let mut access =
+            algorithms::Insert::new(Q::search_accessor(self, vector)?, Q::prune_accessor(self)?);
+        poll(insert::insert(&mut access, &self.graph, id))
+    }
+
+    /// Insert all rows of `data` into the index using the batch insert algorithm, where row
+    /// `i` of `data` is associated with `ids[i]`.
+    ///
+    /// This will spawn [`GraphConfig::max_minibatch_par`] tasks using `spawn`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `ids` contains duplicates, the length of `ids` differs from the
+    /// number of rows in `data`, any `id` is out of range (or is a start point), or any
+    /// vector cannot be stored.
+    pub async fn batch_insert<S>(
+        self: &Arc<Self>,
+        spawn: &S,
+        data: rowmajor::Owned<T>,
+        ids: &[I],
+    ) -> ANNResult<()>
+    where
+        S: diskann::tokio::Spawn,
+    {
+        let batch = algorithms::BatchInsert::new(self.clone(), data, ids)?;
+        for (id, vector) in batch.rows() {
+            self.set(id, vector)?;
+        }
+
+        batch::insert::standard(spawn, &self.graph, ids.iter().copied(), || batch.clone()).await
+    }
+
+    /// Delete `id` from the index and repair the graph around it using `method`.
+    ///
+    /// Vector data for `id` is erased (hard deleted) before the graph is repaired. For
+    /// [`InplaceDeleteMethod::VisitedAndTopK`], the full-precision vector is captured
+    /// beforehand to drive the replacement search.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `id` is out of range, is a start point, or is not present.
+    pub fn delete(&self, id: I, method: &InplaceDeleteMethod) -> ANNResult<()> {
+        self.check_id(id)?;
+        let vector: Box<[T]> = {
+            let _guard = self.locks.lock(id.as_index());
+            let vector = self
+                .full_vectors
+                .get_vector_sync(id.as_index())
+                .escalate(lazy_format!("cannot delete id {:?}", id))?;
+
+            // Only delete vector data here. Neighbor adjacency cleanup is handled by the
+            // inplace delete algorithm below.
+            self.full_vectors.delete_vector(id.as_index());
+            self.quant_vectors.delete_vector(id);
+            vector.into()
+        };
+
+        let access = algorithms::InplaceDelete::new(self, Q::prune_accessor(self)?);
+        let mut workspace = inplace_delete::Workspace::new();
+        match method {
+            InplaceDeleteMethod::OneHop(one_hop) => {
+                let mut access = access;
+                poll(workspace.one_hop(&mut access, one_hop, &self.graph, id))
+            }
+            InplaceDeleteMethod::TwoHopAndOneHop(two_hop) => {
+                let mut access = access;
+                poll(workspace.two_hop_and_one_hop(&mut access, two_hop, &self.graph, id))
+            }
+            InplaceDeleteMethod::VisitedAndTopK(topk) => {
+                let mut access = access.with_search(Q::search_accessor(self, &vector)?);
+                poll(workspace.visited_and_topk(&mut access, topk, &self.graph, id))
+            }
+        }
+    }
+
+    /// Perform a K-nearest neighbors search for `query`, storing the results in `output`.
+    pub fn search<O>(&self, query: &[T], knn: Knn, output: &mut O) -> ANNResult<SearchStats>
+    where
+        O: SearchOutputBuffer<I> + Send + ?Sized,
+    {
+        let mut accessor = Q::search_accessor(self, query)?;
+        let processor = accessor.default_post_processor();
+        poll(<Knn as diskann::graph::Search<I>>::search(
+            knn,
+            &mut accessor,
+            processor,
+            output,
+        ))
+    }
+
+    /// Write `vector` for `id` into the full-precision and quantized stores.
+    ///
+    /// Full-precision is written first as the authoritative store. This ensures that
+    /// if the quant write fails, the worst case is a vector reachable in full-precision
+    /// but not yet in quantized search (benign), rather than a quantized ghost with no
+    /// full-precision backing data.
+    fn set(&self, id: I, vector: &[T]) -> ANNResult<()> {
+        self.check_id(id)?;
+        let _guard = self.locks.lock(id.as_index());
+        self.full_vectors.set_vector_sync(id.as_index(), vector)?;
+        if let Err(err) = self.quant_vectors.set_vector(id, vector) {
+            debug_assert!(
+                false,
+                "quant write failed after full-precision success: {err}"
+            );
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl<T, Q, I> Index<T, Q, I>
+where
+    T: VectorRepr,
+    I: BfTreeId,
+{
+    /// Return an error if `id` is not a valid ID for insertion or deletion.
+    fn check_id(&self, id: I) -> ANNResult<()> {
+        if id.as_index() >= self.max_points() {
+            return Err(ANNError::message(format!(
+                "id {id:?} is out of range or reserved for a start point (max points: {})",
+                self.max_points(),
+            )));
+        }
+        Ok(())
+    }
 
     /// Return a vector of starting points.
     pub fn starting_points(&self) -> ANNResult<Vec<I>> {
@@ -414,9 +586,18 @@ where
     pub fn max_degree(&self) -> u32 {
         self.neighbor_provider.max_degree()
     }
+
+    /// Return the configuration used for graph algorithms.
+    pub fn config(&self) -> &GraphConfig {
+        &self.graph
+    }
+
+    pub fn neighbors(&self) -> &NeighborProvider<I> {
+        &self.neighbor_provider
+    }
 }
 
-impl<T, I> BfTreeProvider<T, QuantVectorProvider, I>
+impl<T, I> Index<T, QuantVectorProvider, I>
 where
     T: VectorRepr,
     I: BfTreeId,
@@ -431,7 +612,7 @@ where
     }
 }
 
-impl<T, I> BfTreeProvider<T, NoStore, I>
+impl<T, I> Index<T, NoStore, I>
 where
     T: VectorRepr,
     I: BfTreeId,
@@ -443,92 +624,17 @@ where
     }
 }
 
-/// Trait for types that may need cleanup during hard-delete.
-///
-/// `QuantVectorProvider` implements this to delete its quantized embedding.
-/// `NoStore` implements this as a no-op.
-pub(crate) trait DeleteQuant {
-    fn delete_vector(&self, id: usize);
-}
-
-impl DeleteQuant for QuantVectorProvider {
-    fn delete_vector(&self, id: usize) {
-        QuantVectorProvider::delete_vector(self, id);
-    }
-}
-
-impl DeleteQuant for NoStore {
-    fn delete_vector(&self, _id: usize) {}
-}
-
-/// Hard-delete implementation for `BfTreeProvider`.
-///
-/// This provider performs **hard deletes**: vector data is immediately and irrecoverably erased
-/// from the underlying bf-tree storage when [`Delete::delete`] is called. When a quantized
-/// store is present, both the full-precision and quantized entries are removed.
-///
-/// This has an important consequence for inplace delete: the
-/// [`diskann::graph::compat::InplaceDeleteMethod::VisitedAndTopK`] strategy is
-/// **incompatible** with this provider because it requires reading the deleted vector's data
-/// (via [`InplaceDeleteStrategy::get_delete_element`]) *after* the delete has already been
-/// committed. Use [`diskann::graph::compat::InplaceDeleteMethod::OneHop`] or
-/// [`diskann::graph::compat::InplaceDeleteMethod::TwoHopAndOneHop`] instead, as these
-/// strategies only require neighbor topology (which remains accessible).
-impl<T, Q, I> Delete for BfTreeProvider<T, Q, I>
+impl<T, Q, I> HasId for Index<T, Q, I>
 where
     T: VectorRepr,
-    Q: AsyncFriendly + DeleteQuant,
     I: BfTreeId,
 {
-    fn release(
-        &self,
-        _context: &Self::Context,
-        _id: Self::InternalId,
-    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        std::future::ready(Ok(()))
-    }
-
-    fn delete(
-        &self,
-        _context: &Self::Context,
-        gid: &Self::ExternalId,
-    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        let id = *gid;
-        let _guard = self.locks.lock(id.as_index());
-        // Only delete vector data here. Neighbor adjacency cleanup (zeroing the
-        // deleted vertex's edge list and patching neighbors-of-neighbors) is
-        // handled by `DiskANNIndex::inplace_delete` → `drop_adj_list`.
-        self.full_vectors.delete_vector(id.as_index());
-        self.quant_vectors.delete_vector(id.as_index());
-
-        std::future::ready(Ok(()))
-    }
-
-    fn status_by_external_id(
-        &self,
-        context: &Self::Context,
-        gid: &Self::ExternalId,
-    ) -> impl std::future::Future<Output = Result<ElementStatus, Self::Error>> + Send {
-        self.status_by_internal_id(context, *gid)
-    }
-
-    fn status_by_internal_id(
-        &self,
-        _context: &Self::Context,
-        id: Self::InternalId,
-    ) -> impl std::future::Future<Output = Result<ElementStatus, Self::Error>> + Send {
-        let status = match self.full_vectors.get_vector_sync(id.as_index()) {
-            Ok(_) => Ok(ElementStatus::Valid),
-            Err(RankedError::Transient(_)) => Ok(ElementStatus::Deleted),
-            Err(RankedError::Error(e)) => Err(e),
-        };
-        std::future::ready(status)
-    }
+    type Id = I;
 }
 
-/// Allow `&BfTreeProvider` to implement `IntoIter`
+/// Allow `&Index` to implement `IntoIter`
 ///
-impl<T, Q, I> IntoIterator for &BfTreeProvider<T, Q, I>
+impl<T, Q, I> IntoIterator for &Index<T, Q, I>
 where
     T: VectorRepr,
     I: BfTreeId,
@@ -542,8 +648,7 @@ where
 
 /// A helper trait to select the quant vector store.
 ///
-/// This is also implemented for [`NoStore`], which explicitly disables deletion
-/// related functionality
+/// This is also implemented for [`NoStore`], which disables quantization.
 ///
 pub trait CreateQuantProvider {
     // The type of the created quant provider.
@@ -572,233 +677,105 @@ impl CreateQuantProvider for Poly<dyn Quantizer> {
     }
 }
 
-impl<T, Q, I> BfTreeProvider<T, Q, I>
-where
-    T: VectorRepr,
-    Q: AsyncFriendly,
-    I: BfTreeId,
-{
-    pub fn neighbors(&self) -> &NeighborProvider<I> {
-        &self.neighbor_provider
-    }
-}
-
-///////////////////
-// Data Provider //
-///////////////////
-
-impl<T, Q, I> DataProvider for BfTreeProvider<T, Q, I>
-where
-    T: VectorRepr,
-    Q: AsyncFriendly,
-    I: BfTreeId,
-{
-    type Context = DefaultContext;
-
-    // The `BfTreeProvider` uses the identity map for IDs.
-    //
-    type InternalId = I;
-
-    // The `BfTreeProvider` uses the identity map for IDs.
-    //
-    type ExternalId = I;
-
-    // Use a general error type for now.
-    //
-    type Error = ANNError;
-
-    // No insert-ID recovery.
-    type Guard = NoopGuard<I>;
-
-    // Translate an external id to its corresponding internal id.
-    //
-    fn to_internal_id(
-        &self,
-        _context: &DefaultContext,
-        gid: &Self::ExternalId,
-    ) -> Result<Self::InternalId, Self::Error> {
-        Ok(*gid)
-    }
-}
-
-impl<T, Q, I> HasId for BfTreeProvider<T, Q, I>
-where
-    T: VectorRepr,
-    Q: AsyncFriendly,
-    I: BfTreeId,
-{
-    type Id = I;
-}
-
 ////////////////
-// SetElement //
+// QuantStore //
 ////////////////
 
-/// Assign to both the full-precision and quant vector stores
+mod sealed {
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for NoStore {}
+impl sealed::Sealed for QuantVectorProvider {}
+
+/// The quantized layer of an [`Index`], which selects the accessors used for graph
+/// operations.
 ///
-impl<T, I> SetElement<&[T]> for BfTreeProvider<T, QuantVectorProvider, I>
+/// This trait is sealed and implemented for [`NoStore`] and [`QuantVectorProvider`].
+pub trait QuantStore<T, I>: sealed::Sealed + AsyncFriendly + Sized
 where
     T: VectorRepr,
     I: BfTreeId,
 {
-    type SetError = ANNError;
+    /// The accessor used for search and for the search phase of insert.
+    type Search<'a>: glue::SearchAccessor<Id = I> + DefaultPostProcessor<I> + Send
+    where
+        Self: 'a;
 
-    /// Store the provided element in both the full-precision and quant vector stores.
-    ///
-    /// Full-precision is written first as the authoritative store. This ensures that
-    /// if the quant write fails, the worst case is a vector reachable in full-precision
-    /// but not yet in quantized search (benign), rather than a quantized ghost with no
-    /// full-precision backing data.
-    fn set_element(
-        &self,
-        _context: &Self::Context,
-        id: &I,
-        element: &[T],
-    ) -> impl Future<Output = Result<Self::Guard, Self::SetError>> + Send {
-        let _guard = self.locks.lock(id.as_index());
+    /// The accessor used for pruning and graph mutation.
+    type Prune<'a>: glue::PruneAccessor<Id = I> + Send
+    where
+        Self: 'a;
 
-        // First, write to the authoritative full-precision store.
-        if let Err(err) = self.full_vectors.set_vector_sync(id.as_index(), element) {
-            return std::future::ready(Err(err));
-        }
+    /// Construct a search accessor for `query`.
+    fn search_accessor<'a>(
+        index: &'a Index<T, Self, I>,
+        query: &'a [T],
+    ) -> ANNResult<Self::Search<'a>>;
 
-        // Then, write the compressed representation to the quant store.
-        if let Err(err) = self.quant_vectors.set_vector_sync(id.as_index(), element) {
-            debug_assert!(
-                false,
-                "quant write failed after full-precision success: {err}"
-            );
-            return std::future::ready(Err(err));
-        }
+    /// Construct a prune accessor.
+    fn prune_accessor(index: &Index<T, Self, I>) -> ANNResult<Self::Prune<'_>>;
 
-        std::future::ready(Ok(NoopGuard::new(*id)))
+    /// Store the quantized representation of `vector` for `id`.
+    fn set_vector(&self, id: I, vector: &[T]) -> ANNResult<()>;
+
+    /// Erase the quantized representation for `id`.
+    fn delete_vector(&self, id: I);
+}
+
+impl<T, I> QuantStore<T, I> for NoStore
+where
+    T: VectorRepr,
+    I: BfTreeId,
+{
+    type Search<'a> = FullAccessor<'a, T, NoStore, I>;
+    type Prune<'a> = FullPruneAccessor<'a, T, NoStore, I>;
+
+    fn search_accessor<'a>(
+        index: &'a Index<T, Self, I>,
+        query: &'a [T],
+    ) -> ANNResult<Self::Search<'a>> {
+        Ok(FullAccessor::new(index, query))
     }
-}
 
-/// Assign to just the full-precision store
-///
-impl<T, I> SetElement<&[T]> for BfTreeProvider<T, NoStore, I>
-where
-    T: VectorRepr,
-    I: BfTreeId,
-{
-    type SetError = ANNError;
-
-    /// Store the provided element in just the full-precision vector stores
-    ///
-    fn set_element(
-        &self,
-        _context: &Self::Context,
-        id: &I,
-        element: &[T],
-    ) -> impl Future<Output = Result<Self::Guard, Self::SetError>> + Send {
-        let _guard = self.locks.lock(id.as_index());
-
-        if let Err(err) = self.full_vectors.set_vector_sync(id.as_index(), element) {
-            return std::future::ready(Err(err));
-        }
-
-        std::future::ready(Ok(NoopGuard::new(*id)))
+    fn prune_accessor(index: &Index<T, Self, I>) -> ANNResult<Self::Prune<'_>> {
+        let set =
+            map::Builder::new(map::Capacity::Default).build(index.graph.max_occlusion_size().get());
+        Ok(FullPruneAccessor::new(index, set))
     }
-}
 
-//////////////////////
-// StartPoint Trait //
-//////////////////////
-
-/// A struct with a private member that cannot be constructed outside of this module.
-///
-/// This is used to prevent users from calling internal methods directly.
-pub struct Hidden(());
-
-/// A trait for setting the start points of a BfTreeProvider.
-///
-/// This trait is implemented by `BfTreeProvider` variants that support setting start points.
-/// The `Hidden` parameter ensures that users cannot call `set_start_points` directly;
-/// they must go through the `BfTreeProvider::new` constructor which handles this internally.
-pub trait StartPoint<T> {
-    /// Set the start points of the provider.
-    ///
-    /// # Safety
-    /// This method is internal and should not be called directly by users.
-    /// Use `BfTreeProvider::new` instead.
-    #[doc(hidden)]
-    fn set_start_points(&self, hidden: Hidden, start_points: rowmajor::Ref<'_, T>)
-        -> ANNResult<()>;
-}
-
-////////////////////
-// SetStartPoints //
-////////////////////
-
-/// Set start points for the BfTreeProvider with quantization.
-///
-/// This implementation sets both the full-precision and quantized vectors for each
-/// start point, as well as initializing empty neighbor lists.
-impl<T, I> StartPoint<T> for BfTreeProvider<T, QuantVectorProvider, I>
-where
-    T: VectorRepr,
-    I: BfTreeId,
-{
-    fn set_start_points(
-        &self,
-        _hidden: Hidden,
-        start_points: rowmajor::Ref<'_, T>,
-    ) -> ANNResult<()> {
-        let start_point_ids: Vec<I> = self.full_vectors.starting_points()?;
-        if start_points.nrows() != start_point_ids.len() {
-            return Err(ANNError::message(format!(
-                "expected start_points to contain `{}` rows, instead it has {}",
-                start_point_ids.len(),
-                start_points.nrows(),
-            )));
-        }
-
-        let mut scratch = self.neighbor_provider.scratch(&self.locks);
-        for (id, v) in std::iter::zip(start_point_ids, start_points.rows()) {
-            // Set the full-precision vector
-            self.full_vectors.set_vector_sync(id.as_index(), v)?;
-            self.quant_vectors.set_vector_sync(id.as_index(), v)?;
-            // Initialize empty neighbor list
-            scratch.write_neighbors(id, &[])?;
-        }
-
+    fn set_vector(&self, _id: I, _vector: &[T]) -> ANNResult<()> {
         Ok(())
     }
+
+    fn delete_vector(&self, _id: I) {}
 }
 
-/// Set start points for the BfTreeProvider without quantization.
-///
-/// This implementation sets the full-precision vectors for each start point
-/// and initializes empty neighbor lists.
-impl<T, I> StartPoint<T> for BfTreeProvider<T, NoStore, I>
+impl<T, I> QuantStore<T, I> for QuantVectorProvider
 where
     T: VectorRepr,
     I: BfTreeId,
 {
-    fn set_start_points(
-        &self,
-        _hidden: Hidden,
-        start_points: rowmajor::Ref<'_, T>,
-    ) -> ANNResult<()> {
-        let start_point_ids: Vec<I> = self.full_vectors.starting_points()?;
-        if start_points.nrows() != start_point_ids.len() {
-            return Err(ANNError::message(format!(
-                "expected start_points to contain `{}` rows, instead it has {}",
-                start_point_ids.len(),
-                start_points.nrows(),
-            )));
-        }
+    type Search<'a> = QuantAccessor<'a, T, I>;
+    type Prune<'a> = QuantPruneAccessor<'a, T, I>;
 
-        let mut scratch = self.neighbor_provider.scratch(&self.locks);
-        for (id, v) in std::iter::zip(start_point_ids, start_points.rows()) {
-            // Set the full-precision vector
-            self.full_vectors.set_vector_sync(id.as_index(), v)?;
-            // Initialize empty neighbor list
-            scratch.write_neighbors(id, &[])?;
-        }
+    fn search_accessor<'a>(
+        index: &'a Index<T, Self, I>,
+        query: &'a [T],
+    ) -> ANNResult<Self::Search<'a>> {
+        QuantAccessor::new(index, query)
+    }
 
-        Ok(())
+    fn prune_accessor(index: &Index<T, Self, I>) -> ANNResult<Self::Prune<'_>> {
+        QuantPruneAccessor::new(index, index.graph.max_occlusion_size().get())
+    }
+
+    fn set_vector(&self, id: I, vector: &[T]) -> ANNResult<()> {
+        self.set_vector_sync(id.as_index(), vector)
+    }
+
+    fn delete_vector(&self, id: I) {
+        QuantVectorProvider::delete_vector(self, id.as_index());
     }
 }
 
@@ -806,9 +783,9 @@ where
 // FullAccessor //
 //////////////////
 
-/// An accessor for retrieving full-precision vectors from the `BfTreeProvider`.
+/// An accessor for retrieving full-precision vectors from the `Index`.
 ///
-/// This type implements [`glue::SearchAccessor`] for the [`BfTreeProvider`].
+/// This type implements [`glue::SearchAccessor`] for the [`Index`].
 pub struct FullAccessor<'a, T, Q, I>
 where
     T: VectorRepr,
@@ -816,7 +793,7 @@ where
     I: BfTreeId,
 {
     /// The host provider.
-    provider: &'a BfTreeProvider<T, Q, I>,
+    provider: &'a Index<T, Q, I>,
     /// The fused query-distance computer.
     computer: T::QueryDistance,
     /// A buffer to store retrieved elements.
@@ -829,7 +806,7 @@ where
     Q: AsyncFriendly,
     I: BfTreeId,
 {
-    pub(crate) fn new(provider: &'a BfTreeProvider<T, Q, I>, query: &[T]) -> Self {
+    pub(crate) fn new(provider: &'a Index<T, Q, I>, query: &[T]) -> Self {
         Self {
             provider,
             computer: T::query_distance(query, provider.metric),
@@ -911,15 +888,15 @@ where
 // QuantAccessor //
 ///////////////////
 
-/// An accessor that retrieves the quantized portion of the [`BfTreeProvider`].
+/// An accessor that retrieves the quantized portion of the [`Index`].
 ///
-/// This type implements [`glue::SearchAccessor`] for the [`BfTreeProvider`].
+/// This type implements [`glue::SearchAccessor`] for the [`Index`].
 pub struct QuantAccessor<'a, T, I>
 where
     T: VectorRepr,
     I: BfTreeId,
 {
-    provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
+    provider: &'a Index<T, QuantVectorProvider, I>,
     /// The fused query-distance computer.
     computer: super::quant::QuantQueryComputer,
     /// A buffer to store retrieved elements.
@@ -934,7 +911,7 @@ where
     I: BfTreeId,
 {
     pub(crate) fn new(
-        provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
+        provider: &'a Index<T, QuantVectorProvider, I>,
         query: &'a [T],
     ) -> ANNResult<Self> {
         let computer = provider.quant_vectors.query_computer(query)?;
@@ -1025,14 +1002,14 @@ where
 // FullPruneAccessor //
 ///////////////////////
 
-/// A [`glue::PruneAccessor`] for full-precision vectors in the `BfTreeProvider`.
+/// A [`glue::PruneAccessor`] for full-precision vectors in the `Index`.
 pub struct FullPruneAccessor<'a, T, Q, I>
 where
     T: VectorRepr,
     Q: AsyncFriendly,
     I: BfTreeId,
 {
-    provider: &'a BfTreeProvider<T, Q, I>,
+    provider: &'a Index<T, Q, I>,
     neighbors: NeighborAccessor<'a, I>,
     set: map::Map<I, Box<[T]>, map::Ref<[T]>>,
     distance: T::Distance,
@@ -1044,10 +1021,7 @@ where
     Q: AsyncFriendly,
     I: BfTreeId,
 {
-    fn new(
-        provider: &'a BfTreeProvider<T, Q, I>,
-        set: map::Map<I, Box<[T]>, map::Ref<[T]>>,
-    ) -> Self {
+    fn new(provider: &'a Index<T, Q, I>, set: map::Map<I, Box<[T]>, map::Ref<[T]>>) -> Self {
         Self {
             provider,
             neighbors: provider.neighbor_provider.scratch(&provider.locks),
@@ -1131,13 +1105,13 @@ where
 // QuantPruneAccessor //
 ////////////////////////
 
-/// A [`glue::PruneAccessor`] for quantized vectors in the `BfTreeProvider`.
+/// A [`glue::PruneAccessor`] for quantized vectors in the `Index`.
 pub struct QuantPruneAccessor<'a, T, I>
 where
     T: VectorRepr,
     I: BfTreeId,
 {
-    provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
+    provider: &'a Index<T, QuantVectorProvider, I>,
     neighbors: NeighborAccessor<'a, I>,
     set: map::Map<I, Owned>,
     distance: spherical_iface::DistanceComputer,
@@ -1148,10 +1122,7 @@ where
     T: VectorRepr,
     I: BfTreeId,
 {
-    fn new(
-        provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
-        capacity: usize,
-    ) -> ANNResult<Self> {
+    fn new(provider: &'a Index<T, QuantVectorProvider, I>, capacity: usize) -> ANNResult<Self> {
         let distance = provider.quant_vectors.distance_computer()?;
 
         let set = map::Builder::new(map::Capacity::Default).build(capacity);
@@ -1262,33 +1233,11 @@ impl<'short> diskann_utils::Reborrow<'short> for Owned {
     }
 }
 
-////////////////
-// Strategies //
-////////////////
+/////////////////////
+// Post Processing //
+/////////////////////
 
-/// Perform a search entirely in the full-precision space.
-///
-/// Starting points are not filtered out of the final results.
-impl<'a, T, Q, I> SearchStrategy<'a, BfTreeProvider<T, Q, I>, &'a [T]> for FullPrecision
-where
-    T: VectorRepr,
-    Q: AsyncFriendly,
-    I: BfTreeId,
-{
-    type SearchAccessor = FullAccessor<'a, T, Q, I>;
-    type SearchAccessorError = Infallible;
-
-    fn search_accessor(
-        &'a self,
-        provider: &'a BfTreeProvider<T, Q, I>,
-        _context: &'a DefaultContext,
-        query: &'a [T],
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        Ok(FullAccessor::new(provider, query))
-    }
-}
-
-impl<'a, T, Q, I> DefaultPostProcessor<I> for FullAccessor<'a, T, Q, I>
+impl<T, Q, I> DefaultPostProcessor<I> for FullAccessor<'_, T, Q, I>
 where
     T: VectorRepr,
     Q: AsyncFriendly,
@@ -1297,300 +1246,12 @@ where
     default_post_processor!(glue::Pipeline<glue::FilterStartPoints, CopyIds>);
 }
 
-// Pruning
-impl<T, Q, I> PruneStrategy<BfTreeProvider<T, Q, I>> for FullPrecision
-where
-    T: VectorRepr,
-    Q: AsyncFriendly,
-    I: BfTreeId,
-{
-    type PruneAccessor<'a> = FullPruneAccessor<'a, T, Q, I>;
-    type PruneAccessorError = diskann::error::Infallible;
-
-    fn prune_accessor<'a>(
-        &'a self,
-        provider: &'a BfTreeProvider<T, Q, I>,
-        _context: &'a DefaultContext,
-        capacity: usize,
-    ) -> Result<Self::PruneAccessor<'a>, Self::PruneAccessorError> {
-        let set = map::Builder::new(map::Capacity::Default).build(capacity);
-        Ok(FullPruneAccessor::new(provider, set))
-    }
-}
-
-impl<'a, T, Q, I> InsertStrategy<'a, BfTreeProvider<T, Q, I>, &'a [T]> for FullPrecision
-where
-    T: VectorRepr,
-    Q: AsyncFriendly,
-    I: BfTreeId,
-{
-    type SearchAccessor = FullAccessor<'a, T, Q, I>;
-    type SearchAccessorError = Infallible;
-
-    type PruneStrategy = Self;
-
-    fn insert_search_accessor(
-        &'a self,
-        provider: &'a BfTreeProvider<T, Q, I>,
-        context: &'a DefaultContext,
-        query: &'a [T],
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        self.search_accessor(provider, context, query)
-    }
-
-    fn prune_strategy(&self) -> Self::PruneStrategy {
-        *self
-    }
-}
-
-impl<T, Q, B, I> MultiInsertStrategy<BfTreeProvider<T, Q, I>, B> for FullPrecision
-where
-    T: VectorRepr,
-    Q: AsyncFriendly,
-    I: BfTreeId,
-    B: for<'a> Batch<Element<'a> = &'a [T]> + Debug,
-{
-    type Seed = map::Builder<I, map::Ref<[T]>>;
-    type FinishError = diskann::error::Infallible;
-    type PruneStrategy = Self;
-    type InsertStrategy = Self;
-
-    fn insert_strategy(&self) -> Self::InsertStrategy {
-        *self
-    }
-
-    fn finish<Itr>(
-        &self,
-        _provider: &BfTreeProvider<T, Q, I>,
-        _ctx: &DefaultContext,
-        batch: &std::sync::Arc<B>,
-        ids: Itr,
-    ) -> impl std::future::Future<Output = Result<Self::Seed, Self::FinishError>> + Send
-    where
-        Itr: ExactSizeIterator<Item = I> + Send,
-    {
-        let overlay = map::Overlay::from_batch(batch.clone(), ids);
-        let builder = map::Builder::new(map::Capacity::Default).with_overlay(overlay);
-        std::future::ready(Ok(builder))
-    }
-
-    fn seeded_prune_accessor<'a>(
-        &'a self,
-        provider: &'a BfTreeProvider<T, Q, I>,
-        _context: &'a DefaultContext,
-        seed: &'a Self::Seed,
-        capacity: usize,
-    ) -> ANNResult<FullPruneAccessor<'a, T, Q, I>> {
-        let set = seed.clone().build(capacity);
-        Ok(FullPruneAccessor::new(provider, set))
-    }
-}
-
-/// Inplace delete strategy using full-precision vectors.
-///
-/// # Compatibility
-///
-/// This strategy is used with [`diskann::graph::compat::InplaceDeleteMethod::OneHop`] and
-/// [`diskann::graph::compat::InplaceDeleteMethod::TwoHopAndOneHop`]. It is **not compatible**
-/// with [`diskann::graph::compat::InplaceDeleteMethod::VisitedAndTopK`] because
-/// `BfTreeProvider` performs hard deletes — the vector data is erased before
-/// `get_delete_element` is called, causing it to fail.
-impl<T, Q, I> InplaceDeleteStrategy<BfTreeProvider<T, Q, I>> for FullPrecision
-where
-    T: VectorRepr,
-    Q: AsyncFriendly,
-    I: BfTreeId,
-{
-    type DeleteElementError = ANNError;
-    type DeleteElement<'a> = &'a [T];
-    type DeleteElementGuard = Box<[T]>;
-    type PruneStrategy = Self;
-    type DeleteSearchAccessor<'a> = FullAccessor<'a, T, Q, I>;
-    type SearchPostProcessor = CopyIds;
-    type SearchStrategy = Self;
-    fn search_strategy(&self) -> Self::SearchStrategy {
-        Self
-    }
-
-    fn prune_strategy(&self) -> Self::PruneStrategy {
-        Self
-    }
-
-    fn search_post_processor(&self) -> Self::SearchPostProcessor {
-        CopyIds
-    }
-
-    async fn get_delete_element<'a>(
-        &'a self,
-        provider: &'a BfTreeProvider<T, Q, I>,
-        _context: &'a DefaultContext,
-        id: I,
-    ) -> Result<Self::DeleteElementGuard, Self::DeleteElementError> {
-        use diskann::error::ErrorExt;
-        let elt = provider
-            .full_vectors
-            .get_vector_sync(id.as_index())
-            .escalate("get_delete_element: failed to read vector for inplace delete")?
-            .into();
-        Ok(elt)
-    }
-}
-
-/// Perform a search entirely in the quantized space.
-///
-/// Starting points are not filtered out of the final results.
-impl<'a, T, I> SearchStrategy<'a, BfTreeProvider<T, QuantVectorProvider, I>, &'a [T]> for Quantized
-where
-    T: VectorRepr,
-    I: BfTreeId,
-{
-    type SearchAccessor = QuantAccessor<'a, T, I>;
-    type SearchAccessorError = ANNError;
-
-    fn search_accessor(
-        &'a self,
-        provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
-        _context: &'a DefaultContext,
-        query: &'a [T],
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        QuantAccessor::new(provider, query)
-    }
-}
-
-impl<'a, T, I> DefaultPostProcessor<I> for QuantAccessor<'a, T, I>
+impl<T, I> DefaultPostProcessor<I> for QuantAccessor<'_, T, I>
 where
     T: VectorRepr,
     I: BfTreeId,
 {
     default_post_processor!(glue::Pipeline<glue::FilterStartPoints, Rerank>);
-}
-
-impl<'a, T, I> InsertStrategy<'a, BfTreeProvider<T, QuantVectorProvider, I>, &'a [T]> for Quantized
-where
-    T: VectorRepr,
-    I: BfTreeId,
-{
-    type SearchAccessor = QuantAccessor<'a, T, I>;
-    type SearchAccessorError = ANNError;
-
-    type PruneStrategy = Self;
-
-    fn insert_search_accessor(
-        &'a self,
-        provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
-        context: &'a DefaultContext,
-        query: &'a [T],
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        self.search_accessor(provider, context, query)
-    }
-
-    fn prune_strategy(&self) -> Self::PruneStrategy {
-        *self
-    }
-}
-
-impl<T, B, I> MultiInsertStrategy<BfTreeProvider<T, QuantVectorProvider, I>, B> for Quantized
-where
-    T: VectorRepr,
-    I: BfTreeId,
-    B: glue::Batch,
-    B: for<'a> Batch<Element<'a> = &'a [T]> + Debug,
-{
-    type Seed = ();
-    type FinishError = diskann::error::Infallible;
-    type PruneStrategy = Self;
-    type InsertStrategy = Self;
-
-    fn insert_strategy(&self) -> Self::InsertStrategy {
-        *self
-    }
-
-    fn finish<Itr>(
-        &self,
-        _provider: &BfTreeProvider<T, QuantVectorProvider, I>,
-        _ctx: &DefaultContext,
-        _batch: &std::sync::Arc<B>,
-        _ids: Itr,
-    ) -> impl std::future::Future<Output = Result<Self::Seed, Self::FinishError>> + Send
-    where
-        Itr: ExactSizeIterator<Item = I> + Send,
-    {
-        std::future::ready(Ok(()))
-    }
-
-    fn seeded_prune_accessor<'a>(
-        &'a self,
-        provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
-        _context: &'a DefaultContext,
-        _seed: &'a (),
-        capacity: usize,
-    ) -> ANNResult<QuantPruneAccessor<'a, T, I>> {
-        QuantPruneAccessor::new(provider, capacity)
-    }
-}
-
-/// Inplace delete strategy using quantized vectors.
-///
-/// # Compatibility
-///
-/// Same constraint as [`FullPrecision`]'s impl: not compatible with
-/// [`diskann::graph::compat::InplaceDeleteMethod::VisitedAndTopK`] due to hard deletes.
-impl<T, I> InplaceDeleteStrategy<BfTreeProvider<T, QuantVectorProvider, I>> for Quantized
-where
-    T: VectorRepr,
-    I: BfTreeId,
-{
-    type DeleteElementError = ANNError;
-    type DeleteElement<'a> = &'a [T];
-    type DeleteElementGuard = Box<[T]>;
-    type PruneStrategy = Self;
-    type DeleteSearchAccessor<'a> = QuantAccessor<'a, T, I>;
-    type SearchPostProcessor = Rerank;
-    type SearchStrategy = Self;
-    fn search_strategy(&self) -> Self::SearchStrategy {
-        *self
-    }
-
-    fn prune_strategy(&self) -> Self::PruneStrategy {
-        *self
-    }
-
-    fn search_post_processor(&self) -> Self::SearchPostProcessor {
-        Rerank
-    }
-
-    async fn get_delete_element<'a>(
-        &'a self,
-        provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
-        _context: &'a DefaultContext,
-        id: I,
-    ) -> Result<Self::DeleteElementGuard, Self::DeleteElementError> {
-        use diskann::error::ErrorExt;
-        provider
-            .full_vectors
-            .get_vector_sync(id.as_index())
-            .escalate("get_delete_element: failed to read vector for inplace delete")
-            .map(Into::into)
-    }
-}
-
-// Pruning
-impl<T, I> PruneStrategy<BfTreeProvider<T, QuantVectorProvider, I>> for Quantized
-where
-    T: VectorRepr,
-    I: BfTreeId,
-{
-    type PruneAccessor<'a> = QuantPruneAccessor<'a, T, I>;
-    type PruneAccessorError = ANNError;
-
-    fn prune_accessor<'a>(
-        &'a self,
-        provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
-        _context: &'a DefaultContext,
-        capacity: usize,
-    ) -> Result<Self::PruneAccessor<'a>, Self::PruneAccessorError> {
-        QuantPruneAccessor::new(provider, capacity)
-    }
 }
 
 /// Post-processor that reranks quantized search results using full-precision distances.
@@ -1738,7 +1399,7 @@ impl AsVectorDtype for u8 {
 }
 
 /// Graph configuration parameters persisted alongside the index.
-/// These are needed to reconstruct the `DiskANNIndex` config on load.
+/// These may be used by callers to reconstruct the graph configuration on load.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GraphParams {
     /// l_build is the search list size used during index construction.
@@ -1758,7 +1419,7 @@ pub struct GraphParams {
     pub vector_dtype: VectorDtype,
 }
 
-/// Helper struct for generating consistent file paths for BfTreeProvider persistence.
+/// Helper struct for generating consistent file paths for Index persistence.
 /// Centralizes all path patterns to avoid hardcoded strings throughout the codebase.
 pub struct BfTreePaths;
 
@@ -1827,7 +1488,7 @@ fn load_bftree(snapshot_path: std::path::PathBuf, use_snapshot: bool) -> Result<
 // Serialization    //
 //////////////////////
 
-impl<T, I> SaveWith<String> for BfTreeProvider<T, NoStore, I>
+impl<T, I> SaveWith<String> for Index<T, NoStore, I>
 where
     T: VectorRepr,
     I: BfTreeId,
@@ -1894,14 +1555,19 @@ where
     }
 }
 
-impl<T, I> LoadWith<String> for BfTreeProvider<T, NoStore, I>
+/// Load an index saved with [`SaveWith`]. The auxiliary argument is the save prefix
+/// and the graph configuration to use for the loaded index.
+impl<T, I> LoadWith<(String, GraphConfig)> for Index<T, NoStore, I>
 where
     T: VectorRepr,
     I: BfTreeId,
 {
     type Error = ANNError;
 
-    async fn load_with<P>(storage: &P, prefix: &String) -> Result<Self, Self::Error>
+    async fn load_with<P>(
+        storage: &P,
+        (prefix, graph): &(String, GraphConfig),
+    ) -> Result<Self, Self::Error>
     where
         P: StorageReadProvider,
     {
@@ -1916,6 +1582,7 @@ where
         };
 
         validate_loaded_id_params::<I>(&saved_params)?;
+        validate_graph_config(graph, saved_params.max_degree)?;
 
         let metric = Metric::from_str(&saved_params.metric)
             .map_err(|e| ANNError::message(lazy_format!(move, "Failed to parse metric: {}", e)))?;
@@ -1943,6 +1610,7 @@ where
             full_vectors,
             neighbor_provider,
             metric,
+            graph: graph.clone(),
             graph_params: saved_params.graph_params,
             use_snapshot: saved_params.use_snapshot,
             locks: StripedLocks::new(),
@@ -1950,7 +1618,7 @@ where
     }
 }
 
-impl<T, I> SaveWith<String> for BfTreeProvider<T, QuantVectorProvider, I>
+impl<T, I> SaveWith<String> for Index<T, QuantVectorProvider, I>
 where
     T: VectorRepr,
     I: BfTreeId,
@@ -2042,14 +1710,19 @@ where
     }
 }
 
-impl<T, I> LoadWith<String> for BfTreeProvider<T, QuantVectorProvider, I>
+/// Load an index saved with [`SaveWith`]. The auxiliary argument is the save prefix
+/// and the graph configuration to use for the loaded index.
+impl<T, I> LoadWith<(String, GraphConfig)> for Index<T, QuantVectorProvider, I>
 where
     T: VectorRepr,
     I: BfTreeId,
 {
     type Error = ANNError;
 
-    async fn load_with<P>(storage: &P, prefix: &String) -> Result<Self, Self::Error>
+    async fn load_with<P>(
+        storage: &P,
+        (prefix, graph): &(String, GraphConfig),
+    ) -> Result<Self, Self::Error>
     where
         P: StorageReadProvider,
     {
@@ -2064,6 +1737,7 @@ where
         };
 
         validate_loaded_id_params::<I>(&saved_params)?;
+        validate_graph_config(graph, saved_params.max_degree)?;
 
         let _quant_params = saved_params.quant_params.ok_or_else(|| {
             ANNError::message("Missing quant_params in saved params for quantized provider")
@@ -2108,6 +1782,7 @@ where
             full_vectors,
             neighbor_provider,
             metric,
+            graph: graph.clone(),
             graph_params: saved_params.graph_params,
             use_snapshot: saved_params.use_snapshot,
             locks: StripedLocks::new(),
@@ -2119,13 +1794,9 @@ where
 // Tests //
 ///////////
 
-/// These unit tests target the correctness and functionality of Bf-Tree data provider
-/// For functionality tests, Bf-Tree data provider runs against edge cases and is verified with hard-coded ground truth
-/// For correctness tests, Bf-Tree data provider runs common workflows and is verified with the inmem data provider
-///
-/// Note that the test scenarios here should focus on assumptions made at the data provider level such as 'new vector should
-/// have no neighbors'. Tests at individual index provider level should be added in the correponding provider mod instead while
-/// tests regarding DiskANN async algorithms should be added to index::diskann_async
+/// These unit tests target the correctness and functionality of the Bf-Tree index.
+/// Functionality tests exercise edge cases and are verified with hard-coded ground truth,
+/// while correctness tests run common workflows such as insert, search, and delete.
 ///
 #[cfg(test)]
 mod tests {
@@ -2138,38 +1809,73 @@ mod tests {
     use diskann::{
         graph::{
             self,
-            compat::{DiskANNIndex, InplaceDeleteMethod},
-            search::Knn,
+            algorithms::inplace_delete::{OneHop, TwoHopAndOneHop, VisitedAndTopK},
         },
         neighbor::BackInserter,
     };
     use diskann_providers::storage::FileStorageProvider;
     use diskann_utils::views::rowmajor::RowCol;
+    use rstest::rstest;
 
-    fn create_quant_index() -> Arc<DiskANNIndex<BfTreeProvider<f32, QuantVectorProvider>>> {
+    /// Construct a graph config with a logical max degree of `pruned_degree`.
+    fn graph_config(pruned_degree: usize, max_degree: u32, l_build: usize) -> GraphConfig {
+        graph::config::Builder::new_with(
+            pruned_degree,
+            graph::config::MaxDegree::new(max_degree as usize),
+            l_build,
+            Metric::L2.into(),
+            |_| {},
+        )
+        .build()
+        .unwrap()
+    }
+
+    fn one_hop() -> InplaceDeleteMethod {
+        OneHop {
+            replacements: NonZeroUsize::new(2).unwrap(),
+        }
+        .into()
+    }
+
+    /// The inplace delete methods to test.
+    #[derive(Debug, Clone, Copy)]
+    enum Method {
+        OneHop,
+        TwoHop,
+        TopK,
+    }
+
+    impl Method {
+        fn get(self) -> InplaceDeleteMethod {
+            let replacements = NonZeroUsize::new(2).unwrap();
+            match self {
+                Self::OneHop => OneHop { replacements }.into(),
+                Self::TwoHop => TwoHopAndOneHop { replacements }.into(),
+                Self::TopK => VisitedAndTopK {
+                    replacements,
+                    l_value: NonZeroUsize::new(10).unwrap(),
+                    k_value: NonZeroUsize::new(5).unwrap(),
+                }
+                .into(),
+            }
+        }
+    }
+
+    /// Return whether the full-precision vector for `id` is present.
+    fn is_present<T, Q, I>(index: &Index<T, Q, I>, id: I) -> bool
+    where
+        T: VectorRepr,
+        I: BfTreeId,
+    {
+        index.full_vectors.get_vector_sync(id.as_index()).is_ok()
+    }
+
+    fn create_quant_index() -> Arc<Index<f32, QuantVectorProvider>> {
         let start_point = rowmajor::Owned::from_element(1, 5, 0.0f32);
         let dim = 5;
         let logical_max_degree = 6;
         let physical_max_degree = (logical_max_degree as f32 * 1.3) as u32;
         let metric = Metric::L2;
-
-        let provider = BfTreeProvider::new(
-            BfTreeProviderParameters {
-                max_points: 20,
-                num_start_points: NonZeroUsize::new(1).unwrap(),
-                dim,
-                metric,
-                max_degree: physical_max_degree,
-                vector_provider_config: Config::default(),
-                quant_vector_provider_config: Config::default(),
-                neighbor_list_provider_config: Config::default(),
-                graph_params: None,
-                use_snapshot: false,
-            },
-            start_point.as_view(),
-            create_test_quantizer(5),
-        )
-        .unwrap();
 
         let index_config = graph::config::Builder::new_with(
             logical_max_degree as usize,
@@ -2181,20 +1887,35 @@ mod tests {
         .build()
         .unwrap();
 
-        Arc::new(DiskANNIndex::new(index_config, provider))
+        Arc::new(
+            Index::new(
+                IndexParameters {
+                    max_points: 20,
+                    num_start_points: NonZeroUsize::new(1).unwrap(),
+                    dim,
+                    metric,
+                    max_degree: physical_max_degree,
+                    vector_provider_config: Config::default(),
+                    quant_vector_provider_config: Config::default(),
+                    neighbor_list_provider_config: Config::default(),
+                    graph_params: None,
+                    use_snapshot: false,
+                },
+                index_config,
+                start_point.as_view(),
+                create_test_quantizer(5),
+            )
+            .unwrap(),
+        )
     }
 
-    #[tokio::test]
-    async fn test_quantized_index_search() {
+    #[test]
+    fn test_quantized_index_search() {
         let index = create_quant_index();
-        let ctx = &DefaultContext;
 
         for i in 0..15 {
             let point = vec![i as f32; 5];
-            index
-                .insert(&Quantized, ctx, &i, point.as_slice())
-                .await
-                .unwrap();
+            index.insert(i, point.as_slice()).unwrap();
         }
 
         let query = vec![3.0; 5];
@@ -2204,13 +1925,10 @@ mod tests {
         let mut neighbors = vec![Neighbor::<u32>::default(); k];
         let res = index
             .search(
-                params,
-                &Quantized,
-                &DefaultContext,
                 query.as_slice(),
+                params,
                 &mut BackInserter::new(neighbors.as_mut_slice()),
             )
-            .await
             .unwrap();
 
         assert_eq!(
@@ -2222,34 +1940,16 @@ mod tests {
     }
 
     /// Build and search a quantized index whose vertex ids are `u64` rather than the
-    /// default `u32`. This exercises the full generic pipeline end-to-end (set_element,
+    /// default `u32`. This exercises the full generic pipeline end-to-end (insert,
     /// `u64`-keyed neighbor storage via `bytemuck`, greedy search, and rerank) to prove
-    /// that the `BfTreeProvider<_, _, u64>` path is functional and not merely compilable.
-    #[tokio::test]
-    async fn test_quantized_index_search_u64_ids() {
+    /// that the `Index<_, _, u64>` path is functional and not merely compilable.
+    #[test]
+    fn test_quantized_index_search_u64_ids() {
         let start_point = rowmajor::Owned::from_element(1, 5, 0.0f32);
         let dim = 5;
         let logical_max_degree = 6;
         let physical_max_degree = (logical_max_degree as f32 * 1.3) as u32;
         let metric = Metric::L2;
-
-        let provider: BfTreeProvider<f32, QuantVectorProvider, u64> = BfTreeProvider::new(
-            BfTreeProviderParameters {
-                max_points: 20,
-                num_start_points: NonZeroUsize::new(1).unwrap(),
-                dim,
-                metric,
-                max_degree: physical_max_degree,
-                vector_provider_config: Config::default(),
-                quant_vector_provider_config: Config::default(),
-                neighbor_list_provider_config: Config::default(),
-                graph_params: None,
-                use_snapshot: false,
-            },
-            start_point.as_view(),
-            create_test_quantizer(5),
-        )
-        .unwrap();
 
         let index_config = graph::config::Builder::new_with(
             logical_max_degree as usize,
@@ -2261,15 +1961,30 @@ mod tests {
         .build()
         .unwrap();
 
-        let index = Arc::new(DiskANNIndex::new(index_config, provider));
-        let ctx = &DefaultContext;
+        let index: Arc<Index<f32, QuantVectorProvider, u64>> = Arc::new(
+            Index::new(
+                IndexParameters {
+                    max_points: 20,
+                    num_start_points: NonZeroUsize::new(1).unwrap(),
+                    dim,
+                    metric,
+                    max_degree: physical_max_degree,
+                    vector_provider_config: Config::default(),
+                    quant_vector_provider_config: Config::default(),
+                    neighbor_list_provider_config: Config::default(),
+                    graph_params: None,
+                    use_snapshot: false,
+                },
+                index_config,
+                start_point.as_view(),
+                create_test_quantizer(5),
+            )
+            .unwrap(),
+        );
 
         for i in 0u64..15 {
             let point = vec![i as f32; 5];
-            index
-                .insert(&Quantized, ctx, &i, point.as_slice())
-                .await
-                .unwrap();
+            index.insert(i, point.as_slice()).unwrap();
         }
 
         let query = vec![3.0; 5];
@@ -2278,13 +1993,10 @@ mod tests {
         let mut neighbors = vec![Neighbor::<u64>::default(); 5];
         let res = index
             .search(
-                params,
-                &Quantized,
-                &DefaultContext,
                 query.as_slice(),
+                params,
                 &mut BackInserter::new(neighbors.as_mut_slice()),
             )
-            .await
             .unwrap();
 
         assert_eq!(
@@ -2307,8 +2019,8 @@ mod tests {
     /// A truncating key path would alias these ids down into the `u32` range and
     /// corrupt the graph, so a correct nearest-neighbor result here proves the
     /// full data/quant/neighbor/search stack keys on the complete 8-byte id.
-    #[tokio::test]
-    async fn test_quantized_index_search_u64_high_ids() {
+    #[test]
+    fn test_quantized_index_search_u64_high_ids() {
         let start_point = rowmajor::Owned::from_element(1, 5, 0.0f32);
         let dim = 5;
         let logical_max_degree = 6;
@@ -2321,33 +2033,6 @@ mod tests {
         let base: u64 = (u32::MAX as u64) + 1;
         let num_points: u64 = 15;
 
-        let provider: BfTreeProvider<f32, QuantVectorProvider, u64> = BfTreeProvider::new(
-            BfTreeProviderParameters {
-                max_points: base as usize + num_points as usize + 1,
-                num_start_points: NonZeroUsize::new(1).unwrap(),
-                dim,
-                metric,
-                max_degree: physical_max_degree,
-                vector_provider_config: Config::default(),
-                quant_vector_provider_config: Config::default(),
-                neighbor_list_provider_config: Config::default(),
-                graph_params: None,
-                use_snapshot: false,
-            },
-            start_point.as_view(),
-            create_test_quantizer(5),
-        )
-        .unwrap();
-
-        // Every start point id must be beyond the u32 range for this test to
-        // mean anything.
-        for id in provider.starting_points().unwrap() {
-            assert!(
-                id > u32::MAX as u64,
-                "start point id {id} should be in the u64-only range"
-            );
-        }
-
         let index_config = graph::config::Builder::new_with(
             logical_max_degree as usize,
             graph::config::MaxDegree::new(physical_max_degree as usize),
@@ -2358,18 +2043,41 @@ mod tests {
         .build()
         .unwrap();
 
-        let index = Arc::new(DiskANNIndex::new(index_config, provider));
-        let ctx = &DefaultContext;
+        let index: Arc<Index<f32, QuantVectorProvider, u64>> = Arc::new(
+            Index::new(
+                IndexParameters {
+                    max_points: base as usize + num_points as usize + 1,
+                    num_start_points: NonZeroUsize::new(1).unwrap(),
+                    dim,
+                    metric,
+                    max_degree: physical_max_degree,
+                    vector_provider_config: Config::default(),
+                    quant_vector_provider_config: Config::default(),
+                    neighbor_list_provider_config: Config::default(),
+                    graph_params: None,
+                    use_snapshot: false,
+                },
+                index_config,
+                start_point.as_view(),
+                create_test_quantizer(5),
+            )
+            .unwrap(),
+        );
+        // Every start point id must be beyond the u32 range for this test to
+        // mean anything.
+        for id in index.starting_points().unwrap() {
+            assert!(
+                id > u32::MAX as u64,
+                "start point id {id} should be in the u64-only range"
+            );
+        }
 
         // Insert point k (vector `[k; 5]`) at id `base + k`, so the id carries
         // its high bits while the vector value stays comparable to the query.
         for k in 0u64..num_points {
             let id = base + k;
             let point = vec![k as f32; 5];
-            index
-                .insert(&Quantized, ctx, &id, point.as_slice())
-                .await
-                .unwrap();
+            index.insert(id, point.as_slice()).unwrap();
         }
 
         let query = vec![3.0; 5];
@@ -2378,13 +2086,10 @@ mod tests {
         let mut neighbors = vec![Neighbor::<u64>::default(); 5];
         let res = index
             .search(
-                params,
-                &Quantized,
-                &DefaultContext,
                 query.as_slice(),
+                params,
                 &mut BackInserter::new(neighbors.as_mut_slice()),
             )
-            .await
             .unwrap();
 
         assert_eq!(
@@ -2403,15 +2108,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_quantized_index_multi_insert_search() {
+    async fn test_quantized_index_batch_insert_search() {
         let index = create_quant_index();
-        let ctx = &DefaultContext;
 
         let data = rowmajor::Owned::from_fn(15, 5, |RowCol { row, .. }| row as f32);
-        let ids: Arc<[u32]> = (0u32..15).collect::<Vec<_>>().into();
-        let batch: Arc<rowmajor::Owned<f32>> = Arc::new(data);
+        let ids: Vec<u32> = (0u32..15).collect();
         index
-            .multi_insert::<Quantized, rowmajor::Owned<f32>>(Quantized, ctx, batch, ids)
+            .batch_insert(&tokio::runtime::Handle::current(), data, &ids)
             .await
             .unwrap();
 
@@ -2422,13 +2125,10 @@ mod tests {
         let mut neighbors = vec![Neighbor::<u32>::default(); k];
         let res = index
             .search(
-                params,
-                &Quantized,
-                &DefaultContext,
                 query.as_slice(),
+                params,
                 &mut BackInserter::new(neighbors.as_mut_slice()),
             )
-            .await
             .unwrap();
 
         assert_eq!(
@@ -2445,27 +2145,29 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_quantized_delete_and_search() {
+    #[rstest]
+    fn test_quantized_delete_and_search(
+        #[values(Method::OneHop, Method::TwoHop, Method::TopK)] method: Method,
+    ) {
         let index = create_quant_index();
-        let ctx = &DefaultContext;
 
         for i in 0..15 {
             let point = vec![i as f32; 5];
-            index
-                .insert(&Quantized, ctx, &i, point.as_slice())
-                .await
-                .unwrap();
+            index.insert(i, point.as_slice()).unwrap();
         }
 
-        index
-            .inplace_delete(Quantized, ctx, &2u32, 2, InplaceDeleteMethod::OneHop)
-            .await
-            .unwrap();
-        index
-            .inplace_delete(Quantized, ctx, &4u32, 2, InplaceDeleteMethod::OneHop)
-            .await
-            .unwrap();
+        index.delete(2u32, &method.get()).unwrap();
+        index.delete(4u32, &method.get()).unwrap();
+
+        for id in [2u32, 4] {
+            assert!(!is_present(&index, id), "vector {id} should be erased");
+            let mut list = AdjacencyList::new();
+            index.neighbors().get_neighbors(id, &mut list).unwrap();
+            assert!(list.is_empty(), "adjacency list of {id} should be cleared");
+        }
+
+        // Deleting again fails since the id is no longer present.
+        assert!(index.delete(2, &method.get()).is_err());
 
         let query = vec![3.0; 5];
         let params = Knn::new(10, None).unwrap();
@@ -2474,13 +2176,10 @@ mod tests {
         let mut neighbors = vec![Neighbor::<u32>::default(); k];
         let res = index
             .search(
-                params,
-                &Quantized,
-                &DefaultContext,
                 query.as_slice(),
+                params,
                 &mut BackInserter::new(neighbors.as_mut_slice()),
             )
-            .await
             .unwrap();
 
         assert_eq!(res.result_count, k as u32);
@@ -2489,29 +2188,11 @@ mod tests {
         assert!(!neighbor_ids.contains(&4u32));
     }
 
-    fn create_full_precision_index() -> Arc<DiskANNIndex<BfTreeProvider<f32, NoStore>>> {
+    fn create_full_precision_index() -> Arc<Index<f32, NoStore>> {
         let start_point = rowmajor::Owned::from_element(1, 5, 0.0f32);
         let logical_max_degree = 6;
         let physical_max_degree = (logical_max_degree as f32 * 1.3) as u32;
         let metric = Metric::L2;
-
-        let provider = BfTreeProvider::new(
-            BfTreeProviderParameters {
-                max_points: 20,
-                num_start_points: NonZeroUsize::new(1).unwrap(),
-                dim: 5,
-                metric,
-                max_degree: physical_max_degree,
-                vector_provider_config: Config::default(),
-                quant_vector_provider_config: Config::default(),
-                neighbor_list_provider_config: Config::default(),
-                graph_params: None,
-                use_snapshot: false,
-            },
-            start_point.as_view(),
-            NoStore,
-        )
-        .unwrap();
 
         let index_config = graph::config::Builder::new_with(
             logical_max_degree as usize,
@@ -2523,20 +2204,35 @@ mod tests {
         .build()
         .unwrap();
 
-        Arc::new(DiskANNIndex::new(index_config, provider))
+        Arc::new(
+            Index::new(
+                IndexParameters {
+                    max_points: 20,
+                    num_start_points: NonZeroUsize::new(1).unwrap(),
+                    dim: 5,
+                    metric,
+                    max_degree: physical_max_degree,
+                    vector_provider_config: Config::default(),
+                    quant_vector_provider_config: Config::default(),
+                    neighbor_list_provider_config: Config::default(),
+                    graph_params: None,
+                    use_snapshot: false,
+                },
+                index_config,
+                start_point.as_view(),
+                NoStore,
+            )
+            .unwrap(),
+        )
     }
 
-    #[tokio::test]
-    async fn test_full_precision_index_search() {
+    #[test]
+    fn test_full_precision_index_search() {
         let index = create_full_precision_index();
-        let ctx = &DefaultContext;
 
         for i in 0u32..15 {
             let point = vec![i as f32; 5];
-            index
-                .insert(&FullPrecision, ctx, &i, point.as_slice())
-                .await
-                .unwrap();
+            index.insert(i, point.as_slice()).unwrap();
         }
 
         let query = vec![3.0; 5];
@@ -2546,13 +2242,10 @@ mod tests {
         let mut neighbors = vec![Neighbor::<u32>::default(); k];
         let res = index
             .search(
-                params,
-                &FullPrecision,
-                &DefaultContext,
                 query.as_slice(),
+                params,
                 &mut BackInserter::new(neighbors.as_mut_slice()),
             )
-            .await
             .unwrap();
 
         assert_eq!(
@@ -2584,8 +2277,8 @@ mod tests {
     ///    (recall parity — the key width is transparent to results), and
     /// 3. both runs achieve a sane recall floor against brute-force ground truth
     ///    (so the parity is between two *working* indexes, not two broken ones).
-    #[tokio::test]
-    async fn test_u64_id_recall_parity_on_transposed_dataset() {
+    #[test]
+    fn test_u64_id_recall_parity_on_transposed_dataset() {
         const N: usize = 1500;
         const DIM: usize = 16;
         const NUM_QUERIES: usize = 30;
@@ -2634,7 +2327,7 @@ mod tests {
 
         // Build a full-precision bf-tree index over id type `I`, insert every row
         // at `id_of(row)`, and return the per-query neighbor ids.
-        async fn build_and_search<I, F>(
+        fn build_and_search<I, F>(
             data: &[Vec<f32>],
             queries: &[Vec<f32>],
             max_points: usize,
@@ -2649,24 +2342,6 @@ mod tests {
             let metric = Metric::L2;
             let start_point = rowmajor::Owned::from_element(1, DIM, 0.0f32);
 
-            let provider: BfTreeProvider<f32, NoStore, I> = BfTreeProvider::new(
-                BfTreeProviderParameters {
-                    max_points,
-                    num_start_points: NonZeroUsize::new(1).unwrap(),
-                    dim: DIM,
-                    metric,
-                    max_degree: physical_max_degree,
-                    vector_provider_config: Config::default(),
-                    quant_vector_provider_config: Config::default(),
-                    neighbor_list_provider_config: Config::default(),
-                    graph_params: None,
-                    use_snapshot: false,
-                },
-                start_point.as_view(),
-                NoStore,
-            )
-            .unwrap();
-
             let index_config = graph::config::Builder::new_with(
                 logical_max_degree,
                 graph::config::MaxDegree::new(physical_max_degree as usize),
@@ -2677,14 +2352,29 @@ mod tests {
             .build()
             .unwrap();
 
-            let index = Arc::new(DiskANNIndex::new(index_config, provider));
-            let ctx = &DefaultContext;
+            let index: Arc<Index<f32, NoStore, I>> = Arc::new(
+                Index::new(
+                    IndexParameters {
+                        max_points,
+                        num_start_points: NonZeroUsize::new(1).unwrap(),
+                        dim: DIM,
+                        metric,
+                        max_degree: physical_max_degree,
+                        vector_provider_config: Config::default(),
+                        quant_vector_provider_config: Config::default(),
+                        neighbor_list_provider_config: Config::default(),
+                        graph_params: None,
+                        use_snapshot: false,
+                    },
+                    index_config,
+                    start_point.as_view(),
+                    NoStore,
+                )
+                .unwrap(),
+            );
 
             for (row, vector) in data.iter().enumerate() {
-                index
-                    .insert(&FullPrecision, ctx, &id_of(row), vector.as_slice())
-                    .await
-                    .unwrap();
+                index.insert(id_of(row), vector.as_slice()).unwrap();
             }
 
             let mut results = Vec::with_capacity(queries.len());
@@ -2693,13 +2383,10 @@ mod tests {
                 let mut neighbors = vec![Neighbor::<I>::default(); K];
                 let res = index
                     .search(
-                        params,
-                        &FullPrecision,
-                        ctx,
                         query.as_slice(),
+                        params,
                         &mut BackInserter::new(neighbors.as_mut_slice()),
                     )
-                    .await
                     .unwrap();
                 results.push(
                     neighbors[..res.result_count as usize]
@@ -2712,13 +2399,12 @@ mod tests {
         }
 
         // Baseline: identity mapping, dense u32 ids in 0..N.
-        let u32_results = build_and_search::<u32, _>(&data, &queries, N, |row| row as u32).await;
+        let u32_results = build_and_search::<u32, _>(&data, &queries, N, |row| row as u32);
 
         // Transposed: u64 ids shifted entirely above the u32 range.
         let base: u64 = (u32::MAX as u64) + 1;
         let u64_results =
-            build_and_search::<u64, _>(&data, &queries, base as usize + N, |row| base + row as u64)
-                .await;
+            build_and_search::<u64, _>(&data, &queries, base as usize + N, |row| base + row as u64);
 
         let mut recall_hits_u32 = 0usize;
         let mut recall_hits_u64 = 0usize;
@@ -2768,27 +2454,29 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_full_precision_delete_and_search() {
+    #[rstest]
+    fn test_full_precision_delete_and_search(
+        #[values(Method::OneHop, Method::TwoHop, Method::TopK)] method: Method,
+    ) {
         let index = create_full_precision_index();
-        let ctx = &DefaultContext;
 
         for i in 0u32..15 {
             let point = vec![i as f32; 5];
-            index
-                .insert(&FullPrecision, ctx, &i, point.as_slice())
-                .await
-                .unwrap();
+            index.insert(i, point.as_slice()).unwrap();
         }
 
-        index
-            .inplace_delete(FullPrecision, ctx, &2u32, 2, InplaceDeleteMethod::OneHop)
-            .await
-            .unwrap();
-        index
-            .inplace_delete(FullPrecision, ctx, &4u32, 2, InplaceDeleteMethod::OneHop)
-            .await
-            .unwrap();
+        index.delete(2u32, &method.get()).unwrap();
+        index.delete(4u32, &method.get()).unwrap();
+
+        for id in [2u32, 4] {
+            assert!(!is_present(&index, id), "vector {id} should be erased");
+            let mut list = AdjacencyList::new();
+            index.neighbors().get_neighbors(id, &mut list).unwrap();
+            assert!(list.is_empty(), "adjacency list of {id} should be cleared");
+        }
+
+        // Deleting again fails since the id is no longer present.
+        assert!(index.delete(2, &method.get()).is_err());
 
         let query = vec![3.0; 5];
         let params = Knn::new(10, None).unwrap();
@@ -2797,13 +2485,10 @@ mod tests {
         let mut neighbors = vec![Neighbor::<u32>::default(); k];
         let res = index
             .search(
-                params,
-                &FullPrecision,
-                &DefaultContext,
                 query.as_slice(),
+                params,
                 &mut BackInserter::new(neighbors.as_mut_slice()),
             )
-            .await
             .unwrap();
 
         assert_eq!(res.result_count, k as u32);
@@ -2812,9 +2497,8 @@ mod tests {
         assert!(!neighbor_ids.contains(&4u32));
     }
 
-    #[tokio::test]
-    async fn test_data_provider_and_delete_interface() {
-        let ctx = &DefaultContext;
+    #[test]
+    fn test_insert_and_delete_interface() {
         let num_start_points = 2;
         let dim = 5;
         let start_points = rowmajor::Owned::try_from_data(
@@ -2827,19 +2511,34 @@ mod tests {
         )
         .unwrap();
 
-        let provider = BfTreeProvider::new(
-            BfTreeProviderParameters {
-                max_points: 10,
-                num_start_points: NonZeroUsize::new(num_start_points).unwrap(),
-                dim,
-                metric: Metric::L2,
-                max_degree: 64,
-                vector_provider_config: Config::default(),
-                quant_vector_provider_config: Config::default(),
-                neighbor_list_provider_config: Config::default(),
-                graph_params: None,
-                use_snapshot: false,
-            },
+        let params = IndexParameters {
+            max_points: 10,
+            num_start_points: NonZeroUsize::new(num_start_points).unwrap(),
+            dim,
+            metric: Metric::L2,
+            max_degree: 64,
+            vector_provider_config: Config::default(),
+            quant_vector_provider_config: Config::default(),
+            neighbor_list_provider_config: Config::default(),
+            graph_params: None,
+            use_snapshot: false,
+        };
+
+        // The graph max degree must fit within the index max degree.
+        let err = Index::<f32, NoStore>::new(
+            params.clone(),
+            graph_config(64, 65, 10),
+            start_points.as_view(),
+            NoStore,
+        )
+        .err()
+        .expect("an oversized graph max degree should be rejected")
+        .to_string();
+        assert!(err.contains("exceeds the index max degree"), "{err}");
+
+        let index = Index::new(
+            params,
+            graph_config(32, 64, 10),
             start_points.as_view(),
             NoStore,
         )
@@ -2847,56 +2546,32 @@ mod tests {
 
         // Iterator
         //
-        assert!((&provider).into_iter().eq(0u32..(10 + 2)));
+        assert!((&index).into_iter().eq(0u32..(10 + 2)));
 
-        let iter = provider.iter();
+        // Start points cannot be inserted or deleted.
+        for id in index.starting_points().unwrap() {
+            assert!(is_present(&index, id));
+            assert!(index.insert(id, &[1.0; 5]).is_err());
+            assert!(index.delete(id, &one_hop()).is_err());
+            assert!(is_present(&index, id));
+        }
 
-        // Insert vectors so they exist in the bf_tree (hard-delete checks presence)
-        for i in iter.clone() {
+        // Out of bounds inserts fail.
+        assert!(index.insert(100, &[1.0; 5]).is_err());
+
+        // Deleting a missing ID fails.
+        assert!(index.delete(0, &one_hop()).is_err());
+
+        for i in 0..10u32 {
             let vector: Vec<f32> = (0..5).map(|j| (i * 5 + j) as f32).collect();
-            provider.set_element(ctx, &i, &vector).await.unwrap();
+            index.insert(i, &vector).unwrap();
+            assert!(is_present(&index, i));
         }
 
-        for i in iter.clone() {
-            assert_eq!(provider.to_internal_id(ctx, &i).unwrap(), i);
-            assert_eq!(
-                provider.status_by_internal_id(ctx, i).await.unwrap(),
-                ElementStatus::Valid
-            );
-            assert_eq!(
-                provider.status_by_external_id(ctx, &i).await.unwrap(),
-                ElementStatus::Valid
-            );
-
-            // Delete by external ID.
-            //
-            provider.delete(ctx, &i).await.unwrap();
-            assert_eq!(
-                provider.status_by_internal_id(ctx, i).await.unwrap(),
-                ElementStatus::Deleted
-            );
-            assert_eq!(
-                provider.status_by_external_id(ctx, &i).await.unwrap(),
-                ElementStatus::Deleted
-            );
+        for i in 0..10u32 {
+            index.delete(i, &one_hop()).unwrap();
+            assert!(!is_present(&index, i));
         }
-
-        // With hard deletes, `release` is a no-op (data is permanently removed).
-        // Verify that released IDs remain deleted.
-        for i in iter.clone() {
-            provider.release(ctx, i).await.unwrap();
-            assert_eq!(
-                provider.status_by_internal_id(ctx, i).await.unwrap(),
-                ElementStatus::Deleted
-            );
-        }
-
-        // out-of-bound set-element fails.
-        //
-        assert!(provider
-            .set_element(ctx, &100, &[1.0, 2.0, 3.0, 4.0])
-            .await
-            .is_err());
     }
 
     /// This functionality test targets scenarios of empty neighbor lists and ensures:
@@ -2904,17 +2579,17 @@ mod tests {
     /// 2. A vector's neighbor list could be set to empty
     /// 3. A non-existant vector's neighbor list is empty
     ///
-    #[tokio::test]
-    async fn test_empty_neighbor_list() {
+    #[test]
+    fn test_empty_neighbor_list() {
         let num_points = 100u32;
-        let ctx = &DefaultContext;
 
         let num_start_points = 2;
         let dim = 3;
         let start_points = rowmajor::Owned::from_element(num_start_points, dim, 0.0f32);
+        let config = graph_config(32, 64, 10);
 
-        let provider = BfTreeProvider::<f32, _>::new(
-            BfTreeProviderParameters {
+        let provider = Index::<f32, _>::new(
+            IndexParameters {
                 max_points: num_points as usize,
                 num_start_points: NonZeroUsize::new(num_start_points).unwrap(),
                 dim,
@@ -2926,6 +2601,7 @@ mod tests {
                 graph_params: None,
                 use_snapshot: false,
             },
+            config.clone(),
             start_points.as_view(),
             NoStore,
         )
@@ -2938,7 +2614,7 @@ mod tests {
         //
         for i in 0..num_points {
             let vector = vec![i as f32, (i + 1) as f32, (i + 2) as f32];
-            provider.set_element(ctx, &i, &vector).await.unwrap();
+            provider.set(i, &vector).unwrap();
 
             // First attempt should return empty
             let mut out = AdjacencyList::new();
@@ -3001,14 +2677,14 @@ mod tests {
 
     use tempfile::tempdir;
 
-    /// Test saving and loading of BfTreeProvider without quantization, including deleted vertices
+    /// Test saving and loading of Index without quantization, including deleted vertices
     #[tokio::test]
     async fn test_bf_tree_provider_save_load_no_quant() {
         let num_points = 50usize;
         let dim = 4usize;
         let max_degree = 32u32;
+        let config = graph_config(max_degree as usize, max_degree, 10);
         let num_start_points = NonZeroUsize::new(2).unwrap();
-        let ctx = &DefaultContext;
 
         // Create a temporary directory for test files
         let temp_dir = tempdir().unwrap();
@@ -3035,7 +2711,7 @@ mod tests {
         neighbor_config.use_snapshot(true);
 
         // Create provider parameters
-        let params = BfTreeProviderParameters {
+        let params = IndexParameters {
             max_points: num_points,
             num_start_points,
             dim,
@@ -3051,17 +2727,18 @@ mod tests {
         let start_points = rowmajor::Owned::from_element(num_start_points.into(), dim, 0.0f32);
 
         // Create provider
-        let provider =
-            BfTreeProvider::<f32, NoStore>::new(params.clone(), start_points.as_view(), NoStore)
-                .unwrap();
+        let provider = Index::<f32, NoStore>::new(
+            params.clone(),
+            config.clone(),
+            start_points.as_view(),
+            NoStore,
+        )
+        .unwrap();
 
         // Populate provider with vectors
         for i in 0..num_points {
             let vector: Vec<f32> = (0..dim).map(|j| (i * dim + j) as f32 * 0.1).collect();
-            provider
-                .set_element(ctx, &(i as u32), &vector)
-                .await
-                .unwrap();
+            provider.set(i as u32, &vector).unwrap();
         }
 
         // Populate provider with neighbor lists
@@ -3088,9 +2765,10 @@ mod tests {
         provider.save_with(&storage, &save_prefix).await.unwrap();
 
         // Load using trait method (includes delete bitmap)
-        let loaded_provider = BfTreeProvider::<f32, NoStore>::load_with(&storage, &save_prefix)
-            .await
-            .unwrap();
+        let loaded_provider =
+            Index::<f32, NoStore>::load_with(&storage, &(save_prefix.clone(), config.clone()))
+                .await
+                .unwrap();
 
         // Verify vectors
         for i in 0..num_points as u32 {
@@ -3126,14 +2804,14 @@ mod tests {
         // Cleanup is automatic when temp_dir goes out of scope
     }
 
-    /// Test saving and loading of BfTreeProvider with quantization, including deleted vertices
+    /// Test saving and loading of Index with quantization, including deleted vertices
     #[tokio::test]
     async fn test_bf_tree_provider_save_load_quant() {
         let num_points = 50usize;
         let dim = 8usize;
         let max_degree = 32u32;
+        let config = graph_config(max_degree as usize, max_degree, 10);
         let num_start_points = NonZeroUsize::new(2).unwrap();
-        let ctx = &DefaultContext;
 
         // Create a temporary directory for test files
         let temp_dir = tempdir().unwrap();
@@ -3167,7 +2845,7 @@ mod tests {
         let quantizer = create_test_quantizer(dim);
 
         // Create provider parameters
-        let params = BfTreeProviderParameters {
+        let params = IndexParameters {
             max_points: num_points,
             num_start_points,
             dim,
@@ -3182,8 +2860,9 @@ mod tests {
 
         let start_points = rowmajor::Owned::from_element(num_start_points.into(), dim, 0.0f32);
         // Create provider with quantization
-        let provider = BfTreeProvider::<f32, QuantVectorProvider>::new(
+        let provider = Index::<f32, QuantVectorProvider>::new(
             params.clone(),
+            config.clone(),
             start_points.as_view(),
             quantizer,
         )
@@ -3192,10 +2871,7 @@ mod tests {
         // Populate provider with vectors
         for i in 0..num_points {
             let vector: Vec<f32> = (0..dim).map(|j| (i * dim + j) as f32 * 0.1).collect();
-            provider
-                .set_element(ctx, &(i as u32), &vector)
-                .await
-                .unwrap();
+            provider.set(i as u32, &vector).unwrap();
         }
 
         // Populate provider with neighbor lists
@@ -3219,10 +2895,12 @@ mod tests {
         provider.save_with(&storage, &save_prefix).await.unwrap();
 
         // Load using trait method (includes delete bitmap and quantization)
-        let loaded_provider =
-            BfTreeProvider::<f32, QuantVectorProvider>::load_with(&storage, &save_prefix)
-                .await
-                .unwrap();
+        let loaded_provider = Index::<f32, QuantVectorProvider>::load_with(
+            &storage,
+            &(save_prefix.clone(), config.clone()),
+        )
+        .await
+        .unwrap();
 
         // Verify quantizer properties match after round-trip
         assert_eq!(
@@ -3285,14 +2963,14 @@ mod tests {
         // Cleanup is automatic when temp_dir goes out of scope
     }
 
-    /// Test saving an in-memory (no disk) BfTreeProvider without quantization and loading it back.
+    /// Test saving an in-memory (no disk) Index without quantization and loading it back.
     #[tokio::test]
     async fn test_bf_tree_provider_memory_save_load_no_quant() {
         let num_points = 20usize;
         let dim = 4usize;
         let max_degree = 16u32;
+        let config = graph_config(max_degree as usize, max_degree, 10);
         let num_start_points = NonZeroUsize::new(1).unwrap();
-        let ctx = &DefaultContext;
 
         let mut vector_config = Config::default();
         vector_config.use_snapshot(true);
@@ -3301,8 +2979,8 @@ mod tests {
 
         let start_points = rowmajor::Owned::from_element(num_start_points.into(), dim, 0.0f32);
         // In-memory config (no file path needed)
-        let provider = BfTreeProvider::<f32, NoStore>::new(
-            BfTreeProviderParameters {
+        let provider = Index::<f32, NoStore>::new(
+            IndexParameters {
                 max_points: num_points,
                 num_start_points,
                 dim,
@@ -3314,6 +2992,7 @@ mod tests {
                 graph_params: None,
                 use_snapshot: true,
             },
+            config.clone(),
             start_points.as_view(),
             NoStore,
         )
@@ -3322,10 +3001,7 @@ mod tests {
         // Populate vectors and neighbors
         for i in 0..num_points {
             let vector: Vec<f32> = (0..dim).map(|j| (i * dim + j) as f32 * 0.1).collect();
-            provider
-                .set_element(ctx, &(i as u32), &vector)
-                .await
-                .unwrap();
+            provider.set(i as u32, &vector).unwrap();
         }
         let mut scratch = provider.neighbor_provider.scratch(&provider.locks);
         for i in 0..num_points as u32 {
@@ -3336,8 +3012,8 @@ mod tests {
         }
 
         // Delete a couple of vectors
-        provider.delete(ctx, &3u32).await.unwrap();
-        provider.delete(ctx, &7u32).await.unwrap();
+        provider.delete(3u32, &one_hop()).unwrap();
+        provider.delete(7u32, &one_hop()).unwrap();
 
         // Save to disk from in-memory
         let save_dir = tempdir().unwrap();
@@ -3350,9 +3026,10 @@ mod tests {
         provider.save_with(&storage, &save_prefix).await.unwrap();
 
         // Load back
-        let loaded = BfTreeProvider::<f32, NoStore>::load_with(&storage, &save_prefix)
-            .await
-            .unwrap();
+        let loaded =
+            Index::<f32, NoStore>::load_with(&storage, &(save_prefix.clone(), config.clone()))
+                .await
+                .unwrap();
 
         // Verify vectors
         for i in 0..num_points as u32 {
@@ -3383,28 +3060,19 @@ mod tests {
         }
 
         // Verify deletes
-        assert_eq!(
-            loaded.status_by_internal_id(ctx, 3).await.unwrap(),
-            ElementStatus::Deleted
-        );
-        assert_eq!(
-            loaded.status_by_internal_id(ctx, 7).await.unwrap(),
-            ElementStatus::Deleted
-        );
-        assert_eq!(
-            loaded.status_by_internal_id(ctx, 0).await.unwrap(),
-            ElementStatus::Valid
-        );
+        assert!(!is_present(&loaded, 3));
+        assert!(!is_present(&loaded, 7));
+        assert!(is_present(&loaded, 0));
     }
 
-    /// Test saving an in-memory BfTreeProvider with PQ quantization and loading it back.
+    /// Test saving an in-memory Index with PQ quantization and loading it back.
     #[tokio::test]
     async fn test_bf_tree_provider_memory_save_load_quant() {
         let num_points = 20usize;
         let dim = 8usize;
         let max_degree = 16u32;
+        let config = graph_config(max_degree as usize, max_degree, 10);
         let num_start_points = NonZeroUsize::new(1).unwrap();
-        let ctx = &DefaultContext;
 
         let quantizer = create_test_quantizer(dim);
         let mut vector_config = Config::default();
@@ -3415,8 +3083,8 @@ mod tests {
         quant_config.use_snapshot(true);
 
         let start_points = rowmajor::Owned::from_element(num_start_points.into(), dim, 0.0f32);
-        let provider = BfTreeProvider::<f32, QuantVectorProvider>::new(
-            BfTreeProviderParameters {
+        let provider = Index::<f32, QuantVectorProvider>::new(
+            IndexParameters {
                 max_points: num_points,
                 num_start_points,
                 dim,
@@ -3428,6 +3096,7 @@ mod tests {
                 graph_params: None,
                 use_snapshot: true,
             },
+            config.clone(),
             start_points.as_view(),
             quantizer,
         )
@@ -3436,10 +3105,7 @@ mod tests {
         // Populate vectors and neighbors
         for i in 0..num_points {
             let vector: Vec<f32> = (0..dim).map(|j| (i * dim + j) as f32 * 0.1).collect();
-            provider
-                .set_element(ctx, &(i as u32), &vector)
-                .await
-                .unwrap();
+            provider.set(i as u32, &vector).unwrap();
         }
         let mut scratch = provider.neighbor_provider.scratch(&provider.locks);
         for i in 0..num_points as u32 {
@@ -3449,7 +3115,7 @@ mod tests {
             scratch.write_neighbors(i, &neighbors).unwrap();
         }
 
-        provider.delete(ctx, &2u32).await.unwrap();
+        provider.delete(2u32, &one_hop()).unwrap();
 
         // Save to disk from in-memory
         let save_dir = tempdir().unwrap();
@@ -3462,9 +3128,12 @@ mod tests {
         provider.save_with(&storage, &save_prefix).await.unwrap();
 
         // Load back
-        let loaded = BfTreeProvider::<f32, QuantVectorProvider>::load_with(&storage, &save_prefix)
-            .await
-            .unwrap();
+        let loaded = Index::<f32, QuantVectorProvider>::load_with(
+            &storage,
+            &(save_prefix.clone(), config.clone()),
+        )
+        .await
+        .unwrap();
 
         // Verify full vectors (skip deleted id 2)
         for i in 0..num_points as u32 {
@@ -3511,14 +3180,8 @@ mod tests {
         }
 
         // Verify delete
-        assert_eq!(
-            loaded.status_by_internal_id(ctx, 2).await.unwrap(),
-            ElementStatus::Deleted
-        );
-        assert_eq!(
-            loaded.status_by_internal_id(ctx, 0).await.unwrap(),
-            ElementStatus::Valid
-        );
+        assert!(!is_present(&loaded, 2));
+        assert!(is_present(&loaded, 0));
     }
 
     #[test]
@@ -3574,8 +3237,8 @@ mod tests {
         let num_points = 16usize;
         let dim = 4usize;
         let max_degree = 16u32;
+        let config = graph_config(max_degree as usize, max_degree, 10);
         let num_start_points = NonZeroUsize::new(2).unwrap();
-        let ctx = &DefaultContext;
 
         let temp_dir = tempdir().unwrap();
         let prefix = temp_dir
@@ -3592,7 +3255,7 @@ mod tests {
         neighbor_config.storage_backend(bf_tree::StorageBackend::Std);
         neighbor_config.use_snapshot(true);
 
-        let params = BfTreeProviderParameters {
+        let params = IndexParameters {
             max_points: num_points,
             num_start_points,
             dim,
@@ -3606,16 +3269,17 @@ mod tests {
         };
 
         let start_points = rowmajor::Owned::from_element(num_start_points.into(), dim, 0.0f32);
-        let provider =
-            BfTreeProvider::<f32, NoStore, u64>::new(params, start_points.as_view(), NoStore)
-                .unwrap();
+        let provider = Index::<f32, NoStore, u64>::new(
+            params,
+            config.clone(),
+            start_points.as_view(),
+            NoStore,
+        )
+        .unwrap();
 
         for i in 0..num_points {
             let vector: Vec<f32> = (0..dim).map(|j| (i * dim + j) as f32 * 0.1).collect();
-            provider
-                .set_element(ctx, &(i as u64), &vector)
-                .await
-                .unwrap();
+            provider.set(i as u64, &vector).unwrap();
         }
 
         let mut scratch = provider.neighbor_provider.scratch(&provider.locks);
@@ -3636,9 +3300,10 @@ mod tests {
             .to_string();
         provider.save_with(&storage, &save_prefix).await.unwrap();
 
-        let loaded = BfTreeProvider::<f32, NoStore, u64>::load_with(&storage, &save_prefix)
-            .await
-            .unwrap();
+        let loaded =
+            Index::<f32, NoStore, u64>::load_with(&storage, &(save_prefix.clone(), config.clone()))
+                .await
+                .unwrap();
 
         for i in 0..num_points as u64 {
             let mut original_list = AdjacencyList::new();
@@ -3655,7 +3320,9 @@ mod tests {
         }
 
         // Loading a u64-saved index as u32 must be rejected, not silently misinterpreted.
-        let mismatch = BfTreeProvider::<f32, NoStore, u32>::load_with(&storage, &save_prefix).await;
+        let mismatch =
+            Index::<f32, NoStore, u32>::load_with(&storage, &(save_prefix.clone(), config.clone()))
+                .await;
         assert!(
             mismatch.is_err(),
             "loading a u64 index with a u32 id type must fail"
@@ -3664,13 +3331,14 @@ mod tests {
 
     /// Constructing a provider whose vertex count cannot be represented by the id type
     /// must fail eagerly rather than silently truncate ids.
-    #[tokio::test]
-    async fn test_new_rejects_capacity_exceeding_id_type() {
+    #[test]
+    fn test_new_rejects_capacity_exceeding_id_type() {
         let dim = 4usize;
         let num_start_points = NonZeroUsize::new(1).unwrap();
         let start_points = rowmajor::Owned::from_element(num_start_points.into(), dim, 0.0f32);
 
-        let params = BfTreeProviderParameters {
+        let config = graph_config(8, 8, 10);
+        let params = IndexParameters {
             // Largest index would be u32::MAX + 1, which a u32 id cannot hold.
             max_points: u32::MAX as usize + 2,
             num_start_points,
@@ -3684,8 +3352,12 @@ mod tests {
             use_snapshot: false,
         };
 
-        let result =
-            BfTreeProvider::<f32, NoStore, u32>::new(params, start_points.as_view(), NoStore);
+        let result = Index::<f32, NoStore, u32>::new(
+            params,
+            config.clone(),
+            start_points.as_view(),
+            NoStore,
+        );
         assert!(
             result.is_err(),
             "u32 provider must reject a capacity exceeding u32::MAX"
