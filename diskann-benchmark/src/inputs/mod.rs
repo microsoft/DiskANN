@@ -10,9 +10,6 @@ pub(crate) mod flat;
 pub(crate) mod multi_vector;
 pub(crate) mod post_processor;
 
-#[cfg(feature = "bftree")]
-pub(crate) mod bftree;
-
 /// Construct an example input of type `Self`.
 pub(crate) trait Example {
     fn example() -> Self;
