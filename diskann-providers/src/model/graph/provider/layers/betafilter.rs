@@ -20,43 +20,11 @@ use diskann::{
     error::StandardError,
     graph::{
         SearchOutputBuffer,
-        compat::{DataProvider, SearchStrategy},
         ext::labeled::QueryLabelProvider,
         glue::{self, SearchPostProcessStep},
     },
     neighbor::Neighbor,
 };
-
-/// A [`SearchStrategy`] type that composes the inner distance computer with beta filtering.
-///
-/// Beta filtering works by checking whether a given vector ID satisfies the predicate in
-/// the contained `QueryLabelProvider` and if so, adjusts the computed distance be `beta`
-/// to encourage exploration of vectors satisfying the predicate.
-///
-/// See Also:
-/// * [`BetaAccessor`]: The [`glue::SearchAccessor`] derived from this strategy.
-#[derive(Debug, Clone)]
-pub struct BetaFilter<Strategy, I> {
-    /// The inner strategy to use.
-    strategy: Strategy,
-    labels: Arc<dyn QueryLabelProvider<I>>,
-    beta: f32,
-}
-
-impl<Strategy, I> BetaFilter<Strategy, I> {
-    /// Construct a new `BetaFilter` strategy composed with `strategy`.
-    pub fn new(strategy: Strategy, labels: Arc<dyn QueryLabelProvider<I>>, beta: f32) -> Self {
-        Self {
-            strategy,
-            labels,
-            beta,
-        }
-    }
-
-    pub fn get_labels(&self) -> Arc<dyn QueryLabelProvider<I>> {
-        self.labels.clone()
-    }
-}
 
 /// A post processor step the delegates [`BetaAccessor`] to the inner accessor.
 #[derive(Debug, Default, Clone, Copy)]
@@ -87,43 +55,6 @@ where
         Next: glue::SearchPostProcess<Self::NextAccessor, O>,
     {
         next.post_process(&mut accessor.inner, candidates, output)
-    }
-}
-
-/// Allow `BetaFilter` to be used as a [`SearchStrategy`] for `Provider` when its enclosing
-/// strategy is a valid search strategy.
-///
-/// This works by modifying the `Element` obtained using the inner accessor into a tuple
-/// that propagates the vector ID.
-///
-/// The [`BetaAccessor`] then uses this ID to consult the filter predicate and adjust the
-/// distance accordingly.
-impl<'a, Provider, Strategy, T, I> SearchStrategy<'a, Provider, T> for BetaFilter<Strategy, I>
-where
-    I: Id,
-    Provider: DataProvider<InternalId = I>,
-    Strategy: SearchStrategy<'a, Provider, T>,
-{
-    /// An accessor that returns the ID in addition to the element yielded by the inner
-    /// accessor.
-    type SearchAccessor = BetaAccessor<Strategy::SearchAccessor>;
-
-    type SearchAccessorError = Strategy::SearchAccessorError;
-
-    /// Compose the [`BetaAccessor`] with the inner strategy's [`glue::SearchAccessor`].
-    fn search_accessor(
-        &'a self,
-        provider: &'a Provider,
-        context: &'a Provider::Context,
-        query: T,
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        Ok(BetaAccessor {
-            inner: self.strategy.search_accessor(provider, context, query)?,
-            filter: Filter {
-                labels: self.labels.clone(),
-                beta: self.beta,
-            },
-        })
     }
 }
 
