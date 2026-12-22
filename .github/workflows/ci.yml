@@ -600,7 +600,7 @@ jobs:
     name: LLVM Lines Regression Check
     runs-on: ubuntu-latest
     env:
-      LLVM_LINES_GROWTH_THRESHOLD: 10
+      LLVM_LINES_GROWTH_THRESHOLD: 5
     steps:
       - name: Checkout current branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
