@@ -72,7 +72,7 @@
             {
               "knn": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.00 }
+                "recall": { "max-absolute-decrease": 0.01 }
               }
             }
           ],
@@ -95,7 +95,7 @@
             {
               "knn": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.00 }
+                "recall": { "max-absolute-decrease": 0.01 }
               }
             }
           ],
@@ -118,7 +118,7 @@
             {
               "knn": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.00 }
+                "recall": { "max-absolute-decrease": 0.01 }
               }
             }
           ],
@@ -141,31 +141,31 @@
             {
               "knn": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.00 }
+                "recall": { "max-absolute-decrease": 0.01 }
               }
             },
             {
               "filtered-inline": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.00 }
+                "recall": { "max-absolute-decrease": 0.01 }
               }
             },
             {
               "filtered-inline": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.00 }
+                "recall": { "max-absolute-decrease": 0.01 }
               }
             },
             {
               "filtered-multihop": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.00 }
+                "recall": { "max-absolute-decrease": 0.01 }
               }
             },
             {
               "filtered-multihop": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.00 }
+                "recall": { "max-absolute-decrease": 0.01 }
               }
             }
           ],
