@@ -9,9 +9,9 @@
 //!
 //! The idea is that this encourages exploring neighbors satisfying the predicate.
 //!
-//! Beta filtering is implemented by using the type [`BetaFilter`] as a [`SearchStrategy`]
-//! for some data provider. The [`BetaFilter`] composes with an "inner" search strategy
-//! to supply the predicate checking logic.
+//! Beta filtering is implemented by using the type [`BetaAccessor`] as a [`glue::SearchAccessor`].
+//! The [`BetaAccessor`] composes with an "inner" search accessor to supply the predicate
+//! checking logic.
 
 use std::{future::Future, sync::Arc};
 
@@ -58,7 +58,7 @@ where
     }
 }
 
-/// [`glue::DefaultPostProcessor`] delegation for [`BetaFilter`]. The processor is composed by
+/// [`glue::DefaultPostProcessor`] delegation for [`BetaAccessor`]. The processor is composed by
 /// wrapping the inner strategy's processor with [`Unwrap`] via [`glue::Pipeline`].
 impl<A, O> glue::DefaultPostProcessor<O> for BetaAccessor<A>
 where
