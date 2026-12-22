@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::{Registry, checker::Checker, input};
+use crate::{Registry, checker::Checker, input, runner::Source};
 
 #[derive(Debug)]
 pub(crate) struct Jobs {
@@ -27,28 +27,32 @@ impl Jobs {
         self.jobs
     }
 
-    /// Load `self` from a serialized JSON representation at `path`.
+    /// Load `self` from a serialized JSON representation at `source`.
+    ///
+    /// If `search_root` is provided, relative entries in `search_directories` will be
+    /// resolved against it.
     ///
     /// In addition to deserializing the on-disk representation, the method also runs
     /// the post-load validation of the requested runs, including:
     ///
     /// * Resolution of input files.
-    pub(crate) fn load(path: &Path, registry: &Registry) -> anyhow::Result<Self> {
-        Self::parse(&Partial::load(path)?, registry)
+    pub(crate) fn load(
+        source: Source<'_>,
+        search_root: Option<&Path>,
+        registry: &Registry,
+    ) -> anyhow::Result<Self> {
+        Self::parse(&Partial::load(source)?, search_root, registry)
     }
 
     /// Parse `self` from a [`Partial`].
     ///
-    /// This method also perform deserialization checks on the parsed inputs.
-    pub(crate) fn parse(partial: &Partial, registry: &Registry) -> anyhow::Result<Self> {
-        let mut checker = Checker::new(
-            partial
-                .search_directories
-                .iter()
-                .map(PathBuf::from)
-                .collect(),
-            partial.output_directory.as_ref().map(PathBuf::from),
-        );
+    /// This method also performs validation checks on the parsed inputs.
+    pub(crate) fn parse(
+        partial: &Partial,
+        search_root: Option<&Path>,
+        registry: &Registry,
+    ) -> anyhow::Result<Self> {
+        let mut checker = partial.checker(search_root);
 
         let num_jobs = partial.jobs.len();
         let jobs: anyhow::Result<Vec<input::internal::Any>> = partial
@@ -127,13 +131,66 @@ pub(crate) struct Partial {
 }
 
 impl Partial {
-    /// Load `self` from a serialized JSON representation at `path` without post-load
+    /// Load `self` from a serialized JSON representation at `source` without post-load
     /// validation.
-    pub(crate) fn load(path: &Path) -> anyhow::Result<Self> {
-        crate::internal::load_from_disk(path)
+    pub(crate) fn load(source: Source<'_>) -> anyhow::Result<Self> {
+        source.load()
     }
 
     pub(crate) fn jobs(&self) -> &[Unprocessed] {
         &self.jobs
+    }
+
+    fn checker(&self, search_root: Option<&Path>) -> Checker {
+        let search_directories = self
+            .search_directories
+            .iter()
+            .map(|dir| {
+                let dir = Path::new(dir);
+                match search_root {
+                    Some(root) if dir.is_relative() => root.join(dir),
+                    _ => dir.to_path_buf(),
+                }
+            })
+            .collect();
+
+        Checker::new(
+            search_directories,
+            self.output_directory.as_ref().map(PathBuf::from),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_root_prefixes_only_relative_search_directories() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let absolute = base.join("absolute");
+        let root = base.join("root");
+        let partial = Partial {
+            search_directories: vec![
+                "first".into(),
+                absolute.to_str().unwrap().into(),
+                "last".into(),
+            ],
+            output_directory: Some("output".into()),
+            jobs: Vec::new(),
+        };
+
+        let rooted = partial.checker(Some(&root));
+        assert_eq!(
+            rooted.search_directories(),
+            [root.join("first"), absolute.clone(), root.join("last")]
+        );
+        assert_eq!(rooted.output_directory(), Some(&PathBuf::from("output")));
+
+        let unrooted = partial.checker(None);
+        assert_eq!(
+            unrooted.search_directories(),
+            [PathBuf::from("first"), absolute, PathBuf::from("last")]
+        );
     }
 }
