@@ -69,26 +69,26 @@ where
         }
     }
 
-    unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Option<T::Exclusive<'_>> {
+    unsafe fn acquire(&self, i: u32, lifecycle: Lifecycle<'_>) -> Option<T::Exclusive<'_>> {
         debug_assert!(self.id_limit.is_in_bounds(i));
 
         self.slots.as_ref().map(|slots| {
             // SAFETY: Inherited from caller.
-            unsafe { slots.acquire(i, Lifecycle::new()) }
+            unsafe { slots.acquire(i, lifecycle) }
         })
     }
 
-    unsafe fn retire(&self, i: u32, _: Lifecycle) {
+    unsafe fn retire(&self, i: u32, lifecycle: Lifecycle<'_>) {
         if let Some(slots) = &self.slots {
             // SAFETY: Inherited from caller.
-            unsafe { slots.retire(i, Lifecycle::new()) }
+            unsafe { slots.retire(i, lifecycle) }
         }
     }
 
-    unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
+    unsafe fn reclaim(&self, i: u32, lifecycle: Lifecycle<'_>) {
         if let Some(slots) = &self.slots {
             // SAFETY: Inherited from caller.
-            unsafe { slots.reclaim(i, Lifecycle::new()) }
+            unsafe { slots.reclaim(i, lifecycle) }
         }
     }
 }
@@ -97,21 +97,21 @@ impl<T> slots::Exclusive for Option<T>
 where
     T: slots::Exclusive,
 {
-    fn publish(self, _: Lifecycle) {
+    fn publish(self, lifecycle: Lifecycle<'_>) {
         if let Some(exclusive) = self {
-            exclusive.publish(Lifecycle::new());
+            exclusive.publish(lifecycle);
         }
     }
 
-    fn freeze(self, _: Lifecycle) {
+    fn freeze(self, lifecycle: Lifecycle<'_>) {
         if let Some(exclusive) = self {
-            exclusive.freeze(Lifecycle::new());
+            exclusive.freeze(lifecycle);
         }
     }
 
-    fn abort(self, _: Lifecycle) {
+    fn abort(self, lifecycle: Lifecycle<'_>) {
         if let Some(exclusive) = self {
-            exclusive.abort(Lifecycle::new());
+            exclusive.abort(lifecycle);
         }
     }
 }

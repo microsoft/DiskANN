@@ -111,29 +111,29 @@ where
         self.first.id_limit()
     }
 
-    unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Self::Exclusive<'_> {
+    unsafe fn acquire(&self, i: u32, lifecycle: Lifecycle<'_>) -> Self::Exclusive<'_> {
         // SAFETY: Inherited from caller.
         unsafe {
             Exclusive::new(
-                self.first.acquire(i, Lifecycle::new()),
-                self.second.acquire(i, Lifecycle::new()),
+                self.first.acquire(i, lifecycle),
+                self.second.acquire(i, lifecycle),
             )
         }
     }
 
-    unsafe fn retire(&self, i: u32, _: Lifecycle) {
+    unsafe fn retire(&self, i: u32, lifecycle: Lifecycle<'_>) {
         // SAFETY: Inherited from caller.
         unsafe {
-            self.first.retire(i, Lifecycle::new());
-            self.second.retire(i, Lifecycle::new());
+            self.first.retire(i, lifecycle);
+            self.second.retire(i, lifecycle);
         }
     }
 
-    unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
+    unsafe fn reclaim(&self, i: u32, lifecycle: Lifecycle<'_>) {
         // SAFETY: Inherited from caller.
         unsafe {
-            self.first.reclaim(i, Lifecycle::new());
-            self.second.reclaim(i, Lifecycle::new());
+            self.first.reclaim(i, lifecycle);
+            self.second.reclaim(i, lifecycle);
         }
     }
 }
@@ -169,18 +169,18 @@ where
     F: slots::Exclusive,
     S: slots::Exclusive,
 {
-    fn publish(self, _: Lifecycle) {
-        self.first.publish(Lifecycle::new());
-        self.second.publish(Lifecycle::new());
+    fn publish(self, lifecycle: Lifecycle<'_>) {
+        self.first.publish(lifecycle);
+        self.second.publish(lifecycle);
     }
 
-    fn freeze(self, _: Lifecycle) {
-        self.first.freeze(Lifecycle::new());
-        self.second.freeze(Lifecycle::new());
+    fn freeze(self, lifecycle: Lifecycle<'_>) {
+        self.first.freeze(lifecycle);
+        self.second.freeze(lifecycle);
     }
 
-    fn abort(self, _: Lifecycle) {
-        self.first.abort(Lifecycle::new());
-        self.second.abort(Lifecycle::new());
+    fn abort(self, lifecycle: Lifecycle<'_>) {
+        self.first.abort(lifecycle);
+        self.second.abort(lifecycle);
     }
 }

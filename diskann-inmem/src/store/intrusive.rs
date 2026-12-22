@@ -238,7 +238,7 @@ impl slots::Slots for Intrusive {
     }
 
     #[expect(clippy::panic, reason = "out-of-bounds is a hard program bug")]
-    unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Self::Exclusive<'_> {
+    unsafe fn acquire(&self, i: u32, _: Lifecycle<'_>) -> Self::Exclusive<'_> {
         let Some((tag, data)) = self.data(i.into_usize()) else {
             panic!("index {i} is out-of-bounds");
         };
@@ -258,7 +258,7 @@ impl slots::Slots for Intrusive {
     }
 
     #[expect(clippy::panic, reason = "out-of-bounds is a hard program bug")]
-    unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
+    unsafe fn reclaim(&self, i: u32, _: Lifecycle<'_>) {
         let Some((tag, _)) = self.data(i.into_usize()) else {
             panic!("index {i} is out-of-bounds");
         };
@@ -267,7 +267,7 @@ impl slots::Slots for Intrusive {
     }
 
     #[expect(clippy::panic, reason = "out-of-bounds is a hard program bug")]
-    unsafe fn retire(&self, i: u32, _: Lifecycle) {
+    unsafe fn retire(&self, i: u32, _: Lifecycle<'_>) {
         let Some((tag, _)) = self.data(i.into_usize()) else {
             panic!("index {i} is out-of-bounds");
         };
@@ -473,13 +473,13 @@ impl<'a> Exclusive<'a> {
 }
 
 impl slots::Exclusive for Exclusive<'_> {
-    fn publish(self, _: Lifecycle) {
+    fn publish(self, _: Lifecycle<'_>) {
         self.tag.store(Tag::PUBLISHED, Ordering::Release);
     }
-    fn freeze(self, _: Lifecycle) {
+    fn freeze(self, _: Lifecycle<'_>) {
         self.tag.store(Tag::FROZEN, Ordering::Release);
     }
-    fn abort(self, _: Lifecycle) {
+    fn abort(self, _: Lifecycle<'_>) {
         self.tag.store(Tag::AVAILABLE, Ordering::Release);
     }
 }
@@ -508,7 +508,7 @@ mod tests {
         entries: usize,
         entry_bytes: usize,
         frozen: usize,
-    ) -> Result<Store<Intrusive>, store::StoreError> {
+    ) -> Result<Store<Intrusive>, store::lifecycle::StoreError> {
         let store = Store::new(
             store::Layout::new(
                 IdLimit::new((entries + frozen).try_into().unwrap()),
@@ -638,7 +638,10 @@ mod tests {
     fn retire_out_of_bounds() {
         let s = store(4, 8, 1).unwrap();
         let guard = s.write_guard().unwrap();
-        assert_matches!(s.retire(&guard, 999), Err(store::RetireError::OutOfBounds));
+        assert_matches!(
+            s.retire(&guard, 999),
+            Err(store::lifecycle::RetireError::OutOfBounds)
+        );
     }
 
     #[test]
@@ -648,19 +651,19 @@ mod tests {
         // An untouched writable slot is AVAILABLE, which is a reserved state.
         assert_matches!(
             s.retire(&guard, 0),
-            Err(store::RetireError::SlotIsReserved { .. })
+            Err(store::lifecycle::RetireError::SlotIsReserved { .. })
         );
         // A frozen slot is likewise reserved.
         let frozen = 4;
         assert_matches!(
             s.retire(&guard, frozen),
-            Err(store::RetireError::SlotIsReserved { .. })
+            Err(store::lifecycle::RetireError::SlotIsReserved { .. })
         );
         // An owned slot is not retirable.
         let slot = s.acquire().unwrap();
         assert_matches!(
             s.retire(&guard, slot.slot() as usize),
-            Err(store::RetireError::SlotIsReserved { .. })
+            Err(store::lifecycle::RetireError::SlotIsReserved { .. })
         );
     }
 
@@ -687,7 +690,7 @@ mod tests {
         // The slot can also not be retired again.
         assert_matches!(
             s.retire(&guard, idx),
-            Err(store::RetireError::SlotIsReserved { .. })
+            Err(store::lifecycle::RetireError::SlotIsReserved { .. })
         );
     }
 

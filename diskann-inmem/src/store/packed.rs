@@ -339,7 +339,7 @@ impl slots::Slots for Packed {
         self.id_limit()
     }
 
-    unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Exclusive<'_> {
+    unsafe fn acquire(&self, i: u32, _: Lifecycle<'_>) -> Exclusive<'_> {
         assert!(i.into_usize() < self.buffer.len(), "slot out-of-bounds");
         debug_assert!(!self.readable.can_read(i));
 
@@ -355,12 +355,12 @@ impl slots::Slots for Packed {
         }
     }
 
-    unsafe fn retire(&self, i: u32, _: Lifecycle) {
+    unsafe fn retire(&self, i: u32, _: Lifecycle<'_>) {
         assert!(i.into_usize() < self.buffer.len(), "slot out-of-bounds");
         self.readable.retire(i);
     }
 
-    unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
+    unsafe fn reclaim(&self, i: u32, _: Lifecycle<'_>) {
         assert!(i.into_usize() < self.buffer.len(), "slot out-of-bounds");
     }
 }
@@ -488,15 +488,15 @@ impl Exclusive<'_> {
 }
 
 impl slots::Exclusive for Exclusive<'_> {
-    fn publish(self, _: Lifecycle) {
+    fn publish(self, _: Lifecycle<'_>) {
         self.tag.publish()
     }
 
-    fn freeze(self, _: Lifecycle) {
+    fn freeze(self, _: Lifecycle<'_>) {
         self.tag.publish()
     }
 
-    fn abort(self, _: Lifecycle) {}
+    fn abort(self, _: Lifecycle<'_>) {}
 }
 
 ///////////
@@ -529,7 +529,10 @@ mod tests {
     const BOUNDARIES: &[u32] = &[0, 1, 62, 63, 64, 65, 510, 511, 512, 513, 1023, 1024];
     const PAYLOAD_BYTES: Bytes = Bytes::new(8);
 
-    fn store(id_limit: IdLimit, bytes: Bytes) -> Result<Store<Packed>, store::StoreError> {
+    fn store(
+        id_limit: IdLimit,
+        bytes: Bytes,
+    ) -> Result<Store<Packed>, store::lifecycle::StoreError> {
         Store::new(
             store::Layout::new(id_limit, MaxDegree::new(0)),
             store::Config::__exhaustive(
@@ -723,7 +726,7 @@ mod tests {
             if is_frozen(i) {
                 assert_matches!(
                     s.retire(&guard, i.into_usize()),
-                    Err(store::RetireError::SlotIsReserved { .. }),
+                    Err(store::lifecycle::RetireError::SlotIsReserved { .. }),
                     "frozen points cannot be retired",
                 );
             } else {
@@ -735,7 +738,7 @@ mod tests {
 
                 assert_matches!(
                     s.retire(&guard, i.into_usize()),
-                    Err(store::RetireError::SlotIsReserved { .. }),
+                    Err(store::lifecycle::RetireError::SlotIsReserved { .. }),
                     "the slot has not been reclaimed - we cannot retire it again",
                 );
             }
@@ -761,7 +764,7 @@ mod tests {
             assert!(!BOUNDARIES.contains(&free_slot));
             assert_matches!(
                 s.retire(&guard, free_slot.into_usize()),
-                Err(store::RetireError::SlotIsReserved { .. })
+                Err(store::lifecycle::RetireError::SlotIsReserved { .. })
             );
         }
 
@@ -773,7 +776,7 @@ mod tests {
             let owned = s.slot(exclusive).unwrap();
             assert_matches!(
                 s.retire(&guard, owned.slot() as usize),
-                Err(store::RetireError::SlotIsReserved { .. }),
+                Err(store::lifecycle::RetireError::SlotIsReserved { .. }),
                 "a slot in the exclusive state cannot be retired",
             );
         }
@@ -782,7 +785,7 @@ mod tests {
         for i in [ENTRIES, u32::MAX] {
             assert_matches!(
                 s.retire(&guard, i.into_usize()),
-                Err(store::RetireError::OutOfBounds),
+                Err(store::lifecycle::RetireError::OutOfBounds),
                 "out-of-bounds slots cannot be retired",
             );
         }

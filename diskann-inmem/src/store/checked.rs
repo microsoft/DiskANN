@@ -399,15 +399,15 @@ impl slots::Slots for Checked {
         <Checked>::id_limit(self)
     }
 
-    unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Self::Exclusive<'_> {
+    unsafe fn acquire(&self, i: u32, _: Lifecycle<'_>) -> Self::Exclusive<'_> {
         Exclusive::new(self.entries[i.into_usize()].expect_write())
     }
 
-    unsafe fn retire(&self, i: u32, _: Lifecycle) {
+    unsafe fn retire(&self, i: u32, _: Lifecycle<'_>) {
         self.entries[i.into_usize()].expect_read().retire();
     }
 
-    unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
+    unsafe fn reclaim(&self, i: u32, _: Lifecycle<'_>) {
         self.entries[i.into_usize()].expect_write().reclaim();
     }
 }
@@ -431,17 +431,17 @@ impl<'a> Exclusive<'a> {
 }
 
 impl slots::Exclusive for Exclusive<'_> {
-    fn publish(self, _: Lifecycle) {
+    fn publish(self, _: Lifecycle<'_>) {
         let value = self.value.expect("`value` was not set");
         self.entry.publish(value);
     }
 
-    fn freeze(self, _: Lifecycle) {
+    fn freeze(self, _: Lifecycle<'_>) {
         let value = self.value.expect("`value` was not set");
         self.entry.freeze(value);
     }
 
-    fn abort(self, _: Lifecycle) {
+    fn abort(self, _: Lifecycle<'_>) {
         assert_matches!(self.entry.state(), State::Available);
     }
 }

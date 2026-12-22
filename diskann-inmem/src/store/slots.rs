@@ -151,7 +151,7 @@ pub(crate) trait Slots: Debug + 'static {
     ///
     /// 3. Exactly one of the [`Exclusive`] terminal methods is called. The [`Exclusive`]
     ///    **may not** be dropped or forgotten without one of these methods being called.
-    unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Self::Exclusive<'_>;
+    unsafe fn acquire(&self, i: u32, _: Lifecycle<'_>) -> Self::Exclusive<'_>;
 
     /// Transition slot `i` from the "published" state to the "retiring" state.
     ///
@@ -161,7 +161,7 @@ pub(crate) trait Slots: Debug + 'static {
     /// # Safety
     ///
     /// The slot is in the implicit "published" state.
-    unsafe fn retire(&self, i: u32, _: Lifecycle);
+    unsafe fn retire(&self, i: u32, _: Lifecycle<'_>);
 
     /// Transition slot `i` from the "retiring" state to the "available" state.
     ///
@@ -176,7 +176,7 @@ pub(crate) trait Slots: Debug + 'static {
     ///
     /// 2. All [`crate::epoch::ReadGuard`]s for this [`Slots`] that could have obtained a
     ///    reference while this slot was in the "published" state have been dropped.
-    unsafe fn reclaim(&self, i: u32, _: Lifecycle);
+    unsafe fn reclaim(&self, i: u32, _: Lifecycle<'_>);
 }
 
 /// A writable slot for [`Slots`].
@@ -185,11 +185,11 @@ pub(crate) trait Slots: Debug + 'static {
 /// duration in accordance with [`Slots::acquire`].
 pub(crate) trait Exclusive: Debug {
     /// Mark this slot as readable, transition it to the "published" state.
-    fn publish(self, _: Lifecycle);
+    fn publish(self, _: Lifecycle<'_>);
 
     /// Mark this slot as "frozen".
-    fn freeze(self, _: Lifecycle);
+    fn freeze(self, _: Lifecycle<'_>);
 
     /// Abort any action, returning the slot to "available".
-    fn abort(self, _: Lifecycle);
+    fn abort(self, _: Lifecycle<'_>);
 }
