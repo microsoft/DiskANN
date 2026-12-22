@@ -119,21 +119,6 @@ where
         }
     }
 
-    /// Append an element to the back of the collection, assuming it does not already exist.
-    ///
-    /// Uniqueness is checked in debug builds.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `Vec::push` would panic while inserting `i`.
-    pub(crate) fn push_unique(&mut self, i: I)
-    where
-        I: FindIn,
-    {
-        debug_assert!(!self.contains(i), "items should be unique");
-        self.edges.push(i)
-    }
-
     /// Append all elements of `is` that are not already in the list. Duplicates within `is`
     /// will be removed.
     ///

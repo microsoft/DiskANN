@@ -6,8 +6,6 @@
 pub mod algorithms;
 pub mod stats;
 
-pub mod compat;
-
 pub mod search_output_buffer;
 pub use search_output_buffer::{
     BufferState, IdDistance, IdDistanceAssociatedData, SearchOutputBuffer,
