@@ -3813,7 +3813,10 @@ mod tests {
         let id_hash = provider.pending_external_ids.hasher().hash_one(&id[..]);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if provider.pending_external_ids.get(&id_hash).is_some() {
+            if let Some(kv) = provider.pending_external_ids.get(&id_hash)
+                && let Some(sender) = kv.value()
+                && sender.estimate_number_of_receivers() > 0
+            {
                 return true;
             }
             if Instant::now() >= deadline {
