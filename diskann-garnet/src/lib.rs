@@ -34,7 +34,7 @@ use diskann_vector::distance::Metric;
 use crate::{
     alloc::AlignToEight,
     garnet::{FilterCallback, LogCallback, Term},
-    provider::{GarnetProvider, GarnetProviderError, Runtime},
+    provider::{GarnetProvider, GarnetProviderError},
 };
 use crate::{
     dyn_index::DynIndex,
@@ -52,6 +52,7 @@ mod ffi_recall_tests;
 mod ffi_tests;
 mod fsm;
 mod garnet;
+mod oneshot;
 mod provider;
 mod quantization;
 #[cfg(test)]
@@ -270,7 +271,6 @@ fn create_index_impl<T: VectorRepr>(
         config,
         callbacks,
         &context,
-        Runtime::new_current_thread(),
     )?;
     let state = if provider.start_points_exist() {
         AtomicUsize::new(IndexState::Ready as usize)

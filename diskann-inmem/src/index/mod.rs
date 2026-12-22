@@ -139,14 +139,15 @@
 
 use std::num::NonZeroUsize;
 
-#[cfg(feature = "diskann-builtins")]
-use diskann_utils::views::rowmajor;
-
 use diskann::{
     ANNError, ANNResult,
     graph::{SearchOutputBuffer, glue},
     neighbor::Neighbor,
 };
+use diskann_utils::future::{poll_synchronous, ready};
+
+#[cfg(feature = "diskann-builtins")]
+use diskann_utils::views::rowmajor;
 
 use crate::{
     bitvector::BitVector,
@@ -154,7 +155,6 @@ use crate::{
     epoch,
     ids::IdMap,
     num::{Capacity, IdLimit, MaxDegree},
-    poll::{poll, ready},
     repr,
 };
 
@@ -422,7 +422,7 @@ where
             output,
         );
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 
     /// Construct a [`Filtered`] with `query` and a pre-processed `predicate`.
@@ -584,7 +584,7 @@ where
             output,
         );
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 
     /// Run [`diskann::graph::search::filtered::MultihopFilterSearch`] and store the results
@@ -604,7 +604,7 @@ where
             output,
         );
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 }
 
@@ -681,7 +681,7 @@ where
         let fut =
             diskann::graph::algorithms::insert::insert(&mut access, &self.index.graph, internal);
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 
     /// Delete the `id` from the index and fix-up the graph around it.
@@ -714,7 +714,7 @@ where
 
         let fut = workspace.two_hop_and_one_hop(&mut access, &kind, &self.index.graph, id);
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 
     /// Construct an [`algorithms::Insert`] with `vector`.

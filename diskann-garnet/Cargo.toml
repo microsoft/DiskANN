@@ -26,7 +26,3 @@ parking_lot = { workspace = true }
 rand.workspace = true
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["sync", "rt", "macros"] }

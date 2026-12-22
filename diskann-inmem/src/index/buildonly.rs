@@ -8,13 +8,13 @@ use diskann::{
     graph::{SearchOutputBuffer, glue},
     neighbor::Neighbor,
 };
+use diskann_utils::future::{poll_synchronous, ready};
 
 use crate::{
     counters::{Counters, LocalCounters},
     epoch,
     index::{accessors, algorithms},
     num::{Capacity, IdLimit, MaxDegree, Range},
-    poll::{poll, ready},
     repr,
 };
 
@@ -135,7 +135,7 @@ impl<R> Read<'_, R> {
             output,
         );
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 }
 
@@ -240,7 +240,7 @@ impl<'a, R> Write<'a, R> {
         let fut =
             diskann::graph::algorithms::insert::insert(&mut access, &self.index.graph, internal);
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 
     /// Run the prune algorithm on the ids specified by `range`.
@@ -256,7 +256,7 @@ impl<'a, R> Write<'a, R> {
         let mut workspace = diskann::graph::algorithms::insert::Workspace::new();
         for id in range {
             let fut = workspace.prune_node(&mut prune, &self.index.graph, id);
-            poll(fut)?;
+            poll_synchronous(fut)?;
         }
         Ok(())
     }

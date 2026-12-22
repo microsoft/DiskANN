@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn garnet_provider_with_store_callbacks() {
-        use crate::provider::{DEFAULT_START_POINT_ID, GarnetProvider, Runtime};
+        use crate::provider::{DEFAULT_START_POINT_ID, GarnetProvider};
         use diskann::graph;
         use diskann_vector::distance::Metric;
 
@@ -334,7 +334,6 @@ mod tests {
             graph_config.clone(),
             callbacks,
             &ctx,
-            Runtime::new_current_thread(),
         );
 
         // Provider should be created successfully
@@ -356,7 +355,6 @@ mod tests {
             graph_config,
             callbacks,
             &ctx,
-            Runtime::new_current_thread(),
         );
 
         // Provider should be created successfully
