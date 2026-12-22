@@ -15,7 +15,6 @@ pub mod quant;
 pub mod vectors;
 
 mod locks;
-mod poll;
 
 pub use id::BfTreeId;
 

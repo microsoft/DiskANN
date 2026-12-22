@@ -40,7 +40,7 @@ use diskann::{
     ANNError, ANNResult, HasId,
 };
 use diskann_utils::{
-    future::{AsyncFriendly, SendFuture},
+    future::{poll_synchronous, AsyncFriendly, SendFuture},
     lazy_format,
     views::rowmajor::{self, Matrix},
 };
@@ -52,7 +52,7 @@ use super::{
     vectors::VectorProvider,
     AccessError, BfTreeId, NoStore,
 };
-use crate::{locks::StripedLocks, poll::poll};
+use crate::locks::StripedLocks;
 use diskann_providers::storage::{LoadWith, SaveWith, StorageReadProvider, StorageWriteProvider};
 
 ///////////
@@ -428,7 +428,7 @@ where
         self.set(id, vector)?;
         let mut access =
             algorithms::Insert::new(Q::search_accessor(self, vector)?, Q::prune_accessor(self)?);
-        poll(insert::insert(&mut access, &self.graph, id))
+        poll_synchronous(insert::insert(&mut access, &self.graph, id))
     }
 
     /// Insert all rows of `data` into the index using the batch insert algorithm, where row
@@ -488,15 +488,20 @@ where
         match method {
             InplaceDeleteMethod::OneHop(one_hop) => {
                 let mut access = access;
-                poll(workspace.one_hop(&mut access, one_hop, &self.graph, id))
+                poll_synchronous(workspace.one_hop(&mut access, one_hop, &self.graph, id))
             }
             InplaceDeleteMethod::TwoHopAndOneHop(two_hop) => {
                 let mut access = access;
-                poll(workspace.two_hop_and_one_hop(&mut access, two_hop, &self.graph, id))
+                poll_synchronous(workspace.two_hop_and_one_hop(
+                    &mut access,
+                    two_hop,
+                    &self.graph,
+                    id,
+                ))
             }
             InplaceDeleteMethod::VisitedAndTopK(topk) => {
                 let mut access = access.with_search(Q::search_accessor(self, &vector)?);
-                poll(workspace.visited_and_topk(&mut access, topk, &self.graph, id))
+                poll_synchronous(workspace.visited_and_topk(&mut access, topk, &self.graph, id))
             }
         }
     }
@@ -508,7 +513,7 @@ where
     {
         let mut accessor = Q::search_accessor(self, query)?;
         let processor = accessor.default_post_processor();
-        poll(<Knn as diskann::graph::Search<I>>::search(
+        poll_synchronous(<Knn as diskann::graph::Search<I>>::search(
             knn,
             &mut accessor,
             processor,
