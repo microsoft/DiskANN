@@ -48,8 +48,7 @@
 //!
 //! # How Does This Work?
 //!
-//! User error types (such as [`crate::provider::DataProvider::Error`])
-//! are expected to implement [`ToRanked`], which converts the
+//! User error types are expected to implement [`ToRanked`], which converts the
 //! error type to a [`RankedError`] consisting of a `Transient` and full `Error` alternatives.
 //! The [`RankedError::Transient`] alternative must implement [`TransientError`], which
 //! provides callback mechanisms for transient error acknowledgement or escalation.

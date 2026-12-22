@@ -13,6 +13,29 @@ use crate::matrix_kernels::{
     ptr::Slice,
 };
 
+/// Index of a band within its parent [`View`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::matrix_kernels) struct BandIndex(usize);
+
+impl BandIndex {
+    pub(in crate::matrix_kernels) const fn new(value: usize) -> Self {
+        Self(value)
+    }
+
+    pub(in crate::matrix_kernels) const fn value(self) -> usize {
+        self.0
+    }
+}
+
+impl std::ops::Add for BandIndex {
+    type Output = Self;
+
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+
 /// A view over an unpacked 2-dimensional matrix.
 ///
 /// This struct avoids mentioning "rows" and "columns" as its use is contextual. Instead,
@@ -120,7 +143,7 @@ impl<'a, T> View<'a, T> {
         k: DimK,
         mut f: F,
     ) where
-        F: FnMut(View<'_, T>, usize),
+        F: FnMut(View<'_, T>, BandIndex),
     {
         let stride = self.stride(k);
 
@@ -145,7 +168,7 @@ impl<'a, T> View<'a, T> {
                 )
             };
 
-            f(sub, i);
+            f(sub, BandIndex::new(i));
 
             i += this_extent.get();
         }
@@ -194,7 +217,7 @@ impl<'a, T> View<'a, T> {
                 )
             };
 
-            visitor.visit(sub, r);
+            visitor.visit(sub, BandIndex::new(r));
         }
 
         NonZeroUsize::new(self.extent().get() - full_groups).map(|remaining| {
@@ -207,7 +230,7 @@ impl<'a, T> View<'a, T> {
                     self.ptr
                         .add(stride * full_groups)
                         .truncate(Elements::new(remaining.get()) * k.value().get()),
-                    full_groups,
+                    BandIndex::new(full_groups),
                     remaining,
                     self.k(),
                 )
@@ -224,15 +247,15 @@ impl<'a, T> View<'a, T> {
 pub(in crate::matrix_kernels) trait PanelVisitor<T, const N: usize> {
     /// Visit a [`Panel`] from [`View::visit_panels`]. Argument `start` gives the index
     /// of the first band in `panel` in the parent [`View`].
-    fn visit(&mut self, panel: Panel<'_, T, N>, start: usize);
+    fn visit(&mut self, panel: Panel<'_, T, N>, start: BandIndex);
 }
 
 impl<T, const N: usize, F> PanelVisitor<T, N> for F
 where
-    F: FnMut(Panel<'_, T, N>, usize),
+    F: FnMut(Panel<'_, T, N>, BandIndex),
 {
     #[inline(always)]
-    fn visit(&mut self, panel: Panel<'_, T, N>, start: usize) {
+    fn visit(&mut self, panel: Panel<'_, T, N>, start: BandIndex) {
         (self)(panel, start)
     }
 }
@@ -247,7 +270,7 @@ impl<'a, T> View<'a, T> {
 
     fn checked_visit_sub_views<F>(&self, sub_extent: NonZeroUsize, f: F)
     where
-        F: FnMut(View<'_, T>, usize),
+        F: FnMut(View<'_, T>, BandIndex),
     {
         let k = DimK::from_bound(self.k());
         // SAFETY: Checked in test builds.
@@ -256,7 +279,7 @@ impl<'a, T> View<'a, T> {
 
     fn checked_visit_panels<const EXTENT: usize>(
         &self,
-        f: impl FnMut(Panel<'_, T, EXTENT>, usize),
+        f: impl FnMut(Panel<'_, T, EXTENT>, BandIndex),
     ) -> Option<Remainder<'_, T, EXTENT>> {
         let k = DimK::from_bound(self.k());
         // SAFETY: Checked in test builds.
@@ -350,7 +373,7 @@ impl<T, const EXTENT: usize> Panel<'_, T, EXTENT> {
 #[derive(Debug, Clone, Copy)]
 pub(in crate::matrix_kernels) struct Remainder<'a, T, const CAPACITY: usize> {
     ptr: Slice<'a, T>,
-    start: usize,
+    start: BandIndex,
     extent: NonZeroUsize,
     k: Bound,
 }
@@ -360,7 +383,12 @@ impl<'a, T, const CAPACITY: usize> Remainder<'a, T, CAPACITY> {
     ///
     /// * `ptr.len()` must be equal to `extent * k`.
     /// * `extent` must be strictly less than `CAPACITY`.
-    unsafe fn new_inner(ptr: Slice<'a, T>, start: usize, extent: NonZeroUsize, k: Bound) -> Self {
+    unsafe fn new_inner(
+        ptr: Slice<'a, T>,
+        start: BandIndex,
+        extent: NonZeroUsize,
+        k: Bound,
+    ) -> Self {
         bounds::check_eq!(ptr.len(), Bound::new(extent.get()) * k);
         bounds::check_lt!(
             Bound::new(extent.get()),
@@ -384,7 +412,7 @@ impl<'a, T, const CAPACITY: usize> Remainder<'a, T, CAPACITY> {
     }
 
     /// Return the index of the first band in `self`'s immediate parent [`View`].
-    pub(in crate::matrix_kernels) fn start(&self) -> usize {
+    pub(in crate::matrix_kernels) fn start(&self) -> BandIndex {
         self.start
     }
 
@@ -473,7 +501,8 @@ mod test {
         let mut count = 0;
         let ncols = reference.ncols();
 
-        let visitor = |panel: Panel<'_, f32, N>, start| {
+        let visitor = |panel: Panel<'_, f32, N>, start: BandIndex| {
+            let start = start.value();
             assert_eq!(start, count, "{ctx}");
             let s = panel.checked_as_std_slice();
             assert_eq!(s, &reference.as_slice()[ncols * start..ncols * (start + N)],);
@@ -488,7 +517,7 @@ mod test {
             Some(remainder) => {
                 assert_eq!(remainder.extent().get(), dut.extent().get() % N, "{ctx}");
 
-                let start = remainder.start();
+                let start = remainder.start().value();
                 assert_eq!(start, count, "{ctx}");
                 assert_eq!(start + remainder.extent().get(), reference.nrows(), "{ctx}");
 
@@ -580,6 +609,7 @@ mod test {
             let nc = ncols.get();
 
             view.checked_visit_sub_views(sub_extent, |v, start| {
+                let start = start.value();
                 assert_eq!(start, count, "{ctx}");
                 assert!(v.extent() <= sub_extent, "{ctx}");
                 assert_eq!(
@@ -617,7 +647,12 @@ mod test {
             let message = panic_message_for(|| {
                 // SAFETY: The deliberate length mismatch is caught while bounds are retained.
                 let _ = unsafe {
-                    Remainder::<_, 3>::new_inner(Slice::new(&data[..len]), 0, extent, Bound::new(3))
+                    Remainder::<_, 3>::new_inner(
+                        Slice::new(&data[..len]),
+                        BandIndex::new(0),
+                        extent,
+                        Bound::new(3),
+                    )
                 };
             });
             assert_contains!(message, "equal to 6");
@@ -626,7 +661,12 @@ mod test {
         let message = panic_message_for(|| {
             // SAFETY: The deliberate capacity mismatch is caught while bounds are retained.
             let _ = unsafe {
-                Remainder::<_, 2>::new_inner(Slice::new(&data[..6]), 0, extent, Bound::new(3))
+                Remainder::<_, 2>::new_inner(
+                    Slice::new(&data[..6]),
+                    BandIndex::new(0),
+                    extent,
+                    Bound::new(3),
+                )
             };
         });
         assert_contains!(message, "remainder must be strictly less than capacity");

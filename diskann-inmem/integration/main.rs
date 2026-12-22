@@ -38,29 +38,12 @@ mod tests {
         app::{Check, Commands},
         output::Memory,
     };
-    use diskann_utils::test_data_root;
+    use diskann_utils::{
+        test_data_root,
+        testing::{diskann_test_env_hint, should_overwrite_baselines},
+    };
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
-
-    // Environment variable used to regenerate committed regression baselines.
-    const DISKANN_TEST_ENV: &str = "DISKANN_TEST";
-
-    // Return `true` if `DISKANN_TEST=overwrite` is set, instructing regression tests to
-    // overwrite their committed baselines instead of checking against them.
-    //
-    // If `DISKANN_TEST` is set to anything other than `overwrite`, panic.
-    fn overwrite_baselines() -> bool {
-        match std::env::var(DISKANN_TEST_ENV) {
-            Ok(v) if v == "overwrite" => true,
-            Ok(v) => {
-                panic!("unknown value for {DISKANN_TEST_ENV}: \"{v}\". Expected \"overwrite\"")
-            }
-            Err(std::env::VarError::NotPresent) => false,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                panic!("value for {DISKANN_TEST_ENV} is not unicode")
-            }
-        }
-    }
 
     // The directory containing the committed example input files.
     fn example_directory() -> std::path::PathBuf {
@@ -185,7 +168,7 @@ mod tests {
         assert!(output_file.exists(), "results file was not written");
 
         // In overwrite mode, replace the committed baseline and skip the check.
-        if overwrite_baselines() {
+        if should_overwrite_baselines() {
             // When over-writing, we need to scrub the file paths of the test directory.
             //
             // Otherwise, we end up with absolute paths in the baselines.
@@ -199,7 +182,8 @@ mod tests {
         if !baseline_file.exists() {
             panic!(
                 "missing baseline {baseline_file:?}; \
-                 this can likely be regenerated with {DISKANN_TEST_ENV}=overwrite"
+                 this can likely be regenerated with {}",
+                diskann_test_env_hint()
             );
         }
 

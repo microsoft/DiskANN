@@ -28,7 +28,7 @@ pub struct Config {
 boilerplate!(
     store::packed::Packed => Store,
     for<'a> store::packed::Reader<'a> => Reader,
-    for<'a> store::packed::Exclusive<'a> => Writer,
+    Writer,
 );
 
 impl Store {

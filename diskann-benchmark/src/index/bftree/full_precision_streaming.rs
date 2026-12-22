@@ -5,7 +5,11 @@
 use std::{borrow::Cow, io::Write, num::NonZeroUsize, sync::Arc};
 
 use diskann::{
-    graph::{DiskANNIndex, InplaceDeleteMethod, SampleableForStart},
+    graph::{
+        compat::{DiskANNIndex, InplaceDeleteMethod},
+        strategy::FullPrecision,
+        SampleableForStart,
+    },
     utils::{VectorRepr, ONE},
 };
 use diskann_benchmark_core::{
@@ -20,32 +24,25 @@ use diskann_benchmark_runner::{
     Benchmark, Checkpoint,
 };
 use diskann_bftree::{BfTreeProvider, NoStore};
-use diskann_providers::{
-    model::graph::provider::async_::common::FullPrecision,
-    storage::{FileStorageProvider, SaveWith},
-};
+use diskann_providers::storage::{FileStorageProvider, SaveWith};
 use diskann_utils::views::rowmajor::{self, Matrix};
 
 use crate::{
-    index::{
+    index::bftree::{
         build::{BuildKind, BuildStats},
         search::knn,
         streaming::{
-            managed::{self, Managed},
+            managed::{self, Managed, ManagedStream},
             stats::{GenericStats, StreamStats},
-            ManagedStream,
         },
     },
-    inputs::{
-        bftree::BfTreeDynamicRun,
-        graph_index::{SearchPhase, TopkSearchPhase},
-    },
+    inputs::bftree::{BfTreeDynamicRun, SearchPhase, TopkSearchPhase},
     utils::{self, datafiles},
 };
 
-////////////////////////
+///////////////////////
 // Streaming BfTree  //
-////////////////////////
+///////////////////////
 
 type BfTreeFPIndex<T> = Arc<DiskANNIndex<BfTreeProvider<T, NoStore>>>;
 
@@ -200,7 +197,7 @@ where
 
         let mut index_for_save: Option<BfTreeFPIndex<T>> = None;
 
-        let results = super::streaming_utils::run_streaming::<T, _>(
+        let results = super::streaming::run_streaming::<T, _>(
             input.runbook_params(),
             |max_points| {
                 let (streamer, index) = bftree_streaming::<T>(input, max_points)?;
@@ -236,10 +233,7 @@ fn bftree_streaming<T>(
 where
     T: bytemuck::Pod + VectorRepr + SampleableForStart,
 {
-    let topk = match &input.search_phase() {
-        SearchPhase::Topk(topk) => topk,
-        _ => anyhow::bail!("Only TopK is currently supported by the streaming index"),
-    };
+    let SearchPhase::Topk(topk) = &input.search_phase();
 
     let data = datafiles::load_dataset::<T>(datafiles::BinFile(input.build().data()))?;
     let queries = Arc::new(datafiles::load_dataset::<T>(datafiles::BinFile(
@@ -253,7 +247,7 @@ where
         .start_point_strategy()
         .compute(data.as_view())?;
     let provider = BfTreeProvider::new(params, start_points.as_view(), NoStore)?;
-    let index = Arc::new(DiskANNIndex::new(config, provider, None));
+    let index = Arc::new(DiskANNIndex::new(config, provider));
     let index_handle = index.clone();
 
     let num_threads_and_tasks = NonZeroUsize::new(input.build().num_threads()).unwrap();

@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Extensions for search.
+//! Graph integration extensions.
 
 pub mod labeled;
 pub mod scored_retention;

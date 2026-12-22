@@ -106,7 +106,7 @@ where
         }
     }
 
-    pub(super) async fn build(
+    pub(super) fn build(
         mut self,
         vamana: &VamanaBuildConfig,
         metadata: Metadata,
@@ -122,8 +122,7 @@ where
         logger.log_checkpoint(BuildMergedVamanaIndexCheckpoint::PartitionData);
 
         for shard_id in 0..num_parts {
-            self.build_shard_index(vamana, &dataset_file, &merged_index_prefix, shard_id)
-                .await?;
+            self.build_shard_index(vamana, &dataset_file, &merged_index_prefix, shard_id, pool)?;
         }
         logger.log_checkpoint(BuildMergedVamanaIndexCheckpoint::BuildIndicesOnShards);
 
@@ -187,12 +186,13 @@ where
         Ok(())
     }
 
-    async fn build_shard_index(
+    fn build_shard_index(
         &self,
         vamana: &VamanaBuildConfig,
         dataset_file: &str,
         merged_index_prefix: &str,
         shard_id: usize,
+        pool: RayonThreadPoolRef<'_>,
     ) -> ANNResult<()> {
         let shard_base_file =
             DiskIndexWriter::get_merged_index_subshard_data_file(merged_index_prefix, shard_id);
@@ -231,8 +231,8 @@ where
             &shard_base_file,
             &shard_index_file,
             self.storage_provider,
+            pool,
         )
-        .await
     }
 
     fn merge_shards(
@@ -766,7 +766,7 @@ pub(crate) mod disk_index_builder_tests {
         }
     }
 
-    /// Common helper function for one-shot async index build tests
+    /// Common helper function for one-shot index build tests
     fn run_one_shot_test<F>(index_path_prefix: String, params_customizer: F)
     where
         F: FnOnce(TestParams) -> TestParams,
@@ -788,7 +788,7 @@ pub(crate) mod disk_index_builder_tests {
         let fixture = IndexBuildFixture::new(new_vfs(), params).unwrap();
         fixture.build::<GraphDataF32VectorUnitData>().unwrap();
 
-        // Validate search recall against ground truth for async tests
+        // Validate search recall against ground truth for tests
         verify_search_result_with_ground_truth::<GraphDataF32VectorUnitData>(
             &fixture.params,
             top_k,
@@ -968,7 +968,6 @@ pub(crate) mod disk_index_builder_tests {
         )?;
 
         let search_engine = DiskIndexSearcher::<G, DiskVertexProviderFactory<G, _>>::new(
-            1,
             u32::MAX as usize,
             &index_reader,
             vertex_provider_factory,

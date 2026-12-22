@@ -85,8 +85,15 @@ use super::matrix::{
     Defaulted, LayoutError, Mat, MatMut, MatRef, NewCloned, NewMut, NewOwned, NewRef, Overflow,
     Repr, ReprMut, ReprOwned, SliceError,
 };
-use crate::bits::{AsMutPtr, AsPtr, MutSlicePtr, SlicePtr};
-use crate::utils;
+use crate::{
+    alloc::{AlignedAllocator, Poly},
+    bits::{AsMutPtr, AsPtr, MutSlicePtr, SlicePtr},
+    utils,
+};
+
+/// Cache-line alignment for owned [`BlockTransposed`] allocations so wide SIMD
+/// loads do not split cache lines.
+const OWNED_ALLOCATOR: AlignedAllocator = AlignedAllocator::A64;
 
 /// Round `ncols` up to the next multiple of `PACK`.
 #[inline]
@@ -169,12 +176,14 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRepr<T, GROU
     /// Create a new `BlockTransposedRepr` descriptor.
     ///
     /// Successful construction requires that the total memory for the backing allocation
-    /// does not exceed `isize::MAX`.
+    /// fits within `isize::MAX` after rounding up to the owned alignment.
     pub fn new(nrows: usize, ncols: usize) -> Result<Self, Overflow> {
         let () = Self::_ASSERTIONS;
         let capacity = checked_compute_capacity::<GROUP, PACK>(nrows, ncols)
             .ok_or_else(|| Overflow::for_type::<T>(nrows, ncols))?;
-        Overflow::check_byte_budget::<T>(capacity, nrows, ncols)?;
+        Layout::array::<T>(capacity)
+            .and_then(|layout| layout.align_to(OWNED_ALLOCATOR.alignment()))
+            .map_err(|_| Overflow::for_type::<T>(nrows, ncols))?;
         Ok(Self {
             nrows,
             ncols,
@@ -261,18 +270,29 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedRepr<T, GROU
         }
     }
 
-    /// Helper: wrap a `Box<[T]>` into a [`Mat`] without any further checks.
+    /// Helper: wrap a 64-byte aligned `Poly<[T], AlignedAllocator>` into a [`Mat`]
+    /// without any further checks.
     ///
     /// # Safety
     ///
-    /// `b.len()` must equal `self.storage_len()`.
-    unsafe fn box_to_mat(self, b: Box<[T]>) -> Mat<Self> {
-        debug_assert_eq!(b.len(), self.storage_len(), "safety contract violated");
+    /// `p.len()` must equal `self.storage_len()` and `p` must have been allocated with
+    /// [`OWNED_ALLOCATOR`].
+    unsafe fn poly_to_mat(self, p: Poly<[T], AlignedAllocator>) -> Mat<Self> {
+        debug_assert_eq!(p.len(), self.storage_len(), "safety contract violated");
+        debug_assert_eq!(p.allocator().alignment(), OWNED_ALLOCATOR.alignment());
 
-        let ptr = utils::box_into_nonnull(b).cast::<u8>();
+        let (ptr, _alloc) = Poly::into_raw(p);
 
-        // SAFETY: `ptr` is properly aligned and compatible with our layout.
-        unsafe { Mat::from_raw_parts(self, ptr) }
+        // SAFETY: `ptr` is properly aligned and compatible with our layout, and
+        // `ReprOwned::drop` reconstructs the `Poly` with `OWNED_ALLOCATOR`.
+        unsafe { Mat::from_raw_parts(self, ptr.cast::<u8>()) }
+    }
+
+    fn alloc_layout(&self) -> Layout {
+        #[expect(clippy::expect_used, reason = "validated in BlockTransposedRepr::new")]
+        Layout::array::<T>(self.storage_len())
+            .and_then(|layout| layout.align_to(OWNED_ALLOCATOR.alignment()))
+            .expect("layout validated during BlockTransposedRepr construction")
     }
 }
 
@@ -554,17 +574,20 @@ unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> ReprMut
     }
 }
 
-// SAFETY: Memory is deallocated by reconstructing the `Box<[T]>` that was created during
-// `NewOwned`.
+// SAFETY: Memory is deallocated by reconstructing the `Poly<[T], AlignedAllocator>` that
+// was created during `NewOwned` / `NewCloned`.
 unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> ReprOwned
     for BlockTransposedRepr<T, GROUP, PACK>
 {
     unsafe fn drop(self, ptr: NonNull<u8>) {
-        // SAFETY: `ptr` was obtained from `Box::into_raw` with length `self.storage_len()`.
+        // SAFETY: `ptr` was obtained from `Poly::into_raw` with length `self.storage_len()`
+        // and `OWNED_ALLOCATOR`.
         unsafe {
-            let slice_ptr =
-                std::ptr::slice_from_raw_parts_mut(ptr.cast::<T>().as_ptr(), self.storage_len());
-            let _ = Box::from_raw(slice_ptr);
+            let slice_ptr = NonNull::new_unchecked(std::ptr::slice_from_raw_parts_mut(
+                ptr.cast::<T>().as_ptr(),
+                self.storage_len(),
+            ));
+            let _ = Poly::from_raw(slice_ptr, OWNED_ALLOCATOR);
         }
     }
 }
@@ -573,17 +596,20 @@ unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> ReprOwned
 // Constructors
 // ════════════════════════════════════════════════════════════════════
 
-// SAFETY: The returned `Mat` contains a `Box` with exactly `self.storage_len()` elements.
+// SAFETY: The returned `Mat` contains a `Poly` with exactly `self.storage_len()` elements
+// allocated with `OWNED_ALLOCATOR`.
 unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> NewOwned<T>
     for BlockTransposedRepr<T, GROUP, PACK>
 {
     type Error = crate::error::Infallible;
 
     fn new_owned(self, value: T) -> Result<Mat<Self>, Self::Error> {
-        let b: Box<[T]> = vec![value; self.storage_len()].into_boxed_slice();
+        let p = Poly::broadcast(value, self.storage_len(), OWNED_ALLOCATOR)
+            .unwrap_or_else(|_| std::alloc::handle_alloc_error(self.alloc_layout()));
 
-        // SAFETY: By construction, `b.len() == self.storage_len()`.
-        Ok(unsafe { self.box_to_mat(b) })
+        // SAFETY: By construction, `p.len() == self.storage_len()` and `p` was allocated
+        // with `OWNED_ALLOCATOR`.
+        Ok(unsafe { self.poly_to_mat(p) })
     }
 }
 
@@ -602,11 +628,16 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> NewCloned
     for BlockTransposedRepr<T, GROUP, PACK>
 {
     fn new_cloned(v: MatRef<'_, Self>) -> Mat<Self> {
-        let b: Box<[T]> = BlockTransposedRef::new(v).as_slice().into();
+        let repr = *v.repr();
+        let p = Poly::from_iter(
+            BlockTransposedRef::new(v).as_slice().iter().copied(),
+            OWNED_ALLOCATOR,
+        )
+        .unwrap_or_else(|_| std::alloc::handle_alloc_error(repr.alloc_layout()));
 
-        // SAFETY: `b` was copied from the complete backing allocation and therefore
-        // has exactly `v.repr().storage_len()` elements.
-        unsafe { v.repr().box_to_mat(b) }
+        // SAFETY: `p` was copied from the complete backing allocation and therefore
+        // has exactly `repr.storage_len()` elements, allocated with `OWNED_ALLOCATOR`.
+        unsafe { repr.poly_to_mat(p) }
     }
 }
 
@@ -2187,6 +2218,29 @@ mod tests {
         const GROUP: usize = 1 << (usize::BITS - 2);
         let one = rowmajor::Ref::row_vector(&[1.0f32]);
         assert!(BlockTransposed::<f32, GROUP>::try_from_matrix_view(one).is_err());
+
+        // A byte count within `isize::MAX` that overflows once rounded to 64-byte alignment
+        // must also be rejected up front.
+        assert!(BlockTransposedRepr::<u8, 1>::new(1, isize::MAX as usize).is_err());
+    }
+
+    #[test]
+    fn owned_allocations_are_64_byte_aligned() {
+        let align = OWNED_ALLOCATOR.alignment();
+        for (nrows, ncols) in [(1, 1), (17, 13), (32, 128)] {
+            let mat = BlockTransposed::<f32, 32>::try_new(nrows, ncols).unwrap();
+            assert_eq!(mat.as_ptr() as usize % align, 0);
+
+            let cloned = mat.clone();
+            assert_eq!(cloned.as_ptr() as usize % align, 0);
+        }
+
+        let src = rowmajor::Owned::from_element(19, 13, 1.0f32);
+        let packed = BlockTransposed::<f32, 16>::try_from_matrix_view(src.as_view()).unwrap();
+        assert_eq!(packed.as_ptr() as usize % align, 0);
+
+        let bytes = BlockTransposed::<u8, 4>::try_new(3, 5).unwrap();
+        assert_eq!(bytes.as_ptr() as usize % align, 0);
     }
 
     // ── Concurrent multi-row mutation ───────────────────────────────

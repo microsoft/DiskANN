@@ -22,6 +22,7 @@ pub(super) fn register_benchmarks(registry: &mut dbr::Registry) -> anyhow::Resul
     registry.register_regression("inmem2-f32", RunBuildAndSearch::<f32>::new())?;
     registry.register_regression("inmem2-f16", RunBuildAndSearch::<half::f16>::new())?;
     registry.register_regression("inmem2-u8", RunBuildAndSearch::<u8>::new())?;
+    registry.register_regression("inmem2-i8", RunBuildAndSearch::<i8>::new())?;
 
     registry.register("inmem2-f32-stream", RunStream::<f32>::new())?;
     Ok(())
@@ -185,12 +186,9 @@ where
             start,
         )?;
 
-        let provider = di::Provider::<_, u32>::new(config)?;
-        let engine = input.build.engine(provider)?;
+        let engine = input.build.engine(config)?;
         let build = engine.build(data, Some(output))?;
-        let search = input
-            .search
-            .search::<T, _>(engine.index().clone(), Some(output))?;
+        let search = input.search.search::<T, _>(engine.index(), Some(output))?;
 
         Ok(Self::Output { build, search })
     }
@@ -313,8 +311,7 @@ where
             start,
         )?;
 
-        let provider = di::Provider::<_, u32>::new(config)?;
-        let engine = stream.engine(provider)?;
+        let engine = stream.engine(config)?;
         let runner = stream.runner(data)?;
         let stats = runner.run(engine, output)?;
 

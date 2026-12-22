@@ -8,7 +8,7 @@ use crate::graph::{SearchOutputBuffer, search_output_buffer};
 
 // Exports
 mod queue;
-pub use queue::{NeighborPriorityQueue, NeighborPriorityQueueIdType, NeighborQueue};
+pub use queue::{NeighborPriorityQueue, NeighborQueue};
 
 #[cfg(feature = "experimental_diversity_search")]
 mod diverse_priority_queue;
@@ -210,7 +210,7 @@ pub mod ord {
 }
 
 /// A [`SearchOutputBuffer`] wrapper around `&mut [Neighbor<I, D>]`. This can be used to
-/// populate such a mutable slice as the result of [`crate::graph::DiskANNIndex::search`].
+/// populate such a mutable slice as the result of [`crate::graph::Search`].
 #[derive(Debug)]
 pub struct BackInserter<'a, I, D = f32> {
     buffer: &'a mut [Neighbor<I, D>],

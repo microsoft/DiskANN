@@ -24,9 +24,6 @@ use crate::{
     utils::SimilarityMeasure,
 };
 
-#[cfg(feature = "disk-index")]
-use crate::inputs::graph_index::AdaptiveL;
-
 //////////////
 // Registry //
 //////////////
@@ -72,6 +69,25 @@ pub(crate) struct DiskIndexBuild {
     pub(crate) save_path: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg(feature = "disk-index")]
+pub(crate) struct AdaptiveL {
+    pub(crate) sample_count: NonZeroUsize,
+    pub(crate) scale_factor: f64,
+}
+
+#[cfg(feature = "disk-index")]
+impl AdaptiveL {
+    pub(crate) fn validate(&self, _checker: &mut Checker) -> Result<(), anyhow::Error> {
+        let _ = diskann::graph::search::filtered::AdaptiveL::new(
+            self.sample_count.into(),
+            self.scale_factor,
+        )
+        .map_err(|e| anyhow::anyhow!("failed to create adaptive L: {}", e))?;
+        Ok(())
+    }
+}
+
 #[cfg(feature = "disk-index")]
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub(crate) struct DiskSearchMode {
@@ -89,8 +105,11 @@ impl DiskSearchMode {
         post_processor: Option<&TopkPostProcessor>,
     ) -> SearchMode<'a> {
         let adaptive_l = self.adaptive_l.as_ref().map(|adaptive_l| {
-            graph::search::AdaptiveL::new(adaptive_l.sample_count.into(), adaptive_l.scale_factor)
-                .expect("validated adaptive L must construct")
+            graph::search::filtered::AdaptiveL::new(
+                adaptive_l.sample_count.into(),
+                adaptive_l.scale_factor,
+            )
+            .expect("validated adaptive L must construct")
         });
 
         match (

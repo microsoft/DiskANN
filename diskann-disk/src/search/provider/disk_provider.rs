@@ -3,52 +3,38 @@
  * Licensed under the MIT license.
  */
 
-use std::{
-    collections::HashMap,
-    num::NonZeroUsize,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize},
-    },
-    time::Instant,
-};
+use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Instant};
 
 use crate::data_model::GraphDataType;
 use diskann::{
-    ANNError, ANNResult,
+    ANNError, ANNResult, HasId,
     error::IntoANNResult,
     flat::{DistancesUnordered, SearchStats as FlatSearchStats, knn_search as flat_knn_search},
     graph::{
-        self, DiskANNIndex,
-        ext::labeled::{self, QueryLabelProvider},
-        glue::{self, DefaultPostProcessor, SearchPostProcess, SearchStrategy},
-        search::{AdaptiveL, InlineFilterSearch, Knn},
-        search_output_buffer::{self, BufferState, IdDistanceAssociatedData},
+        self,
+        ext::labeled,
+        glue::{self, SearchPostProcess},
+        search::{Knn, filtered::InlineFilterSearch},
+        search_output_buffer,
     },
-    neighbor::{self, Neighbor},
-    provider::{DataProvider, DefaultContext, HasId, NoopGuard},
+    neighbor::{self, BackInserter, Neighbor},
     utils::{IntoUsize, VectorRepr},
 };
-use diskann_providers::storage::StorageReadProvider;
-use diskann_providers::{
-    model::{
-        compute_pq_distance,
-        graph::provider::{DeterminantDiversityParams, determinant_diversity},
-    },
-    storage::{LoadWith, get_compressed_pq_file, get_disk_index_file, get_pq_pivot_file},
+use diskann_providers::model::{
+    compute_pq_distance,
+    graph::provider::{DeterminantDiversityParams, determinant_diversity},
 };
 use diskann_utils::{
     future::SendFuture,
-    object_pool::{ObjectPool, PoolOption, TryAsPooled},
+    object_pool::{ObjectPool, PooledRef, TryAsPooled},
     views::rowmajor::{self, Matrix, MatrixMut},
 };
 
 use crate::search::pq::{PQData, PQScratch};
 use diskann_vector::{DistanceFunction, distance::Metric};
-use tracing::debug;
 
 use crate::{
-    data_model::{CachingStrategy, GraphHeader},
+    data_model::GraphHeader,
     error::{ErrorKind, diskann_error},
     search::{
         provider::{
@@ -58,344 +44,71 @@ use crate::{
         search_mode::SearchMode,
         traits::{VertexProvider, VertexProviderFactory},
     },
-    storage::{api::AsyncDiskLoadContext, disk_index_reader::DiskIndexReader},
+    storage::disk_index_reader::DiskIndexReader,
     utils::QueryStatistics,
 };
 
-///////////////////
-// Disk Provider //
-///////////////////
-
-/// The DiskProvider is a data provider that loads data from disk using the disk readers
-/// The data format for disk is different from that of the in-memory providers.
-/// The disk format stores both the vectors and the adjacency list next to each other for
-/// better locality for quicker access.
-pub struct DiskProvider<Data>
-where
-    Data: GraphDataType<VectorIdType = u32>,
-{
-    /// Holds the graph header information that contains metadata about disk-index file.
-    graph_header: GraphHeader,
-
-    // Full precision distance comparer used in post_process to reorder results.
-    distance_comparer: <Data::VectorDataType as VectorRepr>::Distance,
-
-    /// The PQ data used for quantization.
-    pq_data: Arc<PQData>,
-
-    /// The number of points in the graph.
-    num_points: usize,
-
-    /// Metric used for distance computation.
-    metric: Metric,
-
-    /// The number of IO operations that can be done in parallel.
-    search_io_limit: usize,
-}
-
-impl<Data> DataProvider for DiskProvider<Data>
-where
-    Data: GraphDataType<VectorIdType = u32>,
-{
-    type Context = DefaultContext;
-
-    type InternalId = u32;
-
-    type ExternalId = u32;
-
-    type Guard = NoopGuard<u32>;
-
-    type Error = ANNError;
-
-    /// Translate an external id to its corresponding internal id.
-    fn to_internal_id(
-        &self,
-        _context: &DefaultContext,
-        gid: &Self::ExternalId,
-    ) -> Result<Self::InternalId, Self::Error> {
-        Ok(*gid)
-    }
-}
-
-impl<Data> LoadWith<AsyncDiskLoadContext> for DiskProvider<Data>
-where
-    Data: GraphDataType<VectorIdType = u32>,
-{
-    type Error = ANNError;
-
-    async fn load_with<P>(provider: &P, ctx: &AsyncDiskLoadContext) -> ANNResult<Self>
-    where
-        P: StorageReadProvider,
-    {
-        debug!(
-            "DiskProvider::load_with() called with file: {:?}",
-            get_disk_index_file(ctx.quant_load_context.metadata.prefix())
-        );
-
-        let graph_header = {
-            let caching_strategy = if ctx.num_nodes_to_cache > 0 {
-                CachingStrategy::StaticCacheWithBfsNodes(ctx.num_nodes_to_cache)
-            } else {
-                CachingStrategy::None
-            };
-
-            let vertex_provider_factory =
-                DiskVertexProviderFactory::<Data, AlignedFileReaderFactory>::from_disk_index_path(
-                    get_disk_index_file(ctx.quant_load_context.metadata.prefix()),
-                    caching_strategy,
-                )?;
-            VertexProviderFactory::get_header(&vertex_provider_factory)?
-        };
-
-        let metric = ctx.quant_load_context.metric;
-        let num_points = ctx.num_points;
-
-        let index_path_prefix = ctx.quant_load_context.metadata.prefix();
-        let index_reader = DiskIndexReader::new(
-            get_pq_pivot_file(index_path_prefix),
-            get_compressed_pq_file(index_path_prefix),
-            provider,
-        )?;
-
-        Self::new(
-            &index_reader,
-            graph_header,
-            metric,
-            num_points,
-            ctx.search_io_limit,
-        )
-    }
-}
-
-impl<Data> DiskProvider<Data>
-where
-    Data: GraphDataType<VectorIdType = u32>,
-{
-    fn new(
-        disk_index_reader: &DiskIndexReader,
-        graph_header: GraphHeader,
-        metric: Metric,
-        num_points: usize,
-        search_io_limit: usize,
-    ) -> ANNResult<Self> {
-        let distance_comparer =
-            Data::VectorDataType::distance(metric, Some(graph_header.metadata().dims));
-
-        let pq_data = disk_index_reader.get_pq_data();
-
-        Ok(Self {
-            graph_header,
-            distance_comparer,
-            pq_data,
-            num_points,
-            metric,
-            search_io_limit,
-        })
-    }
-}
-
-/// The search strategy for the disk provider. This is used to create the search accessor
-/// for use in search in quant space and post_process function to reorder with full precision vectors.
-///
-/// # Why vertex_provider_factory and scratch_pool are here instead of DiskProvider
-///
-/// The DataProvider trait requires 'static bounds for multi-threaded async contexts,
-/// but vertex_provider_factory may have non-'static lifetime bounds (e.g., borrowing
-/// from local data structures). Moving these components to the search strategy allows
-/// DiskProvider to satisfy 'static constraints while enabling flexible per-search
-/// resource management.
 /// Borrowed predicate used internally by the disk search pipeline.
 /// Spelled out here to keep the field/parameter signatures under
 /// `clippy::type_complexity`'s default threshold.
 type IdFilter<'a> = &'a (dyn Fn(&u32) -> bool + Send + Sync);
 
-/// Encodes whether to accept all candidates at rerank time or apply a
-/// specific predicate. Used by `RerankAndFilter` and
-/// `DeterminantDiversityAndFilter` instead of `Option<IdFilter>`
-/// so call sites are self-documenting without relying on comments to
-/// explain what `None` means.
+/// [`glue::SearchPostProcessStep`] that drops candidates not matching an optional
+/// post-filter predicate before delegating to the rerank stage.
 #[derive(Clone, Copy)]
-pub enum PostprocessStrategy<'a> {
-    /// Accept every candidate — no predicate is called. Used by `FlatScan`
-    /// (filtered at scan time) and `InlineFilter` (filtered at visit time).
-    AcceptAll,
-    /// Apply the given predicate; non-matching candidates are dropped.
-    Apply(IdFilter<'a>),
-}
+struct FilterCandidates<'a>(Option<IdFilter<'a>>);
 
-pub struct DiskSearchStrategy<'a, Data, ProviderFactory>
+impl<A, O> glue::SearchPostProcessStep<A, O> for FilterCandidates<'_>
 where
-    Data: GraphDataType<VectorIdType = u32>,
-    ProviderFactory: VertexProviderFactory<Data>,
+    A: HasId<Id = u32> + Send,
 {
-    // Borrowed from `search_internal` so the strategy can be passed by value
-    io_tracker: &'a IOTracker,
-    cache_indexed_vectors: bool,
-    /// Consumed only by `default_post_processor()` → `RerankAndFilter`.
-    /// `FlatScan` and `InlineFilter` filter earlier in their pipelines and
-    /// pass `AcceptAll` here to avoid a redundant second pass.
-    postprocess_filter: PostprocessStrategy<'a>,
+    type Error<NextError>
+        = NextError
+    where
+        NextError: diskann::error::StandardError;
+    type NextAccessor = A;
 
-    /// The vertex provider factory is used to create the vertex provider for each search instance.
-    vertex_provider_factory: &'a ProviderFactory,
-
-    /// Scratch pool for disk search operations that need allocations.
-    scratch_pool: &'a Arc<ObjectPool<DiskSearchScratch<Data, ProviderFactory::VertexProviderType>>>,
-}
-
-// Struct to track IO. This is used by single thread, but needs to be Atomic as the Strategy has "Send" trait bound.
-// There should be minimal to no overhead compared to using a raw reference.
-struct IOTracker {
-    io_time_us: AtomicU64,
-    preprocess_time_us: AtomicU64,
-    io_count: AtomicUsize,
-}
-
-impl Default for IOTracker {
-    fn default() -> Self {
-        Self {
-            io_time_us: AtomicU64::new(0),
-            preprocess_time_us: AtomicU64::new(0),
-            io_count: AtomicUsize::new(0),
+    async fn post_process_step<I, B, Next>(
+        &self,
+        next: &Next,
+        accessor: &mut A,
+        candidates: I,
+        output: &mut B,
+    ) -> Result<usize, Self::Error<Next::Error>>
+    where
+        I: Iterator<Item = Neighbor<u32>> + Send,
+        B: search_output_buffer::SearchOutputBuffer<O> + Send + ?Sized,
+        Next: SearchPostProcess<A, O> + Sync,
+    {
+        match self.0 {
+            Some(f) => {
+                next.post_process(accessor, candidates.filter(|n| f(n.id())), output)
+                    .await
+            }
+            None => next.post_process(accessor, candidates, output).await,
         }
     }
 }
 
-impl IOTracker {
-    fn add_time(category: &AtomicU64, time: u64) {
-        category.fetch_add(time, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn time(category: &AtomicU64) -> u64 {
-        category.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn add_io_count(&self, count: usize) {
-        self.io_count
-            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn io_count(&self) -> usize {
-        self.io_count.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
+#[derive(Clone, Copy)]
+struct Rerank;
 
 #[derive(Clone, Copy)]
-pub struct RerankAndFilter<'a> {
-    filter: PostprocessStrategy<'a>,
-}
-
-#[derive(Clone, Copy)]
-pub struct DeterminantDiversityAndFilter<'a> {
-    filter: PostprocessStrategy<'a>,
-    params: DeterminantDiversityParams,
-}
-
-/// Internal dispatch wrapper used by `search_internal`'s `DiverseGraph` arm
-/// to feed `DiskANNIndex::search_with`. Hidden behind `SearchMode` from the
-/// public API.
-#[derive(Clone, Copy)]
-pub enum DiskSearchPostProcessor<'a> {
-    RerankAndFilter(RerankAndFilter<'a>),
-    DeterminantDiversity(DeterminantDiversityAndFilter<'a>),
-}
-
-impl<'a> RerankAndFilter<'a> {
-    pub fn new(filter: PostprocessStrategy<'a>) -> Self {
-        Self { filter }
-    }
-}
-
-impl<'a> DeterminantDiversityAndFilter<'a> {
-    pub fn new(filter: PostprocessStrategy<'a>, params: DeterminantDiversityParams) -> Self {
-        Self { filter, params }
-    }
-}
+struct DeterminantDiversity(DeterminantDiversityParams);
 
 type IndexedVector<VectorData> = Option<Box<[VectorData]>>;
 type DistanceCacheEntry<AssociatedData, VectorData> =
     (f32, AssociatedData, IndexedVector<VectorData>);
-type IndexedVectorOutput<'a, VectorData> = Option<&'a mut [IndexedVector<VectorData>]>;
 type SearchPayload<AssociatedData, VectorData> = (u32, AssociatedData, IndexedVector<VectorData>);
 
-struct SearchOutput<'a, A, V> {
-    output: IdDistanceAssociatedData<'a, u32, A>,
-    indexed_vectors: IndexedVectorOutput<'a, V>,
-}
-
-impl<'a, A, V> SearchOutput<'a, A, V> {
-    fn new(
-        ids: &'a mut [u32],
-        distances: &'a mut [f32],
-        associated_data: &'a mut [A],
-        indexed_vectors: IndexedVectorOutput<'a, V>,
-    ) -> ANNResult<Self> {
-        if indexed_vectors
-            .as_ref()
-            .is_some_and(|vectors| ids.len() != vectors.len())
-        {
-            return Err(diskann_error!(
-                ErrorKind::IndexError,
-                "ids and indexed_vectors must have the same length",
-            ));
-        }
-        Ok(Self {
-            output: IdDistanceAssociatedData::new(ids, distances, associated_data),
-            indexed_vectors,
-        })
-    }
-}
-
-impl<A: Clone + Send, V> search_output_buffer::SearchOutputBuffer<SearchPayload<A, V>>
-    for SearchOutput<'_, A, V>
-{
-    fn size_hint(&self) -> Option<usize> {
-        search_output_buffer::SearchOutputBuffer::size_hint(&self.output)
-    }
-
-    fn push(&mut self, neighbor: Neighbor<SearchPayload<A, V>>) -> BufferState {
-        let position = self.current_len();
-        if position == self.output.capacity() {
-            return BufferState::Full;
-        }
-
-        let ((id, data, vector), distance) = neighbor.as_tuple();
-        let state = search_output_buffer::SearchOutputBuffer::push(
-            &mut self.output,
-            Neighbor::new((id, data), distance),
-        );
-        if let Some(vectors) = &mut self.indexed_vectors {
-            vectors[position] = vector;
-        }
-        state
-    }
-
-    fn current_len(&self) -> usize {
-        search_output_buffer::SearchOutputBuffer::current_len(&self.output)
-    }
-
-    fn extend<Iter>(&mut self, iter: Iter) -> usize
-    where
-        Iter: IntoIterator<Item = Neighbor<SearchPayload<A, V>>>,
-    {
-        let start = self.current_len();
-        for neighbor in iter {
-            if self.push(neighbor).is_full() {
-                break;
-            }
-        }
-        self.current_len() - start
-    }
-}
-
-fn extend_output<Data, VP, B, I>(
-    accessor: &mut DiskAccessor<'_, Data, VP>,
+fn extend_output<Data, ProviderFactory, B, I>(
+    accessor: &mut DiskAccessor<'_, Data, ProviderFactory>,
     reranked: I,
     output: &mut B,
 ) -> ANNResult<usize>
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
     I: IntoIterator<Item = Neighbor<(u32, Data::AssociatedDataType)>>,
     B: search_output_buffer::SearchOutputBuffer<
             SearchPayload<Data::AssociatedDataType, Data::VectorDataType>,
@@ -435,21 +148,19 @@ where
     Ok(count)
 }
 
-impl<Data, VP>
+impl<Data, ProviderFactory>
     SearchPostProcess<
-        DiskAccessor<'_, Data, VP>,
-        &[Data::VectorDataType],
+        DiskAccessor<'_, Data, ProviderFactory>,
         SearchPayload<Data::AssociatedDataType, Data::VectorDataType>,
-    > for RerankAndFilter<'_>
+    > for Rerank
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
 {
     type Error = ANNError;
     async fn post_process<I, B>(
         &self,
-        accessor: &mut DiskAccessor<'_, Data, VP>,
-        query: &[Data::VectorDataType],
+        accessor: &mut DiskAccessor<'_, Data, ProviderFactory>,
         candidates: I,
         output: &mut B,
     ) -> Result<usize, Self::Error>
@@ -460,35 +171,26 @@ where
             > + Send
             + ?Sized,
     {
-        let provider = accessor.provider;
-
         let mut uncached_ids = Vec::new();
-        let mut reranked: Vec<_> = {
-            let mut process = |n: u32| {
-                if let Some(entry) = accessor.scratch.distance_cache.get(&n) {
-                    Some(Neighbor::new((n, entry.1), entry.0))
+        let mut reranked: Vec<_> = candidates
+            .filter_map(|n| {
+                let id = *n.id();
+                if let Some(entry) = accessor.scratch.distance_cache.get(&id) {
+                    Some(Neighbor::new((id, entry.1), entry.0))
                 } else {
-                    uncached_ids.push(n);
+                    uncached_ids.push(id);
                     None
                 }
-            };
-            match self.filter {
-                PostprocessStrategy::AcceptAll => candidates
-                    .map(|n| *n.id())
-                    .filter_map(&mut process)
-                    .collect(),
-                PostprocessStrategy::Apply(f) => candidates
-                    .map(|n| *n.id())
-                    .filter(|id| f(id))
-                    .filter_map(&mut process)
-                    .collect(),
-            }
-        };
+            })
+            .collect();
         if !uncached_ids.is_empty() {
             ensure_vertex_loaded(&mut accessor.scratch.vertex_provider, &uncached_ids)?;
             for n in &uncached_ids {
                 let v = accessor.scratch.vertex_provider.get_vector(n)?;
-                let d = provider.distance_comparer.evaluate_similarity(query, v);
+                let d = accessor
+                    .searcher
+                    .distance_comparer
+                    .evaluate_similarity(accessor.query, v);
                 let a = accessor.scratch.vertex_provider.get_associated_data(n)?;
                 reranked.push(Neighbor::new((*n, *a), d));
             }
@@ -502,21 +204,19 @@ where
     }
 }
 
-impl<Data, VP>
+impl<Data, ProviderFactory>
     SearchPostProcess<
-        DiskAccessor<'_, Data, VP>,
-        &[Data::VectorDataType],
+        DiskAccessor<'_, Data, ProviderFactory>,
         SearchPayload<Data::AssociatedDataType, Data::VectorDataType>,
-    > for DeterminantDiversityAndFilter<'_>
+    > for DeterminantDiversity
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
 {
     type Error = ANNError;
     async fn post_process<I, B>(
         &self,
-        accessor: &mut DiskAccessor<'_, Data, VP>,
-        query: &[Data::VectorDataType],
+        accessor: &mut DiskAccessor<'_, Data, ProviderFactory>,
         candidates: I,
         output: &mut B,
     ) -> Result<usize, Self::Error>
@@ -527,16 +227,8 @@ where
             > + Send
             + ?Sized,
     {
-        let provider = accessor.provider;
-        let query_f32 = Data::VectorDataType::as_f32(query).map_err(Into::into)?;
-
-        let candidate_ids: Vec<u32> = match self.filter {
-            PostprocessStrategy::AcceptAll => candidates.map(|candidate| *candidate.id()).collect(),
-            PostprocessStrategy::Apply(f) => candidates
-                .map(|candidate| *candidate.id())
-                .filter(|id| f(id))
-                .collect(),
-        };
+        let query_f32 = Data::VectorDataType::as_f32(accessor.query).map_err(Into::into)?;
+        let candidate_ids: Vec<u32> = candidates.map(|candidate| *candidate.id()).collect();
 
         if candidate_ids.is_empty() {
             return Ok(0);
@@ -551,9 +243,10 @@ where
 
         for (row_idx, id) in candidate_ids.iter().enumerate() {
             let vector = accessor.scratch.vertex_provider.get_vector(id)?;
-            let distance = provider
+            let distance = accessor
+                .searcher
                 .distance_comparer
-                .evaluate_similarity(query, vector);
+                .evaluate_similarity(accessor.query, vector);
             let vector_f32 = Data::VectorDataType::as_f32(vector).map_err(Into::into)?;
             let data = accessor.scratch.vertex_provider.get_associated_data(id)?;
 
@@ -569,7 +262,7 @@ where
             &candidate_distances,
             &query_f32,
             usize::MAX,
-            &self.params,
+            &self.0,
         )?;
 
         extend_output(
@@ -581,80 +274,6 @@ where
             }),
             output,
         )
-    }
-}
-
-impl<Data, VP>
-    SearchPostProcess<
-        DiskAccessor<'_, Data, VP>,
-        &[Data::VectorDataType],
-        SearchPayload<Data::AssociatedDataType, Data::VectorDataType>,
-    > for DiskSearchPostProcessor<'_>
-where
-    Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
-{
-    type Error = ANNError;
-    async fn post_process<I, B>(
-        &self,
-        accessor: &mut DiskAccessor<'_, Data, VP>,
-        query: &[Data::VectorDataType],
-        candidates: I,
-        output: &mut B,
-    ) -> Result<usize, Self::Error>
-    where
-        I: Iterator<Item = Neighbor<u32>> + Send,
-        B: search_output_buffer::SearchOutputBuffer<
-                SearchPayload<Data::AssociatedDataType, Data::VectorDataType>,
-            > + Send
-            + ?Sized,
-    {
-        match self {
-            DiskSearchPostProcessor::RerankAndFilter(pp) => {
-                pp.post_process(accessor, query, candidates, output).await
-            }
-            DiskSearchPostProcessor::DeterminantDiversity(pp) => {
-                pp.post_process(accessor, query, candidates, output).await
-            }
-        }
-    }
-}
-
-impl<'this, Data, ProviderFactory>
-    SearchStrategy<'this, DiskProvider<Data>, &'this [Data::VectorDataType]>
-    for DiskSearchStrategy<'this, Data, ProviderFactory>
-where
-    Data: GraphDataType<VectorIdType = u32>,
-    ProviderFactory: VertexProviderFactory<Data>,
-{
-    type SearchAccessor = DiskAccessor<'this, Data, ProviderFactory::VertexProviderType>;
-    type SearchAccessorError = ANNError;
-
-    fn search_accessor(
-        &'this self,
-        provider: &'this DiskProvider<Data>,
-        _context: &DefaultContext,
-        query: &'this [Data::VectorDataType],
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        DiskAccessor::new(provider, query, self)
-    }
-}
-
-impl<'this, Data, ProviderFactory>
-    DefaultPostProcessor<
-        'this,
-        DiskProvider<Data>,
-        &'this [Data::VectorDataType],
-        SearchPayload<Data::AssociatedDataType, Data::VectorDataType>,
-    > for DiskSearchStrategy<'this, Data, ProviderFactory>
-where
-    Data: GraphDataType<VectorIdType = u32>,
-    ProviderFactory: VertexProviderFactory<Data>,
-{
-    type Processor = RerankAndFilter<'this>;
-
-    fn default_post_processor(&'this self) -> Self::Processor {
-        RerankAndFilter::new(self.postprocess_filter)
     }
 }
 
@@ -671,7 +290,6 @@ where
     vertex_provider: VP,
 }
 
-#[derive(Clone)]
 struct DiskSearchScratchArgs<'a, ProviderFactory> {
     graph_degree: usize,
     pq_dim: usize,
@@ -719,63 +337,25 @@ where
     }
 }
 
-impl<Data, VP> DiskSearchScratch<Data, VP>
+struct DiskAccessor<'a, Data, ProviderFactory>
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
 {
-    fn pooled_for_query<VPF>(
-        pool: &Arc<ObjectPool<Self>>,
-        provider: &DiskProvider<Data>,
-        io_tracker: &IOTracker,
-        query: &[Data::VectorDataType],
-        vertex_provider_factory: &VPF,
-    ) -> ANNResult<PoolOption<Self>>
-    where
-        VPF: VertexProviderFactory<Data, VertexProviderType = VP>,
-    {
-        let mut scratch = PoolOption::try_pooled(
-            pool,
-            &DiskSearchScratchArgs {
-                graph_degree: provider.graph_header.max_degree::<Data::VectorDataType>()?,
-                pq_dim: provider.pq_data.get_dim(),
-                num_pq_chunks: provider.pq_data.get_num_chunks(),
-                num_pq_centers: provider.pq_data.get_num_centers(),
-                vertex_factory: vertex_provider_factory,
-                graph_header: &provider.graph_header,
-            },
-        )?;
-
-        let timer = Instant::now();
-        let query = Data::VectorDataType::as_f32(query).into_ann_result()?;
-        scratch
-            .pq_scratch
-            .prepare_query(&provider.pq_data, provider.metric, &query)?;
-        IOTracker::add_time(
-            &io_tracker.preprocess_time_us,
-            timer.elapsed().as_micros() as u64,
-        );
-        Ok(scratch)
-    }
-}
-
-pub struct DiskAccessor<'a, Data, VP>
-where
-    Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
-{
-    provider: &'a DiskProvider<Data>,
-    io_tracker: &'a IOTracker,
-    scratch: PoolOption<DiskSearchScratch<Data, VP>>,
+    searcher: &'a DiskIndexSearcher<Data, ProviderFactory>,
+    scratch: PooledRef<'a, DiskSearchScratch<Data, ProviderFactory::VertexProviderType>>,
     query: &'a [Data::VectorDataType],
+    io_time_us: u64,
+    preprocess_time_us: u64,
+    io_count: usize,
     cache_indexed_vectors: bool,
     flat_scan_filter: Option<IdFilter<'a>>,
 }
 
-impl<Data, VP> DiskAccessor<'_, Data, VP>
+impl<Data, ProviderFactory> DiskAccessor<'_, Data, ProviderFactory>
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
 {
     // Compute the PQ distance between each ID in `ids` and the distance table stored in
     // `self`, invoking the callback with the results of each computation in order.
@@ -786,9 +366,9 @@ where
         let pq_scratch = &mut self.scratch.pq_scratch;
         compute_pq_distance(
             ids,
-            self.provider.pq_data.get_num_chunks(),
+            self.searcher.pq_data.get_num_chunks(),
             &pq_scratch.aligned_pqtable_dist_scratch,
-            self.provider.pq_data.pq_compressed_data().as_slice(),
+            self.searcher.pq_data.pq_compressed_data().as_slice(),
             &mut pq_scratch.aligned_pq_coord_scratch,
             &mut pq_scratch.aligned_dist_scratch,
         )?;
@@ -802,18 +382,18 @@ where
     }
 }
 
-impl<Data, VP> HasId for DiskAccessor<'_, Data, VP>
+impl<Data, ProviderFactory> HasId for DiskAccessor<'_, Data, ProviderFactory>
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
 {
     type Id = u32;
 }
 
-impl<Data, VP> DistancesUnordered for DiskAccessor<'_, Data, VP>
+impl<Data, ProviderFactory> DistancesUnordered for DiskAccessor<'_, Data, ProviderFactory>
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
 {
     type Error = ANNError;
 
@@ -832,7 +412,7 @@ where
 
             let mut ids = Vec::with_capacity(batch_size);
             let filter = self.flat_scan_filter;
-            let mut remaining = (0..self.provider.num_points as u32)
+            let mut remaining = (0..self.searcher.num_points as u32)
                 .filter(|id| filter.is_none_or(|filter| filter(id)));
 
             loop {
@@ -850,13 +430,13 @@ where
     }
 }
 
-impl<Data, VP> glue::SearchAccessor for DiskAccessor<'_, Data, VP>
+impl<Data, ProviderFactory> glue::SearchAccessor for DiskAccessor<'_, Data, ProviderFactory>
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
 {
-    async fn starting_points(&self) -> ANNResult<Vec<u32>> {
-        let start_vertex_id = self.provider.graph_header.metadata().medoid as u32;
+    async fn starting_points(&mut self) -> ANNResult<Vec<u32>> {
+        let start_vertex_id = self.searcher.graph_header.metadata().medoid as u32;
         Ok(vec![start_vertex_id])
     }
 
@@ -864,7 +444,7 @@ where
     where
         F: FnMut(Self::Id, f32) + Send,
     {
-        let start_vertex_id = self.provider.graph_header.metadata().medoid as u32;
+        let start_vertex_id = self.searcher.graph_header.metadata().medoid as u32;
         self.pq_distances(&[start_vertex_id], |dist, id| f(id, dist))
     }
 
@@ -880,7 +460,7 @@ where
         F: FnMut(Self::Id, f32) + Send,
     {
         let result = (|| {
-            let io_limit = self.provider.search_io_limit - self.io_tracker.io_count();
+            let io_limit = self.searcher.search_io_limit - self.io_count;
             let load_ids: Box<[_]> = ids.take(io_limit).collect();
 
             self.ensure_loaded(&load_ids)?;
@@ -906,53 +486,67 @@ where
     }
 
     fn terminate_early(&mut self) -> bool {
-        self.io_tracker.io_count() > self.provider.search_io_limit
+        self.io_count > self.searcher.search_io_limit
     }
 }
 
-impl<'a, Data, VP> DiskAccessor<'a, Data, VP>
+impl<'a, Data, ProviderFactory> DiskAccessor<'a, Data, ProviderFactory>
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
 {
-    fn new<ProviderFactory>(
-        provider: &'a DiskProvider<Data>,
+    fn new(
+        searcher: &'a DiskIndexSearcher<Data, ProviderFactory>,
         query: &'a [Data::VectorDataType],
-        strategy: &'a DiskSearchStrategy<'a, Data, ProviderFactory>,
-    ) -> ANNResult<Self>
-    where
-        ProviderFactory: VertexProviderFactory<Data, VertexProviderType = VP>,
-    {
-        let pq_points = provider.pq_data.pq_compressed_data().nrows();
-        if pq_points != provider.num_points {
-            return Err(diskann_error!(
-                ErrorKind::IndexError,
-                "PQ data contains {pq_points} points, expected {}",
-                provider.num_points,
-            ));
-        }
+        cache_indexed_vectors: bool,
+    ) -> ANNResult<Self> {
+        let mut scratch = searcher.acquire_scratch()?;
 
-        let scratch = DiskSearchScratch::pooled_for_query(
-            strategy.scratch_pool,
-            provider,
-            strategy.io_tracker,
-            query,
-            strategy.vertex_provider_factory,
-        )?;
+        let timer = Instant::now();
+        let query_f32 = Data::VectorDataType::as_f32(query).into_ann_result()?;
+        scratch
+            .pq_scratch
+            .prepare_query(&searcher.pq_data, searcher.metric, &query_f32)?;
+        let preprocess_time_us = timer.elapsed().as_micros() as u64;
 
         Ok(Self {
-            provider,
-            io_tracker: strategy.io_tracker,
+            searcher,
             scratch,
             query,
-            cache_indexed_vectors: strategy.cache_indexed_vectors,
+            io_time_us: 0,
+            preprocess_time_us,
+            io_count: 0,
+            cache_indexed_vectors,
             flat_scan_filter: None,
         })
     }
 
-    fn with_flat_scan_filter(mut self, filter: Option<IdFilter<'a>>) -> Self {
+    async fn flat_search<B>(
+        &mut self,
+        neighbors_before_reranking: usize,
+        filter: Option<IdFilter<'a>>,
+        output: &mut B,
+    ) -> ANNResult<graph::algorithms::SearchStats>
+    where
+        B: search_output_buffer::SearchOutputBuffer<
+                SearchPayload<Data::AssociatedDataType, Data::VectorDataType>,
+            > + Send,
+    {
+        let k = NonZeroUsize::new(neighbors_before_reranking).ok_or_else(|| {
+            diskann_error!(
+                ErrorKind::IndexError,
+                "flat search list size must be greater than zero",
+            )
+        })?;
         self.flat_scan_filter = filter;
-        self
+        let FlatSearchStats { cmps, result_count } =
+            flat_knn_search(self, k, Rerank, output).await?;
+        Ok(graph::algorithms::SearchStats {
+            cmps,
+            hops: 0,
+            result_count,
+            range_search_second_round: false,
+        })
     }
 
     fn ensure_loaded(&mut self, ids: &[u32]) -> Result<(), ANNError> {
@@ -962,15 +556,12 @@ where
         let scratch = &mut self.scratch;
         let timer = Instant::now();
         ensure_vertex_loaded(&mut scratch.vertex_provider, ids)?;
-        IOTracker::add_time(
-            &self.io_tracker.io_time_us,
-            timer.elapsed().as_micros() as u64,
-        );
-        self.io_tracker.add_io_count(ids.len());
+        self.io_time_us += timer.elapsed().as_micros() as u64;
+        self.io_count += ids.len();
         for id in ids {
             let vector = scratch.vertex_provider.get_vector(id)?;
             let distance = self
-                .provider
+                .searcher
                 .distance_comparer
                 .evaluate_similarity(self.query, vector);
             let associated_data = *scratch.vertex_provider.get_associated_data(id)?;
@@ -983,10 +574,10 @@ where
     }
 }
 
-impl<Data, VP> Drop for DiskAccessor<'_, Data, VP>
+impl<Data, ProviderFactory> Drop for DiskAccessor<'_, Data, ProviderFactory>
 where
     Data: GraphDataType<VectorIdType = u32>,
-    VP: VertexProvider<Data>,
+    ProviderFactory: VertexProviderFactory<Data>,
 {
     fn drop(&mut self) {
         self.scratch.distance_cache.clear();
@@ -1003,13 +594,32 @@ pub struct DiskIndexSearcher<
     Data: GraphDataType<VectorIdType = u32>,
     ProviderFactory: VertexProviderFactory<Data>,
 {
-    index: DiskANNIndex<DiskProvider<Data>>,
+    /// Holds the graph header information that contains metadata about disk-index file.
+    graph_header: GraphHeader,
+
+    /// Maximum graph degree derived from `graph_header`.
+    max_degree: usize,
+
+    // Full precision distance comparer used in post_process to reorder results.
+    distance_comparer: <Data::VectorDataType as VectorRepr>::Distance,
+
+    /// The PQ data used for quantization.
+    pq_data: Arc<PQData>,
+
+    /// The number of points in the graph.
+    num_points: usize,
+
+    /// Metric used for distance computation.
+    metric: Metric,
+
+    /// The number of IO operations that can be done in parallel.
+    search_io_limit: usize,
 
     /// The vertex provider factory is used to create the vertex provider for each search instance.
     vertex_provider_factory: ProviderFactory,
 
     /// Scratch pool for disk search operations that need allocations.
-    scratch_pool: Arc<ObjectPool<DiskSearchScratch<Data, ProviderFactory::VertexProviderType>>>,
+    scratch_pool: ObjectPool<DiskSearchScratch<Data, ProviderFactory::VertexProviderType>>,
 }
 
 #[derive(Debug)]
@@ -1065,13 +675,11 @@ where
     /// Create a new asynchronous disk searcher instance.
     ///
     /// # Arguments
-    /// * `num_threads` - The maximum number of threads to use.
     /// * `search_io_limit` - I/O operation limit.
     /// * `disk_index_reader` - The disk index reader.
     /// * `vertex_provider_factory` - The vertex provider factory.
     /// * `metric` - Distance metric used for vector similarity calculations.
     pub fn new(
-        num_threads: usize,
         search_io_limit: usize,
         disk_index_reader: &DiskIndexReader,
         vertex_provider_factory: ProviderFactory,
@@ -1079,142 +687,45 @@ where
     ) -> ANNResult<Self> {
         let graph_header = vertex_provider_factory.get_header()?;
         let metadata = graph_header.metadata();
-        let max_degree = graph_header.max_degree::<Data::VectorDataType>()? as u32;
-
-        let config = graph::config::Builder::new(
-            max_degree.into_usize(),
-            graph::config::MaxDegree::default_slack(),
-            1, // build-search-list-size
-            metric.into(),
-        )
-        .build()?;
-
-        debug!("Creating DiskIndexSearcher with index_config: {:?}", config);
-
-        let graph_header = vertex_provider_factory.get_header()?;
+        let num_points = metadata.num_pts.into_usize();
         let pq_data = disk_index_reader.get_pq_data();
-        let scratch_pool_args = DiskSearchScratchArgs {
-            graph_degree: graph_header.max_degree::<Data::VectorDataType>()?,
-            pq_dim: pq_data.get_dim(),
-            num_pq_chunks: pq_data.get_num_chunks(),
-            num_pq_centers: pq_data.get_num_centers(),
-            vertex_factory: &vertex_provider_factory,
-            graph_header: &graph_header,
-        };
-        let scratch_pool = Arc::new(ObjectPool::try_new(&scratch_pool_args, 0, None)?);
 
-        let disk_provider = DiskProvider::new(
-            disk_index_reader,
-            graph_header,
-            metric,
-            metadata.num_pts.into_usize(),
-            search_io_limit,
-        )?;
-
-        let index = DiskANNIndex::new(config, disk_provider, NonZeroUsize::new(num_threads));
-        Ok(Self {
-            index,
-            vertex_provider_factory,
-            scratch_pool,
-        })
-    }
-
-    fn search_strategy<'a>(
-        &'a self,
-        io_tracker: &'a IOTracker,
-        postprocess_filter: PostprocessStrategy<'a>,
-        cache_indexed_vectors: bool,
-    ) -> DiskSearchStrategy<'a, Data, ProviderFactory> {
-        DiskSearchStrategy {
-            io_tracker,
-            cache_indexed_vectors,
-            postprocess_filter,
-            vertex_provider_factory: &self.vertex_provider_factory,
-            scratch_pool: &self.scratch_pool,
-        }
-    }
-
-    /// Perform a brute-force linear scan of all points in the index, returning the
-    /// nearest neighbors that pass `vector_filter`.
-    ///
-    /// `vector_filter = None` scans every vector (recall baseline) and skips
-    /// the per-ID dyn-fn call entirely.
-    ///
-    /// The top `neighbors_before_reranking` candidates from the quantized scan will be
-    /// provided to full-precision reranking.
-    async fn flat_search<OB>(
-        &self,
-        strategy: &DiskSearchStrategy<'_, Data, ProviderFactory>,
-        query: &[Data::VectorDataType],
-        vector_filter: Option<&(dyn Fn(&u32) -> bool + Send + Sync)>,
-        neighbors_before_reranking: usize,
-        output: &mut OB,
-    ) -> ANNResult<graph::index::SearchStats>
-    where
-        OB: search_output_buffer::SearchOutputBuffer<
-                SearchPayload<Data::AssociatedDataType, Data::VectorDataType>,
-            > + Send,
-    {
-        let k = NonZeroUsize::new(neighbors_before_reranking).ok_or_else(|| {
-            diskann_error!(
+        let pq_points = pq_data.pq_compressed_data().nrows();
+        if pq_points != num_points {
+            return Err(diskann_error!(
                 ErrorKind::IndexError,
-                "flat search list size must be greater than zero",
-            )
-        })?;
-        let mut visitor = DiskAccessor::new(self.index.provider(), query, strategy)?
-            .with_flat_scan_filter(vector_filter);
-        let FlatSearchStats { cmps, result_count } = flat_knn_search(
-            &mut visitor,
-            k,
-            RerankAndFilter::new(PostprocessStrategy::AcceptAll),
-            query,
-            output,
-        )
-        .await?;
+                "PQ data contains {pq_points} points, expected {num_points}",
+            ));
+        }
 
-        Ok(graph::index::SearchStats {
-            cmps,
-            hops: 0,
-            result_count,
-            range_search_second_round: false,
+        let max_degree = graph_header.max_degree::<Data::VectorDataType>()?;
+        let distance_comparer = Data::VectorDataType::distance(metric, Some(metadata.dims));
+
+        Ok(Self {
+            graph_header,
+            max_degree,
+            distance_comparer,
+            pq_data,
+            num_points,
+            metric,
+            search_io_limit,
+            vertex_provider_factory,
+            scratch_pool: ObjectPool::with_capacity(None),
         })
     }
 
-    /// Run inline label-filtered graph search with optional adaptive-L sizing.
-    ///
-    /// Wraps `Knn` in an `InlineFilterSearch` that tracks matched candidates
-    /// during traversal. When `adaptive_l = Some(_)`, the beam (`l_search`)
-    /// is grown mid-query if the observed match specificity is low (see
-    /// `diskann::graph::search::AdaptiveL`).
-    ///
-    /// The label-provider trait object is built once in
-    /// `SearchMode::inline_filter` from a generic adapter, so each filter
-    /// evaluation costs exactly one indirect dispatch (through the
-    /// `&dyn QueryLabelProvider` boundary required by `labeled::Filtered`),
-    /// not two.
-    ///
-    /// Reuses the same `DiskAccessor` surface as the plain `Knn` graph path:
-    /// `start_point_distances` and `expand_beam`, both of which call
-    /// `pq_distances` internally.
-    async fn filter_search<'a, OB>(
+    fn acquire_scratch(
         &self,
-        strategy: DiskSearchStrategy<'a, Data, ProviderFactory>,
-        query: &[Data::VectorDataType],
-        knn: Knn,
-        label_provider: &(dyn QueryLabelProvider<u32> + 'a),
-        adaptive_l: Option<AdaptiveL>,
-        output: &mut OB,
-    ) -> ANNResult<graph::index::SearchStats>
-    where
-        OB: search_output_buffer::SearchOutputBuffer<
-                SearchPayload<Data::AssociatedDataType, Data::VectorDataType>,
-            > + Send,
+    ) -> ANNResult<PooledRef<'_, DiskSearchScratch<Data, ProviderFactory::VertexProviderType>>>
     {
-        let filtered_strategy = labeled::Filtered::new(strategy, label_provider);
-        let search = InlineFilterSearch::new(knn, adaptive_l);
-        self.index
-            .search(search, &filtered_strategy, &DefaultContext, query, output)
-            .await
+        self.scratch_pool.try_get_ref(&DiskSearchScratchArgs {
+            graph_degree: self.max_degree,
+            pq_dim: self.pq_data.get_dim(),
+            num_pq_chunks: self.pq_data.get_num_chunks(),
+            num_pq_centers: self.pq_data.get_num_centers(),
+            vertex_factory: &self.vertex_provider_factory,
+            graph_header: &self.graph_header,
+        })
     }
 
     /// Perform a search on the disk index.
@@ -1228,50 +739,30 @@ where
         mode: SearchMode<'a>,
     ) -> impl SendFuture<ANNResult<SearchResult<Data::AssociatedDataType>>> + 'a {
         async move {
-            let mut query_stats = QueryStatistics::default();
-            let mut indices = vec![0u32; return_list_size as usize];
-            let mut distances = vec![0f32; return_list_size as usize];
-            let mut associated_data =
-                vec![Data::AssociatedDataType::default(); return_list_size as usize];
-
-            if search_list_size < return_list_size {
-                return Err(diskann_error!(
-                    ErrorKind::IndexError,
-                    "search list size must be at least as large as the number of results requested",
-                ));
-            }
-
-            let stats = self
+            let (neighbors, stats) = self
                 .search_internal(
                     query,
                     return_list_size as usize,
                     search_list_size,
                     beam_width,
-                    &mut query_stats,
-                    &mut indices,
-                    &mut distances,
-                    &mut associated_data,
-                    None,
+                    false,
                     &mode,
                 )
                 .await?;
 
-            let mut search_result = SearchResult {
-                results: Vec::with_capacity(return_list_size as usize),
-                stats,
-            };
+            let results = neighbors
+                .into_iter()
+                .map(|neighbor| {
+                    let ((vertex_id, data, _), distance) = neighbor.as_tuple();
+                    SearchResultItem {
+                        vertex_id,
+                        distance,
+                        data,
+                    }
+                })
+                .collect();
 
-            for ((vertex_id, distance), associated_data) in
-                indices.into_iter().zip(distances).zip(associated_data)
-            {
-                search_result.results.push(SearchResultItem {
-                    vertex_id,
-                    distance,
-                    data: associated_data,
-                });
-            }
-
-            Ok(search_result)
+            Ok(SearchResult { results, stats })
         }
     }
 
@@ -1290,37 +781,22 @@ where
         ANNResult<SearchResultWithVectors<Data::AssociatedDataType, Data::VectorDataType>>,
     > + 'a {
         async move {
-            let result_count = return_list_size as usize;
-            let mut query_stats = QueryStatistics::default();
-            let mut indices = vec![0u32; result_count];
-            let mut distances = vec![0f32; result_count];
-            let mut associated_data = vec![Data::AssociatedDataType::default(); result_count];
-            let mut indexed_vectors = std::iter::repeat_with(|| None)
-                .take(result_count)
-                .collect::<Vec<_>>();
-
-            let stats = self
+            let (neighbors, stats) = self
                 .search_internal(
                     query,
-                    result_count,
+                    return_list_size as usize,
                     search_list_size,
                     beam_width,
-                    &mut query_stats,
-                    &mut indices,
-                    &mut distances,
-                    &mut associated_data,
-                    Some(&mut indexed_vectors),
+                    true,
                     &mode,
                 )
                 .await?;
 
-            let results = indices
+            let results = neighbors
                 .into_iter()
-                .zip(distances)
-                .zip(associated_data)
-                .zip(indexed_vectors)
                 .take(stats.result_count as usize)
-                .map(|(((vertex_id, distance), data), indexed_vector)| {
+                .map(|neighbor| {
+                    let ((vertex_id, data, indexed_vector), distance) = neighbor.as_tuple();
                     Ok(SearchResultItemWithIndexedVector {
                         vertex_id,
                         data,
@@ -1339,20 +815,18 @@ where
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     async fn search_internal(
         &self,
         query: &[Data::VectorDataType],
         k_value: usize,
         search_list_size: u32,
         beam_width: Option<usize>,
-        query_stats: &mut QueryStatistics,
-        indices: &mut [u32],
-        distances: &mut [f32],
-        associated_data: &mut [Data::AssociatedDataType],
-        indexed_vectors: IndexedVectorOutput<'_, Data::VectorDataType>,
+        cache_indexed_vectors: bool,
         mode: &SearchMode<'_>,
-    ) -> ANNResult<SearchResultStats> {
+    ) -> ANNResult<(
+        Vec<Neighbor<SearchPayload<Data::AssociatedDataType, Data::VectorDataType>>>,
+        SearchResultStats,
+    )> {
         let l = search_list_size as usize;
 
         if l < k_value {
@@ -1362,125 +836,102 @@ where
             ));
         }
 
-        let cache_indexed_vectors = indexed_vectors.is_some();
-        let mut result_output_buffer = SearchOutput::new(
-            &mut indices[..k_value],
-            &mut distances[..k_value],
-            &mut associated_data[..k_value],
-            indexed_vectors.map(|vectors| &mut vectors[..k_value]),
-        )?;
+        let mut neighbors = vec![Neighbor::default(); k_value];
+        let mut result_output_buffer = BackInserter::new(&mut neighbors);
 
         let timer = Instant::now();
+        let (stats, io_time_us, query_pq_preprocess_time_us, io_count) = {
+            let mut accessor = DiskAccessor::new(self, query, cache_indexed_vectors)?;
 
-        let io_tracker = IOTracker::default();
+            // * `FlatScan`     — `flat_search` filters the scan iterator at
+            //                    construction; non-matching IDs never enter `best`.
+            // * `Graph`        — plain greedy traversal doesn't consult any predicate;
+            //                    if a predicate is set, `FilterCandidates` filters out
+            //                    non-matching nodes before `Rerank`.
+            // * `InlineFilter` — `labeled::FilteredAccessor` + `InlineFilterSearch`
+            //                    only forward `Accept` nodes into `matched_results`;
+            //                    no filtering in post-process.
+            // * `DiverseGraph` — `FilterCandidates` + `DeterminantDiversity` run as
+            //                    the post-processor over the L candidate pool.
+            let stats = match mode {
+                SearchMode::FlatScan { filter } => {
+                    accessor
+                        .flat_search(l, filter.as_deref(), &mut result_output_buffer)
+                        .await?
+                }
+                SearchMode::Graph { filter } => {
+                    let knn_search = Knn::new(l, beam_width)?;
+                    let post_process =
+                        glue::Pipeline::new(FilterCandidates(filter.as_deref()), Rerank);
 
-        // * `FlatScan`     — `flat_search` filters the scan iterator at
-        //                    construction; non-matching IDs never enter `best`.
-        // * `Graph`        — plain greedy traversal doesn't consult any predicate;
-        //                    if a predicate is set, `RerankAndFilter` filters out
-        //                    non-matching nodes at rerank time.
-        // * `InlineFilter` — `InlineFilterSearch` only forwards `Accept` nodes
-        //                    into `matched_results`; no filtering in post-process.
-        // * `DiverseGraph` — `index.search_with` runs `DeterminantDiversityAndFilter`
-        //                    as the post-processor over the L candidate pool.
-        let stats = match mode {
-            SearchMode::FlatScan { filter } => {
-                let strategy = self.search_strategy(
-                    &io_tracker,
-                    PostprocessStrategy::AcceptAll,
-                    cache_indexed_vectors,
-                );
-                self.flat_search(
-                    &strategy,
-                    query,
-                    filter.as_deref(),
-                    l,
-                    &mut result_output_buffer,
-                )
-                .await?
-            }
-            SearchMode::Graph { filter } => {
-                let strategy = self.search_strategy(
-                    &io_tracker,
-                    filter
-                        .as_deref()
-                        .map_or(PostprocessStrategy::AcceptAll, PostprocessStrategy::Apply),
-                    cache_indexed_vectors,
-                );
-                let knn_search = Knn::new(l, beam_width)
-                    .map_err(|e| diskann_error!(ErrorKind::IndexError, e))?;
-                self.index
-                    .search(
+                    graph::search::Search::search(
                         knn_search,
-                        &strategy,
-                        &DefaultContext,
-                        query,
+                        &mut accessor,
+                        post_process,
                         &mut result_output_buffer,
                     )
                     .await?
-            }
-            SearchMode::InlineFilter { filter, adaptive_l } => {
-                // Strategy is passed by value into `filter_search` so that the
-                // `labeled::Filtered` wrapper can own it; `io_tracker` keeps
-                // its counters reachable from this scope.
-                let strategy = self.search_strategy(
-                    &io_tracker,
-                    PostprocessStrategy::AcceptAll,
-                    cache_indexed_vectors,
-                );
-                let knn_search = Knn::new(l, beam_width)?;
-                self.filter_search(
-                    strategy,
-                    query,
-                    knn_search,
-                    filter.as_ref(),
-                    adaptive_l.clone(),
-                    &mut result_output_buffer,
-                )
-                .await?
-            }
-            SearchMode::DiverseGraph { filter, params } => {
-                // Strategy installs the filter so `RerankAndFilter` would also
-                // honor it, but the active post-processor here is the
-                // diversity selector built from `DiskSearchPostProcessor`.
-                let postprocess_config = filter
-                    .as_deref()
-                    .map_or(PostprocessStrategy::AcceptAll, PostprocessStrategy::Apply);
-                let strategy =
-                    self.search_strategy(&io_tracker, postprocess_config, cache_indexed_vectors);
-                let knn_search = Knn::new(l, beam_width)?;
-                let processor = DiskSearchPostProcessor::DeterminantDiversity(
-                    DeterminantDiversityAndFilter::new(postprocess_config, *params),
-                );
-                self.index
-                    .search_with(
+                }
+                SearchMode::InlineFilter { filter, adaptive_l } => {
+                    let knn_search = Knn::new(l, beam_width)?;
+                    let mut filtered = labeled::FilteredAccessor::new(accessor, filter.as_ref());
+                    let search = InlineFilterSearch::new(knn_search, adaptive_l.clone());
+                    let post_processor = glue::Pipeline::new(labeled::Unfiltered, Rerank);
+                    let stats = graph::search::FilteredSearch::filtered_search(
+                        search,
+                        &mut filtered,
+                        post_processor,
+                        &mut result_output_buffer,
+                    )
+                    .await?;
+                    accessor = filtered.into_inner();
+                    stats
+                }
+                SearchMode::DiverseGraph { filter, params } => {
+                    let knn_search = Knn::new(l, beam_width)?;
+                    let processor = glue::Pipeline::new(
+                        FilterCandidates(filter.as_deref()),
+                        DeterminantDiversity(*params),
+                    );
+
+                    graph::search::Search::search(
                         knn_search,
-                        &strategy,
+                        &mut accessor,
                         processor,
-                        &DefaultContext,
-                        query,
                         &mut result_output_buffer,
                     )
                     .await?
-            }
-        };
-        query_stats.total_comparisons = stats.cmps;
-        query_stats.search_hops = stats.hops;
+                }
+            };
 
-        query_stats.total_execution_time_us = timer.elapsed().as_micros();
-        query_stats.io_time_us = IOTracker::time(&io_tracker.io_time_us) as u128;
-        query_stats.total_io_operations = io_tracker.io_count() as u32;
-        query_stats.total_vertices_loaded = io_tracker.io_count() as u32;
-        query_stats.query_pq_preprocess_time_us =
-            IOTracker::time(&io_tracker.preprocess_time_us) as u128;
-        query_stats.cpu_time_us = query_stats.total_execution_time_us
-            - query_stats.io_time_us
-            - query_stats.query_pq_preprocess_time_us;
-        Ok(SearchResultStats {
-            cmps: query_stats.total_comparisons,
-            result_count: stats.result_count,
-            query_statistics: query_stats.clone(),
-        })
+            (
+                stats,
+                accessor.io_time_us as u128,
+                accessor.preprocess_time_us as u128,
+                accessor.io_count as u32,
+            )
+        };
+
+        let total_execution_time_us = timer.elapsed().as_micros();
+        let query_statistics = QueryStatistics {
+            total_execution_time_us,
+            io_time_us,
+            cpu_time_us: total_execution_time_us - io_time_us - query_pq_preprocess_time_us,
+            query_pq_preprocess_time_us,
+            total_io_operations: io_count,
+            comparisons_saved: 0,
+            total_comparisons: stats.cmps,
+            total_vertices_loaded: io_count,
+            search_hops: stats.hops,
+        };
+        Ok((
+            neighbors,
+            SearchResultStats {
+                cmps: query_statistics.total_comparisons,
+                result_count: stats.result_count,
+                query_statistics,
+            },
+        ))
     }
 }
 
@@ -1502,13 +953,15 @@ fn ensure_vertex_loaded<Data: GraphDataType, V: VertexProvider<Data>>(
 
 #[cfg(test)]
 mod disk_provider_tests {
+    use std::sync::atomic::AtomicUsize;
+
     use crate::test_utils::{GraphDataF32VectorU32Data, GraphDataF32VectorUnitData};
     use diskann::{
-        graph::search::{Knn, record::VisitedSearchRecord},
+        graph::search::{Knn, filtered::AdaptiveL, record::VisitedSearchRecord},
         utils::IntoUsize,
     };
     use diskann_providers::storage::{
-        DynWriteProvider, StorageReadProvider, VirtualStorageProvider,
+        DynWriteProvider, StorageReadProvider, VirtualStorageProvider, get_disk_index_file,
     };
     use diskann_providers::utils::{PQPathNames, ParallelIteratorInPool, create_thread_pool};
     use diskann_utils::{
@@ -1524,9 +977,9 @@ mod disk_provider_tests {
     use super::*;
     use crate::{
         build::builder::core::disk_index_builder_tests::{IndexBuildFixture, TestParams},
+        data_model::CachingStrategy,
         error::{ErrorKind, error_kind},
         search::provider::aligned_file_reader::VirtualAlignedReaderFactory,
-        utils::QueryStatistics,
     };
 
     const TEST_INDEX_PREFIX_128DIM: &str =
@@ -1574,7 +1027,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 5,
                 pq_pivot_file_path: TEST_PQ_PIVOT_100DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_100DIM,
                 index_path: TEST_INDEX_100DIM,
@@ -1617,7 +1069,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 5,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -1680,7 +1131,6 @@ mod disk_provider_tests {
         {
             let search_engine = create_disk_index_searcher::<GraphDataF32VectorU32Data>(
                 CreateDiskIndexSearcherParams {
-                    max_thread_num: 5,
                     pq_pivot_file_path: format!("{}_pq_pivots.bin", index_path_prefix).as_str(),
                     pq_compressed_file_path: format!("{}_pq_compressed.bin", index_path_prefix)
                         .as_str(),
@@ -1735,7 +1185,6 @@ mod disk_provider_tests {
     }
 
     struct CreateDiskIndexSearcherParams<'a> {
-        max_thread_num: usize,
         pq_pivot_file_path: &'a str,
         pq_compressed_file_path: &'a str,
         index_path: &'a str,
@@ -1747,7 +1196,6 @@ mod disk_provider_tests {
     impl Default for CreateDiskIndexSearcherParams<'_> {
         fn default() -> Self {
             Self {
-                max_thread_num: 1,
                 pq_pivot_file_path: "",
                 pq_compressed_file_path: "",
                 index_path: "",
@@ -1788,7 +1236,6 @@ mod disk_provider_tests {
         .unwrap();
 
         DiskIndexSearcher::<Data, DiskVertexProviderFactory<Data, _>>::new(
-            params.max_thread_num,
             params.io_limit,
             &disk_index_reader,
             vertex_provider_factory,
@@ -2033,10 +1480,8 @@ mod disk_provider_tests {
     #[tokio::test]
     async fn test_disk_search_invalid_input() {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
-        let ctx = &DefaultContext;
 
         let params = CreateDiskIndexSearcherParams {
-            max_thread_num: 5,
             pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
             pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
             index_path: TEST_INDEX_128DIM,
@@ -2066,45 +1511,11 @@ mod disk_provider_tests {
         let search_engine =
             create_disk_index_searcher::<GraphDataF32VectorU32Data>(params, &storage_provider);
 
-        // minor validation tests to improve code coverage
-        assert_eq!(
-            search_engine
-                .index
-                .data_provider
-                .to_internal_id(ctx, &0)
-                .unwrap(),
-            0
-        );
-
-        let provider_max_degree = search_engine
-            .index
-            .data_provider
-            .graph_header
-            .max_degree::<<GraphDataF32VectorU32Data as GraphDataType>::VectorDataType>()
-            .unwrap();
-        let index_max_degree = search_engine.index.config.pruned_degree().get();
-        assert_eq!(provider_max_degree, index_max_degree);
-
         let query = vec![0f32; 128];
-        let mut query_stats = QueryStatistics::default();
-        let mut indices = vec![0u32; 10];
-        let mut distances = vec![0f32; 10];
-        let mut associated_data = vec![0u32; 10];
 
         // Set L: {} to a value of at least K:
         let result = search_engine
-            .search_internal(
-                &query,
-                10,
-                10 - 1,
-                None,
-                &mut query_stats,
-                &mut indices,
-                &mut distances,
-                &mut associated_data,
-                None,
-                &SearchMode::graph(),
-            )
+            .search_internal(&query, 10, 10 - 1, None, false, &SearchMode::graph())
             .await;
 
         assert!(result.is_err());
@@ -2117,7 +1528,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2167,7 +1577,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED,
                 index_path: TEST_INDEX,
@@ -2177,32 +1586,25 @@ mod disk_provider_tests {
             &storage_provider,
         );
 
-        let query_vector: [f32; 128] = [1f32; 128];
+        let query_vector: &[f32] = &[1f32; 128];
         let k = 10;
-        let mut indices = vec![0u32; k];
-        let mut distances = vec![0f32; k];
-        let mut associated_data = vec![(); k];
-
-        let mut result_output_buffer =
-            SearchOutput::new(&mut indices, &mut distances, &mut associated_data, None).unwrap();
-        let io_tracker = IOTracker::default();
-        let strategy =
-            search_engine.search_strategy(&io_tracker, PostprocessStrategy::AcceptAll, false);
+        let mut results = vec![Neighbor::default(); k];
+        let mut result_output_buffer = BackInserter::new(&mut results);
         let mut search_record = VisitedSearchRecord::new(0);
         let search_params = Knn::new(10, Some(4)).unwrap();
         let recorded_search =
             diskann::graph::search::RecordedKnn::new(search_params, &mut search_record);
-        search_engine
-            .index
-            .search(
-                recorded_search,
-                &strategy,
-                &DefaultContext,
-                query_vector.as_slice(),
-                &mut result_output_buffer,
-            )
-            .await
-            .unwrap();
+
+        let mut accessor = DiskAccessor::new(&search_engine, query_vector, false).unwrap();
+
+        graph::search::Search::search(
+            recorded_search,
+            &mut accessor,
+            Rerank,
+            &mut result_output_buffer,
+        )
+        .await
+        .unwrap();
 
         let ids = search_record
             .visited
@@ -2219,7 +1621,7 @@ mod disk_provider_tests {
         let search_list_size = 10;
         let result = search_engine
             .search(
-                &query_vector,
+                query_vector,
                 k as u32,
                 search_list_size,
                 Some(4),
@@ -2233,6 +1635,7 @@ mod disk_provider_tests {
             k,
             "Expected result count to match"
         );
+        let indices: Vec<u32> = results.into_iter().map(|item| item.id().0).collect();
         assert_eq!(
             indices,
             vec![152, 72, 170, 118, 87, 165, 79, 141, 108, 86],
@@ -2245,7 +1648,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED,
                 index_path: TEST_INDEX,
@@ -2393,7 +1795,7 @@ mod disk_provider_tests {
                 self.attributes.insert(id, attribute);
             }
         }
-        impl diskann::provider::HasId for TestAttributeProvider {
+        impl diskann::HasId for TestAttributeProvider {
             type Id = u32;
         }
 
@@ -2409,7 +1811,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED,
                 index_path: TEST_INDEX,
@@ -2433,15 +1834,8 @@ mod disk_provider_tests {
         let attribute_provider = std::sync::Arc::new(attribute_provider);
 
         let original_k = 10;
-        let mut indices = vec![0u32; original_k];
-        let mut distances = vec![0f32; original_k];
-        let mut associated_data = vec![(); original_k];
-
-        let mut result_output_buffer =
-            SearchOutput::new(&mut indices, &mut distances, &mut associated_data, None).unwrap();
-        let io_tracker = IOTracker::default();
-        let strategy =
-            search_engine.search_strategy(&io_tracker, PostprocessStrategy::AcceptAll, false);
+        let mut results = vec![Neighbor::default(); original_k];
+        let mut result_output_buffer = BackInserter::new(&mut results);
 
         // Create diverse search parameters with attribute provider
         let diverse_params = DiverseSearchParams::new(
@@ -2456,17 +1850,17 @@ mod disk_provider_tests {
 
         let diverse_search =
             diskann::graph::search::Diverse::new(search_params, diverse_params).unwrap();
-        let stats = search_engine
-            .index
-            .search(
-                diverse_search,
-                &strategy,
-                &DefaultContext,
-                query_vector.as_slice(),
-                &mut result_output_buffer,
-            )
-            .await
-            .unwrap();
+
+        let mut accessor = DiskAccessor::new(&search_engine, &query_vector, false).unwrap();
+
+        let stats = <_ as diskann::graph::search::Search<_>>::search(
+            diverse_search,
+            &mut accessor,
+            Rerank,
+            &mut result_output_buffer,
+        )
+        .await
+        .unwrap();
 
         // Verify that search was performed and returned some results
         assert!(
@@ -2485,29 +1879,24 @@ mod disk_provider_tests {
         .unwrap();
 
         // Test diverse search using the search API
-        let mut indices2 = vec![0u32; original_k];
-        let mut distances2 = vec![0f32; original_k];
-        let mut associated_data2 = vec![(); original_k];
-        let mut result_output_buffer2 =
-            SearchOutput::new(&mut indices2, &mut distances2, &mut associated_data2, None).unwrap();
-        let io_tracker2 = IOTracker::default();
-        let strategy2 =
-            search_engine.search_strategy(&io_tracker2, PostprocessStrategy::AcceptAll, false);
-        let search_params2 = Knn::new(search_list_size as usize, None).unwrap();
+        let mut results2 = vec![Neighbor::default(); original_k];
+        let mut result_output_buffer2 = BackInserter::new(&mut results2);
 
+        let search_params2 = Knn::new(search_list_size as usize, None).unwrap();
         let diverse_search2 =
             diskann::graph::search::Diverse::new(search_params2, diverse_params).unwrap();
-        let stats = search_engine
-            .index
-            .search(
-                diverse_search2,
-                &strategy2,
-                &DefaultContext,
-                query_vector.as_slice(),
-                &mut result_output_buffer2,
-            )
-            .await
-            .unwrap();
+
+        let mut accessor = DiskAccessor::new(&search_engine, &query_vector, false).unwrap();
+
+        let stats = <_ as diskann::graph::search::Search<_>>::search(
+            diverse_search2,
+            &mut accessor,
+            Rerank,
+            &mut result_output_buffer2,
+        )
+        .await
+        .unwrap();
+        let results2 = &results2[..stats.result_count as usize];
 
         // Verify results
         assert!(
@@ -2533,27 +1922,29 @@ mod disk_provider_tests {
         println!("Total results: {}\n", stats.result_count);
         println!("{:<10} {:<15} {:<10}", "Vertex ID", "Distance", "Label");
         println!("{}", "-".repeat(35));
-        for i in 0..stats.result_count as usize {
-            let attribute_value = attribute_provider.get(indices2[i]).unwrap_or(0);
+        for item in results2 {
+            let attribute_value = attribute_provider.get(item.id().0).unwrap_or(0);
             println!(
                 "{:<10} {:<15.2} {:<10}",
-                indices2[i], distances2[i], attribute_value
+                item.id().0,
+                item.distance(),
+                attribute_value
             );
         }
 
         // Verify that distances are non-negative and sorted
-        for i in 0..(stats.result_count as usize).saturating_sub(1) {
-            assert!(distances2[i] >= 0.0, "Expected non-negative distance");
+        for pair in results2.windows(2) {
+            assert!(*pair[0].distance() >= 0.0, "Expected non-negative distance");
             assert!(
-                distances2[i] <= distances2[i + 1],
+                pair[0].distance() <= pair[1].distance(),
                 "Expected distances to be sorted in ascending order"
             );
         }
 
         // Verify diversity: Check that we have diverse attribute values in the results
         let mut attribute_counts = HashMap::new();
-        for item in indices2.iter().take(stats.result_count as usize) {
-            if let Some(attribute_value) = attribute_provider.get(*item) {
+        for item in results2 {
+            if let Some(attribute_value) = attribute_provider.get(item.id().0) {
                 *attribute_counts.entry(attribute_value).or_insert(0) += 1;
             }
         }
@@ -2678,7 +2069,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 5,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2749,7 +2139,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2807,7 +2196,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2843,7 +2231,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2903,7 +2290,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -2955,7 +2341,6 @@ mod disk_provider_tests {
         let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT_128DIM,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED_128DIM,
                 index_path: TEST_INDEX_128DIM,
@@ -3027,7 +2412,6 @@ mod disk_provider_tests {
 
         let search_engine = create_disk_index_searcher::<GraphDataF32VectorUnitData>(
             CreateDiskIndexSearcherParams {
-                max_thread_num: 1,
                 pq_pivot_file_path: TEST_PQ_PIVOT,
                 pq_compressed_file_path: TEST_PQ_COMPRESSED,
                 index_path: TEST_INDEX,
@@ -3037,48 +2421,39 @@ mod disk_provider_tests {
             },
             &storage_provider,
         );
-        let query_vector: [f32; 128] = [1f32; 128];
+        let query_vector: &[f32] = &[1f32; 128];
 
         let k = 10;
-        let mut indices = vec![0u32; k];
-        let mut distances = vec![0f32; k];
-        let mut associated_data = vec![(); k];
-
-        let mut result_output_buffer =
-            SearchOutput::new(&mut indices, &mut distances, &mut associated_data, None).unwrap();
-
-        let io_tracker = IOTracker::default();
-        let strategy =
-            search_engine.search_strategy(&io_tracker, PostprocessStrategy::AcceptAll, false);
+        let mut results = vec![Neighbor::default(); k];
+        let mut result_output_buffer = BackInserter::new(&mut results);
 
         let mut search_record = VisitedSearchRecord::new(0);
         let search_params = Knn::new(10, Some(4)).unwrap();
         let recorded_search =
             diskann::graph::search::RecordedKnn::new(search_params, &mut search_record);
-        search_engine
-            .index
-            .search(
-                recorded_search,
-                &strategy,
-                &DefaultContext,
-                query_vector.as_slice(),
-                &mut result_output_buffer,
-            )
-            .await
-            .unwrap();
+
+        let mut accessor = DiskAccessor::new(&search_engine, query_vector, false).unwrap();
+        <_ as graph::search::Search<_>>::search(
+            recorded_search,
+            &mut accessor,
+            Rerank,
+            &mut result_output_buffer,
+        )
+        .await
+        .unwrap();
+
         let visited_ids = search_record
             .visited
             .iter()
             .map(|n| *n.id())
             .collect::<Vec<_>>();
 
-        let query_stats = strategy.io_tracker;
-        //Verify the IO limit was respected
+        // Verify the IO limit was respected
         assert!(
-            query_stats.io_count() <= io_limit,
+            accessor.io_count <= io_limit,
             "Expected IO operations to be <= {}, but got {}",
             io_limit,
-            query_stats.io_count()
+            accessor.io_count
         );
 
         const EXPECTED_NODES: [u32; 17] = [

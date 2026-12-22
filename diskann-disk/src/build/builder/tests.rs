@@ -233,9 +233,7 @@ mod disk_index_build_tests {
     //////////////////////////////
 
     #[rstest]
-    pub fn test_disk_minmax_index_builder(
-        #[values(false, true)] use_sharded_build: bool,
-    ) -> anyhow::Result<()> {
+    pub fn test_disk_minmax_index_builder(#[values(false, true)] use_sharded_build: bool) {
         const DATA_FILE: &str = "/sift/siftsmall_learn_256pts_minmax.fbin";
         let index_path_prefix = "/disk_index_build/test_minmax_disk_index_build".to_string();
         let params = TestParams {
@@ -252,7 +250,6 @@ mod disk_index_build_tests {
             32,
             |fixture| fixture.build::<GraphDataMinMaxVectorUnitData>(),
         );
-        Ok(())
     }
 
     // With 256 points, `p_samp = 0.05` gives 13 leaders, so the fanout-10

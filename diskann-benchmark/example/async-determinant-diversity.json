@@ -16,9 +16,7 @@
           "alpha": 1.2,
           "backedge_ratio": 1.0,
           "num_threads": 1,
-          "start_point_strategy": "medoid",
-          "num_insert_attempts": 1,
-          "saturate_inserts": false
+          "start_point_strategy": "medoid"
         },
         "search_phase": {
           "search-type": "topk-determinant-diversity",

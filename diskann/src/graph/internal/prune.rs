@@ -9,7 +9,7 @@ use crate::{
     ANNError, error,
     graph::{AdjacencyList, config::PruneKind, internal::SortedNeighbors},
     neighbor::Neighbor,
-    utils::{IntoUsize, VectorId},
+    utils::IntoUsize,
 };
 
 /// Options provided to prune. See the field-level documentation for more details.
@@ -30,19 +30,13 @@ pub(crate) struct Options {
 /// The actual object passed to the pruning algorithms is [`Context`], which allows
 /// sub-fields to be over-written as needed with local state if that is available instead.
 #[derive(Debug)]
-pub(crate) struct Scratch<I>
-where
-    I: VectorId,
-{
+pub(crate) struct Scratch<I> {
     pub(in crate::graph) pool: Vec<Neighbor<I>>,
     pub(in crate::graph) states: Vec<State>,
     pub(in crate::graph) neighbors: AdjacencyList<I>,
 }
 
-impl<I> Scratch<I>
-where
-    I: VectorId,
-{
+impl<I> Scratch<I> {
     /// Create a new empty scratch space.
     ///
     /// This function should not allocate.
@@ -67,10 +61,7 @@ where
 
 /// Arguments passed to the lowest-level pruning algorithm.
 #[derive(Debug)]
-pub(crate) struct Context<'ctx, I>
-where
-    I: VectorId,
-{
+pub(crate) struct Context<'ctx, I> {
     /// Input: The list of candidates to prune.
     pub(in crate::graph) pool: SortedNeighbors<'ctx, I>,
     /// Scratch: State tracking for prune.
@@ -253,14 +244,12 @@ where
 }
 
 #[derive(Debug, Clone, Copy, Error)]
-#[error("retrieval of main vector id {} failed during prune aggregation", self.0)]
-pub(crate) struct FailedVectorRetrieval<I>(I)
-where
-    I: VectorId;
+#[error("retrieval of main vector id {0:?} failed during prune aggregation")]
+pub(crate) struct FailedVectorRetrieval<I>(I);
 
 impl<I> error::TransientError<ANNError> for FailedVectorRetrieval<I>
 where
-    I: VectorId,
+    I: std::fmt::Debug + Send + Sync + 'static,
 {
     fn acknowledge<D>(self, _why: D)
     where
@@ -278,35 +267,26 @@ where
     }
 }
 
-/// Failure condition for [`crate::graph::DiskANNIndex::robust_prune_list`].
+/// Failure condition for `robust_prune_list`.
 ///
 /// It's currently possible for retrieval of the id being pruned to fail due to a transient
 /// error. We do not always want to escalate this as a hard error, and thus provide an
 /// option for transient error handling.
 #[derive(Debug)]
-pub(crate) enum ListError<I>
-where
-    I: VectorId,
-{
+pub(crate) enum ListError<I> {
     /// A potentially transient error.
     FailedVectorRetrieval(FailedVectorRetrieval<I>),
     /// A critical error.
     Other(ANNError),
 }
 
-impl<I> ListError<I>
-where
-    I: VectorId,
-{
+impl<I> ListError<I> {
     pub(in crate::graph) fn failed_retrieval(id: I) -> Self {
         Self::FailedVectorRetrieval(FailedVectorRetrieval(id))
     }
 }
 
-impl<I> From<ANNError> for ListError<I>
-where
-    I: VectorId,
-{
+impl<I> From<ANNError> for ListError<I> {
     fn from(err: ANNError) -> Self {
         Self::Other(err)
     }
@@ -314,7 +294,7 @@ where
 
 impl<I> error::ToRanked for ListError<I>
 where
-    I: VectorId,
+    I: std::fmt::Debug + Send + Sync + 'static,
 {
     type Transient = FailedVectorRetrieval<I>;
     type Error = ANNError;

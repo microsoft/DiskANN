@@ -9,7 +9,7 @@
 //!
 //! The purpose of this crate is to create abstractions and implementations for benchmarking
 //! DiskANN vector indexing operations. We try to facilitate infrastructure that can be
-//! shared across a range of [`diskann::provider::DataProvider`]s with stable APIs to enable
+//! shared across a range of [`diskann::graph::compat::DataProvider`]s with stable APIs to enable
 //!
 //! * A tight benchmarking loop for developers performing performance optimization.
 //! * Creating standalone binaries for CI benchmarking jobs.
@@ -18,16 +18,16 @@
 //! # Algorithms
 //!
 //! - [`build`]: Tools for running parallelized index builds.
-//!   - [`build::graph`]: Built-in utilities for working with [`diskann::graph::DiskANNIndex`].
+//!   - [`build::graph`]: Built-in utilities for working with [`diskann::graph::compat::DiskANNIndex`].
 //!
 //! - [`search`]: Tools for running parallelized search operations.
-//!   - [`search::graph`]: Built-in utilities for working with [`diskann::graph::DiskANNIndex`].
+//!   - [`search::graph`]: Built-in utilities for working with [`diskann::graph::compat::DiskANNIndex`].
 //!
 //! - [`streaming`]: Tools for running streaming workloads consisting of inserts, deletes,
 //!   replaces, searches, etc.
 //!   - [`streaming::executors`]: Built-in [`streaming::Executor`]s for dynamic operations.
 //!     - [`streaming::executors::bigann`]: BigANN style runbook support.
-//!   - [`streaming::graph`]: Built-in utilities for working with [`diskann::graph::DiskANNIndex`].
+//!   - [`streaming::graph`]: Built-in utilities for working with [`diskann::graph::compat::DiskANNIndex`].
 //!
 //! # Tools
 //!
@@ -55,7 +55,7 @@ pub mod streaming;
 
 // Rayon utilities
 #[cfg(feature = "sync")]
-mod rayon;
+pub mod rayon;
 
 /// # Notes on Testing
 ///
@@ -71,27 +71,6 @@ mod rayon;
 /// set.
 #[cfg(all(test, feature = "bigann"))]
 mod ux {
-    const ENV_VAR: &str = "DISKANN_TEST";
-
-    /// Check if we should overwrite expected files.
-    pub(crate) fn should_overwrite() -> bool {
-        match std::env::var(ENV_VAR) {
-            Ok(v) if v == "overwrite" => true,
-            Ok(v) => panic!(
-                "Unknown value for {}: \"{}\". Expected \"overwrite\"",
-                ENV_VAR, v
-            ),
-            Err(std::env::VarError::NotPresent) => false,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                panic!("Value for {} is not unicode", ENV_VAR)
-            }
-        }
-    }
-
-    pub(crate) fn help() -> String {
-        format!("{}=overwrite", ENV_VAR)
-    }
-
     pub(crate) fn test_dir() -> std::path::PathBuf {
         let manifest: &std::path::Path = env!("CARGO_MANIFEST_DIR").as_ref();
         manifest.join("tests")

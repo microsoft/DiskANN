@@ -539,9 +539,9 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use crate::{registry, test::TestConfig, ux};
+    use diskann_utils::testing::should_overwrite_baselines;
 
-    const ENV: &str = "DISKANN_TEST";
+    use crate::{registry, test::TestConfig, ux};
 
     // Expected I/O files.
     const STDIN: &str = "stdin.txt";
@@ -573,29 +573,6 @@ mod tests {
         }
     }
 
-    // Check if `DISKANN_TEST=overwrite` is configured. Return `true` if so - otherwise
-    // return `false`.
-    //
-    // If `DISKANN_TEST` is set but its value is not `overwrite` - panic.
-    fn overwrite() -> bool {
-        match std::env::var(ENV) {
-            Ok(v) => {
-                if v == "overwrite" {
-                    true
-                } else {
-                    panic!(
-                        "Unknown value for {}: \"{}\". Expected \"overwrite\"",
-                        ENV, v
-                    );
-                }
-            }
-            Err(std::env::VarError::NotPresent) => false,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                panic!("Value for {} is not unicode", ENV);
-            }
-        }
-    }
-
     // Test Runner
     struct Test {
         dir: PathBuf,
@@ -606,7 +583,7 @@ mod tests {
         fn new(dir: &Path) -> Self {
             Self {
                 dir: dir.into(),
-                overwrite: overwrite(),
+                overwrite: should_overwrite_baselines(),
             }
         }
 

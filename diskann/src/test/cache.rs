@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use diskann_utils::testing::{diskann_test_env_hint, should_overwrite_baselines};
 use relative_path::RelativePath;
 
 /// Return previously generated results generated for `test_name`.
@@ -141,10 +142,12 @@ impl AsRef<std::path::Path> for TestPath<'_> {
 
 // The build directory of the crate.
 const BUILD_DIR: &str = env!("CARGO_MANIFEST_DIR");
-const CONFIGURATION: &str = "DISKANN_TEST";
 
-fn env_hint() -> &'static str {
-    "try running with the environment variable \"DISKANN_TEST=overwrite\""
+fn env_hint() -> String {
+    format!(
+        "try running with the environment variable \"{}\"",
+        diskann_test_env_hint()
+    )
 }
 
 #[derive(Debug)]
@@ -162,21 +165,10 @@ impl Mode {
     /// Return `Self::Overwrite` if `DISKANN_TEST=overwrite` is configured. Otherwise,
     /// return `Self::Test`.
     fn current() -> Self {
-        match std::env::var(CONFIGURATION) {
-            Ok(v) => {
-                if v == "overwrite" {
-                    Self::Overwrite
-                } else {
-                    panic!(
-                        "Unknown value for {}: \"{}\". Expected \"overwrite\"",
-                        CONFIGURATION, v
-                    );
-                }
-            }
-            Err(std::env::VarError::NotPresent) => Self::Test,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                panic!("Value for {} is not valid unicode", CONFIGURATION)
-            }
+        if should_overwrite_baselines() {
+            Self::Overwrite
+        } else {
+            Self::Test
         }
     }
 }

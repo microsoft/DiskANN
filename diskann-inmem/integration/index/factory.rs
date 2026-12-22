@@ -5,9 +5,9 @@
 
 use std::{num::NonZeroUsize, sync::Arc};
 
-use diskann::graph::{Config, DiskANNIndex};
+use diskann::graph::Config;
 use diskann_inmem::{
-    self as inmem, Provider,
+    self as di,
     num::{Capacity, MaxDegree, Range},
     repr::Full,
 };
@@ -70,43 +70,23 @@ fn create_full(
     let max_degree = graph_config.max_degree().get();
     let index_config = graph_config.clone();
 
-    let index = match start_points {
-        Dataset::F32(v) => finish(
-            Provider::new(Full::config(
-                capacity,
-                MaxDegree::new(max_degree),
-                metric,
-                v,
-            )?)?,
+    let index: Arc<dyn Index> = match start_points {
+        Dataset::F32(v) => Arc::new(di::Index::new(
+            Full::config(capacity, MaxDegree::new(max_degree), metric, v)?,
             index_config,
-        ),
-        Dataset::F16(v) => finish(
-            Provider::new(Full::config(
-                capacity,
-                MaxDegree::new(max_degree),
-                metric,
-                v,
-            )?)?,
+        )?),
+        Dataset::F16(v) => Arc::new(di::Index::new(
+            Full::config(capacity, MaxDegree::new(max_degree), metric, v)?,
             index_config,
-        ),
-        Dataset::U8(v) => finish(
-            Provider::new(Full::config(
-                capacity,
-                MaxDegree::new(max_degree),
-                metric,
-                v,
-            )?)?,
+        )?),
+        Dataset::U8(v) => Arc::new(di::Index::new(
+            Full::config(capacity, MaxDegree::new(max_degree), metric, v)?,
             index_config,
-        ),
-        Dataset::I8(v) => finish(
-            Provider::new(Full::config(
-                capacity,
-                MaxDegree::new(max_degree),
-                metric,
-                v,
-            )?)?,
+        )?),
+        Dataset::I8(v) => Arc::new(di::Index::new(
+            Full::config(capacity, MaxDegree::new(max_degree), metric, v)?,
             index_config,
-        ),
+        )?),
     };
 
     Ok(index)
@@ -119,12 +99,12 @@ fn create_spherical(
     metric: Metric,
     graph_config: &Config,
 ) -> anyhow::Result<Arc<dyn Index>> {
+    use di::repr::quantized::{Backend, Config, spherical::Spherical};
     use diskann_quantization::{
         algorithms::transforms,
         alloc::GlobalAllocator,
         spherical::{PreScale, SphericalQuantizer},
     };
-    use inmem::repr::quantized::{Backend, Config, spherical::Spherical};
     use rand::SeedableRng;
 
     let DatasetView::F32(data) = data else {
@@ -162,7 +142,7 @@ fn create_spherical(
     let config = Config::new(backend, capacity, max_degree, start_point, rerank)?;
     let index_config = graph_config.clone();
 
-    Ok(finish(Provider::new(config)?, index_config))
+    Ok(Arc::new(di::Index::new(config, index_config)?))
 }
 
 fn create_product(
@@ -203,10 +183,10 @@ fn create_product(
     ));
 
     // Step 2: Create the quantizer.
-    let product = inmem::repr::quantized::product::Product::new(table, metric.into(), None)?;
+    let product = di::repr::quantized::product::Product::new(table, metric.into(), None)?;
 
     // Step 3: Create the config.
-    let config = inmem::repr::quantized::Quantized::config(
+    let config = di::repr::quantized::Quantized::config(
         product,
         Capacity::new(data.nrows()),
         MaxDegree::new(graph_config.max_degree().get()),
@@ -215,7 +195,7 @@ fn create_product(
     )?;
 
     let index_config = graph_config.clone();
-    Ok(finish(Provider::new(config)?, index_config))
+    Ok(Arc::new(di::Index::new(config, index_config)?))
 }
 
 fn create_scalar(
@@ -226,8 +206,8 @@ fn create_scalar(
     metric: Metric,
     graph_config: &Config,
 ) -> anyhow::Result<Arc<dyn Index>> {
+    use di::repr::quantized::{Backend, Quantized, scalar::Scalar};
     use diskann_quantization::{num::Positive, scalar as qscalar};
-    use inmem::repr::quantized::{Backend, Quantized, scalar::Scalar};
 
     let DatasetView::F32(data) = data else {
         anyhow::bail!("scalar quantization only supports f32 data");
@@ -244,9 +224,9 @@ fn create_scalar(
 
     // Step 2: Create the config.
     let scalar_metric = if override_to_cosine_normalized {
-        inmem::repr::quantized::scalar::Metric::CosineNormalized
+        di::repr::quantized::scalar::Metric::CosineNormalized
     } else {
-        inmem::repr::quantized::scalar::Metric::try_from(metric)?
+        di::repr::quantized::scalar::Metric::try_from(metric)?
     };
 
     let backend = match bits {
@@ -263,7 +243,7 @@ fn create_scalar(
     let config = Quantized::config(backend, capacity, max_degree, start_point, rerank)?;
 
     let index_config = graph_config.clone();
-    Ok(finish(Provider::new(config)?, index_config))
+    Ok(Arc::new(di::Index::new(config, index_config)?))
 }
 
 pub(super) fn create_partial(
@@ -290,25 +270,14 @@ pub(super) fn create_partial(
     let full_config = Full::config(capacity, MaxDegree::new(max_degree), metric, start_point)?
         .locate_start_point_ids_at(end_range)?;
 
-    let provider = inmem::provider::buildonly::Provider::new(full_config)?;
-    Ok(Arc::new(DiskANNIndex::new(index_config, provider, None)))
+    let index = di::index::buildonly::Index::new(full_config, index_config)?;
+    Ok(Arc::new(index))
 }
 
-fn finish<DP>(provider: DP, config: diskann::graph::Config) -> Arc<dyn Index>
-where
-    DP: diskann::provider::DataProvider,
-    DiskANNIndex<DP>: Index,
-{
-    Arc::new(DiskANNIndex::new(config, provider, None))
-}
-
-fn quantizer_rerank(
-    rerank: quantization::Rerank,
-    metric: Metric,
-) -> inmem::repr::quantized::Rerank {
+fn quantizer_rerank(rerank: quantization::Rerank, metric: Metric) -> di::repr::quantized::Rerank {
     match rerank {
-        quantization::Rerank::None => inmem::repr::quantized::Rerank::None,
-        quantization::Rerank::F16 => inmem::repr::quantized::Rerank::F16 {
+        quantization::Rerank::None => di::repr::quantized::Rerank::None,
+        quantization::Rerank::F16 => di::repr::quantized::Rerank::F16 {
             metric: metric.into(),
         },
     }

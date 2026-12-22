@@ -17,7 +17,7 @@ macro_rules! boilerplate {
     (
         $slots:ty => $store:ident,
         for<$read_lt:lifetime> $read:ty => $reader:ident,
-        for<$exclusive_lt:lifetime> $exclusive:ty => $writer:ident,
+        $writer:ident,
     ) => {
         /// A test store wraper.
         #[derive(Debug)]
@@ -44,20 +44,26 @@ macro_rules! boilerplate {
             /// Acquire a slot, returning a [`Writer`]. Returns `None` if no slot is
             /// available for writing.
             pub fn acquire(&self) -> Option<$writer<'_>> {
-                self.store.acquire().map(Writer::new)
+                self.store.acquire().map($writer::new)
             }
 
             /// Attempt to retire slot `i`. Returns `true` only if the slot was successfully
             /// retired.
             #[must_use = "result indicates success or failure"]
             pub fn retire(&self, i: usize) -> bool {
-                self.store.retire(i).is_ok()
+                match self.store.write_guard() {
+                    Ok(guard) => self.store.retire(&guard, i).is_ok(),
+                    Err(crate::epoch::Unavailable) => false,
+                }
             }
 
             /// Attain a reader into the store. Returns `None` if all epoch guard slots
             /// are used.
             pub fn reader(&self) -> Option<$reader<'_>> {
-                match self.store.read_guard(|slots, guard| slots.reader(guard)) {
+                match self
+                    .store
+                    .with_read_guard(|slots, guard| slots.reader(guard))
+                {
                     Ok(reader) => Some($reader::new(reader)),
                     Err($crate::epoch::Unavailable) => None,
                 }
@@ -78,12 +84,12 @@ macro_rules! boilerplate {
 
         /// A writer for the test store.
         #[derive(Debug)]
-        pub struct $writer<$exclusive_lt> {
-            slot: $crate::store::Exclusive<$exclusive_lt, $exclusive>,
+        pub struct $writer<'a> {
+            slot: $crate::store::Exclusive<'a, $slots>,
         }
 
-        impl<$exclusive_lt> $writer<$exclusive_lt> {
-            fn new(slot: $crate::store::Exclusive<$exclusive_lt, $exclusive>) -> Self {
+        impl<'a> $writer<'a> {
+            fn new(slot: $crate::store::Exclusive<'a, $slots>) -> Self {
                 Self { slot }
             }
 

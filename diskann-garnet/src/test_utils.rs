@@ -304,7 +304,8 @@ mod tests {
 
     #[test]
     fn garnet_provider_with_store_callbacks() {
-        use crate::provider::{DEFAULT_START_POINT_ID, GarnetProvider};
+        use crate::provider::{DEFAULT_START_POINT_ID, GarnetProvider, Runtime};
+        use diskann::graph;
         use diskann_vector::distance::Metric;
 
         let store: Store = Store::new();
@@ -314,14 +315,26 @@ mod tests {
         // Create a u8 GarnetProvider with the test Store callbacks
         let dim = 8;
         let max_degree = 32;
+
+        let graph_config = graph::config::Builder::new(
+            28,
+            graph::config::MaxDegree::new(max_degree),
+            10,
+            (Metric::L2).into(),
+        )
+        .build()
+        .unwrap();
+
         let provider = GarnetProvider::<u8>::new(
             dim,
             VectorQuantType::NoQuant,
             Metric::L2,
             max_degree,
             DEFAULT_START_POINT_ID,
+            graph_config.clone(),
             callbacks,
             &ctx,
+            Runtime::new_current_thread(),
         );
 
         // Provider should be created successfully
@@ -340,8 +353,10 @@ mod tests {
             Metric::L2,
             max_degree,
             DEFAULT_START_POINT_ID,
+            graph_config,
             callbacks,
             &ctx,
+            Runtime::new_current_thread(),
         );
 
         // Provider should be created successfully

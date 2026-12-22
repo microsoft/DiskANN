@@ -7,15 +7,12 @@
 //! [`SearchAccessor`](glue::SearchAccessor) where the acceptance/rejection criteria comes
 //! from an externally provided [`QueryLabelProvider`].
 //!
-//! To use, embed a [`SearchStrategy`](glue::SearchStrategy) `S` in a [`Filtered`] strategy
-//! with an associated [`QueryLabelProvider`]. This implements `SearchStrategy` under the
-//! same conditions as `S` with the resulting [`FilteredAccessor`] implementing
-//! [`glue::FilteredAccessor`].
+//! To use, simply construct a [`FilteredAccessor`] with an associated [`QueryLabelProvider`].
 //!
-//! [`glue::DefaultPostProcessor`] defaults to the `<S as DefaultPostProcessor<_, _, _>>`.
-//! To use a general post-processor for `S`, the [`Unfiltered`] [`glue::SearchPostProcessStep`]
+//! [`glue::DefaultPostProcessor`] defaults to the inner accessor's default post processor.
+//! To use a general post-processor, the [`Unfiltered`] [`glue::SearchPostProcessStep`]
 //! can be used to strip off the wrapping [`FilteredAccessor`] and retrieve the inner
-//! `SearchAccessor`.
+//! [`SearchAccessor`](glue::SearchAccessor).
 //!
 //! ## Limitations
 //!
@@ -32,22 +29,14 @@
 //! * As of writing, [`QueryLabelProvider`] does not have batched accesses.
 
 use crate::{
-    ANNResult,
+    ANNResult, HasId,
     graph::glue::{self, Accept, Decision},
     neighbor::Neighbor,
-    provider::{DataProvider, HasId},
-    utils::VectorId,
 };
 
 /// Decide whether or not a vector ID is accepted or rejected for a filtered search.
-pub trait QueryLabelProvider<I>: std::fmt::Debug + Send + Sync
-where
-    I: VectorId,
-{
+pub trait QueryLabelProvider<I>: std::fmt::Debug + Send + Sync {
     /// Return `true` if `i` should be accepted. Otherwise, return `false`.
-    ///
-    /// When used with [`Filtered`], callers may assume that `i` was yielded from a
-    /// callback from [`glue::SearchAccessor::expand_beam`].
     fn is_match(&self, i: I) -> bool;
 }
 
@@ -55,7 +44,7 @@ where
 // simpler signature. Does it matter? Probably not.
 fn decide<T, I>(provider: &T, i: I) -> Decision<I>
 where
-    I: VectorId,
+    I: Copy,
     T: QueryLabelProvider<I> + ?Sized,
 {
     if provider.is_match(i) {
@@ -65,74 +54,11 @@ where
     }
 }
 
-/// A [`SearchStrategy`](glue::SearchStrategy) adaptor that creates a
-/// [`FilteredAccessor`](glue::FilteredAccessor) using a [`QueryLabelProvider`].
-///
-/// Bundling the labels with the strategy like this is moderately disingenuous since it
-/// mixes per-query information (the [`QueryLabelProvider`]) with a general strategy
-/// type, but is done as a convenience to also avoid wrapper types for the query that
-/// Rust's coherence rules would otherwise require.
-#[derive(Debug, Clone, Copy)]
-pub struct Filtered<'a, S, I> {
-    strategy: S,
-    labels: &'a dyn QueryLabelProvider<I>,
-}
-
-impl<'a, S, I> Filtered<'a, S, I> {
-    /// Construct a new [`Filtered`] that will apply the `labels` filter to
-    /// `SearchAccessors` yielded from `strategy`.
-    ///
-    /// Note that this embeds query-specific state with the strategy, so use with caution.
-    pub fn new(strategy: S, labels: &'a dyn QueryLabelProvider<I>) -> Self {
-        Self { strategy, labels }
-    }
-
-    /// Return the contained [`QueryLabelProvider`].
-    pub fn labels(&self) -> &'a dyn QueryLabelProvider<I> {
-        self.labels
-    }
-}
-
-impl<'a, S, DP, T> glue::SearchStrategy<'a, DP, T> for Filtered<'_, S, DP::InternalId>
-where
-    DP: DataProvider,
-    S: glue::SearchStrategy<'a, DP, T>,
-{
-    type SearchAccessor = FilteredAccessor<'a, S::SearchAccessor>;
-    type SearchAccessorError = S::SearchAccessorError;
-
-    fn search_accessor(
-        &'a self,
-        provider: &'a DP,
-        context: &'a DP::Context,
-        query: T,
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        let inner = self.strategy.search_accessor(provider, context, query)?;
-        Ok(FilteredAccessor {
-            inner,
-            labels: self.labels,
-        })
-    }
-}
-
-impl<'a, S, DP, T, O> glue::DefaultPostProcessor<'a, DP, T, O> for Filtered<'_, S, DP::InternalId>
-where
-    S: glue::DefaultPostProcessor<'a, DP, T, O>,
-    DP: DataProvider,
-    O: Send,
-{
-    type Processor = glue::Pipeline<Unfiltered, S::Processor>;
-
-    fn default_post_processor(&'a self) -> Self::Processor {
-        glue::Pipeline::new(Unfiltered, self.strategy.default_post_processor())
-    }
-}
-
 /// A [`FilteredAccessor`](glue::FilteredAccessor) adaptor for the [`glue::SearchAccessor`]
 /// `A` where filter accept/reject decisions come from an externally supplied
 /// [`QueryLabelProvider`].
 ///
-/// See: [`Filtered`], [`QueryLabelProvider`].
+/// See: [`QueryLabelProvider`].
 #[derive(Debug)]
 pub struct FilteredAccessor<'a, A>
 where
@@ -146,9 +72,15 @@ impl<'a, A> FilteredAccessor<'a, A>
 where
     A: HasId,
 {
-    #[cfg(test)]
-    pub(crate) fn new(inner: A, labels: &'a dyn QueryLabelProvider<A::Id>) -> Self {
+    /// Construct a new [`FilteredAccessor`] around `inner` with `labels` providing match
+    /// information.
+    pub fn new(inner: A, labels: &'a dyn QueryLabelProvider<A::Id>) -> Self {
         Self { inner, labels }
+    }
+
+    /// Consume the [`FilteredAccessor`] and return the inner accessor.
+    pub fn into_inner(self) -> A {
+        self.inner
     }
 }
 
@@ -208,12 +140,30 @@ where
             .await
     }
 
+    fn max_degree_hint(&self) -> Option<std::num::NonZeroUsize> {
+        self.inner.max_degree_hint()
+    }
+
     fn terminate_early(&mut self) -> bool {
         self.inner.terminate_early()
     }
 
-    fn num_starting_points(&self) -> impl std::future::Future<Output = ANNResult<usize>> + Send {
+    fn num_starting_points(
+        &mut self,
+    ) -> impl std::future::Future<Output = ANNResult<usize>> + Send {
         self.inner.num_starting_points()
+    }
+}
+
+impl<O, A> glue::DefaultPostProcessor<O> for FilteredAccessor<'_, A>
+where
+    A: HasId + glue::DefaultPostProcessor<O>,
+    O: Send,
+{
+    type Processor = glue::Pipeline<Unfiltered, A::Processor>;
+
+    fn default_post_processor(&self) -> Self::Processor {
+        glue::Pipeline::new(Unfiltered, self.inner.default_post_processor())
     }
 }
 
@@ -222,7 +172,7 @@ where
 #[derive(Debug, Clone, Copy)]
 pub struct Unfiltered;
 
-impl<A, T, O> glue::SearchPostProcessStep<FilteredAccessor<'_, A>, T, O> for Unfiltered
+impl<O, A> glue::SearchPostProcessStep<FilteredAccessor<'_, A>, O> for Unfiltered
 where
     A: HasId,
 {
@@ -236,34 +186,27 @@ where
         &self,
         next: &Next,
         accessor: &mut FilteredAccessor<'_, A>,
-        query: T,
         candidates: I,
         output: &mut B,
     ) -> impl std::future::Future<Output = Result<usize, Self::Error<Next::Error>>> + Send
     where
         I: Iterator<Item = Neighbor<A::Id>> + Send,
         B: crate::graph::SearchOutputBuffer<O> + Send + ?Sized,
-        Next: glue::SearchPostProcess<Self::NextAccessor, T, O> + Sync,
+        Next: glue::SearchPostProcess<Self::NextAccessor, O> + Sync,
     {
-        next.post_process(&mut accessor.inner, query, candidates, output)
+        next.post_process(&mut accessor.inner, candidates, output)
     }
 }
 
 /// A [`glue::HybridPredicate`] that uses an additional [`QueryLabelProvider`] to skip
 /// computing distances to items that do not satisfy the predicate.
 #[derive(Debug)]
-struct EvalFiltered<'a, P, I>
-where
-    I: VectorId,
-{
+struct EvalFiltered<'a, P, I> {
     inner: P,
     labels: &'a dyn QueryLabelProvider<I>,
 }
 
-impl<'a, P, I> EvalFiltered<'a, P, I>
-where
-    I: VectorId,
-{
+impl<'a, P, I> EvalFiltered<'a, P, I> {
     fn new(inner: P, labels: &'a dyn QueryLabelProvider<I>) -> Self {
         Self { inner, labels }
     }
@@ -272,7 +215,7 @@ where
 impl<P, I> glue::Predicate<I> for EvalFiltered<'_, P, I>
 where
     P: glue::Predicate<I>,
-    I: VectorId,
+    I: Copy,
 {
     fn eval(&self, item: &I) -> bool {
         self.inner.eval(item) && self.labels.is_match(*item)
@@ -282,7 +225,7 @@ where
 impl<P, I> glue::PredicateMut<I> for EvalFiltered<'_, P, I>
 where
     P: glue::PredicateMut<Accept<I>>,
-    I: VectorId,
+    I: Copy,
 {
     fn eval_mut(&mut self, item: &I) -> bool {
         // Order must be `label` -> `inner` because we have to know an ID is accepted before
@@ -294,7 +237,7 @@ where
 impl<P, I> glue::HybridPredicate<I> for EvalFiltered<'_, P, I>
 where
     P: glue::Predicate<I> + glue::PredicateMut<Accept<I>>,
-    I: VectorId,
+    I: Copy,
 {
 }
 
@@ -304,8 +247,8 @@ mod tests {
 
     use super::*;
     use crate::graph::{
-        glue::{FilteredAccessor as _, HybridPredicate, Predicate, PredicateMut, SearchStrategy},
-        test::{provider as test_provider, synthetic::Grid},
+        glue::{FilteredAccessor as _, HybridPredicate, Predicate, PredicateMut},
+        test::{self, index::Index, synthetic::Grid},
     };
 
     #[derive(Debug)]
@@ -356,10 +299,10 @@ mod tests {
         // | 0  4  8 12
         //
         // Start point: u32::MAX (odd → rejected by EvenFilter).
-        let provider = test_provider::Provider::grid(Grid::Two, 4).unwrap();
+        let provider = Index::grid(Grid::Two, 4).unwrap();
         let filter = EvenFilter;
 
-        let inner = test_provider::Accessor::new(&provider, &[0.0, 0.0]).unwrap();
+        let inner = test::index::accessors::Search::new(&provider, &[0.0, 0.0]).unwrap();
         let mut accessor = FilteredAccessor::new(inner, &filter);
 
         // -- starting_points: u32::MAX is odd, should be Reject --
@@ -431,14 +374,11 @@ mod tests {
 
     #[tokio::test]
     async fn filtered_strategy_produces_accessor() {
-        let provider = test_provider::Provider::grid(Grid::Two, 4).unwrap();
-        let context = test_provider::Context::new();
+        let provider = Index::grid(Grid::Two, 4).unwrap();
         let filter = EvenFilter;
 
-        let strategy = Filtered::new(test_provider::Strategy::new(), &filter);
-        let mut accessor = strategy
-            .search_accessor(&provider, &context, &[0.0, 0.0])
-            .unwrap();
+        let mut accessor =
+            FilteredAccessor::new(provider.search_accessor(&[0.0, 0.0]).unwrap(), &filter);
 
         let mut starts = Vec::new();
         glue::FilteredAccessor::start_point_distances(&mut accessor, |decision, dist| {

@@ -14,7 +14,7 @@ allow_attributes = "warn"
 
 [dependencies]
 bytemuck.workspace = true
-crossbeam = "0.8.4"
+crossbeam = "0.8.5"
 dashmap = { workspace = true, features = ["inline"] }
 diskann.workspace = true
 diskann-quantization = { workspace = true, features = ["flatbuffers"] }

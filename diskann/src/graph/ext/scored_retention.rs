@@ -9,12 +9,14 @@
 //! discard them. It keeps a bounded, independently scored pool for post-processing.
 //! Unlike reranking a semantic shortlist, this can return a discovered neighbor
 //! that never survives in that shortlist. It does not discover additional neighbors.
-//! Choose this strategy per query instead of [`Scored`](super::scored_traversal::Scored) when
-//! metadata should affect retention but not traversal. Both strategies accept
+//! Choose this accessor per query instead of [`Scored`](super::scored_traversal::Scored) when
+//! metadata should affect retention but not traversal. Both accessors accept
 //! caller-provided score callbacks; capture the query's timestamp and weight there.
+//! Metadata storage, timestamp decay, enablement, and weight/half-life tuning belong
+//! to the caller, not this extension.
 //!
 //! Use with [`Knn`](crate::graph::search::Knn), or with inline/multihop filtered
-//! search and a filtered inner strategy. Do not combine with range or paged search:
+//! search and a filtered inner accessor. Do not combine with range or paged search:
 //! the retained pool replaces the algorithm's final candidate stream and does not
 //! implement radius restrictions or pagination.
 //!
@@ -25,20 +27,19 @@
 //!
 //! ```
 //! # use std::num::NonZeroUsize;
-//! # use diskann::{ANNResult, graph::{DiskANNIndex, ext::scored_retention::Retained,
-//! #     glue, search::Knn}, neighbor::Neighbor, provider::DataProvider};
-//! # async fn search<DP, S>(index: &DiskANNIndex<DP>, base: S, context: &DP::Context,
-//! #     query: &[f32], timestamps: &[Option<i64>], query_time_epoch_ms: Option<i64>,
-//! #     weight: f32, use_retention: bool)
+//! # use diskann::{ANNResult, graph::{ext::scored_retention::{Retained, RetainedResults},
+//! #     glue, search::{Knn, Search}}, neighbor::Neighbor};
+//! # async fn search<A, PP>(mut base: A, backend: PP,
+//! #     timestamps: &[Option<i64>], query_time_epoch_ms: Option<i64>,
+//! #     weight: f32, freshness_enabled: bool)
 //! #     -> ANNResult<Vec<Neighbor<u32>>>
 //! # where
-//! #     DP: DataProvider<InternalId = u32, ExternalId = u32>,
-//! #     S: for<'a> glue::DefaultSearchStrategy<'a, DP, &'a [f32], u32,
-//! #         SearchAccessor: glue::SearchAccessor>,
+//! #     A: glue::SearchAccessor<Id = u32>,
+//! #     PP: glue::SearchPostProcess<A, u32> + Send + Sync,
 //! # {
 //! let knn = Knn::new_default(64)?;
 //! let mut output = Vec::new();
-//! if let Some(query_time) = query_time_epoch_ms {
+//! if let Some(query_time) = query_time_epoch_ms.filter(|_| freshness_enabled) {
 //!     // Borrow one immutable metadata snapshot and one configuration for this query.
 //!     // This linear recency penalty is illustrative, not a production scoring policy.
 //!     let score = |received: Option<i64>, distance: f32| {
@@ -48,30 +49,22 @@
 //!         });
 //!         distance + weight * age_days / 365.0
 //!     };
-//!     if use_retention {
-//!         let strategy = Retained::new(
-//!             base, NonZeroUsize::new(32).unwrap(),
-//!             // An absent ID is ineligible; an eligible ID with no timestamp is neutral.
-//!             |id: u32, distance| timestamps.get(id as usize)
-//!                 .map(|&received| score(received, distance)),
-//!             |id: &u32, distance| -> ANNResult<f32> {
-//!                 let received = timestamps.get(*id as usize).ok_or_else(||
-//!                     diskann::ANNError::message("output ID missing from metadata snapshot"))?;
-//!                 Ok(score(*received, distance))
-//!             },
-//!         );
-//!         index.search(knn, &strategy, context, query, &mut output).await?;
-//!     } else {
-//!         let navigation = |id: u32, distance| timestamps.get(id as usize)
-//!                 .map_or(distance, |&received| score(received, distance));
-//!         let strategy = diskann::graph::ext::scored_traversal::Scored::new(
-//!             base, navigation, |id: &u32, distance| navigation(*id, distance),
-//!         );
-//!         index.search(knn, &strategy, context, query, &mut output).await?;
-//!     }
+//!     let mut accessor = Retained::new(
+//!         base, NonZeroUsize::new(32).unwrap(),
+//!         // An absent ID is ineligible; an eligible ID with no timestamp is neutral.
+//!         |id: u32, distance| timestamps.get(id as usize)
+//!             .map(|&received| score(received, distance)),
+//!     );
+//!     let results = |id: &u32, distance| -> ANNResult<f32> {
+//!         let received = timestamps.get(*id as usize).ok_or_else(||
+//!             diskann::ANNError::message("output ID missing from metadata snapshot"))?;
+//!         Ok(score(*received, distance))
+//!     };
+//!     let processor = glue::Pipeline::new(RetainedResults::new(results), backend);
+//!     knn.search(&mut accessor, processor, &mut output).await?;
 //! } else {
-//!     // No query time means the original path, not a wall-clock fallback.
-//!     index.search(knn, &base, context, query, &mut output).await?;
+//!     // Disabled freshness or absent query time keeps the original path, with no clock fallback.
+//!     knn.search(&mut base, backend, &mut output).await?;
 //! }
 //! # Ok(output)
 //! # }
@@ -91,11 +84,9 @@ use hashbrown::HashMap;
 use super::scoring::IntoScore;
 
 use crate::{
-    ANNError, ANNResult,
+    ANNError, ANNResult, HasId, Id,
     graph::{SearchOutputBuffer, glue},
     neighbor::{self, Neighbor, NeighborPriorityQueue},
-    provider::{DataProvider, HasId},
-    utils::VectorId,
 };
 
 /// Retain discovered candidates by a query-local score, preserving navigation.
@@ -105,7 +96,7 @@ use crate::{
 /// `None` to use it only for navigation. Exclude synthetic entry points and other
 /// ineligible IDs here so they do not consume retention slots.
 ///
-/// `results` receives output IDs and distances from the inner post-processor,
+/// Compose [`RetainedResults`] with the backend post-processor to score output IDs,
 /// including full-precision reranking when supported. Both callbacks must produce
 /// finite, lower-is-better scores and use stable metadata throughout a search.
 /// Either callback may return an [`ANNResult`] of its usual output to propagate
@@ -125,79 +116,39 @@ use crate::{
 /// removed by backend post-processing (for example, deleted items) can leave fewer
 /// than `capacity` results. Increase the pool size if needed. Backend-specific
 /// candidate selection still precedes final scoring.
-#[derive(Debug, Clone, Copy)]
-pub struct Retained<S, N, R> {
-    strategy: S,
-    capacity: NonZeroUsize,
+pub struct Retained<A: HasId, N> {
+    inner: A,
     retention: N,
-    results: R,
+    pool: Pool<A::Id>,
 }
 
-impl<S, N, R> Retained<S, N, R> {
-    /// Construct a query-scoped retention strategy.
-    pub fn new(strategy: S, capacity: NonZeroUsize, retention: N, results: R) -> Self {
+impl<A: HasId, N> Retained<A, N> {
+    /// Wrap a query-prepared accessor with a bounded discovery-retention pool for one search.
+    pub fn new(inner: A, capacity: NonZeroUsize, retention: N) -> Self {
         Self {
-            strategy,
-            capacity,
+            inner,
             retention,
-            results,
+            pool: Pool::new(capacity),
         }
     }
-}
 
-impl<'a, DP, S, T, N, R, NS> glue::SearchStrategy<'a, DP, T> for Retained<S, N, R>
-where
-    DP: DataProvider,
-    S: glue::SearchStrategy<'a, DP, T>,
-    N: Fn(DP::InternalId, f32) -> NS + Send + Sync + 'a,
-    NS: IntoScore<Option<f32>>,
-    R: Send + Sync,
-{
-    type SearchAccessor = Accessor<'a, S::SearchAccessor, N>;
-    type SearchAccessorError = S::SearchAccessorError;
-
-    fn search_accessor(
-        &'a self,
-        provider: &'a DP,
-        context: &'a DP::Context,
-        query: T,
-    ) -> Result<Self::SearchAccessor, Self::SearchAccessorError> {
-        Ok(Accessor {
-            inner: self.strategy.search_accessor(provider, context, query)?,
-            retention: &self.retention,
-            pool: Pool::new(self.capacity),
-        })
+    /// Access the backend for custom post-processing or instrumentation.
+    pub fn inner(&mut self) -> &mut A {
+        &mut self.inner
     }
 }
 
-impl<'a, DP, S, T, O, N, R, NS, RS> glue::DefaultPostProcessor<'a, DP, T, O> for Retained<S, N, R>
-where
-    DP: DataProvider,
-    S: glue::DefaultPostProcessor<'a, DP, T, O>,
-    N: Fn(DP::InternalId, f32) -> NS + Send + Sync + 'a,
-    R: Fn(&O, f32) -> RS + Send + Sync + 'a,
-    NS: IntoScore<Option<f32>>,
-    RS: IntoScore<f32>,
-    T: Send,
-    O: Send,
-{
-    type Processor = glue::Pipeline<RetainedResults<'a, R>, S::Processor>;
-
-    fn default_post_processor(&'a self) -> Self::Processor {
-        glue::Pipeline::new(
-            RetainedResults::new(&self.results),
-            self.strategy.default_post_processor(),
-        )
-    }
+impl<A: HasId, N> HasId for Retained<A, N> {
+    type Id = A::Id;
 }
 
 #[derive(Debug)]
-struct Pool<I: VectorId> {
+struct Pool<I: Id> {
     best: NeighborPriorityQueue<I>,
     original: HashMap<I, f32>,
 }
 
-impl<I: VectorId> Pool<I> {
+impl<I: Id> Pool<I> {
     fn new(capacity: NonZeroUsize) -> Self {
         Self {
             best: NeighborPriorityQueue::new(capacity.get()),
@@ -251,33 +202,13 @@ impl<I: VectorId> Pool<I> {
     }
 }
 
-/// A search accessor that observes discoveries but forwards unmodified distances.
-///
-/// Use [`RetainedResults`] to finish a search with a custom backend post-processor.
-pub struct Accessor<'a, A: HasId, N> {
-    inner: A,
-    retention: &'a N,
-    pool: Pool<A::Id>,
-}
-
-impl<A: HasId, N> Accessor<'_, A, N> {
-    /// Access the backend for custom post-processing or instrumentation.
-    pub fn inner(&mut self) -> &mut A {
-        &mut self.inner
-    }
-}
-
-impl<A: HasId, N> HasId for Accessor<'_, A, N> {
-    type Id = A::Id;
-}
-
-impl<A, N, NS> glue::SearchAccessor for Accessor<'_, A, N>
+impl<A, N, NS> glue::SearchAccessor for Retained<A, N>
 where
     A: glue::SearchAccessor,
-    N: Fn(A::Id, f32) -> NS + Sync,
+    N: Fn(A::Id, f32) -> NS + Send + Sync,
     NS: IntoScore<Option<f32>>,
 {
-    async fn starting_points(&self) -> ANNResult<Vec<Self::Id>> {
+    async fn starting_points(&mut self) -> ANNResult<Vec<Self::Id>> {
         self.inner.starting_points().await
     }
 
@@ -287,7 +218,7 @@ where
     {
         let mut error = None;
         let pool = &mut self.pool;
-        let retention = self.retention;
+        let retention = &self.retention;
         self.inner
             .start_point_distances(|id, distance| {
                 if error.is_none() {
@@ -310,7 +241,7 @@ where
     {
         let mut error = None;
         let pool = &mut self.pool;
-        let retention = self.retention;
+        let retention = &self.retention;
         self.inner
             .expand_beam(ids, pred, |id, distance| {
                 if error.is_none() {
@@ -329,21 +260,25 @@ where
         self.inner.terminate_early()
     }
 
+    fn max_degree_hint(&self) -> Option<NonZeroUsize> {
+        self.inner.max_degree_hint()
+    }
+
     async fn is_not_start_point(
-        &self,
+        &mut self,
     ) -> ANNResult<impl Fn(Self::Id) -> bool + Send + Sync + 'static> {
         self.inner.is_not_start_point().await
     }
 
-    async fn num_starting_points(&self) -> ANNResult<usize> {
+    async fn num_starting_points(&mut self) -> ANNResult<usize> {
         self.inner.num_starting_points().await
     }
 }
 
-impl<A, N, NS> glue::FilteredAccessor for Accessor<'_, A, N>
+impl<A, N, NS> glue::FilteredAccessor for Retained<A, N>
 where
     A: glue::FilteredAccessor,
-    N: Fn(A::Id, f32) -> NS + Sync,
+    N: Fn(A::Id, f32) -> NS + Send + Sync,
     NS: IntoScore<Option<f32>>,
 {
     async fn start_point_distances<F>(&mut self, mut f: F) -> ANNResult<()>
@@ -352,7 +287,7 @@ where
     {
         let mut error = None;
         let pool = &mut self.pool;
-        let retention = self.retention;
+        let retention = &self.retention;
         self.inner
             .start_point_distances(|decision, distance| {
                 if let glue::Decision::Accept(id) = decision
@@ -382,7 +317,7 @@ where
     {
         let mut error = None;
         let pool = &mut self.pool;
-        let retention = self.retention;
+        let retention = &self.retention;
         self.inner
             .expand_beam_filtered(ids, pred, |decision, distance| {
                 if let glue::Decision::Accept(id) = decision
@@ -413,7 +348,7 @@ where
     {
         let mut error = None;
         let pool = &mut self.pool;
-        let retention = self.retention;
+        let retention = &self.retention;
         self.inner
             .expand_beam_accept_only(ids, pred, |accepted, distance| {
                 if error.is_none() {
@@ -433,7 +368,11 @@ where
         self.inner.terminate_early()
     }
 
-    async fn num_starting_points(&self) -> ANNResult<usize> {
+    fn max_degree_hint(&self) -> Option<NonZeroUsize> {
+        self.inner.max_degree_hint()
+    }
+
+    async fn num_starting_points(&mut self) -> ANNResult<usize> {
         self.inner.num_starting_points().await
     }
 }
@@ -443,25 +382,23 @@ where
 /// Compose with a custom backend post-processor using [`glue::Pipeline`]. The
 /// algorithm's final candidate iterator is intentionally ignored.
 #[derive(Debug, Clone, Copy)]
-pub struct RetainedResults<'a, R> {
-    results: &'a R,
+pub struct RetainedResults<R> {
+    results: R,
 }
 
-impl<'a, R> RetainedResults<'a, R> {
+impl<R> RetainedResults<R> {
     /// Apply `results` after backend processing and before output truncation.
-    pub fn new(results: &'a R) -> Self {
+    pub fn new(results: R) -> Self {
         Self { results }
     }
 }
 
-impl<A, N, R, T, O, RS> glue::SearchPostProcessStep<Accessor<'_, A, N>, T, O>
-    for RetainedResults<'_, R>
+impl<A, N, R, O, RS> glue::SearchPostProcessStep<Retained<A, N>, O> for RetainedResults<R>
 where
     A: HasId + Send,
-    N: Sync,
+    N: Send + Sync,
     R: Fn(&O, f32) -> RS + Sync,
     RS: IntoScore<f32>,
-    T: Send,
     O: Send,
 {
     type Error<NextError>
@@ -474,29 +411,23 @@ where
     async fn post_process_step<I, B, Next>(
         &self,
         next: &Next,
-        accessor: &mut Accessor<'_, A, N>,
-        query: T,
+        accessor: &mut Retained<A, N>,
         _candidates: I,
         output: &mut B,
     ) -> ANNResult<usize>
     where
         I: Iterator<Item = Neighbor<A::Id>> + Send,
         B: SearchOutputBuffer<O> + Send + ?Sized,
-        Next: glue::SearchPostProcess<A, T, O> + Sync,
+        Next: glue::SearchPostProcess<A, O> + Sync,
     {
         let candidates = accessor.pool.candidates();
         let mut results = Vec::with_capacity(candidates.len());
-        next.post_process(
-            &mut accessor.inner,
-            query,
-            candidates.into_iter(),
-            &mut results,
-        )
-        .await
-        .map_err(|error| {
-            let error: ANNError = error.into();
-            error.context("post-processing retained candidates")
-        })?;
+        next.post_process(&mut accessor.inner, candidates.into_iter(), &mut results)
+            .await
+            .map_err(|error| {
+                let error: ANNError = error.into();
+                error.context("post-processing retained candidates")
+            })?;
 
         let mut results = results
             .into_iter()
@@ -520,30 +451,25 @@ where
 mod tests {
     use super::*;
     use crate::graph::{
-        self,
-        ext::labeled::{Filtered, QueryLabelProvider},
-        glue::{SearchAccessor as _, SearchPostProcess as _, SearchStrategy as _},
-        search::{InlineFilterSearch, Knn, MultihopFilterSearch},
+        ext::labeled::{FilteredAccessor, QueryLabelProvider},
+        glue::{DefaultPostProcessor as _, SearchAccessor as _, SearchPostProcess as _},
+        search::{
+            FilteredSearch as _, Knn, Search as _,
+            filtered::{InlineFilterSearch, MultihopFilterSearch},
+        },
         search_output_buffer::IdDistance,
-        test::{provider as test_provider, synthetic::Grid},
+        test::{
+            index::{Index, accessors::Search as TestAccessor},
+            synthetic::Grid,
+        },
     };
-    use diskann_vector::distance::Metric;
 
     fn capacity(value: usize) -> NonZeroUsize {
         NonZeroUsize::new(value).unwrap()
     }
 
-    fn grid_index() -> graph::DiskANNIndex<test_provider::Provider> {
-        let provider = test_provider::Provider::grid(Grid::Two, 4).unwrap();
-        let config = graph::config::Builder::new(
-            provider.max_degree(),
-            graph::config::MaxDegree::same(),
-            32,
-            Metric::L2.into(),
-        )
-        .build()
-        .unwrap();
-        graph::DiskANNIndex::new(config, provider, None)
+    fn grid_index() -> Index {
+        Index::grid(Grid::Two, 4).unwrap()
     }
 
     #[test]
@@ -578,21 +504,13 @@ mod tests {
     #[tokio::test]
     async fn forwards_original_distances_and_excludes_navigation_only_candidates() {
         let index = grid_index();
-        let context = test_provider::Context::new();
-        let base = test_provider::Strategy::new();
-        let strategy = Retained::new(
-            base.clone(),
+        let query = [0.0, 0.0];
+        let mut plain = TestAccessor::new(&index, &query).unwrap();
+        let mut wrapped = Retained::new(
+            TestAccessor::new(&index, &query).unwrap(),
             capacity(2),
             |id: u32, d: f32| (id < 16).then_some(d + id as f32),
-            |_: &u32, d: f32| d,
         );
-        let query = [0.0, 0.0];
-        let mut plain = base
-            .search_accessor(index.provider(), &context, &query)
-            .unwrap();
-        let mut wrapped = strategy
-            .search_accessor(index.provider(), &context, &query)
-            .unwrap();
         let mut starts = Vec::new();
         let mut wrapped_starts = Vec::new();
         plain
@@ -634,27 +552,33 @@ mod tests {
     #[tokio::test]
     async fn retains_discoveries_outside_the_semantic_shortlist_without_changing_traversal() {
         let index = grid_index();
-        let context = test_provider::Context::new();
-        let base = test_provider::Strategy::new();
+
         let query = [0.0, 0.0];
+        let mut base = TestAccessor::new(&index, &query).unwrap();
         let knn = Knn::new_default(1).unwrap();
         let mut vanilla = Vec::new();
-        let baseline = index
-            .search(knn, &base, &context, query.as_slice(), &mut vanilla)
-            .await
-            .unwrap();
+        let baseline = {
+            let backend = base.default_post_processor();
+            knn.search(&mut base, backend, &mut vanilla)
+        }
+        .await
+        .unwrap();
         assert!(!vanilla.iter().any(|n| *n.id() == 14));
 
         let score = |id: u32, d: f32| if id == 14 { d } else { d + 100.0 };
-        let strategy = Retained::new(
-            base,
-            capacity(1),
-            |id: u32, d| (id < 16).then(|| score(id, d)),
-            |id: &u32, d| score(*id, d),
-        );
+        let (mut accessor, processor) = {
+            let inner = base;
+            let backend = inner.default_post_processor();
+            (
+                Retained::new(inner, capacity(1), |id: u32, d| {
+                    (id < 16).then(|| score(id, d))
+                }),
+                glue::Pipeline::new(RetainedResults::new(|id: &u32, d| score(*id, d)), backend),
+            )
+        };
         let mut output = Vec::new();
-        let stats = index
-            .search(knn, &strategy, &context, query.as_slice(), &mut output)
+        let stats = knn
+            .search(&mut accessor, processor, &mut output)
             .await
             .unwrap();
         assert_eq!(stats.cmps, baseline.cmps);
@@ -666,24 +590,28 @@ mod tests {
     #[tokio::test]
     async fn identity_scoring_matches_semantic_search() {
         let index = grid_index();
-        let context = test_provider::Context::new();
-        let base = test_provider::Strategy::new();
+
         let knn = Knn::new_default(32).unwrap();
         let query = [0.1, 0.3];
+        let mut base = TestAccessor::new(&index, &query).unwrap();
         let mut vanilla = Vec::new();
-        let baseline = index
-            .search(knn, &base, &context, query.as_slice(), &mut vanilla)
-            .await
-            .unwrap();
-        let strategy = Retained::new(
-            base,
-            capacity(32),
-            |id: u32, d| (id < 16).then_some(d),
-            |_: &u32, d: f32| d,
-        );
+        let baseline = {
+            let backend = base.default_post_processor();
+            knn.search(&mut base, backend, &mut vanilla)
+        }
+        .await
+        .unwrap();
+        let (mut accessor, processor) = {
+            let inner = base;
+            let backend = inner.default_post_processor();
+            (
+                Retained::new(inner, capacity(32), |id: u32, d| (id < 16).then_some(d)),
+                glue::Pipeline::new(RetainedResults::new(|_: &u32, d: f32| d), backend),
+            )
+        };
         let mut output = Vec::new();
-        let stats = index
-            .search(knn, &strategy, &context, query.as_slice(), &mut output)
+        let stats = knn
+            .search(&mut accessor, processor, &mut output)
             .await
             .unwrap();
         assert_eq!(stats.cmps, baseline.cmps);
@@ -717,64 +645,53 @@ mod tests {
         #[case] multihop: bool,
     ) {
         let index = grid_index();
-        let context = test_provider::Context::new();
+
         let filter = Even;
-        let base = Filtered::new(test_provider::Strategy::new(), &filter);
+
         let knn = Knn::new_default(32).unwrap();
         let query = [0.0, 0.0];
+        let mut base = FilteredAccessor::new(TestAccessor::new(&index, &query).unwrap(), &filter);
         let mut vanilla = Vec::new();
         let baseline = if multihop {
-            index
-                .search(
-                    MultihopFilterSearch::new(knn),
-                    &base,
-                    &context,
-                    query.as_slice(),
+            {
+                let backend = base.default_post_processor();
+                MultihopFilterSearch::new(knn, None).filtered_search(
+                    &mut base,
+                    backend,
                     &mut vanilla,
                 )
-                .await
+            }
+            .await
         } else {
-            index
-                .search(
-                    InlineFilterSearch::new(knn, None),
-                    &base,
-                    &context,
-                    query.as_slice(),
-                    &mut vanilla,
-                )
-                .await
+            {
+                let backend = base.default_post_processor();
+                InlineFilterSearch::new(knn, None).filtered_search(&mut base, backend, &mut vanilla)
+            }
+            .await
         }
         .unwrap();
         let score = |id: u32, d: f32| {
             assert!(id.is_multiple_of(2));
             if id == 14 { d } else { d + 100.0 }
         };
-        let strategy = Retained::new(
-            base,
-            capacity(1),
-            |id: u32, d| (id < 16).then(|| score(id, d)),
-            |id: &u32, d| score(*id, d),
-        );
+        let (mut accessor, processor) = {
+            let inner = base;
+            let backend = inner.default_post_processor();
+            (
+                Retained::new(inner, capacity(1), |id: u32, d| {
+                    (id < 16).then(|| score(id, d))
+                }),
+                glue::Pipeline::new(RetainedResults::new(|id: &u32, d| score(*id, d)), backend),
+            )
+        };
         let mut output = Vec::new();
         let stats = if multihop {
-            index
-                .search(
-                    MultihopFilterSearch::new(knn),
-                    &strategy,
-                    &context,
-                    query.as_slice(),
-                    &mut output,
-                )
+            MultihopFilterSearch::new(knn, None)
+                .filtered_search(&mut accessor, processor, &mut output)
                 .await
         } else {
-            index
-                .search(
-                    InlineFilterSearch::new(knn, None),
-                    &strategy,
-                    &context,
-                    query.as_slice(),
-                    &mut output,
-                )
+            InlineFilterSearch::new(knn, None)
+                .filtered_search(&mut accessor, processor, &mut output)
                 .await
         }
         .unwrap();
@@ -791,7 +708,7 @@ mod tests {
     }
 
     impl glue::SearchAccessor for Backend {
-        async fn starting_points(&self) -> ANNResult<Vec<u32>> {
+        async fn starting_points(&mut self) -> ANNResult<Vec<u32>> {
             Ok(vec![1])
         }
 
@@ -817,7 +734,7 @@ mod tests {
     async fn eligible_entry_points_are_retained_and_score_errors_propagate() {
         for invalid in [false, true] {
             let retention = |_: u32, _: f32| Some(if invalid { f32::NAN } else { -1.0 });
-            let mut accessor = Accessor {
+            let mut accessor = Retained {
                 inner: Backend,
                 retention: &retention,
                 pool: Pool::new(capacity(1)),
@@ -836,7 +753,7 @@ mod tests {
                 let processor = glue::Pipeline::new(RetainedResults::new(&results), glue::CopyIds);
                 let mut output = Vec::new();
                 processor
-                    .post_process(&mut accessor, (), std::iter::empty(), &mut output)
+                    .post_process(&mut accessor, std::iter::empty(), &mut output)
                     .await
                     .unwrap();
                 assert_eq!(output[0].as_tuple(), (1, -1.0));
@@ -848,13 +765,12 @@ mod tests {
         fail: bool,
     }
 
-    impl glue::SearchPostProcess<Backend, (), String> for Rerank {
+    impl glue::SearchPostProcess<Backend, String> for Rerank {
         type Error = ANNError;
 
         async fn post_process<I, B>(
             &self,
             _: &mut Backend,
-            _: (),
             candidates: I,
             output: &mut B,
         ) -> ANNResult<usize>
@@ -885,7 +801,7 @@ mod tests {
         #[case] fail: bool,
     ) {
         let retention = |_: u32, d: f32| Some(d + 1000.0);
-        let mut accessor = Accessor {
+        let mut accessor = Retained {
             inner: Backend,
             retention: &retention,
             pool: Pool::new(capacity(3)),
@@ -899,7 +815,7 @@ mod tests {
         let mut distances = [0.0];
         let mut output = IdDistance::new(&mut ids, &mut distances);
         let result = processor
-            .post_process(&mut accessor, (), std::iter::empty(), &mut output)
+            .post_process(&mut accessor, std::iter::empty(), &mut output)
             .await;
         if fail {
             assert!(
@@ -920,23 +836,23 @@ mod tests {
     #[tokio::test]
     async fn invalid_scores_fail_without_writing_output() {
         let index = grid_index();
-        let context = test_provider::Context::new();
+        let query = [0.0, 0.0];
+
         for final_score in [false, true] {
-            let strategy = Retained::new(
-                test_provider::Strategy::new(),
-                capacity(2),
-                |id: u32, d: f32| (id < 16).then_some(if final_score { d } else { f32::NAN }),
-                |_: &u32, _: f32| f32::NAN,
-            );
-            let mut output = Vec::new();
-            let error = index
-                .search(
-                    Knn::new_default(4).unwrap(),
-                    &strategy,
-                    &context,
-                    [0.0, 0.0].as_slice(),
-                    &mut output,
+            let (mut accessor, processor) = {
+                let inner = TestAccessor::new(&index, &query).unwrap();
+                let backend = inner.default_post_processor();
+                (
+                    Retained::new(inner, capacity(2), |id: u32, d: f32| {
+                        (id < 16).then_some(if final_score { d } else { f32::NAN })
+                    }),
+                    glue::Pipeline::new(RetainedResults::new(|_: &u32, _: f32| f32::NAN), backend),
                 )
+            };
+            let mut output = Vec::new();
+            let error = Knn::new_default(4)
+                .unwrap()
+                .search(&mut accessor, processor, &mut output)
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("finite"));
@@ -950,19 +866,17 @@ mod tests {
     #[tokio::test]
     async fn lookup_errors_propagate_from_unfiltered_discovery(#[case] entry_points: bool) {
         let index = grid_index();
-        let context = test_provider::Context::new();
+        let query = [0.0, 0.0];
+
         let retention = |_: u32, _: f32| -> ANNResult<Option<f32>> {
             Err(ANNError::message("timestamp lookup failed"))
         };
-        let strategy = Retained::new(
-            test_provider::Strategy::new(),
+        let mut accessor = Retained::new(
+            TestAccessor::new(&index, &query).unwrap(),
             capacity(2),
             retention,
-            |_: &u32, distance: f32| distance,
         );
-        let mut accessor = strategy
-            .search_accessor(index.provider(), &context, &[0.0, 0.0])
-            .unwrap();
+
         let result = if entry_points {
             accessor.start_point_distances(|_, _| {}).await
         } else {
@@ -998,20 +912,18 @@ mod tests {
             }
         }
         let index = grid_index();
-        let context = test_provider::Context::new();
+        let query = [0.0, 0.0];
+
         let filter = Eligible;
-        let strategy = Retained::new(
-            Filtered::new(test_provider::Strategy::new(), &filter),
+        let mut accessor = Retained::new(
+            FilteredAccessor::new(TestAccessor::new(&index, &query).unwrap(), &filter),
             capacity(2),
             |id: u32, _: f32| -> ANNResult<Option<f32>> {
                 assert!(id >= 16 || id.is_multiple_of(2));
                 Err(ANNError::message("filtered timestamp lookup failed"))
             },
-            |_: &u32, distance: f32| distance,
         );
-        let mut accessor = strategy
-            .search_accessor(index.provider(), &context, &[0.0, 0.0])
-            .unwrap();
+
         let mut visited = hashbrown::HashSet::new();
         let result = match path {
             0 => glue::FilteredAccessor::start_point_distances(&mut accessor, |_, _| {}).await,
@@ -1046,7 +958,7 @@ mod tests {
     #[tokio::test]
     async fn final_lookup_error_does_not_publish_partial_results() {
         let retention = |_: u32, distance: f32| Some(distance);
-        let mut accessor = Accessor {
+        let mut accessor = Retained {
             inner: Backend,
             retention: &retention,
             pool: Pool::new(capacity(3)),
@@ -1064,7 +976,7 @@ mod tests {
         let processor = glue::Pipeline::new(RetainedResults::new(&results), Rerank { fail: false });
         let mut output = Vec::new();
         let error = processor
-            .post_process(&mut accessor, (), std::iter::empty(), &mut output)
+            .post_process(&mut accessor, std::iter::empty(), &mut output)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("final timestamp lookup failed"));
@@ -1074,29 +986,36 @@ mod tests {
     #[tokio::test]
     async fn fallible_callbacks_work_through_search() {
         let index = grid_index();
-        let context = test_provider::Context::new();
+        let query = [0.0, 0.0];
+
         for fail_final in [false, true] {
-            let strategy = Retained::new(
-                test_provider::Strategy::new(),
-                capacity(16),
-                |id: u32, distance| -> ANNResult<Option<f32>> { Ok((id < 16).then_some(distance)) },
-                |_: &u32, distance| -> ANNResult<f32> {
-                    if fail_final {
-                        Err(ANNError::message("query metadata unavailable"))
-                    } else {
-                        Ok(distance)
-                    }
-                },
-            );
-            let mut output = Vec::new();
-            let result = index
-                .search(
-                    Knn::new_default(32).unwrap(),
-                    &strategy,
-                    &context,
-                    [0.0, 0.0].as_slice(),
-                    &mut output,
+            let (mut accessor, processor) = {
+                let inner = TestAccessor::new(&index, &query).unwrap();
+                let backend = inner.default_post_processor();
+                (
+                    Retained::new(
+                        inner,
+                        capacity(16),
+                        |id: u32, distance| -> ANNResult<Option<f32>> {
+                            Ok((id < 16).then_some(distance))
+                        },
+                    ),
+                    glue::Pipeline::new(
+                        RetainedResults::new(|_: &u32, distance| -> ANNResult<f32> {
+                            if fail_final {
+                                Err(ANNError::message("query metadata unavailable"))
+                            } else {
+                                Ok(distance)
+                            }
+                        }),
+                        backend,
+                    ),
                 )
+            };
+            let mut output = Vec::new();
+            let result = Knn::new_default(32)
+                .unwrap()
+                .search(&mut accessor, processor, &mut output)
                 .await;
             if fail_final {
                 assert!(
@@ -1116,7 +1035,8 @@ mod tests {
     #[tokio::test]
     async fn query_snapshot_preserves_millisecond_precision_and_neutral_missing_times() {
         let index = grid_index();
-        let context = test_provider::Context::new();
+        let query = [0.0, 0.0];
+
         let now = 1_800_000_000_000_i64;
         let mut timestamps = [Some(now - 1000); 16];
         timestamps[0] = Some(now - 1);
@@ -1129,7 +1049,7 @@ mod tests {
             (&missing, Some(now), 0),
             (&timestamps, None, 0),
         ] {
-            let base = test_provider::Strategy::new();
+            let mut base = TestAccessor::new(&index, &query).unwrap();
             let mut output = Vec::new();
             let knn = Knn::new_default(32).unwrap();
             if let Some(query_time) = query_time {
@@ -1139,28 +1059,38 @@ mod tests {
                     });
                     distance + 2.0 * age_ms as f32
                 };
-                let strategy = Retained::new(
-                    base,
-                    capacity(16),
-                    |id: u32, distance| -> ANNResult<Option<f32>> {
-                        Ok(snapshot.get(id as usize).map(|&time| score(time, distance)))
-                    },
-                    |id: &u32, distance| -> ANNResult<f32> {
-                        let time = snapshot
-                            .get(*id as usize)
-                            .ok_or_else(|| ANNError::message("output ID missing from snapshot"))?;
-                        Ok(score(*time, distance))
-                    },
-                );
-                index
-                    .search(knn, &strategy, &context, [0.0, 0.0].as_slice(), &mut output)
+                let (mut accessor, processor) = {
+                    let inner = base;
+                    let backend = inner.default_post_processor();
+                    (
+                        Retained::new(
+                            inner,
+                            capacity(16),
+                            |id: u32, distance| -> ANNResult<Option<f32>> {
+                                Ok(snapshot.get(id as usize).map(|&time| score(time, distance)))
+                            },
+                        ),
+                        glue::Pipeline::new(
+                            RetainedResults::new(|id: &u32, distance| -> ANNResult<f32> {
+                                let time = snapshot.get(*id as usize).ok_or_else(|| {
+                                    ANNError::message("output ID missing from snapshot")
+                                })?;
+                                Ok(score(*time, distance))
+                            }),
+                            backend,
+                        ),
+                    )
+                };
+                knn.search(&mut accessor, processor, &mut output)
                     .await
                     .unwrap();
             } else {
-                index
-                    .search(knn, &base, &context, [0.0, 0.0].as_slice(), &mut output)
-                    .await
-                    .unwrap();
+                {
+                    let backend = base.default_post_processor();
+                    knn.search(&mut base, backend, &mut output)
+                }
+                .await
+                .unwrap();
             }
             assert_eq!(*output[0].id(), expected);
             assert_eq!(output.len(), 16);

@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Callback outputs shared by query-local scoring strategies.
+//! Callback outputs shared by query-local scoring accessors and post-processors.
 
 use crate::ANNResult;
 

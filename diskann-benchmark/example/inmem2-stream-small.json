@@ -1,0 +1,46 @@
+{
+  "search_directories": [
+    "test_data/disk_index_search"
+  ],
+  "output_directory": null,
+  "jobs": [
+    {
+      "type": "inmem2-fp-bigann-stream",
+      "content": {
+        "build": {
+          "alpha": 1.2000000476837158,
+          "insert": "single",
+          "l_build": 100,
+          "max_degree": 32,
+          "num_threads": 2,
+          "pruned_degree": 28
+        },
+        "runbook": {
+          "data": "disk_index_siftsmall_learn_256pts_data.fbin",
+          "data_type": "float32",
+          "dataset": "sift-small-256",
+          "distance": "squared_l2",
+          "groundtruth": "example_runbook_gt",
+          "queries": "disk_index_sample_query_10pts.fbin",
+          "runbook": "example_runbook.yaml"
+        },
+        "search": {
+          "num_threads": [
+            2
+          ],
+          "reps": 5,
+          "runs": [
+            {
+              "recall_k": 10,
+              "search_l": [
+                10,
+                40
+              ],
+              "search_n": 10
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

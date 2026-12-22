@@ -28,7 +28,7 @@ pub struct Config {
 boilerplate!(
     checked::Checked => Store,
     for<'a> checked::Reader<'a> => Reader,
-    for<'a> checked::Exclusive<'a> => Writer,
+    Writer,
 );
 
 impl Store {

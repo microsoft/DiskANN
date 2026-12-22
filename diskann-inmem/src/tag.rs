@@ -71,8 +71,9 @@ use crate::num::IdLimit;
 ///
 /// * [`Tag::PUBLISHED`] -> [`Tag::RETIRING`]: Must be done while under a
 ///   [`ReadGuard`](super::epoch::ReadGuard) and may be done with relaxed atomics. Writes to
-///   associated data may not be made. Place into [`Retire::retire`](super::epoch::Retire::retire)
-///   for final reclamation.
+///   associated data may not be made. Place into
+///   [`Registry::enqueue_retired`](super::epoch::Registry::enqueue_retired) for final
+///   reclamation.
 ///
 /// * [`Tag::RETIRING`] -> [`Tag::AVAILABLE`]: May only be done if the corresponding slot is
 ///   retrieved from a [`Drain`](super::epoch::Drain). Writes may occur to associated data
@@ -126,6 +127,7 @@ impl Tag {
     }
 
     /// Return `true` if `self` is in a state where it is legal to access tagged data.
+    #[cfg(any(test, feature = "quantization", feature = "integration-test"))]
     #[must_use = "this function has no side-effects"]
     pub(crate) fn can_read(self) -> bool {
         // Tags are split into `high` (readable) and `low` (non-readable) values so this
