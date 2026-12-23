@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use diskann_utils::future::SendFuture;
 
 use crate::{
-    ANNError, ANNResult,
+    ANNError, ANNResult, HasId, Id,
     graph::{
         algorithms,
         glue::{self, SearchAccessor},
@@ -18,7 +18,6 @@ use crate::{
         },
     },
     neighbor::{Neighbor, NeighborPriorityQueue},
-    utils::VectorId,
 };
 
 /// Intermediate state for paged search.
@@ -28,7 +27,7 @@ use crate::{
 #[derive(Debug)]
 pub struct PagedSearch<A>
 where
-    A: SearchAccessor,
+    A: HasId,
 {
     pub(in crate::graph) scratch: SearchScratch<A::Id>,
     pub(in crate::graph) computed_result: Vec<Neighbor<A::Id>>,
@@ -39,7 +38,7 @@ where
 
 impl<A> PagedSearch<A>
 where
-    A: SearchAccessor,
+    A: HasId,
 {
     /// Return the contained [`SearchAccessor`].
     ///
@@ -171,7 +170,7 @@ fn filter_search_candidates<I>(
     best: &mut NeighborPriorityQueue<I>,
 ) -> (Vec<Neighbor<I>>, usize)
 where
-    I: VectorId,
+    I: Id,
 {
     let mut total = 0usize;
     let mut candidates = Vec::with_capacity(page_size);

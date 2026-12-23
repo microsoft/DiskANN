@@ -16,7 +16,6 @@ mod epoch;
 mod freelist;
 mod ids;
 mod neighbors;
-mod poll;
 mod prefetch;
 mod tag;
 

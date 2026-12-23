@@ -12,7 +12,7 @@ mod packed;
 
 use std::{collections::TryReserveError, num::NonZeroUsize};
 
-use diskann::{utils::VectorId, ANNError, HasId};
+use diskann::{ANNError, HasId, Id};
 use diskann_utils::views::rowmajor::LayoutError;
 use thiserror::Error;
 
@@ -166,7 +166,7 @@ impl<I> ListError<I> {
     }
 }
 
-impl<I: VectorId> From<ListError<I>> for ANNError {
+impl<I: Id> From<ListError<I>> for ANNError {
     #[track_caller]
     fn from(error: ListError<I>) -> Self {
         match error {

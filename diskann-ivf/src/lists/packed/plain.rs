@@ -5,7 +5,7 @@
 
 //! List maintenance on plain rows, whose stored units are their coordinates.
 
-use diskann::utils::VectorId;
+use diskann::Id;
 use diskann_linalg::Transpose;
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use diskann_vector::{norm::FastL2NormSquared, Norm};
@@ -20,7 +20,7 @@ use crate::{
 impl<T, I> Fit for Packed<Plain<T>, I>
 where
     T: AsF32,
-    I: VectorId,
+    I: Id,
     Plain<T>: Format<Unit = T>,
 {
     fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError<I>> {
@@ -35,7 +35,7 @@ where
 impl<T, I> AssignList for Packed<Plain<T>, I>
 where
     T: AsF32,
-    I: VectorId,
+    I: Id,
     Plain<T>: Format<Unit = T>,
 {
     fn assign_list(&self, list: ListId, centers: &Centers) -> Result<Vec<Vec<I>>, ListError<I>> {

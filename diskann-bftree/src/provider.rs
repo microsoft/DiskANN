@@ -50,7 +50,6 @@ use super::{
     AccessError, BfTreeId, NoStore,
 };
 use crate::locks::StripedLocks;
-use diskann_providers::model::graph::provider::async_::distances::UnwrapErr;
 use diskann_providers::storage::{LoadWith, SaveWith, StorageReadProvider, StorageWriteProvider};
 
 /////////////////////
@@ -1141,7 +1140,7 @@ where
     provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
     neighbors: NeighborAccessor<'a, I>,
     set: map::Map<I, Owned>,
-    distance: UnwrapErr<spherical_iface::DistanceComputer, spherical_iface::DistanceError>,
+    distance: spherical_iface::DistanceComputer,
 }
 
 impl<'a, T, I> QuantPruneAccessor<'a, T, I>
@@ -1153,10 +1152,8 @@ where
         provider: &'a BfTreeProvider<T, QuantVectorProvider, I>,
         capacity: usize,
     ) -> ANNResult<Self> {
-        let distance = provider
-            .quant_vectors
-            .distance_computer()
-            .map(UnwrapErr::new)?;
+        let distance = provider.quant_vectors.distance_computer()?;
+
         let set = map::Builder::new(map::Capacity::Default).build(capacity);
         Ok(Self {
             provider,
@@ -1188,7 +1185,7 @@ where
         Self: 'a;
 
     type Distance<'a>
-        = &'a UnwrapErr<spherical_iface::DistanceComputer, spherical_iface::DistanceError>
+        = DistanceComputer<'a>
     where
         Self: 'a;
 
@@ -1227,12 +1224,25 @@ where
             }
         });
 
-        let result = view.map(|v| (v, &self.distance));
+        let result = view.map(|v| (v, DistanceComputer(&self.distance)));
         std::future::ready(result)
     }
 
     fn neighbors(&mut self) -> impl std::borrow::BorrowMut<Self::Neighbors<'_>> + Send {
         &mut self.neighbors
+    }
+}
+
+#[derive(Debug)]
+pub struct DistanceComputer<'a>(&'a spherical_iface::DistanceComputer);
+
+impl DistanceFunction<Opaque<'_>, Opaque<'_>> for DistanceComputer<'_> {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "distance functions in prune cannot yet be fallible"
+    )]
+    fn evaluate_similarity(&self, x: Opaque<'_>, y: Opaque<'_>) -> f32 {
+        self.0.evaluate_similarity(x, y).unwrap()
     }
 }
 

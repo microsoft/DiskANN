@@ -17,7 +17,6 @@ use super::{
 use crate::{
     ANNResult,
     neighbor::{Neighbor, NeighborQueue},
-    utils::VectorId,
 };
 
 //-------------//
@@ -63,10 +62,7 @@ pub(crate) fn search_scratch<I>(
     degree: NonZeroUsize,
     l: usize,
     additional: usize,
-) -> SearchScratch<I>
-where
-    I: VectorId,
-{
+) -> SearchScratch<I> {
     SearchScratch::new(
         PriorityQueueConfiguration::Fixed(l + additional),
         Some(scratch::estimate_node_visited_set_size(degree.get(), l)),

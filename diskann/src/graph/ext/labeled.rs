@@ -32,14 +32,10 @@ use crate::{
     ANNResult, HasId,
     graph::glue::{self, Accept, Decision},
     neighbor::Neighbor,
-    utils::VectorId,
 };
 
 /// Decide whether or not a vector ID is accepted or rejected for a filtered search.
-pub trait QueryLabelProvider<I>: std::fmt::Debug + Send + Sync
-where
-    I: VectorId,
-{
+pub trait QueryLabelProvider<I>: std::fmt::Debug + Send + Sync {
     /// Return `true` if `i` should be accepted. Otherwise, return `false`.
     fn is_match(&self, i: I) -> bool;
 }
@@ -48,7 +44,7 @@ where
 // simpler signature. Does it matter? Probably not.
 fn decide<T, I>(provider: &T, i: I) -> Decision<I>
 where
-    I: VectorId,
+    I: Copy,
     T: QueryLabelProvider<I> + ?Sized,
 {
     if provider.is_match(i) {
@@ -80,6 +76,11 @@ where
     /// information.
     pub fn new(inner: A, labels: &'a dyn QueryLabelProvider<A::Id>) -> Self {
         Self { inner, labels }
+    }
+
+    /// Consume the [`FilteredAccessor`] and return the inner accessor.
+    pub fn into_inner(self) -> A {
+        self.inner
     }
 }
 
@@ -200,18 +201,12 @@ where
 /// A [`glue::HybridPredicate`] that uses an additional [`QueryLabelProvider`] to skip
 /// computing distances to items that do not satisfy the predicate.
 #[derive(Debug)]
-struct EvalFiltered<'a, P, I>
-where
-    I: VectorId,
-{
+struct EvalFiltered<'a, P, I> {
     inner: P,
     labels: &'a dyn QueryLabelProvider<I>,
 }
 
-impl<'a, P, I> EvalFiltered<'a, P, I>
-where
-    I: VectorId,
-{
+impl<'a, P, I> EvalFiltered<'a, P, I> {
     fn new(inner: P, labels: &'a dyn QueryLabelProvider<I>) -> Self {
         Self { inner, labels }
     }
@@ -220,7 +215,7 @@ where
 impl<P, I> glue::Predicate<I> for EvalFiltered<'_, P, I>
 where
     P: glue::Predicate<I>,
-    I: VectorId,
+    I: Copy,
 {
     fn eval(&self, item: &I) -> bool {
         self.inner.eval(item) && self.labels.is_match(*item)
@@ -230,7 +225,7 @@ where
 impl<P, I> glue::PredicateMut<I> for EvalFiltered<'_, P, I>
 where
     P: glue::PredicateMut<Accept<I>>,
-    I: VectorId,
+    I: Copy,
 {
     fn eval_mut(&mut self, item: &I) -> bool {
         // Order must be `label` -> `inner` because we have to know an ID is accepted before
@@ -242,7 +237,7 @@ where
 impl<P, I> glue::HybridPredicate<I> for EvalFiltered<'_, P, I>
 where
     P: glue::Predicate<I> + glue::PredicateMut<Accept<I>>,
-    I: VectorId,
+    I: Copy,
 {
 }
 

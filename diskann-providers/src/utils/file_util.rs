@@ -25,14 +25,6 @@ pub fn load_metadata_from_file<ReadProvider: StorageReadProvider>(
     Metadata::read(&mut file)
 }
 
-/// Check whether file exists or not
-pub fn file_exists<StorageProvider: StorageReadProvider>(
-    storage_provider: &StorageProvider,
-    filename: &str,
-) -> bool {
-    storage_provider.exists(filename)
-}
-
 /// Read data file
 /// # Arguments
 /// * `bin_file` - filename where the data is

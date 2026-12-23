@@ -15,7 +15,7 @@ pub mod config;
 mod delete;
 mod insert;
 
-use diskann::{error::IntoANNResult, utils::VectorId, ANNError, ANNResult};
+use diskann::{error::IntoANNResult, ANNError, ANNResult, Id};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use thiserror::Error;
 
@@ -67,18 +67,18 @@ pub enum BatchError {
 impl BatchError {
     /// Classify `error` as [`Self::Rejected`], unless it reports broken bookkeeping for points
     /// identified by `I`.
-    fn rejected<I: VectorId>(error: impl Into<ANNError>) -> Self {
+    fn rejected<I: Id>(error: impl Into<ANNError>) -> Self {
         Self::unless_broken::<I>(error.into(), Self::Rejected)
     }
 
     /// Classify `error` as [`Self::Unfinished`], unless it reports broken bookkeeping for points
     /// identified by `I`.
-    fn unfinished<I: VectorId>(error: ANNError) -> Self {
+    fn unfinished<I: Id>(error: ANNError) -> Self {
         Self::unless_broken::<I>(error, Self::Unfinished)
     }
 
     /// Wrap `error` in `kind`, or in [`Self::Broken`] if it is [`ListError::Inconsistent`].
-    fn unless_broken<I: VectorId>(error: ANNError, kind: fn(ANNError) -> Self) -> Self {
+    fn unless_broken<I: Id>(error: ANNError, kind: fn(ANNError) -> Self) -> Self {
         if let Some(ListError::Inconsistent(_)) = error.downcast_ref::<ListError<I>>() {
             Self::Broken(error)
         } else {

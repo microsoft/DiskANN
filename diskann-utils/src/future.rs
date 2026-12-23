@@ -55,10 +55,91 @@ impl<T: core::future::Future> AssertSend for T {}
 
 /// Type erase the provided future by boxing it.
 ///
-/// THis can potentially help with compilation time and future size bloat by factoring out
+/// This can potentially help with compilation time and future size bloat by factoring out
 /// pieces of larger futures into opaque chunks.
 pub fn boxit<'a, T>(
     fut: impl core::future::Future<Output = T> + Send + 'a,
 ) -> core::pin::Pin<Box<dyn core::future::Future<Output = T> + Send + 'a>> {
     Box::pin(fut)
+}
+
+///////////
+// ready //
+///////////
+
+/// Evaluate `f` immediately and wrap its result in a [`std::future::Ready`].
+#[inline]
+pub fn ready<F, R>(f: F) -> std::future::Ready<R>
+where
+    F: FnOnce() -> R,
+{
+    std::future::ready(f())
+}
+
+//////////////////////
+// poll_synchronous //
+//////////////////////
+
+/// Call [`std::future::Future::poll`] once on `future` with a no-op waker and return its
+/// output.
+///
+/// This is intended for futures that are known to complete on their first poll, such as
+/// `diskann` algorithms driven by providers whose accessors never suspend.
+///
+/// # Panics
+///
+/// Panics if the single poll returns [`std::task::Poll::Pending`].
+#[inline]
+#[track_caller]
+#[expect(
+    clippy::panic,
+    reason = "this function is documented to panic on invalid futures"
+)]
+pub fn poll_synchronous<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::future::Future::poll(std::pin::pin!(future), &mut cx) {
+        std::task::Poll::Ready(v) => v,
+        std::task::Poll::Pending => {
+            std::hint::cold_path();
+            panic!("a future returned `Pending` from `poll_synchronous`");
+        }
+    }
+}
+
+///////////
+// Tests //
+///////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returns_ready_output() {
+        let value = String::from("ready");
+        let mut polled = false;
+
+        let output = poll_synchronous(async {
+            polled = true;
+            value.as_str()
+        });
+
+        assert_eq!(output, "ready");
+        assert!(polled);
+    }
+
+    #[test]
+    #[should_panic(expected = "a future returned `Pending` from `poll_synchronous`")]
+    fn panics_on_pending_without_repolling() {
+        let mut polls = 0;
+
+        poll_synchronous(std::future::poll_fn(|_| {
+            polls += 1;
+            assert_eq!(polls, 1, "future must only be polled once");
+            std::task::Poll::<()>::Pending
+        }));
+    }
 }

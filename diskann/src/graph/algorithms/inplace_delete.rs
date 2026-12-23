@@ -106,7 +106,7 @@ use diskann_vector::DistanceFunction;
 use hashbrown::{HashMap, HashSet};
 
 use crate::{
-    ANNResult, HasId,
+    ANNResult, HasId, Id,
     error::IntoANNResult,
     graph::{
         AdjacencyList, Config, algorithms,
@@ -117,7 +117,6 @@ use crate::{
     },
     internal,
     neighbor::{self, Neighbor},
-    utils::VectorId,
 };
 
 /// Extension point for [`inplace_delete`](self).
@@ -181,10 +180,7 @@ pub trait TopKAccess: Access {
 
 /// Scratch space for [`inplace_delete`](self).
 #[derive(Debug)]
-pub struct Workspace<I>
-where
-    I: VectorId,
-{
+pub struct Workspace<I> {
     /// Output: The delta to apply as a result of running the algorithm.
     edges: HashMap<I, BackedgeBuffer<I>>,
     prune: prune::Scratch<I>,
@@ -196,10 +192,7 @@ where
     set: HashSet<I>,
 }
 
-impl<I> Workspace<I>
-where
-    I: VectorId,
-{
+impl<I> Workspace<I> {
     /// Create a new workspace.
     pub fn new() -> Self {
         Self {
@@ -213,6 +206,19 @@ where
         }
     }
 
+    pub(crate) fn delta(&self) -> &HashMap<I, BackedgeBuffer<I>> {
+        &self.edges
+    }
+
+    pub(crate) fn prune(&mut self) -> &mut prune::Scratch<I> {
+        &mut self.prune
+    }
+}
+
+impl<I> Workspace<I>
+where
+    I: Id,
+{
     /// Run [`inplace delete`](self) using the [`OneHop`] method.
     pub fn one_hop<A>(
         &mut self,
@@ -295,20 +301,9 @@ where
             Ok(())
         }
     }
-
-    pub(crate) fn delta(&self) -> &HashMap<I, BackedgeBuffer<I>> {
-        &self.edges
-    }
-
-    pub(crate) fn prune(&mut self) -> &mut prune::Scratch<I> {
-        &mut self.prune
-    }
 }
 
-impl<I> Default for Workspace<I>
-where
-    I: VectorId,
-{
+impl<I> Default for Workspace<I> {
     fn default() -> Self {
         Self::new()
     }
@@ -677,7 +672,7 @@ impl FilterCandidates {
     /// See [`Self::filter_candidates`] for scratch usage and clobbers.
     fn filter_candidates_inner<M, I, C>(&self, view: M, computer: &C, scratch: &mut Workspace<I>)
     where
-        I: VectorId,
+        I: Id,
         M: View<I>,
         C: for<'a, 'b> DistanceFunction<M::ElementRef<'a>, M::ElementRef<'b>, f32>,
     {

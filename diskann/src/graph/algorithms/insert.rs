@@ -117,7 +117,7 @@ use diskann_vector::DistanceFunction;
 use hashbrown::HashSet;
 
 use crate::{
-    ANNResult, HasId,
+    ANNResult, HasId, Id,
     error::ErrorExt,
     graph::{
         AdjacencyList, Config, algorithms,
@@ -132,7 +132,7 @@ use crate::{
     internal,
     neighbor::Neighbor,
     tracked_trace,
-    utils::{IntoUsize, VectorId},
+    utils::IntoUsize,
 };
 
 /// Insert a vector into the index with the given `id`.
@@ -182,19 +182,13 @@ pub trait Access: HasId + Send {
 
 /// Scratch space for [`insertion`](self).
 #[derive(Debug)]
-pub struct Workspace<I>
-where
-    I: VectorId,
-{
+pub struct Workspace<I> {
     search: SearchScratch<I>,
     prune: prune::Scratch<I>,
     additional: Vec<I>,
 }
 
-impl<I> Workspace<I>
-where
-    I: VectorId,
-{
+impl<I> Workspace<I> {
     /// Create a new workspace.
     pub fn new() -> Self {
         Self {
@@ -204,6 +198,25 @@ where
         }
     }
 
+    /// Return the candidates discovered during search.
+    ///
+    /// This is only valid after a successful run of [`Self::find_insert_candidates`].
+    pub(crate) fn candidates(&mut self) -> &mut AdjacencyList<I> {
+        &mut self.prune.neighbors
+    }
+
+    /// Return the prune scratch in an undefined state.
+    ///
+    /// The returned [`prune::Scratch`] should **only** be used for unrelated pruning operations.
+    pub(crate) fn prune(&mut self) -> &mut prune::Scratch<I> {
+        &mut self.prune
+    }
+}
+
+impl<I> Workspace<I>
+where
+    I: Id,
+{
     /// Run the [`insertion`](self) algorithm on the item referenced by `id`.
     ///
     /// The accessor requirements are the same as for [`insert`].
@@ -295,20 +308,6 @@ where
         Ok(())
     }
 
-    /// Return the candidates discovered during search.
-    ///
-    /// This is only valid after a successful run of [`Self::find_insert_candidates`].
-    pub(crate) fn candidates(&mut self) -> &mut AdjacencyList<I> {
-        &mut self.prune.neighbors
-    }
-
-    /// Return the prune scratch in an undefined state.
-    ///
-    /// The returned [`prune::Scratch`] should **only** be used for unrelated pruning operations.
-    pub(crate) fn prune(&mut self) -> &mut prune::Scratch<I> {
-        &mut self.prune
-    }
-
     /// Perform graph search and pruning using `accessor` to generate the outgoing neighbors `U`
     /// for `id`.
     ///
@@ -342,10 +341,6 @@ where
     ///   discovered during search. Additional candidates are prioritized for retrieval.
     /// * [`Self::search`] - **Clobbered**.
     /// * [`Self::prune`] - **Clobbered** - **Output** available in [`prune::Scratch::neighbors`].
-    ///
-    /// # FIXME
-    ///
-    /// Get rid of the insert retry loop. No one uses it.
     async fn find_insert_candidates_inner<A>(
         &mut self,
         accessor: &mut A,
@@ -355,89 +350,64 @@ where
     where
         A: Access<Id = I>,
     {
-        let insert_retry = config.experimental_insert_retry();
-        let num_insert_attempts = insert_retry.map_or(1, |v| v.max_retries().get());
+        // Search Phase
+        {
+            let mut searcher = accessor.search_accessor();
 
-        // This will be overwritten in the first iteration of search.
-        let mut l_build = 0;
+            // Include the starting points when sizing the search queue.
+            let num_start_ids = searcher.borrow_mut().num_starting_points().await?;
 
-        for attempt in 0..num_insert_attempts {
-            // Search Phase
-            {
-                let mut searcher = accessor.search_accessor();
-
-                // Decide whether or not we've sized our scratch data structures.
-                //
-                // This requires access to the `SearchAccessor`, so we wait until the first attempt
-                // to avoid calling `Access::search_accessor` unnecessarily.
-                if attempt == 0 {
-                    let num_start_ids = searcher.borrow_mut().num_starting_points().await?;
-
-                    self.search.clear();
-                    self.search.resize(config.l_build().get() + num_start_ids);
-                    self.search
-                        .visited
-                        .reserve(scratch::estimate_node_visited_set_size(
-                            config.max_degree().get(),
-                            config.l_build().get(),
-                        ));
-                    l_build = self.search.best.search_l();
-
-                    self.prune
-                        .pool
-                        .reserve(algorithms::estimate_visited_set_capacity(
-                            config,
-                            Some(l_build),
-                        ));
-                }
-
-                algorithms::search(
-                    searcher.borrow_mut(),
-                    NonZeroUsize::MIN,
-                    &mut self.search,
-                    &mut record::VisitedRef::new_cleared(&mut self.prune.pool),
-                )
-                .await?;
-            }
-
-            let options = prune::Options {
-                force_saturate: insert_retry.is_some_and(|v| v.should_saturate(attempt)),
-            };
-
-            // Search candidates are pushed directly into `self.prune.pool`, so `self.prune`
-            // can be passed directly.
-            //
-            // Pruned results are available in `self.prune.neighbors`.
-            robust_prune_with(
-                accessor.prune_accessor().borrow_mut(),
-                id,
-                &self.additional,
-                &mut self.prune,
-                options,
-                config,
-            )
-            .await
-            .escalate("self element must be retrievable during insert algorithms")?;
-
-            let should_retry =
-                insert_retry.is_some_and(|v| v.should_retry(attempt, self.prune.neighbors.len()));
-            if !should_retry {
-                break;
-            }
-
-            l_build *= 2;
-            self.search.resize(l_build);
             self.search.clear();
+            self.search.resize(config.l_build().get() + num_start_ids);
+            self.search
+                .visited
+                .reserve(scratch::estimate_node_visited_set_size(
+                    config.max_degree().get(),
+                    config.l_build().get(),
+                ));
+
+            let l_build = self.search.best.search_l();
+
+            self.prune
+                .pool
+                .reserve(algorithms::estimate_visited_set_capacity(
+                    config,
+                    Some(l_build),
+                ));
+
+            algorithms::search(
+                searcher.borrow_mut(),
+                NonZeroUsize::MIN,
+                &mut self.search,
+                &mut record::VisitedRef::new_cleared(&mut self.prune.pool),
+            )
+            .await?;
         }
+
+        let options = prune::Options {
+            force_saturate: false,
+        };
+
+        // Search candidates are pushed directly into `self.prune.pool`, so `self.prune`
+        // can be passed directly.
+        //
+        // Pruned results are available in `self.prune.neighbors`.
+        robust_prune_with(
+            accessor.prune_accessor().borrow_mut(),
+            id,
+            &self.additional,
+            &mut self.prune,
+            options,
+            config,
+        )
+        .await
+        .escalate("self element must be retrievable during insert algorithms")?;
 
         Ok(())
     }
 }
 
-impl<I> Default for Workspace<I>
-where
-    I: VectorId,
-{
+impl<I> Default for Workspace<I> {
     fn default() -> Self {
         Self::new()
     }
@@ -835,7 +805,7 @@ pub(super) fn occlude_list<M, I, C, F>(
     config: &Config,
 ) where
     M: View<I>,
-    I: VectorId,
+    I: Id,
     C: for<'a, 'b> DistanceFunction<M::ElementRef<'a>, M::ElementRef<'b>, f32>,
     F: Fn(I) -> bool,
 {

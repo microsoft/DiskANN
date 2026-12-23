@@ -38,8 +38,9 @@ workspace = true
 [dev-dependencies]
 itertools.workspace = true
 diskann = { workspace = true, features = ["testing"] }
+diskann-utils = { workspace = true, features = ["testing"], default-features = false }
 diskann-vector = { workspace = true }
-diskann-benchmark-runner = { workspace = true, features = ["ux-tools"] }
+diskann-benchmark-runner = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
 
 # Note

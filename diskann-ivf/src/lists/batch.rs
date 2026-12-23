@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use diskann::{utils::VectorId, ANNError};
+use diskann::{ANNError, Id};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use thiserror::Error;
 
@@ -23,7 +23,7 @@ pub enum RoutedBatchError<I> {
     RepeatedPoint(#[from] RepeatedPoint<I>),
 }
 
-impl<I: VectorId> From<RoutedBatchError<I>> for ANNError {
+impl<I: Id> From<RoutedBatchError<I>> for ANNError {
     #[track_caller]
     fn from(error: RoutedBatchError<I>) -> Self {
         Self::new(error)
@@ -35,7 +35,7 @@ impl<I: VectorId> From<RoutedBatchError<I>> for ANNError {
 #[error("point {0} appears more than once in the batch")]
 pub struct RepeatedPoint<I>(pub I);
 
-impl<I: VectorId> From<RepeatedPoint<I>> for ANNError {
+impl<I: Id> From<RepeatedPoint<I>> for ANNError {
     #[track_caller]
     fn from(error: RepeatedPoint<I>) -> Self {
         Self::new(error)
@@ -55,7 +55,7 @@ pub struct RoutedBatch<'a, I, E> {
     arrivals: BTreeMap<ListId, usize>,
 }
 
-impl<'a, I: VectorId, E> RoutedBatch<'a, I, E> {
+impl<'a, I: Id, E> RoutedBatch<'a, I, E> {
     /// Construct a new [`RoutedBatch`] in which point `ids[i]` has row `i` of `rows` and
     /// destination `destinations[i]`.
     ///
@@ -129,7 +129,7 @@ pub struct Moves<I> {
     arrivals: BTreeMap<ListId, usize>,
 }
 
-impl<I: VectorId> Moves<I> {
+impl<I: Id> Moves<I> {
     /// Construct a new [`Moves`] from `groups`.
     ///
     /// # Errors
@@ -160,7 +160,7 @@ fn routes<I: Copy>(groups: &[MovesTo<I>]) -> impl Iterator<Item = (I, ListId)> +
 }
 
 /// Check that no point repeats, and count the points bound for each list.
-fn count_arrivals<I: VectorId>(
+fn count_arrivals<I: Id>(
     routes: impl Iterator<Item = (I, ListId)>,
 ) -> Result<BTreeMap<ListId, usize>, RepeatedPoint<I>> {
     let mut seen = HashSet::with_capacity(routes.size_hint().0);

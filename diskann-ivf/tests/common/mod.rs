@@ -5,7 +5,7 @@
 
 //! Test support shared by the integration test targets.
 
-use diskann::utils::VectorId;
+use diskann::Id;
 use half::f16;
 use rand::{rngs::StdRng, Rng};
 
@@ -51,7 +51,7 @@ pub(crate) fn sample_rows<E: Element>(rng: &mut StdRng, count: usize, dim: usize
 }
 
 /// A point ID type whose IDs tests name by number.
-pub(crate) trait TestId: VectorId {
+pub(crate) trait TestId: Id {
     /// The ID that tests call `number`.
     fn from_number(number: u32) -> Self;
 

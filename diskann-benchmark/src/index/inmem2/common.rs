@@ -12,6 +12,7 @@ use std::{
 use diskann_benchmark_runner::{
     self as dbr,
     files::InputFile,
+    report::Report,
     utils::{
         datatype::{AsDataType, DataType},
         fmt::KeyValue,
@@ -27,8 +28,72 @@ use crate::utils::{datafiles::check_data_type_load, SimilarityMeasure};
 /// The checker is optional to allow for tests to check that examples parse correctly, even
 /// if their associated files don't exist.
 pub(super) trait FromRawWith: Sized {
-    type Raw;
+    type Raw: ?Sized;
     fn from_raw_with(raw: &Self::Raw, checker: Option<&mut dbr::Checker>) -> anyhow::Result<Self>;
+}
+
+impl<T> FromRawWith for Vec<T>
+where
+    T: FromRawWith<Raw: Sized>,
+{
+    type Raw = [T::Raw];
+
+    fn from_raw_with(
+        raw: &[T::Raw],
+        mut checker: Option<&mut dbr::Checker>,
+    ) -> anyhow::Result<Self> {
+        raw.iter()
+            .map(|r| T::from_raw_with(r, checker.as_deref_mut()))
+            .collect()
+    }
+}
+
+/// A tolerance checking trait.
+///
+/// Checks should follow the requested mode since unit tests cannot validate timed performance
+/// but can timing independent values like recall.
+pub(super) trait RegressionCheck<T>
+where
+    T: ?Sized,
+{
+    fn regression_check(&self, old: &T, new: &T, options: RegressionOptions) -> Report;
+}
+
+impl<T, U> RegressionCheck<[T]> for [U]
+where
+    U: RegressionCheck<T>,
+{
+    fn regression_check(&self, old: &[T], new: &[T], options: RegressionOptions) -> Report {
+        if self.len() != old.len() {
+            Report::error(format!(
+                "cannot match {} regression checks against {} old values",
+                self.len(),
+                old.len()
+            ))
+        } else if self.len() != new.len() {
+            Report::error(format!(
+                "cannot match {} regression checks against {} new values",
+                self.len(),
+                new.len()
+            ))
+        } else {
+            let mut builder = Report::builder();
+            let iter =
+                std::iter::zip(self.iter(), std::iter::zip(old.iter(), new.iter())).enumerate();
+
+            iter.for_each(|(i, (check, (old, new)))| {
+                builder.push(i, check.regression_check(old, new, options));
+            });
+
+            builder.finish()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RegressionOptions {
+    /// Set to `true` if timed operations should be included.
+    pub(super) timed: bool,
 }
 
 pub(super) mod dto {

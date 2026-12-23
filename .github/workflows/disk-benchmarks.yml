@@ -16,24 +16,26 @@ on:
         required: true
         default: 'main'
         type: string
-  pull_request:
-    branches:
-      - main
-    paths:
-      - 'diskann/**'
-      - 'diskann-disk/**'
-      - 'diskann-linalg/**'
-      - 'diskann-providers/**'
-      - 'diskann-quantization/**'
-      - 'diskann-vector/**'
-      - 'diskann-wide/**'
-      - 'diskann-utils/**'
-      - 'diskann-label-filter/**'
-      - 'diskann-benchmark/**'
-      - 'diskann-benchmark-runner/**'
-      - '.github/actions/setup-disk-benchmark/**'
-      - '.github/actions/prepare-nvme/**'
-      - '.github/workflows/disk-benchmarks.yml'
+  # Temporarily disable automatic PR benchmarks to mitigate dpkg lock failures (#1637).
+  # Manual dispatch remains available.
+  # pull_request:
+  #   branches:
+  #     - main
+  #   paths:
+  #     - 'diskann/**'
+  #     - 'diskann-disk/**'
+  #     - 'diskann-linalg/**'
+  #     - 'diskann-providers/**'
+  #     - 'diskann-quantization/**'
+  #     - 'diskann-vector/**'
+  #     - 'diskann-wide/**'
+  #     - 'diskann-utils/**'
+  #     - 'diskann-label-filter/**'
+  #     - 'diskann-benchmark/**'
+  #     - 'diskann-benchmark-runner/**'
+  #     - '.github/actions/setup-disk-benchmark/**'
+  #     - '.github/actions/prepare-nvme/**'
+  #     - '.github/workflows/disk-benchmarks.yml'
 
 # Cancel in-progress runs when a new run is triggered
 concurrency:

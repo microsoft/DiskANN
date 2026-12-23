@@ -47,6 +47,13 @@ where
     Ok(data)
 }
 
+#[cfg(feature = "inmem2")]
+pub(crate) fn load_range_groundtruth(path: &Path) -> anyhow::Result<Vec<Vec<u32>>> {
+    let context = || format!("while processing {}", path.display());
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).with_context(context)?);
+    Ok(diskann_utils::io::read_staggered_bin(&mut file)?)
+}
+
 /// Helper trait to load a `rowmajor::Owned<Self>` from source files that potentially have a different
 /// type.
 pub(crate) trait ConvertingLoad: Sized {
@@ -146,21 +153,6 @@ pub(crate) fn load_groundtruth(
     }
 
     Ok(groundtruth)
-}
-
-/// Load a range groundtruth set from disk
-/// Range ground truth consists of a header with the number of points and
-/// the total number of range results, then a `num_points` size array detailing
-/// the number of results for each point, then the ground truth ids and distances
-/// for all points in two contiguous arrays
-/// We do not return groundtruth distances because there is no use for them in tie breaking
-pub(crate) fn load_range_groundtruth(path: BinFile<'_>) -> anyhow::Result<Vec<Vec<u32>>> {
-    let provider = diskann_providers::storage::FileStorageProvider;
-    let mut file = provider
-        .open_reader(&path.0.to_string_lossy())
-        .with_context(|| format!("while opening {}", path.0.display()))?;
-
-    Ok(diskann_utils::io::read_staggered_bin(&mut file)?)
 }
 
 // Helper struct for serializing BitSet as Vec<u8> (raw storage)

@@ -29,58 +29,52 @@ This is a skeleton of the input used to run benchmarks.
 `jobs` should contain objects that look like the following:
 ```json
 {
-  "type": <the benchmark type to run>,
+  "type": "inmem2-fp-static",
   "content": {
-    "source":{
-      "index-source": "Build" < or "Load", described below>,
-      "data_type": <the data type of the workload>,
-      "data": <the data file>,
-      "distance": <the distance metric>,
-      "max_degree": <the max degree of the graph>,
-      "l_build": <the search length to use during inserts>,
-      "alpha": <alpha to use during inserts>,
-      "backedge_ratio": <the ratio of backedges to add during inserts>,
-      "num_threads": <the number of threads to use during graph construction>,
-      "num_start_points": <the number of starting points in the graph>,
-      "num_insert_attempts": <the number of times to increase the build_l in the case that not enough edges can be found during the insertion search>,
-      "retry_threshold" <the multiplier of R that when an insert contains less edges will trigger an insert retry with a longer build_l>
-      "saturate_inserts": <In the case that we cannot find enough edges, and have expended our search, whether we should add occluded edges>,
-      "save_path": <Optional path where the index and data will be saved to>
-      },
-    "search_phase": {
-      "search_type": "topk" <other search types and their requisite arguments can be found in the `examples` directory>,
-      "queries": <query file>,
-      "groundtruth": <ground truth file>,
-      "reps": <the number of times to repeat the search>,
-      "num_threads": <the number of threads to use for search>,
-      "runs": [
-        {
-          "search_n": <the number of elements to consider for top k (useful for quantization)>,
-          "search_l": <length of search queue>,
-          "target_recall": // this is an optional argument that is used for sample based declarative recall
-          {
-            "target": <a list of positive integers describing the target recall value>,
-            "percentile": <a list floats describing the percentiel that the target recall is refering to>,
-            "max_search_l": <how long search_l should be for calibrating target recall. This should be large (1000+)>,
-            "calibration_size": <how many queries to run to calculate the hops required for our target>
-          },
-          "recall_k": <how many ground truths to serach for>
+    "build": {
+      "alpha": 1.2000000476837158,
+      "insert": "single",
+      "l_build": 100,
+      "max_degree": 32,
+      "num_threads": 8,
+      "pruned_degree": 28
+    },
+    "data": {
+      "data": "path/to/data",
+      "data_type": "float32",
+      "distance": "squared_l2"
+    },
+    "searches": [
+      {
+        "knn": {
+          "groundtruth": "path/to/groundtruth",
+          "num_threads": [
+            8
+          ],
+          "queries": "path/to/queries",
+          "reps": 5,
+          "runs": [
+            {
+              "recall_k": 10,
+              "search_l": [
+                10,
+                20,
+                30,
+                40,
+                50,
+                60,
+                70,
+                80,
+                90,
+                100
+              ],
+              "search_n": 10
+            }
+          ]
         }
-      ]
-    }
+      }
+    ]
   }
-}
-```
-
-In the case of loading an already constructed index rather than building, the "source" field should look like:
-```json
-{
-  "source":{
-    "index-source": "Load",
-    "data_type": <the data type of the workload>,
-    "distance": <the distance metric>,
-    "load_path": <Path to the loaded index. Must be either contained at most one level deep in "output_directory" or an absolute path.>
-  },
 }
 ```
 
@@ -88,69 +82,34 @@ In the case of loading an already constructed index rather than building, the "s
 
 Registered inputs are queried using
 ```sh
-cargo run --release --package diskann-benchmark -- inputs
+cargo run --release --package diskann-benchmark -- inputs --all
 ```
 which will list something like
 ```
 Available input kinds are listed below:
-    graph-index-build
-    graph-index-build-pq
+    disk-index
+    exhaustive-minmax-quantization
+    exhaustive-product-quantization
+    exhaustive-spherical-quantization
+    flat-search
+    metadata-index-build
+    multi-vector-op
+    graph-index-build-bftree-full-precision (requires the feature "bftree")
+    graph-index-build-bftree-spherical-quantization (requires the feature "bftree")
+    graph-index-stream-bftree-full-precision (requires the feature "bftree")
+    graph-index-stream-bftree-spherical-quantization (requires the feature "bftree")
+    inmem2-fp-bigann-stream (requires the feature "inmem2")
+    inmem2-fp-static (requires the feature "inmem2")
+    inmem2-pq-static (requires the feature "inmem2")
+    inmem2-scq-static (requires the feature "inmem2")
+    inmem2-sphq-static (requires the feature "inmem2")
 ```
 To obtain the JSON schema for an input, add its name to the query like
 ```sh
-cargo run --release --package diskann-benchmark -- inputs graph-index-build
+cargo run --release --package diskann-benchmark --features inmem2 -- inputs inmem2-fp-static
 ```
-which will generate something like
-```json
-{
-  "type": "graph-index-build",
-  "content": {
-    "search_phase": {
-      "groundtruth": "path/to/groundtruth",
-      "num_threads": [
-        1,
-        2,
-        4,
-        8
-      ],
-      "queries": "path/to/queries",
-      "reps": 5,
-      "runs": [
-        {
-          "recall_k": 10,
-          "search_l": [
-            10,
-            20,
-            30,
-            40
-          ],
-          "search_n": 10
-        }
-      ],
-      "search-type": "topk"
-    },
-    "source": {
-      "alpha": 1.2000000476837158,
-      "backedge_ratio": 1.0,
-      "data": "path/to/data",
-      "data_type": "float32",
-      "distance": "squared_l2",
-      "index-source": "Build",
-      "insert_retry": null,
-      "l_build": 50,
-      "max_degree": 32,
-      "multi_insert": {
-        "batch_parallelism": 32,
-        "batch_size": 128,
-        "intra_batch_candidates": "none"
-      },
-      "num_threads": 1,
-      "save_path": null,
-      "start_point_strategy": "medoid"
-    }
-  }
-}
-```
+which will generate the above schema.
+
 The above can be placed in the `jobs` array of the skeleton file.
 Any number of inputs can be used.
 
@@ -160,75 +119,47 @@ Any number of inputs can be used.
   relative paths, benchmarking will look for relative paths among the `search_directories`
   in the input skeleton.
 
-> **_NOTE:_**: Target recall is a more advanced feature than `search_l`. If it is defined, `search_l` does
-  not need to be, but both are compatible together. This feature works by taking a sample of
-  of the query set and using it to determine search_l prior to running the main query set.
-  This is a way of performing automating tuning for a workload. The target is the recall target
-  you wish to achieve. The percentile is the hops percnetile to achieve the target recall i.e.
-  0.95 indicates 95% of the queries in the sampled set will be above the recall target. max_serach_l
-  is the maximum time we will serach to find our tuned recall target. This value should be relatively
-  large to prevent failure. If you notice that you your tuned search_l is close to max_search_l it
-  is advised to run again with a larger value. Finally, calibration_size is the number of qureies
-  that are sampled to calculate recall values during the tuning process. Note that these will be reused
-  for benchmarking later.
-
 ### Finding Benchmarks
 
 Registered benchmarks are queries using the following.
 ```sh
-cargo run --release --package diskann-benchmark -- benchmarks
+cargo run --release --package diskann-benchmark -- benchmarks --all
 ```
 Example output is shown below:
 ```
 Registered Benchmarks:
-    graph-index-full-precision-f32:
-        tag "graph-index-build"
-        Data/Query Type: float32
-        Search Kinds: "topk", "range", "topk-beta-filter", and "topk-multihop-filter"
-    graph-index-full-precision-f16:
-        tag "graph-index-build"
-        Data/Query Type: float16
-        Search Kinds: "topk"
-    graph-index-pq-f32:
-        tag "graph-index-build-pq"
-        Data/Query Type: float32
-        Search Kinds: "topk" and "range"
+    flat-index:
+        tag "flat-search"
+        Data Type: float32
+    flat-index:
+        tag "flat-search"
+        Data Type: float16
+    flat-index:
+        tag "flat-search"
+        Data Type: uint8
+    flat-index:
+        tag "flat-search"
+        Data Type: int8
+    metadata-index-build:
+        tag "metadata-index-build"
+    disk-index (requires the feature "disk-index"):
+        tag "disk-index"
+        Disk index build and search
+    graph-bftree (requires the feature "bftree"):
+        tag "graph-index-build-bftree-full-precision"
+        BFTree powered graph index build and search
     ...
 ```
 The keyword after "tag" corresponds to the type of input that the benchmark accepts.
-
-#### Adding Search Kinds
-
-Be aware that by default, not all benchmark types support all flavors of search.
-This is a deliberate choice to keep the compile time for `diskann-benchmark` mostly reasonable.
-If you are doing experiments and need (in the example above) range search for the `f16` index,
-this is usually easily done with a small code change.
-
-With the example of adding Range search to the `f16` index, the registration site:
-```rust
-registry.register(
-    "async-full-precision-f16",
-    FullPrecision::<f16>::new()
-        .search(plugins::Topk),
-)?;
-```
-Can be updated to:
-```rust
-registry.register(
-    "async-full-precision-f16",
-    FullPrecision::<f16>::new()
-        .search(plugins::Topk)
-        .search(plugins::Range),
-)?;
-```
-This will both compile the range search implementation and make it available for benchmark
-matching.
 
 ### Running Benchmarks
 
 Benchmarks are run with
 ```sh
-cargo run --release --package diskann-benchmark -- run --input-file ./diskann-benchmark/example/graph-index.json --output-file output.json
+cargo run --release --package diskann-benchmark --features inmem2 -- \
+    run \
+    --input-file ./diskann-benchmark/example/inmem2.json \
+    --output-file output.json
 ```
 
 A benchmark run happens in several phases.
@@ -269,34 +200,23 @@ First, set up the runbook and ground truth for the desired workload. Refer to th
 
 Benchmarks are run with
 ```sh
-cargo run --release --package diskann-benchmark -- run --input-file ./diskann-benchmark/example/graph-index-dynamic.json --output-file dynamic-output.json
+cargo run --release --package diskann-benchmark --features inmem2 -- \
+    run \
+    --input-file ./diskann-benchmark/example/inmem2-stream.json \
+    --output-file dynamic-output.json
 ```
-Note in the example json that the benchmark is registered under `graph-index-dynamic-run`,
-instead of `graph-index-build` etc..
+Note in the example json that the benchmark is registered under `inmem2-fp-bigann-stream`.
 
 A streaming run happens in several phases.
 First, the input file is parsed and data is checked for its validity. The check consists of
 1. All input files referenced can be found in the file system.
-2. The ground truth files required by the search stages in the runbook exist in `gt_directory`,
+2. The ground truth files required by the search stages in the runbook exist in `groundtruth`,
 which will be searched under `search_directories`. For each search stage x (1-indexed),
 the gt directory should contain exactly one `step{x}.gt{k}`.
 
 The input file will then be matched to the proper dispatcher, similar to the static case of the
 benchmark. At the end of the benchmark run, structured results will be saved to `output-file`
 and a summary of the statistics will be pretty-printed to `stdout`.
-
-The streaming benchmark implements the user layer of the index. Specifically, it tracks the tags
-of vectors (`ExternalId` in the rust codebase) and matches agains the slots (`InternalId` in the
-rust codebase), looking up correct vectors in the raw data by its _sequential id_ for `Insert` and
-`Replace` operations. If the index will run out of its allocated number of slots, the streaming
-benchmark calls `drop_deleted_neighbors` (with `only_orphans` currently set to false) across all update
-threads, then calls `release` on the Delete trait of the `DataProvider` to release the slots. On
-`Search` operations, the streaming benchmark takes care of translating the slots that the index returns
-to tags stored in the ground truth. These user logic are guarded by invariant checking in the benchmark.
-This is designed to be compatible with the fact that `ExternalId` and `InternalId` are the same in the
-barebone rust index and is separately handled by its users at the time when the streaming benchmark is
-added. See `benchmark/src/utils/streaming.rs` for details. The integration tests for this
-can be run by `cargo test -p benchmark streaming`.
 
 ## Adding New Benchmarks
 
@@ -318,11 +238,12 @@ to be run.
 
 #### Defining a new Input Type
 
-Here, we will walk through adding a very simple "compute\_groundtruth" set of benchmarks.
-First, define an input type in `src/benchmark/inputs`.
+Here, we will walk through adding a very simple "compute-groundtruth" set of benchmarks.
+First, define an input type in `src/inputs`.
 This may look something like the following.
 ```rust
 use diskann_benchmark_runner::{utils::datatype::DataType, files::InputFile};
+use serde::{Deserialize, Serialize};
 
 // We derive from `Serialize` and `Deserialize` to be JSON compatible.
 #[derive(Debug, Serialize, Deserialize)]
@@ -354,7 +275,7 @@ impl diskann_benchmark_runner::Input for ComputeGroundTruth {
     // This gets associated with the JSON representation returned by `example` and at run
     // time, inputs tagged with this value will be given to `from_raw`.
     fn tag() -> &'static str {
-        "compute_groundtruth"
+        "compute-groundtruth"
     }
 
     // Construct from the raw deserialized form, performing file path resolution.
@@ -405,7 +326,7 @@ To implement benchmarks, we register them with the `diskann_benchmark_runner::Re
 The simplest thing we can do is something like this:
 ```rust
 use diskann_benchmark_runner::{
-    benchmark::{MatchScore, FailureScore},
+    benchmark::{MatchContext, Score},
     Benchmark, Checkpoint, Output,
 };
 
@@ -421,25 +342,21 @@ impl Benchmark for RunGroundTruth {
     type Output = ();
 
     // Always match the input.
-    fn try_match(&self, input: &Self::Input) -> Result<MatchScore, FailureScore> {
-        Ok(MatchScore::new(0))
+    fn try_match(&self, _input: &Self::Input, context: &MatchContext) -> Score {
+        context.success(0)
     }
 
     // Describe the benchmark for CLI display and debugging.
-    fn description(
-        &self,
-        f: &mut std::fmt::Formatter<'_>,
-        _input: Option<&Self::Input>,
-    ) -> std::fmt::Result {
+    fn description(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "compute groundtruth")
     }
 
     // Run the benchmark (for this example, nothing happens).
     fn run(
         &self,
-        input: &Self::Input,
-        checkpoint: Checkpoint<'_>,
-        output: &mut dyn Output,
+        _input: &Self::Input,
+        _checkpoint: Checkpoint<'_>,
+        _output: &mut dyn Output,
     ) -> anyhow::Result<Self::Output> {
         Ok(())
     }
@@ -456,7 +373,7 @@ benchmark matches the runtime parameters in the associated input. For the case o
 this always succeeds. If the `try_match` is successful, then the benchmarking infrastructure
 will call `Benchmark::run`. This mechanism allows multiple backend benchmarks to exist and
 pull input from the deserialized inputs present in the current run. If multiple benchmarks
-match an input, then the benchmark with the lowest `MatchScore` will be selected.
+match an input, then the benchmark with the lowest successful `Score` will be selected.
 
 The argument `checkpoint: diskann_benchmark_runner::Checkpoint<'_>` allows long-running
 benchmarks to periodically save incremental results to file by calling the `.checkpoint`
@@ -480,28 +397,25 @@ debugging by providing "near misses".
 
 **Fine Grained Matching**
 
-The method `Benchmark::try_match` returns both a successful `MatchScore` and an
-unsuccessful `FailureScore`. The registry will only invoke methods where all arguments
-return successful `MatchScores`. Additionally, it will call the method with the "best"
-overall score. So, you can make some registered benchmarks "better fits" for inputs
-returning a better match score.
+The method `Benchmark::try_match` returns a `Score` representing success or failure.
+Use `context.success(0)` to create a successful score, `Score::penalize` to make a
+successful match less preferred, and `Score::fail` to reject an input with a diagnostic
+reason. Among successful matches, the registry selects the benchmark with the lowest score.
 
 When the registry cannot find any matching method for an input, it begins a process of
-finding the "nearest misses" by inspecting and ranking methods based on their `FailureScore`.
-Benchmarks can opt-in to this process by returning meaningful `FailureScores` when an input is
-close, but not quite right.
+finding the "nearest misses" by inspecting and ranking failed scores. Lower failure scores
+indicate closer matches. Provide meaningful reasons to `Score::fail` to explain why an input
+is close, but not quite right.
 
 **Benchmark Description and Failure Description**
 
 The trait `Benchmark` has another method:
 ```rust
-fn description(f: &mut std::fmt::Formatter<'_>, from: Option<&Self::Input>);
+fn description(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
 ```
-This is used for self-documenting the matching rule: If `from` is `None`, then
-implementations should write to the formatter `f` a description of the benchmark and what
-inputs it can work with. If `from` is `Some`, then implementation should write the reason
-for a successful or unsuccessful match with the enclosed value. Doing these two steps make
-error reporting in the event of a dispatch fail much easier for the user to understand and fix.
+This describes the benchmark and the inputs it supports. Input-specific failure reasons
+belong in `try_match`, passed to `Score::fail`. The matching context avoids formatting these
+reasons when diagnostics are not needed.
 
 Refer to implementations within the benchmarking framework for what some of this may look like.
 

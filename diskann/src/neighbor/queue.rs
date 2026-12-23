@@ -3,28 +3,18 @@
  * Licensed under the MIT license.
  */
 
-use std::{
-    fmt::{Debug, Display},
-    marker::PhantomData,
-};
+use std::{fmt::Debug, marker::PhantomData};
 
 #[cfg(target_arch = "x86_64")]
 use diskann_wide::{SIMDMask, SIMDPartialOrd, SIMDVector};
 
 use super::Neighbor;
 
-/// Shared trait for the generic `I` parameter used by `NeighborQueue`.
-pub trait NeighborPriorityQueueIdType: Eq + Clone + Copy + Debug + Display + Send + Sync {}
-
-/// Any type that implements all the individual requirements for
-/// `NeighborPriorityQueueIdType` implements the full trait.
-impl<T> NeighborPriorityQueueIdType for T where T: Eq + Clone + Copy + Debug + Display + Send + Sync {}
-
 /// Trait defining the interface for a neighbor priority queue.
 ///
 /// This trait abstracts the core functionality of a priority queue that manages
 /// neighbors ordered by distance, supporting both fixed-size and resizable queues.
-pub trait NeighborQueue<I: NeighborPriorityQueueIdType>: Debug + Send + Sync {
+pub trait NeighborQueue<I>: Debug + Send + Sync {
     /// The iterator type returned by `iter()`.
     type Iter<'a>: ExactSizeIterator<Item = Neighbor<I>> + Send + Sync
     where
@@ -77,7 +67,7 @@ pub trait NeighborQueue<I: NeighborPriorityQueueIdType>: Debug + Send + Sync {
 ///
 /// Performance is critical for this data structure - please benchmark any changes
 #[derive(Debug, Clone)]
-pub struct NeighborPriorityQueue<I: NeighborPriorityQueueIdType> {
+pub struct NeighborPriorityQueue<I> {
     /// The size of the priority queue
     size: usize,
 
@@ -149,7 +139,7 @@ impl<'a, I: Copy> Compactor<'a, I> {
     }
 }
 
-impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
+impl<I> NeighborPriorityQueue<I> {
     /// Create NeighborPriorityQueue with capacity.
     ///
     /// This will implicitly set `search_param_l` to the provided capacity.
@@ -187,7 +177,10 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     /// The set cursor that is used to pop() the next item will be set to the lowest index of an unvisited item.
     /// Due to the performance sensitiveness of this function - we don't check for uniqueness of the item.
     /// Inserting the same item twice will cause undefined behavior.
-    pub fn insert(&mut self, nbr: Neighbor<I>) {
+    pub fn insert(&mut self, nbr: Neighbor<I>)
+    where
+        I: PartialEq + Debug + Copy,
+    {
         if nbr.distance.is_nan() {
             // We don't support NaN distances. If we see one, we ignore the insert since we can't determine where it belongs in the sorted order.
             return;
@@ -200,7 +193,10 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
                 self.reserve(1.max(self.capacity >> 1)); // 1.5x capacity
             }
         } else if self.size == self.capacity
-            && self.get_unchecked(self.size - 1).distance() < nbr.distance()
+            && self
+                .distances
+                .last()
+                .is_none_or(|worst| worst < nbr.distance())
         {
             return;
         }
@@ -234,7 +230,10 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     ///
     /// Gives the same result as calling [`Self::insert`] for each candidate in order.
     /// NaN distances are ignored.
-    pub fn batch_insert(&mut self, neighbors: &mut Vec<Neighbor<I>>) {
+    pub fn batch_insert(&mut self, neighbors: &mut Vec<Neighbor<I>>)
+    where
+        I: PartialEq + Copy + Debug,
+    {
         if self.auto_resizable {
             for neighbor in neighbors.drain(..) {
                 self.insert(neighbor);
@@ -255,7 +254,7 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
                     neighbors[..i]
                         .iter()
                         .all(|other| other.distance.is_nan() || other.id != neighbor.id),
-                    "Neighbor with ID {} occurs more than once in the batch",
+                    "Neighbor with ID {:?} occurs more than once in the batch",
                     neighbor.id
                 );
             }
@@ -287,7 +286,10 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     }
 
     /// Inserts at most `capacity` accepted, NaN-free candidates, given in any order.
-    fn insert_chunk(&mut self, neighbors: &mut [Neighbor<I>]) {
+    fn insert_chunk(&mut self, neighbors: &mut [Neighbor<I>])
+    where
+        I: PartialEq + Copy + Debug,
+    {
         match *neighbors {
             [] => {}
             [neighbor] => self.insert(neighbor),
@@ -312,7 +314,10 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     /// - Among equal-distance old entries, keep the existing order.
     ///
     /// With a stable batch sort, these rules match sequential `insert`.
-    fn merge_sorted(&mut self, neighbors: &[Neighbor<I>]) {
+    fn merge_sorted(&mut self, neighbors: &[Neighbor<I>])
+    where
+        I: Copy,
+    {
         let mut old_end = self.size;
         let mut new_end = neighbors.len();
         let total = old_end + new_end;
@@ -377,14 +382,20 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     /// The full type of the returned iterator should be ignored (though it can be relied
     /// on implemented `ExactSizeIterator`) to allow future modifications to the
     /// implemention of `NeighborPriorityQueue`.
-    pub fn iter(&self) -> BestCandidatesIterator<'_, I, Self> {
+    pub fn iter(&self) -> BestCandidatesIterator<'_, I, Self>
+    where
+        I: PartialEq + Debug + Copy + Send + Sync,
+    {
         let sz = self.search_param_l.min(self.size);
         BestCandidatesIterator::new(sz, self)
     }
 
     /// Remove a neighbor from the priority queue.
     /// Returns true if the neighbor was found and removed, false otherwise.
-    pub fn remove(&mut self, nbr: Neighbor<I>) -> bool {
+    pub fn remove(&mut self, nbr: Neighbor<I>) -> bool
+    where
+        I: PartialEq,
+    {
         if self.size == 0 {
             return false;
         }
@@ -488,7 +499,10 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     }
 
     /// Get the neighbor at index - SAFETY: index must be less than size
-    fn get_unchecked(&self, index: usize) -> Neighbor<I> {
+    fn get_unchecked(&self, index: usize) -> Neighbor<I>
+    where
+        I: Copy,
+    {
         debug_assert!(index < self.size);
         let id = unsafe { self.id_visiteds.get_unchecked(index).0 };
         let distance = unsafe { *self.distances.get_unchecked(index) };
@@ -496,13 +510,19 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     }
 
     // Get the neighbor at index.
-    pub fn get(&self, index: usize) -> Neighbor<I> {
+    pub fn get(&self, index: usize) -> Neighbor<I>
+    where
+        I: Copy,
+    {
         assert!(index < self.size, "index out of bounds");
         self.get_unchecked(index)
     }
 
     /// Get the closest and notvisited neighbor. This function returns None if there are no notvisited neighbors.
-    pub fn closest_notvisited(&mut self) -> Option<Neighbor<I>> {
+    pub fn closest_notvisited(&mut self) -> Option<Neighbor<I>>
+    where
+        I: Copy,
+    {
         // has_notvisited_node() ensures that cursor is less than size and thus get_unchecked call inside set_visited() is safe to call. Without this check, set_visited() would panic if cursor is equal to size.
         if !self.has_notvisited_node() {
             return None;
@@ -606,11 +626,14 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     }
 
     #[cfg(debug_assertions)]
-    fn dbgassert_unique_insert(&self, id: I) {
+    fn dbgassert_unique_insert(&self, id: I)
+    where
+        I: PartialEq + Debug,
+    {
         for i in 0..self.size {
             debug_assert!(
                 self.id_visiteds[i].0 != id,
-                "Neighbor with ID {} already exists in the priority queue",
+                "Neighbor with ID {:?} already exists in the priority queue",
                 id
             );
         }
@@ -634,6 +657,7 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     #[cfg(feature = "experimental_diversity_search")]
     pub fn retain<F>(&mut self, mut f: F)
     where
+        I: Copy,
         F: FnMut(&Neighbor<I>) -> bool,
     {
         if self.size == 0 {
@@ -682,7 +706,10 @@ impl<I: NeighborPriorityQueueIdType> NeighborPriorityQueue<I> {
     }
 }
 
-impl<I: NeighborPriorityQueueIdType> NeighborQueue<I> for NeighborPriorityQueue<I> {
+impl<I> NeighborQueue<I> for NeighborPriorityQueue<I>
+where
+    I: PartialEq + Debug + Copy + Send + Sync,
+{
     type Iter<'a>
         = BestCandidatesIterator<'a, I, Self>
     where
@@ -743,7 +770,7 @@ impl<I: NeighborPriorityQueueIdType> NeighborQueue<I> for NeighborPriorityQueue<
 /// ```
 impl<'a, I> IntoIterator for &'a NeighborPriorityQueue<I>
 where
-    I: NeighborPriorityQueueIdType,
+    I: PartialEq + Debug + Copy + Send + Sync,
 {
     type Item = Neighbor<I>;
     type IntoIter = BestCandidatesIterator<'a, I, NeighborPriorityQueue<I>>;
@@ -755,7 +782,6 @@ where
 
 pub struct BestCandidatesIterator<'a, I, Q>
 where
-    I: NeighborPriorityQueueIdType,
     Q: NeighborQueue<I> + ?Sized,
 {
     cursor: usize,
@@ -766,7 +792,6 @@ where
 
 impl<'a, I, Q> BestCandidatesIterator<'a, I, Q>
 where
-    I: NeighborPriorityQueueIdType,
     Q: NeighborQueue<I> + ?Sized,
 {
     pub fn new(size: usize, queue: &'a Q) -> Self {
@@ -781,7 +806,6 @@ where
 
 impl<I, Q> Iterator for BestCandidatesIterator<'_, I, Q>
 where
-    I: NeighborPriorityQueueIdType,
     Q: NeighborQueue<I> + ?Sized,
 {
     type Item = Neighbor<I>;
@@ -802,12 +826,7 @@ where
     }
 }
 
-impl<I, Q> ExactSizeIterator for BestCandidatesIterator<'_, I, Q>
-where
-    I: NeighborPriorityQueueIdType,
-    Q: NeighborQueue<I> + ?Sized,
-{
-}
+impl<I, Q> ExactSizeIterator for BestCandidatesIterator<'_, I, Q> where Q: NeighborQueue<I> + ?Sized {}
 
 #[cfg(test)]
 mod neighbor_priority_queue_test {
@@ -855,6 +874,19 @@ mod neighbor_priority_queue_test {
             .enumerate()
             .map(|(i, &distance)| Neighbor::new(first_id + i, distance))
             .collect()
+    }
+
+    #[test]
+    fn insert_into_zero_capacity_queue() {
+        let neighbor = Neighbor::new(1, 0.0);
+        let mut fixed = NeighborPriorityQueue::new(0);
+        fixed.insert(neighbor);
+        assert_eq!(fixed.size(), 0);
+
+        let mut growing = NeighborPriorityQueue::auto_resizable_with_search_param_l(0);
+        growing.insert(neighbor);
+        assert_eq!(growing.size(), 1);
+        assert_eq!(growing.get(0).as_tuple(), neighbor.as_tuple());
     }
 
     #[test]

@@ -71,27 +71,6 @@ pub mod rayon;
 /// set.
 #[cfg(all(test, feature = "bigann"))]
 mod ux {
-    const ENV_VAR: &str = "DISKANN_TEST";
-
-    /// Check if we should overwrite expected files.
-    pub(crate) fn should_overwrite() -> bool {
-        match std::env::var(ENV_VAR) {
-            Ok(v) if v == "overwrite" => true,
-            Ok(v) => panic!(
-                "Unknown value for {}: \"{}\". Expected \"overwrite\"",
-                ENV_VAR, v
-            ),
-            Err(std::env::VarError::NotPresent) => false,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                panic!("Value for {} is not unicode", ENV_VAR)
-            }
-        }
-    }
-
-    pub(crate) fn help() -> String {
-        format!("{}=overwrite", ENV_VAR)
-    }
-
     pub(crate) fn test_dir() -> std::path::PathBuf {
         let manifest: &std::path::Path = env!("CARGO_MANIFEST_DIR").as_ref();
         manifest.join("tests")

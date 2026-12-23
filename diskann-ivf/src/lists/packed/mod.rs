@@ -13,7 +13,7 @@ use std::{
     num::NonZeroUsize,
 };
 
-use diskann::{utils::VectorId, HasId};
+use diskann::{HasId, Id};
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 
 use super::{format::Format, ListError, Moves, Postings, RoutedBatch};
@@ -28,7 +28,7 @@ use list::{List, Lists};
 /// room before its first change, so committing a call neither fails nor allocates.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
-pub struct Packed<F: Format, I: VectorId = u32> {
+pub struct Packed<F: Format, I: Id = u32> {
     format: F,
     lists: Lists<F::Unit, I>,
     locations: HashMap<I, Location>,
@@ -41,7 +41,7 @@ struct Location {
     offset: usize,
 }
 
-impl<F: Format, I: VectorId> Packed<F, I> {
+impl<F: Format, I: Id> Packed<F, I> {
     /// Construct an empty [`Packed`] that stores rows encoded by `format`.
     pub fn new(format: F) -> Self {
         Self {
@@ -75,11 +75,11 @@ impl<F: Format, I: VectorId> Packed<F, I> {
     }
 }
 
-impl<F: Format, I: VectorId> HasId for Packed<F, I> {
+impl<F: Format, I: Id> HasId for Packed<F, I> {
     type Id = I;
 }
 
-impl<F: Format, I: VectorId> Postings for Packed<F, I> {
+impl<F: Format, I: Id> Postings for Packed<F, I> {
     type Element = F::Element;
 
     fn dim(&self) -> NonZeroUsize {

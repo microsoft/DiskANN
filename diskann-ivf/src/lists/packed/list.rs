@@ -10,7 +10,7 @@ use std::{
     num::NonZeroUsize,
 };
 
-use diskann::utils::VectorId;
+use diskann::Id;
 use diskann_utils::views::rowmajor;
 
 use crate::{lists::ListError, ListId};
@@ -22,7 +22,7 @@ pub(super) struct Lists<U, I> {
     lists: HashMap<ListId, List<U, I>>,
 }
 
-impl<U: Copy, I: VectorId> Lists<U, I> {
+impl<U: Copy, I: Id> Lists<U, I> {
     /// Return `true` if no list is live.
     pub(super) fn is_empty(&self) -> bool {
         self.lists.is_empty()
@@ -98,7 +98,7 @@ pub(super) struct List<U, I> {
     width: NonZeroUsize,
 }
 
-impl<U: Copy, I: VectorId> List<U, I> {
+impl<U: Copy, I: Id> List<U, I> {
     /// Construct an empty list of rows that are `width` units wide.
     pub(super) fn new(width: NonZeroUsize) -> Self {
         Self {

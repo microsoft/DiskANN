@@ -5,7 +5,7 @@
 
 use std::ops::{Deref, DerefMut, Index};
 
-use diskann_vector::contains::ContainsSimd;
+use crate::id::FindIn;
 
 /// Represents the out neighbors of a vertex.
 ///
@@ -109,7 +109,7 @@ where
     /// Panics if `Vec::push` would panic while inserting `i`.
     pub fn push(&mut self, i: I) -> bool
     where
-        I: ContainsSimd,
+        I: FindIn,
     {
         if !self.contains(i) {
             self.edges.push(i);
@@ -128,7 +128,7 @@ where
     /// Panics if `Vec::push` would panic while inserting `i`.
     pub(crate) fn push_unique(&mut self, i: I)
     where
-        I: ContainsSimd,
+        I: FindIn,
     {
         debug_assert!(!self.contains(i), "items should be unique");
         self.edges.push(i)
@@ -144,7 +144,7 @@ where
     /// Panics if `Vec::push` would panic while inserting `i` for any `i` in `is`.
     pub fn extend_from_slice(&mut self, is: &[I]) -> usize
     where
-        I: ContainsSimd,
+        I: FindIn,
     {
         is.iter().filter(|&i| self.push(*i)).count()
     }
@@ -152,9 +152,9 @@ where
     /// Check if the slice contains the given node.
     pub fn contains(&self, i: I) -> bool
     where
-        I: ContainsSimd,
+        I: FindIn,
     {
-        I::contains_simd(self, i)
+        i.find_in(self)
     }
 
     /// Sort the contents of the adjacency list. This internally uses [`slice::sort_unstable`].
@@ -213,7 +213,7 @@ where
     /// ```
     pub fn resize(&mut self, capacity: usize) -> ResizeGuard<'_, I>
     where
-        I: Default + ContainsSimd,
+        I: Default + FindIn,
     {
         self.edges.resize(capacity, I::default());
         ResizeGuard(self)
@@ -270,7 +270,7 @@ where
     /// Uniqueness will be checked in debug builds but not in release builds.
     pub fn overwrite_trusted(&mut self, is: &[I])
     where
-        I: Clone + ContainsSimd,
+        I: Clone + FindIn,
     {
         self.clear();
         self.edges.extend_from_slice(is);
@@ -284,7 +284,7 @@ where
     pub(crate) fn replace_from_iter_trusted<Itr>(&mut self, itr: Itr)
     where
         Itr: IntoIterator<Item = I>,
-        I: Ord + ContainsSimd,
+        I: Ord + FindIn,
     {
         self.edges.clear();
         self.edges.extend(itr);
@@ -300,7 +300,7 @@ where
     pub fn remap_trusted<F>(&mut self, f: F)
     where
         F: FnMut(&mut I),
-        I: ContainsSimd,
+        I: FindIn,
     {
         self.edges.iter_mut().for_each(f);
         self.debug_check_uniqueness();
@@ -313,7 +313,7 @@ where
     /// Return `true` if all elements in `self` appear to be unique.
     pub fn all_unique(&self) -> bool
     where
-        I: ContainsSimd,
+        I: FindIn,
     {
         let mut other = AdjacencyList::new();
         other.extend_from_slice(self) == self.len()
@@ -321,7 +321,7 @@ where
 
     fn debug_check_uniqueness(&self)
     where
-        I: ContainsSimd,
+        I: FindIn,
     {
         // This is not a particularly fast implementation of duplicate check in that it's
         // runtime is `O(len^2)`. However, this is only meant to run in debug mode and
@@ -418,11 +418,11 @@ impl<I> From<I> for AdjacencyList<I> {
 #[derive(Debug)]
 pub struct ResizeGuard<'a, I>(&'a mut AdjacencyList<I>)
 where
-    I: Copy + ContainsSimd;
+    I: Copy + FindIn;
 
 impl<'a, I> ResizeGuard<'a, I>
 where
-    I: Copy + ContainsSimd + std::fmt::Debug,
+    I: Copy + FindIn + std::fmt::Debug,
 {
     /// Consume the guard, truncating the underlying [`AdjacencyList`] to `at_most` length.
     ///
@@ -437,7 +437,7 @@ where
 
 impl<I> Deref for ResizeGuard<'_, I>
 where
-    I: Copy + ContainsSimd,
+    I: Copy + FindIn,
 {
     type Target = [I];
 
@@ -448,7 +448,7 @@ where
 
 impl<I> DerefMut for ResizeGuard<'_, I>
 where
-    I: Copy + ContainsSimd,
+    I: Copy + FindIn,
 {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0.edges
@@ -457,7 +457,7 @@ where
 
 impl<'a, I> Drop for ResizeGuard<'a, I>
 where
-    I: Copy + ContainsSimd,
+    I: Copy + FindIn,
 {
     fn drop(&mut self) {
         self.0.clear()

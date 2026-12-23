@@ -374,15 +374,11 @@ mod tests {
 
             // Do the submit + retire loop.
             {
-                let g0_id = g0.slot();
-                g0.publish();
-                store.retire(g0_id.into_usize()).unwrap();
-            }
-
-            {
-                let g1_id = g1.slot();
-                g1.publish();
-                store.retire(g1_id.into_usize()).unwrap();
+                let guard = store.write_guard().unwrap();
+                for g in [g0, g1] {
+                    let id = g.publish();
+                    store.retire(&guard, id.into_usize()).unwrap();
+                }
             }
 
             // Abort
@@ -391,7 +387,7 @@ mod tests {
 
             let expand = ExpandBeam::new(
                 store
-                    .read_guard(|intrusive, guard| intrusive.reader(guard))
+                    .with_read_guard(|intrusive, guard| intrusive.reader(guard))
                     .unwrap(),
                 TestQueryDistance::new(&query),
                 prefetch::Loop::new(),
@@ -511,20 +507,16 @@ mod tests {
         let g3 = store.acquire().unwrap();
 
         {
-            let g0_id = g0.slot();
-            g0.publish();
-            store.retire(g0_id.into_usize()).unwrap();
-        }
-
-        {
-            let g1_id = g1.slot();
-            g1.publish();
-            store.retire(g1_id.into_usize()).unwrap();
+            let guard = store.write_guard().unwrap();
+            for g in [g0, g1] {
+                let id = g.publish();
+                store.retire(&guard, id.into_usize()).unwrap();
+            }
         }
 
         let mut prune = Prune::new(
             store
-                .read_guard(|intrusive, guard| intrusive.reader(guard))
+                .with_read_guard(|intrusive, guard| intrusive.reader(guard))
                 .unwrap(),
             TestDistance,
         );

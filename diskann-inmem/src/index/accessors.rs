@@ -13,13 +13,13 @@ use diskann::{
     },
     neighbor::Neighbor,
 };
+use diskann_utils::future::ready;
 
 use crate::{
     bitvector::BitVector,
     counters::LocalCounters,
     neighbors::Neighbors,
     num::{IdLimit, Range},
-    poll::ready,
     repr,
 };
 

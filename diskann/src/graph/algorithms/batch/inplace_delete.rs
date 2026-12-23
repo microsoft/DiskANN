@@ -63,14 +63,14 @@ use hashbrown::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    ANNError, ANNResult, HasId,
+    ANNError, ANNResult, HasId, Id,
     graph::{
         Config, algorithms,
         algorithms::inplace_delete::{self, OneHop, TwoHopAndOneHop, VisitedAndTopK},
         glue::{NeighborAccessorMut, PruneAccessor},
         internal::BackedgeBuffer,
     },
-    utils::{VectorId, balancer::Balancer},
+    utils::balancer::Balancer,
 };
 
 //---------//
@@ -127,7 +127,7 @@ impl<I> IntoIterator for Updates<I> {
 
 impl<I> FromIterator<Append<I>> for Updates<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn from_iter<Itr>(iter: Itr) -> Self
     where
@@ -141,7 +141,7 @@ where
 
 impl<I> Extend<Append<I>> for Updates<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn extend<Itr>(&mut self, iter: Itr)
     where
@@ -166,7 +166,7 @@ where
 
 impl<'a, I> FromIterator<AppendRef<'a, I>> for Updates<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn from_iter<Itr>(iter: Itr) -> Self
     where
@@ -180,7 +180,7 @@ where
 
 impl<'a, I> Extend<AppendRef<'a, I>> for Updates<I>
 where
-    I: VectorId,
+    I: Id,
 {
     fn extend<Itr>(&mut self, iter: Itr)
     where
@@ -343,24 +343,23 @@ impl<'a, I> From<&'a Append<I>> for AppendRef<'a, I> {
 /// Note that no additional access trait is needed for batch inplace delete. The existing
 /// [`inplace_delete::Access`] and [`inplace_delete::TopKAccess`] are sufficient.
 #[derive(Debug)]
-pub struct Workspace<I>
-where
-    I: VectorId,
-{
+pub struct Workspace<I> {
     scratch: inplace_delete::Workspace<I>,
 }
 
-impl<I> Workspace<I>
-where
-    I: VectorId,
-{
+impl<I> Workspace<I> {
     /// Create a new workspace.
     pub fn new() -> Self {
         Self {
             scratch: inplace_delete::Workspace::new(),
         }
     }
+}
 
+impl<I> Workspace<I>
+where
+    I: Id,
+{
     /// Compute a graph update to patch around `id` using [`OneHop`].
     ///
     /// No changes to the graph are made.
@@ -456,10 +455,7 @@ where
     }
 }
 
-impl<I> Default for Workspace<I>
-where
-    I: VectorId,
-{
+impl<I> Default for Workspace<I> {
     fn default() -> Self {
         Self::new()
     }
@@ -574,7 +570,7 @@ async fn run_batch_inplace_delete<I>(
     ids: Arc<[I]>,
 ) -> ANNResult<()>
 where
-    I: VectorId,
+    I: Id,
 {
     let result = run_batch_happy(commands, discover_responses, ids).await;
     Ok(crate::tokio::BatchError::join_all(result, tasks).await?)
@@ -586,7 +582,7 @@ async fn run_batch_happy<I>(
     ids: Arc<[I]>,
 ) -> ANNResult<()>
 where
-    I: VectorId,
+    I: Id,
 {
     use futures_util::{StreamExt, stream::FuturesUnordered};
 

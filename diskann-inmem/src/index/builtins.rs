@@ -99,6 +99,6 @@ where
     fn prune_accessor(
         &mut self,
     ) -> ANNResult<impl std::borrow::BorrowMut<Self::PruneAccessor<'_>> + Send> {
-        self.0.index.write()?.prune_accessor()
+        Ok(self.0.index.write()?.prune_accessor())
     }
 }

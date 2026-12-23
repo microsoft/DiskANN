@@ -12,6 +12,4 @@ pub mod builder;
 pub mod configuration;
 
 // Re-export key types for convenience
-pub use configuration::{
-    QuantizationType, SphericalBits, disk_index_build_parameter, filter_parameter,
-};
+pub use configuration::{QuantizationType, SphericalBits, disk_index_build_parameter};

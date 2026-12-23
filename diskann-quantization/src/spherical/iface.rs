@@ -3024,11 +3024,12 @@ mod tests {
     /// ```
     #[cfg(feature = "flatbuffers")]
     mod compatibility {
+        use super::*;
+
         use std::path::PathBuf;
 
+        use diskann_utils::testing::{diskann_test_env_hint, should_overwrite_baselines};
         use serde::{Deserialize, Serialize};
-
-        use super::*;
 
         use crate::test_util::Check;
 
@@ -3401,12 +3402,6 @@ mod tests {
                 .join(name)
         }
 
-        fn should_overwrite() -> bool {
-            std::env::var("DISKANN_TEST")
-                .map(|v| v == "overwrite")
-                .unwrap_or(false)
-        }
-
         fn save_baseline(baseline: &Baseline) {
             let path = baseline_path(
                 baseline.nbits,
@@ -3431,8 +3426,9 @@ mod tests {
             let json = std::fs::read_to_string(&path).unwrap_or_else(|e| {
                 panic!(
                     "Failed to load baseline from {}: {e}\n\
-                     Run with DISKANN_TEST=overwrite to generate baseline files.",
-                    path.display()
+                     Run with {} to generate baseline files.",
+                    path.display(),
+                    diskann_test_env_hint()
                 );
             });
             serde_json::from_str(&json).unwrap()
@@ -3592,7 +3588,7 @@ mod tests {
             let (quantizer, data) = make_impl_with::<NBITS>(metric, transform, pre_scale);
             let dataset = data.as_view();
 
-            let baseline = if should_overwrite() {
+            let baseline = if should_overwrite_baselines() {
                 let baseline = generate_baseline(&*quantizer, transform, pre_scale, dataset);
                 save_baseline(&baseline);
                 baseline

@@ -72,7 +72,7 @@ use diskann_utils::future::SendFuture;
 use hashbrown::HashSet;
 
 use crate::{
-    ANNResult, HasId,
+    ANNResult, HasId, Id,
     error::ErrorExt,
     graph::{
         AdjacencyList, Config,
@@ -81,7 +81,7 @@ use crate::{
         glue::{NeighborAccessorMut, PruneAccessor},
         internal::prune,
     },
-    utils::{Bool, VectorId},
+    utils::Bool,
 };
 
 /// Run the consolidation algorithm on `id`.
@@ -211,7 +211,7 @@ impl<I> Workspace<I> {
         id: A::Id,
     ) -> impl SendFuture<ANNResult<ConsolidateKind>>
     where
-        I: VectorId,
+        I: Id,
         A: Access<Id = I>,
     {
         self.run_inner(access, config, id)
@@ -224,7 +224,7 @@ impl<I> Workspace<I> {
         id: A::Id,
     ) -> ANNResult<ConsolidateKind>
     where
-        I: VectorId,
+        I: Id,
         A: Access<Id = I>,
     {
         // Try to retrieve the adjacency list for `id`.
