@@ -5,14 +5,16 @@
 
 //! Provider-independent [PiPNN](https://arxiv.org/html/2602.21247v1) graph construction.
 //!
-//! PiPNN builds a graph without graph search, in three steps. A leaf is a small
-//! cluster of at most `c_max` points; the build selects neighbors only inside
-//! leaves.
+//! PiPNN builds a graph mostly without graph search. A leaf is a small cluster
+//! of at most `c_max` points:
 //!
 //! 1. The dataset is split into overlapping leaves.
 //! 2. Each point selects its `leaf_k` nearest neighbors inside each of its
 //!    leaves. The selected pairs form one candidate list per point.
-//! 3. Each list that is longer than the graph degree is pruned with Vamana
+//! 3. If the candidate graph has disconnected components, a lightweight
+//!    connectivity repair bridges each unreachable component into the main
+//!    component via bounded greedy search.
+//! 4. Each list that is longer than the graph degree is pruned with Vamana
 //!    RobustPrune.
 //!
 //! Describe the rows with [`Rows`] or your own [`Dataset`], set the parameters
@@ -57,6 +59,7 @@ mod leaf_metric;
 mod partition_kernel;
 mod partition_metric;
 mod partitioning;
+mod repair;
 mod simd;
 mod topk;
 
@@ -200,6 +203,8 @@ pub enum ConfigError {
     },
     #[error("max_leaders ({0}) must be at least 2")]
     MaxLeaders(usize),
+    #[error("random_leader_replacement ({0}) must be in [0, 1]")]
+    RandomLeaderReplacement(f64),
 }
 
 crate::convert_error!(ConfigError);
@@ -242,6 +247,7 @@ struct PartitionConfig {
     max_leaders: NonZeroUsize,
     fanout: Vec<NonZeroUsize>,
     max_depth: NonZeroUsize,
+    random_leader_replacement: f64,
     seed: u64,
 }
 
@@ -284,6 +290,12 @@ impl Config {
         self.partition.max_depth
     }
 
+    /// Probability in `[0, 1]` that a point replaces its last assigned leader
+    /// with a distinct random leader on split levels with `fanout > 1`.
+    pub fn random_leader_replacement(&self) -> f64 {
+        self.partition.random_leader_replacement
+    }
+
     /// Seed of leader sampling. A build with the same seed and data samples
     /// the same leaves, so a caller can log it to repeat a build.
     pub fn seed(&self) -> u64 {
@@ -324,6 +336,7 @@ mod defaults {
     ];
     pub(super) const MAX_DEPTH: NonZeroUsize = NonZeroUsize::new(30).unwrap();
     pub(super) const LEAF_K: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+    pub(super) const RANDOM_LEADER_REPLACEMENT: f64 = 0.05;
 }
 
 /// Builder for [`Config`].
@@ -339,6 +352,7 @@ pub struct Builder {
     fanout: Vec<NonZeroUsize>,
     max_depth: NonZeroUsize,
     leaf_k: NonZeroUsize,
+    random_leader_replacement: f64,
     seed: Option<u64>,
     alpha: f32,
     max_occlusion_size: NonZeroU16,
@@ -355,6 +369,7 @@ impl Builder {
             fanout: defaults::FANOUT.to_vec(),
             max_depth: defaults::MAX_DEPTH,
             leaf_k: defaults::LEAF_K,
+            random_leader_replacement: defaults::RANDOM_LEADER_REPLACEMENT,
             seed: None,
             alpha: config::defaults::ALPHA,
             max_occlusion_size: config::defaults::MAX_OCCLUSION_SIZE,
@@ -426,6 +441,18 @@ impl Builder {
         self
     }
 
+    /// Probability in `[0, 1]` that a point replaces its last assigned leader
+    /// with a distinct random leader on split levels with `fanout > 1` (default
+    /// `0.05`). Injects cross-cluster links without increasing per-point split
+    /// fanout, preventing tightly clustered or near-duplicate subsets from
+    /// isolating into closed components. Set `0.0` to disable random leader
+    /// replacement (pre-pruning connectivity repair still runs if disconnected
+    /// components remain).
+    pub fn random_leader_replacement(mut self, probability: f64) -> Self {
+        self.random_leader_replacement = probability;
+        self
+    }
+
     /// Seed of leader sampling. The same seed gives the same leaves. Without
     /// a seed, [`Builder::build`] draws one at random, so each configuration
     /// samples new leaves.
@@ -466,6 +493,11 @@ impl Builder {
         if self.max_leaders.get() < 2 {
             return Err(ConfigError::MaxLeaders(self.max_leaders.get()));
         }
+        if !(0.0 <= self.random_leader_replacement && self.random_leader_replacement <= 1.0) {
+            return Err(ConfigError::RandomLeaderReplacement(
+                self.random_leader_replacement,
+            ));
+        }
         Ok(Config {
             partition: PartitionConfig {
                 c_max: self.c_max,
@@ -473,6 +505,7 @@ impl Builder {
                 max_leaders: self.max_leaders,
                 fanout: self.fanout,
                 max_depth: self.max_depth,
+                random_leader_replacement: self.random_leader_replacement,
                 seed: self.seed.unwrap_or_else(rand::random),
             },
             leaf_k: self.leaf_k,
@@ -528,9 +561,19 @@ fn build(backend: Backend<'_>, config: &Config) -> ANNResult<Vec<AdjacencyList<u
     // The leaf step takes the leaves by value, so their memory is free before
     // final pruning starts.
     let start = Instant::now();
-    let candidates =
+    let mut candidates =
         leaf_build::build_leaf_candidates(data, &*kernels, leaves, config.leaf_k.get())?;
     tracked_debug!("PiPNN leaf build in {:.2?}", start.elapsed());
+    // Bridge disconnected candidate components before final pruning so added
+    // candidates are pruned once by `finalization::prune_overfull`.
+    let start = Instant::now();
+    let stats = repair::repair_connectivity(&mut candidates, data);
+    tracked_debug!(
+        "PiPNN connectivity repair: before_unreach={} bridged={} in {:.2?}",
+        stats.before_unreachable,
+        stats.bridged_components,
+        start.elapsed()
+    );
     // Final pruning cuts each candidate list in place.
     let start = Instant::now();
     let graph = finalization::prune_overfull(candidates, data, &config.prune);
@@ -1026,6 +1069,28 @@ mod construction_tests {
                 error.downcast_ref::<DatasetError>(),
                 Some(&expected),
                 "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn random_leader_replacement_bounds_are_validated() {
+        for valid in [0.0, 0.05, 1.0] {
+            let cfg = Config::builder(nz(8))
+                .random_leader_replacement(valid)
+                .build()
+                .unwrap();
+            assert_eq!(cfg.random_leader_replacement(), valid);
+        }
+
+        for invalid in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            let err = Config::builder(nz(8))
+                .random_leader_replacement(invalid)
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::RandomLeaderReplacement(_)),
+                "unexpected error for {invalid}: {err:?}"
             );
         }
     }
