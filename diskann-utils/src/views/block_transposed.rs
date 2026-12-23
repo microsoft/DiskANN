@@ -14,7 +14,7 @@
 //!
 //! ## `PACK = 1` (standard block-transpose)
 //!
-//! Given a logical matrix with rows `a`, `b`, `c`, `d`, `e` (each with `K` columns)
+//! Given a logical matrix with rows `a`, `b`, `c`, `d`, `e` (each with 4 columns)
 //! and `GROUP = 3`:
 //!
 //! ```text
@@ -23,16 +23,15 @@
 //!
 //!            +----------+    ^
 //!            | a0 b0 c0 |    |
-//!            | a1 b1 c1 |    |
-//!            | a2 b2 c2 |    | Block Size (K)
-//!  Block 0   | ...      |    |
-//!  (Full)    | aK bK cK |    |
+//!  Block 0   | a1 b1 c1 |    | Block Size (4)
+//!  (Full)    | a2 b2 c2 |    |
+//!            | a3 b3 c3 |    |
 //!            +----------+    v
 //!            +----------+
 //!            | d0 e0 XX |
 //!  Block 1   | d1 e1 XX |
-//!  (Partial) | ...      |
-//!            | dK eK XX |
+//!  (Partial) | d2 e2 XX |
+//!            | d3 e3 XX |
 //!            +----------+
 //! ```
 //!
@@ -133,7 +132,7 @@ fn col_offset<const GROUP: usize, const PACK: usize>(col: usize) -> usize {
 // BlockTransposed //
 /////////////////////
 
-mod private {
+mod sealed {
     pub trait Sealed {}
 }
 
@@ -170,7 +169,7 @@ mod private {
 /// All accessors must describe that same span: in particular, `as_slice()` must
 /// include exactly `layout().storage_len()` elements, including padding.
 pub unsafe trait BlockTransposed<const GROUP: usize, const PACK: usize = 1>:
-    private::Sealed
+    sealed::Sealed
 {
     /// The type of the element stored in the matrix.
     type Element;
@@ -197,7 +196,8 @@ pub unsafe trait BlockTransposed<const GROUP: usize, const PACK: usize = 1>:
         self.layout().ncols()
     }
 
-    /// Return the number of physical (padded) columns.
+    /// Return the logical column count rounded up to a multiple of `PACK`.
+    /// The width of a physical row is `GROUP * PACK`.
     #[inline]
     fn padded_ncols(&self) -> usize {
         self.layout().padded_ncols()
@@ -207,18 +207,6 @@ pub unsafe trait BlockTransposed<const GROUP: usize, const PACK: usize = 1>:
     #[inline]
     fn padded_nrows(&self) -> usize {
         self.layout().padded_nrows()
-    }
-
-    /// Return the group size (`GROUP`).
-    #[inline]
-    fn group_size(&self) -> usize {
-        GROUP
-    }
-
-    /// Return the packing factor (`PACK`).
-    #[inline]
-    fn pack_size(&self) -> usize {
-        PACK
     }
 
     /// Return the number of completely full blocks.
@@ -658,7 +646,8 @@ impl<T, const GROUP: usize, const PACK: usize> Layout<T, GROUP, PACK> {
         self.ncols
     }
 
-    /// Return the number of physical (padded) columns.
+    /// Return the logical column count rounded up to a multiple of `PACK`.
+    /// The width of a physical row is `GROUP * PACK`.
     #[inline]
     pub fn padded_ncols(&self) -> usize {
         self.ncols.next_multiple_of(PACK)
@@ -1122,7 +1111,7 @@ pub struct Owned<T: Copy, const GROUP: usize, const PACK: usize = 1> {
     layout: Layout<T, GROUP, PACK>,
 }
 
-impl<T: Copy, const GROUP: usize, const PACK: usize> private::Sealed for Owned<T, GROUP, PACK> {}
+impl<T: Copy, const GROUP: usize, const PACK: usize> sealed::Sealed for Owned<T, GROUP, PACK> {}
 
 // SAFETY: `Owned<T, ...>` has unique ownership semantics analogous to `Box<[T]>`.
 unsafe impl<T: Copy + Send, const GROUP: usize, const PACK: usize> Send for Owned<T, GROUP, PACK> {}
@@ -1379,7 +1368,7 @@ pub struct Ref<'a, T, const GROUP: usize, const PACK: usize = 1> {
     _lifetime: PhantomData<&'a [T]>,
 }
 
-impl<T, const GROUP: usize, const PACK: usize> private::Sealed for Ref<'_, T, GROUP, PACK> {}
+impl<T, const GROUP: usize, const PACK: usize> sealed::Sealed for Ref<'_, T, GROUP, PACK> {}
 
 // SAFETY: `Ref<'_, T, ...>` has the ownership semantics of `&[T]`.
 unsafe impl<T, const GROUP: usize, const PACK: usize> Send for Ref<'_, T, GROUP, PACK> where T: Sync {}
@@ -1529,7 +1518,7 @@ pub struct Mut<'a, T, const GROUP: usize, const PACK: usize = 1> {
     _lifetime: PhantomData<&'a mut [T]>,
 }
 
-impl<T, const GROUP: usize, const PACK: usize> private::Sealed for Mut<'_, T, GROUP, PACK> {}
+impl<T, const GROUP: usize, const PACK: usize> sealed::Sealed for Mut<'_, T, GROUP, PACK> {}
 
 // SAFETY: `Mut<'_, T, ...>` has the ownership semantics of `&mut [T]`.
 unsafe impl<T, const GROUP: usize, const PACK: usize> Send for Mut<'_, T, GROUP, PACK> where T: Send {}
@@ -1867,9 +1856,7 @@ mod tests {
         // Owned queries
         assert_eq!(transpose.nrows(), nrows, "{context}");
         assert_eq!(transpose.ncols(), ncols, "{context}");
-        assert_eq!(transpose.group_size(), GROUP, "{context}");
         assert_eq!(Owned::<T, GROUP, PACK>::GROUP, GROUP, "{context}");
-        assert_eq!(transpose.pack_size(), PACK, "{context}");
         assert_eq!(Owned::<T, GROUP, PACK>::PACK, PACK, "{context}");
         assert_eq!(transpose.full_blocks(), nrows / GROUP, "{context}");
         assert_eq!(transpose.num_blocks(), nrows.div_ceil(GROUP), "{context}");
@@ -1883,6 +1870,9 @@ mod tests {
 
         // Element access
         for row in 0..nrows {
+            // SAFETY: `row` is in `0..nrows`, the logical row range of `transpose`.
+            let unchecked = unsafe { transpose.row_unchecked(row) };
+            assert!(unchecked.into_iter().eq(data.row(row)), "{context}");
             for col in 0..ncols {
                 assert_eq!(*data.element(row, col), transpose[(row, col)], "{context}");
                 assert_eq!(
@@ -1950,11 +1940,14 @@ mod tests {
             assert_eq!(rb2.as_ptr(), transpose.as_ptr(), "{context}");
         }
         {
+            let owner_ptr = transpose.as_mut_ptr();
+            assert_eq!(owner_ptr.cast_const(), transpose.as_ptr(), "{context}");
             let mut rbm: Mut<'_, T, GROUP, PACK> = transpose.reborrow_mut();
+            assert_eq!(rbm.as_mut_ptr(), owner_ptr, "{context}");
             let rb: Ref<'_, T, GROUP, PACK> = rbm.reborrow();
             assert_eq!(rb.as_ptr(), rbm.as_ptr(), "{context}");
             let rbm2: Mut<'_, T, GROUP, PACK> = rbm.reborrow_mut();
-            assert_eq!(rbm2.as_ptr(), transpose.as_ptr(), "{context}");
+            assert_eq!(rbm2.as_ptr(), owner_ptr.cast_const(), "{context}");
         }
 
         // Physical block views + block_ptr_unchecked
@@ -2490,14 +2483,16 @@ mod tests {
     #[test]
     #[should_panic(expected = "block 1 out of bounds")]
     fn test_block_oob() {
-        let mat = Owned::<f32, 4>::try_new(4, 3).unwrap();
+        let mat = Owned::<f32, 4>::try_new(5, 3).unwrap();
+        assert!(mat.remainder_block().is_some());
         let _ = mat.block(1);
     }
 
     #[test]
     #[should_panic(expected = "block 1 out of bounds")]
     fn test_block_mut_oob() {
-        let mut mat = Owned::<f32, 4>::try_new(4, 3).unwrap();
+        let mut mat = Owned::<f32, 4>::try_new(5, 3).unwrap();
+        assert!(mat.remainder_block_mut().is_some());
         let _ = mat.block_mut(1);
     }
 }
