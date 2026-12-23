@@ -691,10 +691,6 @@ pub struct LayoutError {
 }
 
 impl LayoutError {
-    pub(super) fn is_element_count_overflow(&self) -> bool {
-        self.elsize.is_none()
-    }
-
     pub(crate) const fn check<T>(nrows: usize, ncols: usize) -> Result<(), Self> {
         // Guard the element count itself so that `num_elements()` can never overflow.
         let elsize = std::mem::size_of::<T>();

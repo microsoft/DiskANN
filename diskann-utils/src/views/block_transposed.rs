@@ -108,6 +108,10 @@ use crate::{
 /// Minimum byte alignment guaranteed for [`Owned`] backing allocations.
 pub const ALIGNMENT: usize = 64;
 
+fn aligned_layout<T>(count: usize) -> Result<AllocLayout, std::alloc::LayoutError> {
+    AllocLayout::array::<T>(count)?.align_to(ALIGNMENT)
+}
+
 /// Linear element offset for logical `(row, col)` within the block-transposed backing buffer.
 #[inline]
 fn linear_index<const GROUP: usize, const PACK: usize>(
@@ -594,25 +598,15 @@ impl<T, const GROUP: usize, const PACK: usize> Layout<T, GROUP, PACK> {
             pack: PACK,
             kind: LayoutErrorKind::ElementCountOverflow,
         };
-        let too_large = LayoutError {
+        // Even an empty physical view needs a representable row width.
+        GROUP.checked_mul(PACK).ok_or(overflow)?;
+        let padded_rows = nrows.checked_next_multiple_of(GROUP).ok_or(overflow)?;
+        let padded_cols = ncols.checked_next_multiple_of(PACK).ok_or(overflow)?;
+        let count = padded_rows.checked_mul(padded_cols).ok_or(overflow)?;
+        aligned_layout::<T>(count).map_err(|_| LayoutError {
             kind: LayoutErrorKind::ByteSizeOverflow,
             ..overflow
-        };
-        // Each padded dimension must be representable even when the other is zero.
-        let blocks = nrows.checked_next_multiple_of(GROUP).ok_or(overflow)? / GROUP;
-        let packs = ncols.checked_next_multiple_of(PACK).ok_or(overflow)? / PACK;
-        let rows = blocks.checked_mul(packs).ok_or(overflow)?;
-        let width = GROUP.checked_mul(PACK).ok_or(overflow)?;
-        let physical = rowmajor::Layout::<T>::new(rows, width).map_err(|err| {
-            if err.is_element_count_overflow() {
-                overflow
-            } else {
-                too_large
-            }
         })?;
-        AllocLayout::array::<T>(physical.num_elements())
-            .and_then(|layout| layout.align_to(ALIGNMENT))
-            .map_err(|_| too_large)?;
         Ok(Self {
             nrows,
             ncols,
@@ -729,8 +723,7 @@ impl<T, const GROUP: usize, const PACK: usize> Layout<T, GROUP, PACK> {
     /// Return the validated [`std::alloc::Layout`] aligned to at least [`ALIGNMENT`].
     #[inline]
     fn alloc_layout(&self) -> AllocLayout {
-        AllocLayout::array::<T>(self.storage_len())
-            .and_then(|layout| layout.align_to(ALIGNMENT))
+        aligned_layout::<T>(self.storage_len())
             .expect("layout validated during block_transposed::Layout::new")
     }
 }
