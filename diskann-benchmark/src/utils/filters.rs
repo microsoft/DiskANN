@@ -3,11 +3,9 @@
  * Licensed under the MIT license.
  */
 
-use bit_set::BitSet;
 use std::fmt::Debug;
 
 use diskann::{graph::ext::labeled::QueryLabelProvider, utils::IntoUsize, Id};
-use diskann_benchmark_runner::files::InputFile;
 use diskann_label_filter::{
     kv_index::GenericIndex,
     stores::bftree_store::BfTreeStore,
@@ -17,8 +15,6 @@ use diskann_label_filter::{
     },
     ASTExpr, DefaultKeyCodec,
 };
-
-use diskann_tools::utils::ground_truth::read_labels_and_compute_bitmap;
 
 pub struct QueryBitmapEvaluator {
     pub ast_expr: ASTExpr,
@@ -67,12 +63,12 @@ where
     }
 }
 
-#[expect(dead_code, reason = "this will be restored in the near future")]
+#[cfg(feature = "inmem2")]
 pub(crate) fn generate_bitmaps(
-    query_predicates: &InputFile,
-    data_labels: &InputFile,
-) -> anyhow::Result<Vec<BitSet>> {
-    let bit_maps = match read_labels_and_compute_bitmap(
+    query_predicates: &std::path::Path,
+    data_labels: &std::path::Path,
+) -> anyhow::Result<Vec<bit_set::BitSet>> {
+    let bit_maps = match diskann_tools::utils::ground_truth::read_labels_and_compute_bitmap(
         data_labels.to_str().unwrap(),
         query_predicates.to_str().unwrap(),
     ) {

@@ -604,6 +604,7 @@ dependencies = [
  "indicatif",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -651,7 +652,6 @@ dependencies = [
 name = "diskann-disk"
 version = "0.64.0"
 dependencies = [
- "anyhow",
  "approx",
  "bincode",
  "bytemuck",
@@ -665,7 +665,6 @@ dependencies = [
  "diskann-quantization",
  "diskann-utils",
  "diskann-vector",
- "futures-util",
  "gungraun",
  "half",
  "hashbrown 0.16.1",
@@ -677,7 +676,6 @@ dependencies = [
  "rayon",
  "rstest",
  "serde",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -702,7 +700,6 @@ dependencies = [
  "rand 0.9.5",
  "strum",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -727,7 +724,6 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2440,6 +2436,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

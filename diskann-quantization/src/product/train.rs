@@ -19,6 +19,7 @@ use crate::{
     Parallelism,
     algorithms::kmeans::{self, common::square_norm},
     cancel::Cancelation,
+    multi_vector::Overflow,
     product::tables::BasicTable,
     random::{BoxedRngBuilder, RngBuilder},
 };
@@ -141,7 +142,7 @@ impl TrainQuantizer for LightPQTrainingParameters {
                         chunk: i,
                         of: schema.len(),
                         dim: range.len(),
-                        kind: PQTrainingErrorKind::InternalError(Box::new(err)),
+                        kind: PQTrainingErrorKind::InternalError(Box::new(Overflow::from(err))),
                     })?;
                 let norms: Vec<f32> = view.rows().map(square_norm).collect();
                 let mut centers =

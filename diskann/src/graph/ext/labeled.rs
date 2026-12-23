@@ -77,6 +77,11 @@ where
     pub fn new(inner: A, labels: &'a dyn QueryLabelProvider<A::Id>) -> Self {
         Self { inner, labels }
     }
+
+    /// Consume the [`FilteredAccessor`] and return the inner accessor.
+    pub fn into_inner(self) -> A {
+        self.inner
+    }
 }
 
 impl<A> HasId for FilteredAccessor<'_, A>

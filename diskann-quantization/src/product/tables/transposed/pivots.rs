@@ -12,6 +12,7 @@ use diskann_wide::{LoHi, SIMDMask, SIMDMulAdd, SIMDPartialOrd, SIMDSelect, SIMDV
 use crate::{
     algorithms::kmeans,
     distances::{Cosine, InnerProduct, SquaredL2},
+    multi_vector::Overflow,
     product::tables::lookup::DotAndNorm,
 };
 
@@ -31,7 +32,7 @@ pub enum ChunkConstructionError {
     LengthCannotBeZero,
     /// The padded centroids exceed the allocation budget.
     #[error(transparent)]
-    Overflow(#[from] block_transposed::LayoutError),
+    Overflow(#[from] Overflow),
 }
 
 /// The index of the closest center found during compression.
@@ -225,7 +226,8 @@ impl Chunk {
             return Err(ChunkConstructionError::LengthCannotBeZero);
         }
 
-        let packed = block_transposed::Owned::<f32, 16>::try_from_strided(data)?;
+        let packed =
+            block_transposed::Owned::<f32, 16>::try_from_strided(data).map_err(Overflow::from)?;
         let square_norms = data.rows().map(kmeans::square_norm).collect();
         Ok(Self {
             data: packed,

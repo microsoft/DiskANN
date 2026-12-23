@@ -341,10 +341,6 @@ where
     ///   discovered during search. Additional candidates are prioritized for retrieval.
     /// * [`Self::search`] - **Clobbered**.
     /// * [`Self::prune`] - **Clobbered** - **Output** available in [`prune::Scratch::neighbors`].
-    ///
-    /// # FIXME
-    ///
-    /// Get rid of the insert retry loop. No one uses it.
     async fn find_insert_candidates_inner<A>(
         &mut self,
         accessor: &mut A,
@@ -354,80 +350,58 @@ where
     where
         A: Access<Id = I>,
     {
-        let insert_retry = config.experimental_insert_retry();
-        let num_insert_attempts = insert_retry.map_or(1, |v| v.max_retries().get());
+        // Search Phase
+        {
+            let mut searcher = accessor.search_accessor();
 
-        // This will be overwritten in the first iteration of search.
-        let mut l_build = 0;
+            // Include the starting points when sizing the search queue.
+            let num_start_ids = searcher.borrow_mut().num_starting_points().await?;
 
-        for attempt in 0..num_insert_attempts {
-            // Search Phase
-            {
-                let mut searcher = accessor.search_accessor();
-
-                // Decide whether or not we've sized our scratch data structures.
-                //
-                // This requires access to the `SearchAccessor`, so we wait until the first attempt
-                // to avoid calling `Access::search_accessor` unnecessarily.
-                if attempt == 0 {
-                    let num_start_ids = searcher.borrow_mut().num_starting_points().await?;
-
-                    self.search.clear();
-                    self.search.resize(config.l_build().get() + num_start_ids);
-                    self.search
-                        .visited
-                        .reserve(scratch::estimate_node_visited_set_size(
-                            config.max_degree().get(),
-                            config.l_build().get(),
-                        ));
-                    l_build = self.search.best.search_l();
-
-                    self.prune
-                        .pool
-                        .reserve(algorithms::estimate_visited_set_capacity(
-                            config,
-                            Some(l_build),
-                        ));
-                }
-
-                algorithms::search(
-                    searcher.borrow_mut(),
-                    NonZeroUsize::MIN,
-                    &mut self.search,
-                    &mut record::VisitedRef::new_cleared(&mut self.prune.pool),
-                )
-                .await?;
-            }
-
-            let options = prune::Options {
-                force_saturate: insert_retry.is_some_and(|v| v.should_saturate(attempt)),
-            };
-
-            // Search candidates are pushed directly into `self.prune.pool`, so `self.prune`
-            // can be passed directly.
-            //
-            // Pruned results are available in `self.prune.neighbors`.
-            robust_prune_with(
-                accessor.prune_accessor().borrow_mut(),
-                id,
-                &self.additional,
-                &mut self.prune,
-                options,
-                config,
-            )
-            .await
-            .escalate("self element must be retrievable during insert algorithms")?;
-
-            let should_retry =
-                insert_retry.is_some_and(|v| v.should_retry(attempt, self.prune.neighbors.len()));
-            if !should_retry {
-                break;
-            }
-
-            l_build *= 2;
-            self.search.resize(l_build);
             self.search.clear();
+            self.search.resize(config.l_build().get() + num_start_ids);
+            self.search
+                .visited
+                .reserve(scratch::estimate_node_visited_set_size(
+                    config.max_degree().get(),
+                    config.l_build().get(),
+                ));
+
+            let l_build = self.search.best.search_l();
+
+            self.prune
+                .pool
+                .reserve(algorithms::estimate_visited_set_capacity(
+                    config,
+                    Some(l_build),
+                ));
+
+            algorithms::search(
+                searcher.borrow_mut(),
+                NonZeroUsize::MIN,
+                &mut self.search,
+                &mut record::VisitedRef::new_cleared(&mut self.prune.pool),
+            )
+            .await?;
         }
+
+        let options = prune::Options {
+            force_saturate: false,
+        };
+
+        // Search candidates are pushed directly into `self.prune.pool`, so `self.prune`
+        // can be passed directly.
+        //
+        // Pruned results are available in `self.prune.neighbors`.
+        robust_prune_with(
+            accessor.prune_accessor().borrow_mut(),
+            id,
+            &self.additional,
+            &mut self.prune,
+            options,
+            config,
+        )
+        .await
+        .escalate("self element must be retrievable during insert algorithms")?;
 
         Ok(())
     }

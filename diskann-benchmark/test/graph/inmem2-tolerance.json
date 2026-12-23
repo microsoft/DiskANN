@@ -1,0 +1,177 @@
+{
+  "checks": [
+    {
+      "input": {
+        "type": "inmem2-fp-static",
+        "content": {
+          "build": {
+            "insert": "single"
+          }
+        }
+      },
+      "tolerance": {
+        "type": "inmem2-build-and-search-tolerance",
+        "content": {
+          "build": {
+            "build_time": { "max-relative-increase": 0.05 }
+          },
+          "searches": [
+            {
+              "knn": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            },
+            {
+              "filtered-inline": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            },
+            {
+              "filtered-inline": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            },
+            {
+              "filtered-multihop": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            },
+            {
+              "filtered-multihop": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            }
+          ],
+          "timed": false
+        }
+      }
+    },
+    {
+      "input": {
+        "type": "inmem2-fp-static",
+        "content": {
+          "build": {
+            "insert": {
+              "multi": {}
+            }
+          }
+        }
+      },
+      "tolerance": {
+        "type": "inmem2-build-and-search-tolerance",
+        "content": {
+          "build": {
+            "build_time": { "max-relative-increase": 0.05 }
+          },
+          "searches": [
+            {
+              "knn": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            }
+          ],
+          "timed": false
+        }
+      }
+    },
+    {
+      "input": {
+        "type": "inmem2-sphq-static",
+        "content": {}
+      },
+      "tolerance": {
+        "type": "inmem2-build-and-search-tolerance",
+        "content": {
+          "build": {
+            "build_time": { "max-relative-increase": 0.05 }
+          },
+          "searches": [
+            {
+              "knn": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            }
+          ],
+          "timed": false
+        }
+      }
+    },
+    {
+      "input": {
+        "type": "inmem2-pq-static",
+        "content": {}
+      },
+      "tolerance": {
+        "type": "inmem2-build-and-search-tolerance",
+        "content": {
+          "build": {
+            "build_time": { "max-relative-increase": 0.05 }
+          },
+          "searches": [
+            {
+              "knn": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            }
+          ],
+          "timed": false
+        }
+      }
+    },
+    {
+      "input": {
+        "type": "inmem2-scq-static",
+        "content": {}
+      },
+      "tolerance": {
+        "type": "inmem2-build-and-search-tolerance",
+        "content": {
+          "build": {
+            "build_time": { "max-relative-increase": 0.05 }
+          },
+          "searches": [
+            {
+              "knn": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            },
+            {
+              "filtered-inline": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            },
+            {
+              "filtered-inline": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            },
+            {
+              "filtered-multihop": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            },
+            {
+              "filtered-multihop": {
+                "qps": { "max-relative-decrease": 0.05 },
+                "recall": { "max-absolute-decrease": 0.01 }
+              }
+            }
+          ],
+          "timed": false
+        }
+      }
+    }
+  ]
+}

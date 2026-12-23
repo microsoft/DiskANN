@@ -44,32 +44,36 @@ This is a skeleton of the input used to run benchmarks.
       "data_type": "float32",
       "distance": "squared_l2"
     },
-    "search": {
-      "groundtruth": "path/to/groundtruth",
-      "num_threads": [
-        8
-      ],
-      "queries": "path/to/queries",
-      "reps": 5,
-      "runs": [
-        {
-          "recall_k": 10,
-          "search_l": [
-            10,
-            20,
-            30,
-            40,
-            50,
-            60,
-            70,
-            80,
-            90,
-            100
+    "searches": [
+      {
+        "knn": {
+          "groundtruth": "path/to/groundtruth",
+          "num_threads": [
+            8
           ],
-          "search_n": 10
+          "queries": "path/to/queries",
+          "reps": 5,
+          "runs": [
+            {
+              "recall_k": 10,
+              "search_l": [
+                10,
+                20,
+                30,
+                40,
+                50,
+                60,
+                70,
+                80,
+                90,
+                100
+              ],
+              "search_n": 10
+            }
+          ]
         }
-      ]
-    }
+      }
+    ]
   }
 }
 ```

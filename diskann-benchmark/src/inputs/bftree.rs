@@ -204,13 +204,6 @@ impl std::fmt::Display for SearchPhaseKind {
 // Build - Full Precision //
 ////////////////////////////
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct InsertRetry {
-    num_insert_attempts: NonZeroU32,
-    retry_threshold: f32,
-    saturate_inserts: bool,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
 #[serde(remote = "StartPointStrategy")]
 #[serde(rename_all = "snake_case")]
@@ -245,7 +238,6 @@ pub(crate) struct IndexBuild {
     distance: SimilarityMeasure,
     max_degree: usize,
     l_build: usize,
-    insert_retry: Option<InsertRetry>,
     #[serde(with = "StartPointStrategyRef")]
     start_point_strategy: StartPointStrategy,
     alpha: f32,
@@ -277,7 +269,7 @@ impl IndexBuild {
     pub(crate) fn try_as_config(&self) -> anyhow::Result<config::Builder> {
         let metric: diskann_vector::distance::Metric = self.distance.into();
         let exact_max_degree = self.exact_max_degree();
-        let mut builder = config::Builder::new_with(
+        let builder = config::Builder::new_with(
             self.max_degree,
             config::MaxDegree::new(exact_max_degree),
             self.l_build,
@@ -294,21 +286,6 @@ impl IndexBuild {
                 }
             },
         );
-
-        if let Some(insert_retry) = self.insert_retry.as_ref() {
-            let threshold =
-                NonZeroU32::new((insert_retry.retry_threshold * exact_max_degree as f32) as u32)
-                    .ok_or_else(|| {
-                        anyhow::Error::msg("retry threshold could not fit in a NonZerou32")
-                    })?;
-            let retry = diskann::graph::config::experimental::InsertRetry::new(
-                insert_retry.num_insert_attempts,
-                threshold,
-                insert_retry.saturate_inserts,
-            );
-
-            builder.insert_retry(retry);
-        }
 
         Ok(builder)
     }
@@ -400,7 +377,6 @@ impl Example for IndexBuild {
             backedge_ratio: 1.0,
             num_threads: 1,
             multi_insert: Some(MultiInsert::example()),
-            insert_retry: None,
             start_point_strategy: StartPointStrategy::Medoid,
             save_path: None,
         }

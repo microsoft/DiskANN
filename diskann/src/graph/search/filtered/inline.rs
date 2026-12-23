@@ -39,6 +39,22 @@ pub enum AdaptiveLSearchError {
 convert_error!(AdaptiveLSearchError);
 
 /// Adaptive L for inline filtered search.
+///
+/// This is parameterized by two values:
+///
+/// * `sample_count`: The number of items to visit before approximating filter selectivity.
+///   Setting this higher provides a more accurate estimate, but if set too high this threshold
+///   will not be reached.
+///
+/// * `scale_factor`: Max search window multiplier for highly selective filters.
+///
+/// When in doubt, use the default values:
+/// ```
+/// use diskann::graph::search::filtered::AdaptiveL;
+/// let defaults = AdaptiveL::default();
+/// assert_eq!(defaults.sample_count(), 1000);
+/// assert_eq!(defaults.scale_factor(), 16.0);
+/// ```
 #[derive(Debug, Clone)]
 pub struct AdaptiveL {
     sample_count: usize,
@@ -68,6 +84,15 @@ impl AdaptiveL {
     /// Return the scale factor.
     pub fn scale_factor(&self) -> f64 {
         self.scale_factor
+    }
+}
+
+impl Default for AdaptiveL {
+    fn default() -> Self {
+        Self {
+            sample_count: 1000,
+            scale_factor: 16.0,
+        }
     }
 }
 

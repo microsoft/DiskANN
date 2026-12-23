@@ -658,6 +658,7 @@ mod ux_tests {
 
     // Exposed by the `ux-tools` feature of `diskann_benchmark_runner`
     use diskann_benchmark_runner::ux as runner_ux;
+    use diskann_utils::testing::{diskann_test_env_hint, should_overwrite_baselines};
 
     //---------------------------//
     // File-Based UX Error Tests //
@@ -749,7 +750,7 @@ mod ux_tests {
         let actual_portable = fixup_paths_and_os_errors(&actual_output, test_dir);
         let actual_normalized = runner_ux::strip_backtrace(runner_ux::normalize(actual_portable));
 
-        if crate::ux::should_overwrite() {
+        if should_overwrite_baselines() {
             std::fs::write(&expected_path, &actual_normalized)
                 .unwrap_or_else(|e| panic!("Failed to write {:?}: {}", expected_path, e));
             println!("Overwrote {:?}", expected_path);
@@ -764,7 +765,7 @@ mod ux_tests {
                     test_dir.file_name().unwrap(),
                     expected_normalized,
                     actual_normalized,
-                    crate::ux::help(),
+                    diskann_test_env_hint(),
                 );
             }
         }

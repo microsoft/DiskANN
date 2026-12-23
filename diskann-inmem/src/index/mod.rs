@@ -139,14 +139,15 @@
 
 use std::num::NonZeroUsize;
 
-#[cfg(feature = "diskann-builtins")]
-use diskann_utils::views::rowmajor;
-
 use diskann::{
     ANNError, ANNResult,
     graph::{SearchOutputBuffer, glue},
     neighbor::Neighbor,
 };
+use diskann_utils::future::{poll_synchronous, ready};
+
+#[cfg(feature = "diskann-builtins")]
+use diskann_utils::views::rowmajor;
 
 use crate::{
     bitvector::BitVector,
@@ -154,7 +155,6 @@ use crate::{
     epoch,
     ids::IdMap,
     num::{Capacity, IdLimit, MaxDegree},
-    poll::{poll, ready},
     repr,
 };
 
@@ -289,7 +289,7 @@ where
         self.representation.id_limit()
     }
 
-    fn temp_delete(&self, id: &M) -> ANNResult<u32> {
+    fn temp_delete(&self, guard: &epoch::WriteGuard<'_>, id: &M) -> ANNResult<u32> {
         // This guarantees that we have a valid mapping, but defers the actual deletion until
         // we know it's also safe to retire the internal slot.
         //
@@ -306,7 +306,7 @@ where
 
         // An early return here will cause `entry` to be dropped, which will *not* cause
         // the delete to commit.
-        repr::private::Representation::retire(&self.representation, internal)?;
+        repr::private::Representation::retire(&self.representation, guard, internal)?;
 
         // Successfully retired the internal slot. We can safely release the ID mapping.
         entry.delete();
@@ -411,7 +411,7 @@ where
         let mut accessor = repr::private::Search::search_accessor(
             &self.index.representation,
             query,
-            Some(self.guard.share()),
+            self.guard.share(),
             self.index.local_counters(),
         )?;
 
@@ -422,7 +422,7 @@ where
             output,
         );
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 
     /// Construct a [`Filtered`] with `query` and a pre-processed `predicate`.
@@ -451,7 +451,7 @@ where
         let search = repr::private::Search::search_accessor(
             &self.index.representation,
             query,
-            Some(self.guard.share()),
+            self.guard.share(),
             self.index.local_counters(),
         )?;
 
@@ -584,7 +584,7 @@ where
             output,
         );
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 
     /// Run [`diskann::graph::search::filtered::MultihopFilterSearch`] and store the results
@@ -604,7 +604,7 @@ where
             output,
         );
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 }
 
@@ -681,7 +681,7 @@ where
         let fut =
             diskann::graph::algorithms::insert::insert(&mut access, &self.index.graph, internal);
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 
     /// Delete the `id` from the index and fix-up the graph around it.
@@ -704,9 +704,9 @@ where
 
         const THREE: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
-        let id = self.index.temp_delete(id)?;
+        let id = self.index.temp_delete(&self.guard, id)?;
 
-        let mut access = algorithms::InplaceDelete::new(self.prune_accessor()?);
+        let mut access = algorithms::InplaceDelete::new(self.prune_accessor());
         let mut workspace = inplace_delete::Workspace::new();
         let kind = inplace_delete::TwoHopAndOneHop {
             replacements: THREE,
@@ -714,7 +714,7 @@ where
 
         let fut = workspace.two_hop_and_one_hop(&mut access, &kind, &self.index.graph, id);
 
-        poll(fut)
+        poll_synchronous(fut)
     }
 
     /// Construct an [`algorithms::Insert`] with `vector`.
@@ -729,22 +729,23 @@ where
             repr::private::Insert::insert_search_accessor(
                 &self.index.representation,
                 vector,
-                Some(self.guard.read_guard().share()),
+                &self.guard,
                 self.index.local_counters(),
             )?,
-            self.prune_accessor()?,
+            self.prune_accessor(),
         );
 
         Ok(insert)
     }
 
     /// Construct an [`accessors::Prune`].
-    fn prune_accessor(&self) -> ANNResult<accessors::Prune<'a>>
+    fn prune_accessor(&self) -> accessors::Prune<'a>
     where
         R: repr::Insert,
     {
         repr::private::Insert::prune_accessor(
             &self.index.representation,
+            &self.guard,
             self.index.local_counters(),
         )
     }

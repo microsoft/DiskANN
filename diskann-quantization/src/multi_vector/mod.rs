@@ -51,9 +51,13 @@
 //! assert_eq!(scores[1], -1.0);
 //! ```
 
+#[deprecated(note = "use diskann_utils::views::block_transposed instead")]
+pub mod block_transposed;
 pub mod distance;
 pub(crate) mod matrix;
 
+#[expect(deprecated, reason = "keep the original public paths during migration")]
+pub use block_transposed::{BlockTransposed, BlockTransposedMut, BlockTransposedRef};
 pub use distance::{
     BoxErase, BuildMaxSimError, Chamfer, Erase, MaxSim, MaxSimElement, MaxSimError, MaxSimIsa,
     MaxSimKernel, NotSupported, ProjectedEigen, QueryMatRef, build_max_sim,
