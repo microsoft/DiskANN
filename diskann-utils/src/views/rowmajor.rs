@@ -502,23 +502,7 @@ pub unsafe trait MatrixMut: Matrix {
 
     /// Return a mutable view over the rows in `rows`, or `None` when the range is invalid.
     fn subview_mut(&mut self, rows: std::ops::Range<usize>) -> Option<Mut<'_, Self::Element>> {
-        if rows.start > rows.end || rows.end > self.nrows() {
-            return None;
-        }
-
-        let ncols = self.ncols();
-        // SAFETY: `rows.start <= self.nrows()`, so the validated parent layout makes the
-        // offset representable and places it within or one past the matrix span. Deriving
-        // from `as_nonnull_mut` preserves the mutable provenance required by `MatrixMut`.
-        let ptr = unsafe { self.as_nonnull_mut().add(rows.start * ncols) };
-        // SAFETY: The selected rows are a subset of the validated parent layout, with the
-        // same column count.
-        let layout = unsafe { Layout::new_unchecked(rows.end - rows.start, ncols) };
-        Some(Mut {
-            ptr,
-            layout,
-            _lifetime: PhantomData,
-        })
+        self.as_view_mut().into_subview(rows)
     }
 
     //-------//
@@ -707,6 +691,10 @@ pub struct LayoutError {
 }
 
 impl LayoutError {
+    pub(super) fn is_element_count_overflow(&self) -> bool {
+        self.elsize.is_none()
+    }
+
     pub(crate) const fn check<T>(nrows: usize, ncols: usize) -> Result<(), Self> {
         // Guard the element count itself so that `num_elements()` can never overflow.
         let elsize = std::mem::size_of::<T>();
@@ -1472,6 +1460,18 @@ impl<'a, T> Mut<'a, T> {
         // SAFETY: `self.ptr` and `self.layout` together describe a valid `&'a mut [T]` of
         // length `self.layout.num_elements()`, per the invariants of `Mut`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.num_elements()) }
+    }
+
+    /// Keep the original exclusive borrow when slicing a temporary view.
+    pub(super) fn into_subview(mut self, rows: std::ops::Range<usize>) -> Option<Self> {
+        if rows.start > rows.end || rows.end > self.nrows() {
+            return None;
+        }
+        // SAFETY: The selected rows lie in the original exclusive span. An empty suffix
+        // may start one past it. Keeping the width and shrinking the height preserves validity.
+        self.ptr = unsafe { self.ptr.add(rows.start * self.ncols()) };
+        self.layout.nrows = rows.end - rows.start;
+        Some(self)
     }
 }
 

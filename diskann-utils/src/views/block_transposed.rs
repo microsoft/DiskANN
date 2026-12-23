@@ -99,38 +99,15 @@ use thiserror::Error;
 
 pub mod iter;
 
-use crate::{internal, strided::Strided, views::rowmajor, Reborrow, ReborrowMut};
+use crate::{
+    internal,
+    strided::Strided,
+    views::rowmajor::{self, MatrixMut},
+    Reborrow, ReborrowMut,
+};
 
 /// Minimum byte alignment guaranteed for [`Owned`] backing allocations.
 pub const ALIGNMENT: usize = 64;
-
-/// Round `ncols` up to the next multiple of `PACK`.
-#[inline]
-fn padded_ncols<const PACK: usize>(ncols: usize) -> usize {
-    ncols.next_multiple_of(PACK)
-}
-
-/// Unchecked total number of `T` elements (including row and column padding).
-///
-/// Compile-time constraints (`GROUP > 0`, `PACK > 0`, `GROUP % PACK == 0`) are enforced
-/// by [`Layout::_ASSERTIONS`].
-#[inline]
-fn compute_capacity<const GROUP: usize, const PACK: usize>(nrows: usize, ncols: usize) -> usize {
-    nrows.next_multiple_of(GROUP) * padded_ncols::<PACK>(ncols)
-}
-
-/// Checked variant of [`compute_capacity`], returning `None` on arithmetic overflow.
-#[inline]
-fn checked_compute_capacity<const GROUP: usize, const PACK: usize>(
-    nrows: usize,
-    ncols: usize,
-) -> Option<usize> {
-    // Even a zero-column block needs a representable physical row width.
-    GROUP.checked_mul(PACK)?;
-    nrows
-        .checked_next_multiple_of(GROUP)?
-        .checked_mul(ncols.checked_next_multiple_of(PACK)?)
-}
 
 /// Linear element offset for logical `(row, col)` within the block-transposed backing buffer.
 #[inline]
@@ -139,10 +116,11 @@ fn linear_index<const GROUP: usize, const PACK: usize>(
     col: usize,
     ncols: usize,
 ) -> usize {
-    let pncols = padded_ncols::<PACK>(ncols);
     let block = row / GROUP;
     let row_in_block = row % GROUP;
-    block * GROUP * pncols + (col / PACK) * GROUP * PACK + row_in_block * PACK + (col % PACK)
+    block * GROUP * ncols.next_multiple_of(PACK)
+        + row_in_block * PACK
+        + col_offset::<GROUP, PACK>(col)
 }
 
 /// Offset from a logical row's base pointer (at `col == 0`) to column `col`.
@@ -270,11 +248,7 @@ pub unsafe trait BlockTransposed<const GROUP: usize, const PACK: usize = 1>:
     /// Return the backing data as a shared slice (including all row and column padding).
     #[inline]
     fn as_slice(&self) -> &[Self::Element] {
-        // SAFETY: The `BlockTransposed` invariant guarantees a properly aligned, initialized
-        // span of `storage_len()` elements that remains immutable for this borrow.
-        unsafe {
-            std::slice::from_raw_parts(self.as_nonnull().as_ptr(), self.layout().storage_len())
-        }
+        self.as_view().into_slice()
     }
 
     /// Return a pointer to the start of physical block `block`.
@@ -287,11 +261,9 @@ pub unsafe trait BlockTransposed<const GROUP: usize, const PACK: usize = 1>:
     /// `block` must be strictly less than `self.num_blocks()`.
     #[inline]
     unsafe fn block_ptr_unchecked(&self, block: usize) -> *const Self::Element {
-        let layout = self.layout();
-        debug_assert!(block < layout.num_blocks());
-        // SAFETY: Caller guarantees `block < num_blocks()`, so `block_offset(block)` lies
-        // within (or one past when `block_stride() == 0`) the validated span.
-        unsafe { self.as_nonnull().as_ptr().add(layout.block_offset(block)) }
+        let first = self.layout().block_rows(block).start;
+        // SAFETY: The start of an in-bounds block lies in the validated physical span.
+        unsafe { self.as_ptr().add(first * (GROUP * PACK)) }
     }
 
     /// Return a row-major view over full physical block `block`.
@@ -330,12 +302,7 @@ pub unsafe trait BlockTransposed<const GROUP: usize, const PACK: usize = 1>:
     /// Return a reference to the element at logical `(row, col)`, or `None` if out of bounds.
     #[inline]
     fn get_element(&self, row: usize, col: usize) -> Option<&Self::Element> {
-        if row >= self.nrows() || col >= self.ncols() {
-            None
-        } else {
-            // SAFETY: Bounds checked above.
-            Some(unsafe { self.element_unchecked(row, col) })
-        }
+        self.get_row(row)?.get(col)
     }
 
     /// Return a reference to the element at logical `(row, col)`.
@@ -376,12 +343,7 @@ pub unsafe trait BlockTransposed<const GROUP: usize, const PACK: usize = 1>:
     /// Return an immutable view of logical row `row`, or `None` if `row >= self.nrows()`.
     #[inline]
     fn get_row(&self, row: usize) -> Option<Row<'_, Self::Element, GROUP, PACK>> {
-        if row < self.nrows() {
-            // SAFETY: Bounds checked above.
-            Some(unsafe { self.row_unchecked(row) })
-        } else {
-            None
-        }
+        self.as_view().into_row(row)
     }
 
     /// Return an immutable view of logical row `row`.
@@ -391,13 +353,8 @@ pub unsafe trait BlockTransposed<const GROUP: usize, const PACK: usize = 1>:
     /// Panics if `row >= self.nrows()`.
     #[inline]
     fn row(&self, row: usize) -> Row<'_, Self::Element, GROUP, PACK> {
-        assert!(
-            row < self.nrows(),
-            "row {row} out of bounds (nrows = {})",
-            self.nrows()
-        );
-        // SAFETY: Bounds checked above.
-        unsafe { self.row_unchecked(row) }
+        self.get_row(row)
+            .unwrap_or_else(|| panic!("row {row} out of bounds (nrows = {})", self.nrows()))
     }
 
     /// Return an iterator over all logical rows in order.
@@ -476,10 +433,7 @@ pub unsafe trait BlockTransposedMut<const GROUP: usize, const PACK: usize = 1>:
     /// Return the backing data as a mutable slice (including all padding).
     #[inline]
     fn as_mut_slice(&mut self) -> &mut [Self::Element] {
-        let len = self.layout().storage_len();
-        // SAFETY: The `BlockTransposedMut` invariant guarantees exclusive mutable access
-        // over `len` initialized elements for this borrow.
-        unsafe { std::slice::from_raw_parts_mut(self.as_nonnull_mut().as_ptr(), len) }
+        self.as_view_mut().into_mut_slice()
     }
 
     /// Return a mutable row-major view over full physical block `block`.
@@ -488,21 +442,18 @@ pub unsafe trait BlockTransposedMut<const GROUP: usize, const PACK: usize = 1>:
     ///
     /// Panics if `block >= self.full_blocks()`.
     fn block_mut(&mut self, block: usize) -> rowmajor::Mut<'_, Self::Element> {
-        let layout = self.layout();
-        assert!(
-            block < layout.full_blocks(),
-            "block {block} out of bounds (full_blocks = {})",
-            layout.full_blocks()
-        );
-        layout.block_mut(self.as_mut_slice(), block)
+        let rows = self.layout().full_block_rows(block);
+        self.as_view_mut()
+            .into_physical()
+            .into_subview(rows)
+            .expect("validated block")
     }
 
     /// Return a mutable row-major view over the trailing partial block, or `None` if all
     /// blocks are full.
     fn remainder_block_mut(&mut self) -> Option<rowmajor::Mut<'_, Self::Element>> {
-        let layout = self.layout();
-        (layout.remainder() != 0)
-            .then(|| layout.block_mut(self.as_mut_slice(), layout.full_blocks()))
+        let rows = self.layout().remainder_rows()?;
+        self.as_view_mut().into_physical().into_subview(rows)
     }
 
     /// Return a mutable reference to logical `(row, col)` without bounds checking.
@@ -585,13 +536,9 @@ pub unsafe trait BlockTransposedMut<const GROUP: usize, const PACK: usize = 1>:
     /// Panics if `row >= self.nrows()`.
     #[inline]
     fn row_mut(&mut self, row: usize) -> RowMut<'_, Self::Element, GROUP, PACK> {
-        assert!(
-            row < self.nrows(),
-            "row {row} out of bounds (nrows = {})",
-            self.nrows()
-        );
-        // SAFETY: Bounds checked above.
-        unsafe { self.row_unchecked_mut(row) }
+        let nrows = self.nrows();
+        self.get_row_mut(row)
+            .unwrap_or_else(|| panic!("row {row} out of bounds (nrows = {nrows})"))
     }
 
     /// Return an iterator over mutable views of all logical rows.
@@ -651,25 +598,33 @@ impl<T, const GROUP: usize, const PACK: usize> Layout<T, GROUP, PACK> {
     /// [`ALIGNMENT`]-aligned byte size exceeds `isize::MAX`.
     pub fn new(nrows: usize, ncols: usize) -> Result<Self, LayoutError> {
         let () = Self::_ASSERTIONS;
-        let capacity =
-            checked_compute_capacity::<GROUP, PACK>(nrows, ncols).ok_or(LayoutError {
-                nrows,
-                ncols,
-                elsize: std::mem::size_of::<T>(),
-                group: GROUP,
-                pack: PACK,
-                kind: LayoutErrorKind::ElementCountOverflow,
-            })?;
-        AllocLayout::array::<T>(capacity)
+        let overflow = LayoutError {
+            nrows,
+            ncols,
+            elsize: std::mem::size_of::<T>(),
+            group: GROUP,
+            pack: PACK,
+            kind: LayoutErrorKind::ElementCountOverflow,
+        };
+        let too_large = LayoutError {
+            kind: LayoutErrorKind::ByteSizeOverflow,
+            ..overflow
+        };
+        // Each padded dimension must be representable even when the other is zero.
+        let blocks = nrows.checked_next_multiple_of(GROUP).ok_or(overflow)? / GROUP;
+        let packs = ncols.checked_next_multiple_of(PACK).ok_or(overflow)? / PACK;
+        let rows = blocks.checked_mul(packs).ok_or(overflow)?;
+        let width = GROUP.checked_mul(PACK).ok_or(overflow)?;
+        let physical = rowmajor::Layout::<T>::new(rows, width).map_err(|err| {
+            if err.is_element_count_overflow() {
+                overflow
+            } else {
+                too_large
+            }
+        })?;
+        AllocLayout::array::<T>(physical.num_elements())
             .and_then(|layout| layout.align_to(ALIGNMENT))
-            .map_err(|_| LayoutError {
-                nrows,
-                ncols,
-                elsize: std::mem::size_of::<T>(),
-                group: GROUP,
-                pack: PACK,
-                kind: LayoutErrorKind::ByteSizeOverflow,
-            })?;
+            .map_err(|_| too_large)?;
         Ok(Self {
             nrows,
             ncols,
@@ -706,7 +661,7 @@ impl<T, const GROUP: usize, const PACK: usize> Layout<T, GROUP, PACK> {
     /// Return the number of physical (padded) columns.
     #[inline]
     pub fn padded_ncols(&self) -> usize {
-        padded_ncols::<PACK>(self.ncols)
+        self.ncols.next_multiple_of(PACK)
     }
 
     /// Return the number of completely full blocks.
@@ -736,40 +691,39 @@ impl<T, const GROUP: usize, const PACK: usize> Layout<T, GROUP, PACK> {
     /// Return the total number of `T` elements in the backing storage (including padding).
     #[inline]
     pub fn storage_len(&self) -> usize {
-        compute_capacity::<GROUP, PACK>(self.nrows, self.ncols)
+        self.padded_nrows() * self.padded_ncols()
     }
 
-    /// Only defined when at least one physical block exists. Zero-row layouts
-    /// need not be able to represent the stride of a hypothetical block.
+    // One physical row holds one pack from each of GROUP logical rows.
     #[inline]
-    fn block_stride(&self) -> usize {
-        debug_assert_ne!(self.nrows, 0);
-        GROUP * self.padded_ncols()
+    fn rows_per_block(&self) -> usize {
+        self.ncols.div_ceil(PACK)
     }
 
-    /// Return the linear element offset of the start of `block`.
     #[inline]
-    fn block_offset(&self, block: usize) -> usize {
+    fn physical_nrows(&self) -> usize {
+        self.num_blocks() * self.rows_per_block()
+    }
+
+    #[inline]
+    fn block_rows(&self, block: usize) -> std::ops::Range<usize> {
         debug_assert!(block < self.num_blocks());
-        block * self.block_stride()
+        let height = self.rows_per_block();
+        let first = block * height;
+        first..first + height
     }
 
-    #[inline]
-    fn block_range(&self, block: usize) -> std::ops::Range<usize> {
-        let offset = self.block_offset(block);
-        offset..offset + self.block_stride()
+    fn full_block_rows(&self, block: usize) -> std::ops::Range<usize> {
+        assert!(
+            block < self.full_blocks(),
+            "block {block} out of bounds (full_blocks = {})",
+            self.full_blocks()
+        );
+        self.block_rows(block)
     }
 
-    fn block(self, data: &[T], block: usize) -> rowmajor::Ref<'_, T> {
-        let data = &data[self.block_range(block)];
-        rowmajor::Ref::try_from_data(data, self.padded_ncols() / PACK, GROUP * PACK)
-            .expect("block slice matches validated block dimensions")
-    }
-
-    fn block_mut(self, data: &mut [T], block: usize) -> rowmajor::Mut<'_, T> {
-        let data = &mut data[self.block_range(block)];
-        rowmajor::Mut::try_from_data(data, self.padded_ncols() / PACK, GROUP * PACK)
-            .expect("block slice matches validated block dimensions")
+    fn remainder_rows(&self) -> Option<std::ops::Range<usize>> {
+        (self.remainder() != 0).then(|| self.block_rows(self.full_blocks()))
     }
 
     #[inline]
@@ -1127,13 +1081,7 @@ impl<T, const GROUP: usize, const PACK: usize> RowMut<'_, T, GROUP, PACK> {
     /// Panics if `col >= self.len()`.
     #[inline]
     pub fn set(&mut self, col: usize, value: T) {
-        assert!(
-            col < self.ncols,
-            "column index {col} out of bounds (ncols = {})",
-            self.ncols
-        );
-        // SAFETY: `col < self.ncols` is checked above.
-        unsafe { *self.base.as_ptr().add(col_offset::<GROUP, PACK>(col)) = value };
+        self[col] = value;
     }
 }
 
@@ -1274,13 +1222,14 @@ impl<T: Copy, const GROUP: usize, const PACK: usize> Owned<T, GROUP, PACK> {
         let mut result = Owned::new_uninit(layout);
         if nrows != 0 && ncols != 0 {
             let padding = MaybeUninit::new(T::default());
-            let blocks = result
-                .as_mut_slice()
-                .chunks_exact_mut(layout.block_stride());
-            for (block, dst) in blocks.enumerate() {
+            let mut physical = result.as_view_mut().into_physical();
+            for block in 0..layout.num_blocks() {
+                let mut dst = physical
+                    .subview_mut(layout.block_rows(block))
+                    .expect("validated block");
                 let first = block * GROUP;
                 let rows = GROUP.min(nrows - first);
-                for (pack, band) in dst.chunks_exact_mut(GROUP * PACK).enumerate() {
+                for (pack, band) in dst.rows_mut().enumerate() {
                     let col = pack * PACK;
                     // Splitting out the inactive rows pays off for wide panels. Keep
                     // smaller tails on the fixed-trip loop so they can be unrolled.
@@ -1474,26 +1423,29 @@ impl<'a, T, const GROUP: usize, const PACK: usize> Ref<'a, T, GROUP, PACK> {
         unsafe { std::slice::from_raw_parts(self.as_ptr(), self.layout.storage_len()) }
     }
 
+    fn into_physical(self) -> rowmajor::Ref<'a, T> {
+        let rows = self.layout.physical_nrows();
+        rowmajor::Ref::try_from_data(self.into_slice(), rows, GROUP * PACK)
+            .expect("validated physical layout")
+    }
+
     /// Return a row-major view over full physical block `block` with lifetime `'a`.
     ///
     /// # Panics
     ///
     /// Panics if `block >= self.full_blocks()`.
     pub fn into_block(self, block: usize) -> rowmajor::Ref<'a, T> {
-        let layout = self.layout;
-        assert!(
-            block < layout.full_blocks(),
-            "block {block} out of bounds (full_blocks = {})",
-            layout.full_blocks()
-        );
-        layout.block(self.into_slice(), block)
+        let rows = self.layout.full_block_rows(block);
+        self.into_physical()
+            .into_subview(rows)
+            .expect("validated block")
     }
 
     /// Return a row-major view over the trailing partial block with lifetime `'a`, or
     /// `None` if all blocks are full.
     pub fn into_remainder_block(self) -> Option<rowmajor::Ref<'a, T>> {
-        let layout = self.layout;
-        (layout.remainder() != 0).then(|| layout.block(self.into_slice(), layout.full_blocks()))
+        let rows = self.layout.remainder_rows()?;
+        self.into_physical().into_subview(rows)
     }
 
     /// Return logical row `row` with lifetime `'a`, or `None` if `row >= self.nrows()`.
@@ -1620,6 +1572,12 @@ impl<'a, T, const GROUP: usize, const PACK: usize> Mut<'a, T, GROUP, PACK> {
         // SAFETY: `Mut` owns exclusive access to `self.layout.storage_len()` initialized
         // elements for lifetime `'a`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.storage_len()) }
+    }
+
+    fn into_physical(self) -> rowmajor::Mut<'a, T> {
+        let rows = self.layout.physical_nrows();
+        rowmajor::Mut::try_from_data(self.into_mut_slice(), rows, GROUP * PACK)
+            .expect("validated physical layout")
     }
 }
 
@@ -1758,10 +1716,7 @@ enum TryFromErrorInner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        lazy_format,
-        views::rowmajor::{Matrix, MatrixMut},
-    };
+    use crate::{lazy_format, views::rowmajor::Matrix};
 
     /// Compile-time covariance assertions matching `rowmajor::tests`.
     fn _ref_is_covariant<'a, 'b>(m: Ref<'a, f32, 8>) -> Ref<'b, f32, 8>
@@ -2255,6 +2210,35 @@ mod tests {
     }
 
     #[test]
+    fn physical_rows_span_full_and_partial_blocks_without_copying() {
+        let mut raw = [-1; 48];
+        let mut packed = Mut::<_, 4, 2>::try_from_data(&mut raw, 9, 3).unwrap();
+        // The last pack of the second full block and the first pack of the tail.
+        let mut bands = packed
+            .as_view_mut()
+            .into_physical()
+            .into_subview(3..5)
+            .unwrap();
+        bands.row_mut(0).copy_from_slice(&[1, 0, 2, 0, 3, 0, 4, 0]);
+        bands.row_mut(1)[..2].copy_from_slice(&[5, 6]);
+        assert_eq!(packed[(7, 2)], 4);
+        assert_eq!(packed[(8, 1)], 6);
+        assert_eq!(packed.block(1).row(1), &[1, 0, 2, 0, 3, 0, 4, 0]);
+        assert_eq!(
+            packed.remainder_block().unwrap().row(0),
+            &[5, 6, -1, -1, -1, -1, -1, -1]
+        );
+
+        packed.block_mut(1).row_mut(1)[0] = 7;
+        packed.remainder_block_mut().unwrap().row_mut(0)[1] = 8;
+        let physical = packed.as_view().into_physical();
+        assert_eq!(physical.row(3)[0], 7);
+        assert_eq!(physical.row(4)[1], 8);
+        assert_eq!(&raw[..24], &[-1; 24]);
+        assert_eq!(&raw[34..], &[-1; 14]);
+    }
+
+    #[test]
     fn wide_partial_block_pads_inactive_rows_and_incomplete_packs() {
         const GROUP: usize = 32;
         for nrows in [16, 24, 31, 32, 33] {
@@ -2313,6 +2297,13 @@ mod tests {
         const GROUP: usize = 1 << (usize::BITS - 2);
         let one = rowmajor::Ref::row_vector(&[1.0f32]);
         assert!(Owned::<f32, GROUP>::try_from_rowmajor(one).is_err());
+
+        // Distinguish overflow of the physical element count from overflow of its byte span.
+        let err = Layout::<(), 2>::new(2, usize::MAX).unwrap_err();
+        assert_eq!(err.kind, LayoutErrorKind::ElementCountOverflow);
+        let err = Layout::<u16, 2>::new(2, isize::MAX as usize).unwrap_err();
+        assert_eq!(err.kind, LayoutErrorKind::ByteSizeOverflow);
+        assert!(Layout::<u8, 2, 2>::new(0, usize::MAX).is_err());
 
         // Byte count within `isize::MAX` that overflows once rounded to 64-byte alignment.
         let err = Layout::<u8, 1, 1>::new(1, isize::MAX as usize).unwrap_err();
