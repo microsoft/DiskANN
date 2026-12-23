@@ -6,9 +6,8 @@
 //! Final pruning: cut each candidate list to the graph degree with RobustPrune.
 //!
 //! A list within the degree passes through unchanged. A longer list is sorted by
-//! distance to its source point and pruned with the shared Vamana RobustPrune,
-//! which owns occlusion and the alpha rounds. The selected IDs overwrite the list
-//! in place.
+//! distance to its source point and pruned in a single pass at the configured
+//! alpha. The selected IDs overwrite the list in place.
 //!
 //! Distances come from the [`Dataset`] object, so this step compiles once for
 //! every element type.
@@ -66,7 +65,7 @@ impl PruneWorkspace {
         let mapped = sorted.map_in(&mut self.mapped_candidates, |&candidate| Some(candidate));
         self.states.clear();
         self.states.resize(sorted.len(), prune::State::default());
-        let selected = prune::robust_prune(
+        let selected = prune::robust_prune_single_pass(
             mapped,
             &mut self.states,
             degree,
@@ -203,6 +202,22 @@ mod tests {
         // would return {1, 2}. Point 1 occludes point 2, so RobustPrune
         // returns {1, 3}.
         assert_eq!(as_set(&actual), BTreeSet::from([1, 3]));
+    }
+
+    #[test]
+    fn alpha_applies_from_the_start_of_the_prune() {
+        // x[i] is the one-dimensional vector of point i.
+        let x = [0.0, 1.0, 12.0, -13.0];
+        let source = 0;
+        let candidates = [1, 2, 3];
+        let mut config = pruning_config(2);
+        config.alpha = 1.2;
+
+        let actual = prune_1d(&x, source, &candidates, &config);
+
+        // The distance ratio of point 2 to point 1 is 144 / 121, between 1 and
+        // 1.2. A first pass at alpha 1 would occlude point 2 and return {1, 3}.
+        assert_eq!(as_set(&actual), BTreeSet::from([1, 2]));
     }
 
     #[test]
