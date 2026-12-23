@@ -3,6 +3,7 @@
  * Licensed under the MIT license.
  */
 
+pub mod block_transposed;
 pub mod rowmajor;
 
 /// This trait can be implemented by wrappers for immutable and mutable slice references,
