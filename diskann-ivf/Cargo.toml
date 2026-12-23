@@ -22,8 +22,8 @@ rand.workspace = true
 
 [features]
 default = ["rayon"]
-# Plan list maintenance on Rayon's current thread pool with `Parallelism::Rayon`.
-rayon = ["dep:rayon"]
+# Route rows and plan list maintenance on Rayon's current thread pool with `Parallelism::Rayon`.
+rayon = ["dep:rayon", "diskann-utils/rayon"]
 
 [lints]
 workspace = true

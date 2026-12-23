@@ -96,6 +96,7 @@ impl Builder {
     /// `split_threshold` is below that number.
     pub fn build(self) -> Result<Config, ConfigError> {
         let nonzero = |name, value| NonZeroUsize::new(value).ok_or(ConfigError::Zero(name));
+
         let split = SplitConfig {
             threshold: nonzero("split_threshold", self.split_threshold)?,
             kmeans: self.kmeans,
@@ -104,10 +105,12 @@ impl Builder {
                 .map(|neighbors| nonzero("reassign_neighbors", neighbors))
                 .transpose()?,
         };
+
         let merge = MergeConfig {
             threshold: nonzero("merge_threshold", self.merge_threshold)?,
             neighbors: nonzero("merge_neighbors", self.merge_neighbors)?,
         };
+
         Config::new(split, merge)
     }
 }

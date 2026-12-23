@@ -125,9 +125,15 @@ where
         let ctx = self.steps.begin(format_args!("insert {ids:?}"));
         let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
 
-        // The flat router routes exactly, so it predicts where the index puts each row.
+        // Routing the same batch again gives the same lists, so it predicts where the index puts
+        // each row.
         let mut sizes = BTreeMap::<ListId, usize>::new();
-        for list in self.index.centroids().assign(rows).unwrap() {
+        let routed = self
+            .index
+            .centroids()
+            .assign(rows, Parallelism::Sequential)
+            .unwrap();
+        for list in routed {
             *sizes.entry(list).or_insert_with(|| self.len(list)) += 1;
         }
         let threshold = self.index.config().split().threshold.get();

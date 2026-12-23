@@ -50,7 +50,9 @@ where
         let underfull = self.select_lists(touched, |len| len < threshold);
 
         parallelism
-            .try_map(&underfull, |&list| self.plan_merge(list, &underfull))
+            .try_map(underfull.len(), |i| {
+                self.plan_merge(underfull[i], &underfull)
+            })
             .and_then(|plans| {
                 plans.into_iter().flatten().try_for_each(|plan| {
                     self.lists.reassign(&plan.moves)?;
@@ -68,10 +70,12 @@ where
         underfull: &[ListId],
     ) -> ANNResult<Option<MergePlan<L::Id>>> {
         let count = self.config.merge().neighbors.get();
+
         let neighbors = self
             .centroids
             .nearest_lists(list, count, |id| !underfull.contains(&id))
             .into_ann_result()?;
+
         if neighbors.is_empty() {
             return Ok(None);
         }

@@ -39,7 +39,7 @@ where
     /// that the batch filled to the split threshold, and, if
     /// [`SplitConfig::reassign_neighbors`](crate::config::SplitConfig::reassign_neighbors) is
     /// set, let points move between each new list and its nearest lists. `parallelism` chooses
-    /// where that maintenance is planned.
+    /// where the rows are routed and that maintenance is planned.
     ///
     /// # Errors
     ///
@@ -57,7 +57,7 @@ where
     {
         let touched = self
             .centroids
-            .assign(rows)
+            .assign(rows, parallelism)
             .into_ann_result()
             .and_then(|destinations| {
                 let batch = RoutedBatch::try_new(ids, rows, &destinations)?;
@@ -79,7 +79,7 @@ where
 
     /// Split each of `parents`, in order, and return the new lists.
     fn split(&mut self, parents: &[ListId], parallelism: Parallelism) -> ANNResult<Vec<ListId>> {
-        let plans = parallelism.try_map(parents, |&parent| self.plan_split(parent))?;
+        let plans = parallelism.try_map(parents.len(), |i| self.plan_split(parents[i]))?;
 
         let mut children = Vec::new();
         for plan in plans {
@@ -149,9 +149,9 @@ where
         neighbors: NonZeroUsize,
         parallelism: Parallelism,
     ) -> ANNResult<()> {
-        let chosen = parallelism.try_map(children, |&child| {
+        let chosen = parallelism.try_map(children.len(), |i| {
             self.centroids
-                .nearest_lists(child, neighbors.get(), |_| true)
+                .nearest_lists(children[i], neighbors.get(), |_| true)
                 .into_ann_result()
         })?;
 
@@ -174,7 +174,7 @@ where
             })
             .collect();
 
-        let plans = parallelism.try_map(&candidates, |candidates| self.plan_moves(candidates))?;
+        let plans = parallelism.try_map(candidates.len(), |i| self.plan_moves(&candidates[i]))?;
         let moves = Moves::try_new(plans.into_iter().flatten().collect())?;
         self.lists.reassign(&moves)?;
         Ok(())

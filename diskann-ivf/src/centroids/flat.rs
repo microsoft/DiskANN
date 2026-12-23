@@ -10,15 +10,30 @@ use std::{
     num::NonZeroUsize,
 };
 
+use diskann_linalg::{SgemmError, Transpose};
 use diskann_utils::views::rowmajor::{self, ExpandRowsError, LayoutError, Matrix, MatrixMut};
-use diskann_vector::{distance::SquaredL2, PureDistanceFunction};
+use diskann_vector::{distance::SquaredL2, norm::FastL2NormSquared, Norm, PureDistanceFunction};
 use thiserror::Error;
 
 use super::{Assign, Change, Router};
 use crate::{
     clustering::{Centers, DimensionMismatch},
-    ListId,
+    AsF32, ListId, Parallelism,
 };
+
+/// The number of rows that [`Flat::assign_batch`] routes at a time, which is also the unit of
+/// parallel work in [`Flat::assign`](Assign::assign).
+///
+/// Large enough to reuse each batch of centroids while it is cached, and small enough to spread an
+/// insert of a few dozen rows over a thread pool.
+const ROW_BATCH: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
+/// The number of centroids that [`Flat::assign_batch`] compares with a batch of rows before it
+/// moves on.
+///
+/// A batch of 768-dimensional centroids is 192 KiB, so it stays in a typical per-core L2 cache,
+/// together with a batch of rows, while every row is compared with it.
+const CENTROID_BATCH: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// Errors from [`Flat`]. A rejected call leaves the live centroids unchanged.
 #[derive(Debug, Error)]
@@ -38,6 +53,8 @@ pub enum FlatError {
     Reserve(#[from] TryReserveError),
     #[error("too many centroids to gather")]
     TooLarge(#[from] LayoutError),
+    #[error("could not score rows against the centroids")]
+    Score(#[from] SgemmError),
     /// Internal bookkeeping is broken. This is a bug, not bad input.
     #[error("centroid bookkeeping is inconsistent for {0:?}")]
     Inconsistent(ListId),
@@ -55,6 +72,8 @@ pub struct Flat {
     /// Rows `0..row_to_id.len()` are live; the rest are spare.
     values: rowmajor::Resizable<f32>,
     row_to_id: Vec<ListId>,
+    /// The squared L2 norm of each live centroid, in row order.
+    norms: Vec<f32>,
     id_to_row: HashMap<ListId, usize>,
     /// The ID of the next addition, or `None` once every ID has been issued.
     next_id: Option<ListId>,
@@ -66,6 +85,7 @@ impl Flat {
         Self {
             values: rowmajor::Owned::from_element(0, dim.get(), 0.0).into(),
             row_to_id: Vec::new(),
+            norms: Vec::new(),
             id_to_row: HashMap::new(),
             next_id: Some(ListId::new(0)),
         }
@@ -75,14 +95,16 @@ impl Flat {
     /// has not changed since, so this neither fails nor allocates.
     fn apply(&mut self, edit: Edit) {
         match edit {
-            Edit::Add(id) => {
+            Edit::Add { id, norm } => {
                 self.id_to_row.insert(id, self.row_to_id.len());
                 self.row_to_id.push(id);
+                self.norms.push(norm);
                 self.next_id = id.value().checked_add(1).map(ListId::new);
             }
             Edit::Retire { id, row } => {
                 self.id_to_row.remove(&id);
                 self.row_to_id.swap_remove(row);
+                self.norms.swap_remove(row);
                 // The last live list now occupies `row`; move its centroid there too.
                 if let Some(&moved) = self.row_to_id.get(row) {
                     let dim = self.values.ncols();
@@ -94,6 +116,57 @@ impl Flat {
                 }
             }
         }
+    }
+
+    /// Return the nearest live list to each of `rows`, which are as wide as the centroids, in row
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FlatError::NoCandidates`] if there are rows but no live lists.
+    fn assign_batch<E>(&self, rows: rowmajor::Ref<'_, E>) -> Result<Vec<ListId>, FlatError>
+    where
+        E: AsF32,
+    {
+        let mut nearest: Vec<Option<(f32, ListId)>> = vec![None; rows.nrows()];
+        let widened = E::as_f32(rows.as_slice());
+        let mut products = vec![0.0; rows.nrows() * CENTROID_BATCH.get()];
+
+        let live = std::iter::zip(
+            self.row_to_id.chunks(CENTROID_BATCH.get()),
+            self.norms.chunks(CENTROID_BATCH.get()),
+        );
+        for ((ids, norms), centroids) in live.zip(self.values.window_iter(CENTROID_BATCH)) {
+            let products = &mut products[..rows.nrows() * ids.len()];
+
+            diskann_linalg::sgemm(
+                Transpose::None,
+                Transpose::Ordinary,
+                rows.nrows(),
+                ids.len(),
+                rows.ncols(),
+                -2.0,
+                &widened,
+                // Live centroids come first in the table; leave out spare rows.
+                &centroids.as_slice()[..ids.len() * rows.ncols()],
+                None,
+                products,
+            )?;
+
+            for (products, nearest) in products.chunks_exact(ids.len()).zip(&mut nearest) {
+                for ((&id, norm), product) in ids.iter().zip(norms).zip(products.iter()) {
+                    let candidate = (norm + product, id);
+                    if nearest.is_none_or(|nearest| candidate < nearest) {
+                        *nearest = Some(candidate);
+                    }
+                }
+            }
+        }
+
+        nearest
+            .into_iter()
+            .map(|nearest| nearest.map(|(_, id)| id).ok_or(FlatError::NoCandidates))
+            .collect()
     }
 }
 
@@ -122,6 +195,7 @@ impl Router for Flat {
         DimensionMismatch::check(self.values.ncols(), center.len())?;
         let id = self.next_id.ok_or(FlatError::IdsExhausted)?;
         self.row_to_id.try_reserve(1)?;
+        self.norms.try_reserve(1)?;
         self.id_to_row.try_reserve(1)?;
 
         // Write the center into the first spare row, growing the table if none is left.
@@ -137,7 +211,10 @@ impl Router for Flat {
 
         Ok(FlatChange {
             table: self,
-            edit: Edit::Add(id),
+            edit: Edit::Add {
+                id,
+                norm: FastL2NormSquared.evaluate(center),
+            },
         })
     }
 
@@ -167,6 +244,7 @@ impl Router for Flat {
             .filter(|&(id, _)| id != anchor && eligible(id))
             .map(|(id, centroid)| (SquaredL2::evaluate(centroid, center), id))
             .collect();
+
         ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         ranked.truncate(count);
         Ok(ranked.into_iter().map(|(_, id)| id).collect())
@@ -175,19 +253,15 @@ impl Router for Flat {
 
 impl<E> Assign<E> for Flat
 where
-    SquaredL2: for<'a, 'b> PureDistanceFunction<&'a [f32], &'b [E], f32>,
+    E: AsF32 + Sync,
 {
-    fn assign(&self, rows: rowmajor::Ref<'_, E>) -> Result<Vec<ListId>, Self::Error> {
+    fn assign(
+        &self,
+        rows: rowmajor::Ref<'_, E>,
+        parallelism: Parallelism,
+    ) -> Result<Vec<ListId>, Self::Error> {
         DimensionMismatch::check(self.values.ncols(), rows.ncols())?;
-        rows.rows()
-            .map(|row| {
-                self.iter_live()
-                    .map(|(id, centroid)| (SquaredL2::evaluate(centroid, row), id))
-                    .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-                    .map(|(_, id)| id)
-                    .ok_or(FlatError::NoCandidates)
-            })
-            .collect()
+        parallelism.try_map_windows(rows, ROW_BATCH, |rows| self.assign_batch(rows))
     }
 }
 
@@ -203,7 +277,7 @@ pub struct FlatChange<'a> {
 #[derive(Debug, Clone, Copy)]
 enum Edit {
     /// The first spare row holds the new centroid.
-    Add(ListId),
+    Add { id: ListId, norm: f32 },
     /// `row` holds the retiring centroid.
     Retire { id: ListId, row: usize },
 }
@@ -211,7 +285,7 @@ enum Edit {
 impl Change for FlatChange<'_> {
     fn id(&self) -> ListId {
         match self.edit {
-            Edit::Add(id) | Edit::Retire { id, .. } => id,
+            Edit::Add { id, .. } | Edit::Retire { id, .. } => id,
         }
     }
 
@@ -236,10 +310,11 @@ mod tests {
     };
 
     use super::*;
+    use crate::parallel::tests::EVERY;
 
     /// A row element. Samples are small integers, so every distance is exact: the table's kernels
     /// and the reference agree bit for bit, including on the ties that small integers make common.
-    trait Element: Copy + Debug {
+    trait Element: Copy + Debug + AsF32 + Sync {
         fn sample(rng: &mut StdRng) -> Self;
 
         /// The coordinate, computed without the kernels' conversion code.
@@ -414,6 +489,12 @@ mod tests {
                 .collect();
             assert_eq!(live, expected, "{ctx}: live centroids");
             assert_eq!(self.table.iter_live().len(), expected.len(), "{ctx}: count");
+            let norms: Vec<f32> = self
+                .table
+                .iter_live()
+                .map(|(_, centroid)| centroid.iter().map(|c| c * c).sum())
+                .collect();
+            assert_eq!(self.table.norms, norms, "{ctx}: squared norms in row order");
 
             for (&id, centroid) in &self.reference.live {
                 let got = self.table.get(id);
@@ -424,27 +505,26 @@ mod tests {
             }
         }
 
-        /// Check `assign` on random rows. The reference takes the live lists in `ListId` order, the
-        /// order in which `assign` breaks ties.
-        fn check_assign<E: Element>(&mut self)
-        where
-            SquaredL2: for<'a, 'b> PureDistanceFunction<&'a [f32], &'b [E], f32>,
-        {
-            let ctx = self.begin(format_args!("assign"));
+        /// Check `assign` on `count` random rows, wherever they are routed. The reference takes the
+        /// live lists in `ListId` order, the order in which `assign` breaks ties.
+        fn check_assign<E: Element>(&mut self, count: usize) {
+            let ctx = self.begin(format_args!("assign {count} rows"));
             let dim = self.dim();
-            let data: Vec<E> = sample(8 * dim, &mut self.rng);
-            let rows = rowmajor::Ref::try_from_data(data.as_slice(), 8, dim).unwrap();
+            let data: Vec<E> = sample(count * dim, &mut self.rng);
+            let rows = rowmajor::Ref::try_from_data(data.as_slice(), count, dim).unwrap();
 
             let live: Vec<ListId> = self.reference.live.keys().copied().collect();
-            let got = self
-                .table
-                .assign(rows)
-                .unwrap_or_else(|err| panic!("{ctx}: {err}"));
             let expected: Vec<ListId> = rows
                 .rows()
                 .map(|row| self.reference.nearest(&live, row))
                 .collect();
-            assert_eq!(got, expected, "{ctx}");
+            for &parallelism in EVERY {
+                let got = self
+                    .table
+                    .assign(rows, parallelism)
+                    .unwrap_or_else(|err| panic!("{ctx}, {parallelism:?}: {err}"));
+                assert_eq!(got, expected, "{ctx}, {parallelism:?}");
+            }
         }
 
         /// Check `gather` on a few shuffled live lists, one of them repeated.
@@ -495,10 +575,7 @@ mod tests {
 
     /// Random rounds of additions and retirements, some of them abandoned, with every read
     /// checked against the reference after each round.
-    fn matches_reference<E: Element>(dim: NonZeroUsize, ctx: &str)
-    where
-        SquaredL2: for<'a, 'b> PureDistanceFunction<&'a [f32], &'b [E], f32>,
-    {
+    fn matches_reference<E: Element>(dim: NonZeroUsize, ctx: &str) {
         let mut h = Harness::new(dim, 0x2f6b_c1d8_9e04_a735, ctx);
         for _ in 0..4 {
             h.add(true);
@@ -521,7 +598,7 @@ mod tests {
                 h.retire(id, publish);
             }
 
-            h.check_assign::<E>();
+            h.check_assign::<E>(8);
             h.check_gather();
             h.check_nearest_lists();
         }
@@ -537,12 +614,59 @@ mod tests {
         matches_reference::<f16>(NonZeroUsize::new(5).unwrap(), "f16");
     }
 
+    /// Rows and centroids that fill several batches, with and without a partial batch of each.
+    /// Rows are wide enough that centroids rarely repeat, so every batch holds some row's nearest
+    /// centroid, and distances are small enough integers that ties across batches are common.
+    fn agrees_across_batches<E: Element>(ctx: &str) {
+        let mut h = Harness::new(NonZeroUsize::new(5).unwrap(), 0x7be1_50d3_c846_9f2a, ctx);
+        let (rows, centroids) = (ROW_BATCH.get(), CENTROID_BATCH.get());
+        let partial = centroids / 2;
+        for _ in 0..2 * centroids + partial {
+            h.add(true);
+        }
+        for count in [rows - 1, rows, 4 * rows + 1] {
+            h.check_assign::<E>(count);
+        }
+
+        // Retiring the oldest lists moves the newest into their rows, so ties can't rely on the
+        // table's order. Two full batches of live centroids are left, followed by spare rows.
+        for oldest in 0..partial as u32 {
+            h.retire(ListId::new(oldest), true);
+        }
+        h.check_assign::<E>(4 * rows + 1);
+    }
+
+    #[test]
+    fn f32_rows_agree_across_batches() {
+        agrees_across_batches::<f32>("f32 batches");
+    }
+
+    #[test]
+    fn f16_rows_agree_across_batches() {
+        agrees_across_batches::<f16>("f16 batches");
+    }
+
     /// Add and publish a list with centroid `center`.
     fn add(table: &mut Flat, center: &[f32]) -> ListId {
         let change = table.add(center).unwrap();
         let id = change.id();
         change.publish();
         id
+    }
+
+    /// Distances to these rows overflow or are NaN, so no list is nearest, but the rows still get a
+    /// live one.
+    #[test]
+    fn rows_without_finite_distances_get_a_live_list() {
+        let mut table = Flat::new(NonZeroUsize::new(2).unwrap());
+        let live = [[1.0, 2.0], [-3.0, 0.5]].map(|center| add(&mut table, &center));
+        for value in [f32::MAX, f32::INFINITY, f32::NAN] {
+            let row = [value; 2];
+            let got = table
+                .assign(rowmajor::Ref::row_vector(&row), Parallelism::Sequential)
+                .unwrap();
+            assert!(live.contains(&got[0]), "{value}: {got:?}");
+        }
     }
 
     #[test]
@@ -554,8 +678,10 @@ mod tests {
         let empty = rowmajor::Ref::<f32>::try_from_data(&[], 0, 2).unwrap();
 
         // With no live lists, rows have no candidates, but an empty batch is fine.
-        assert_matches!(table.assign(rows), Err(NoCandidates));
-        assert_eq!(table.assign(empty).unwrap(), []);
+        for &parallelism in EVERY {
+            assert_matches!(table.assign(rows, parallelism), Err(NoCandidates));
+            assert_eq!(table.assign(empty, parallelism).unwrap(), []);
+        }
 
         let a = add(&mut table, &[0.0, 0.0]);
         let b = add(&mut table, &[4.0, 4.0]);
@@ -572,7 +698,7 @@ mod tests {
         assert_matches!(table.retire(b), Err(UnknownList(id)) if id == b);
         let wide = rowmajor::Ref::row_vector(&[0.0f32; 3]);
         assert_matches!(
-            table.assign(wide),
+            table.assign(wide, Parallelism::Sequential),
             Err(DimensionMismatch(crate::DimensionMismatch {
                 expected: 2,
                 actual: 3

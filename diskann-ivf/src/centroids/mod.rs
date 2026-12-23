@@ -12,7 +12,7 @@ use diskann_utils::views::rowmajor;
 
 pub use flat::{Flat, FlatChange, FlatError};
 
-use crate::{clustering::Centers, ListId};
+use crate::{clustering::Centers, ListId, Parallelism};
 
 /// A prepared addition or retirement of a list's centroid, not yet visible.
 ///
@@ -84,11 +84,16 @@ pub trait Router {
 /// A [`Router`] that routes rows of `E` to their nearest live lists.
 pub trait Assign<E>: Router {
     /// Return the nearest live list to each row, in row order. Implementations may answer
-    /// approximately.
+    /// approximately. `parallelism` chooses where the rows are routed, and must not change the
+    /// answer.
     ///
     /// # Errors
     ///
     /// Returns an error if the rows are not as wide as the centroids, or if there are rows but
     /// no live lists.
-    fn assign(&self, rows: rowmajor::Ref<'_, E>) -> Result<Vec<ListId>, Self::Error>;
+    fn assign(
+        &self,
+        rows: rowmajor::Ref<'_, E>,
+        parallelism: Parallelism,
+    ) -> Result<Vec<ListId>, Self::Error>;
 }

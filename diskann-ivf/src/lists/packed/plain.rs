@@ -5,57 +5,17 @@
 
 //! List maintenance on plain rows, whose stored units are their coordinates.
 
-use std::ops::Deref;
-
 use diskann::utils::VectorId;
 use diskann_linalg::Transpose;
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
-use diskann_vector::{conversion::CastFromSlice, norm::FastL2NormSquared, Norm};
-use half::f16;
+use diskann_vector::{norm::FastL2NormSquared, Norm};
 
 use super::Packed;
 use crate::{
     clustering::{Centers, DimensionMismatch, KMeans},
     lists::{format::Format, AssignList, Fit, ListError, Plain},
-    ListId,
+    AsF32, ListId,
 };
-
-/// A borrowed or owned `T`, which may be unsized.
-pub enum MaybeOwned<'a, T: ?Sized> {
-    Owned(Box<T>),
-    Borrowed(&'a T),
-}
-
-impl<T: ?Sized> Deref for MaybeOwned<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        match self {
-            Self::Owned(owned) => owned,
-            Self::Borrowed(borrowed) => borrowed,
-        }
-    }
-}
-
-/// A plain storage unit that can be read as `f32`.
-pub trait AsF32: Copy {
-    /// Borrow `units` if they are `f32`, and widen a copy otherwise.
-    fn as_f32(units: &[Self]) -> MaybeOwned<'_, [f32]>;
-}
-
-impl AsF32 for f32 {
-    fn as_f32(units: &[f32]) -> MaybeOwned<'_, [f32]> {
-        MaybeOwned::Borrowed(units)
-    }
-}
-
-impl AsF32 for f16 {
-    fn as_f32(units: &[f16]) -> MaybeOwned<'_, [f32]> {
-        let mut widened = vec![0.0; units.len()];
-        widened.as_mut_slice().cast_from_slice(units);
-        MaybeOwned::Owned(widened.into_boxed_slice())
-    }
-}
 
 impl<T, I> Fit for Packed<Plain<T>, I>
 where
@@ -134,6 +94,7 @@ where
 mod tests {
     use std::num::NonZeroUsize;
 
+    use half::f16;
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
     use super::*;
