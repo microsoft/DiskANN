@@ -6,9 +6,8 @@
 //! Final pruning: cut each candidate list to the graph degree with RobustPrune.
 //!
 //! A list within the degree passes through unchanged. A longer list is sorted by
-//! distance to its source point and pruned with the shared Vamana RobustPrune,
-//! which owns occlusion and the alpha rounds. The selected IDs overwrite the list
-//! in place.
+//! distance to its source point and pruned in a single pass at the configured
+//! alpha. The selected IDs overwrite the list in place.
 //!
 //! Distances come from the [`Dataset`] object, so this step compiles once for
 //! every element type.
@@ -66,7 +65,7 @@ impl PruneWorkspace {
         let mapped = sorted.map_in(&mut self.mapped_candidates, |&candidate| Some(candidate));
         self.states.clear();
         self.states.resize(sorted.len(), prune::State::default());
-        let selected = prune::robust_prune(
+        let selected = prune::robust_prune_single_pass(
             mapped,
             &mut self.states,
             degree,
