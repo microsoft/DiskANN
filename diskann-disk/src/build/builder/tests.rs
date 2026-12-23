@@ -252,6 +252,27 @@ mod disk_index_build_tests {
         );
     }
 
+    #[test]
+    fn test_disk_minmax_rejects_full_precision_graph() {
+        let params = TestParams {
+            dim: 148,
+            full_dim: 128,
+            data_path: "/sift/siftsmall_learn_256pts_minmax.fbin".to_string(),
+            index_path_prefix: "/disk_index_build/test_minmax_fp_rejected".to_string(),
+            build_quantization_type: QuantizationType::FP,
+            ..TestParams::default()
+        };
+        let fixture = IndexBuildFixture::new(new_vfs(), params).unwrap();
+        let err = fixture
+            .build::<GraphDataMinMaxVectorUnitData>()
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("full-precision Vamana builds only support"),
+            "{err}"
+        );
+    }
+
     // With 256 points, `p_samp = 0.05` gives 13 leaders, so the fanout-10
     // level applies and the leaves overlap. With fewer leaders the leaves are
     // disjoint, and the two clusters of this sample stay disconnected.

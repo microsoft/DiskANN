@@ -552,7 +552,7 @@ pub(crate) mod disk_index_builder_tests {
     use super::*;
     use crate::{
         build::{
-            builder::{backend::BuildElement, build::DiskIndexBuilder},
+            builder::build::DiskIndexBuilder,
             configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
         },
         data_model::{CachingStrategy, GraphHeader},
@@ -655,7 +655,7 @@ pub(crate) mod disk_index_builder_tests {
 
         pub fn build<T>(&self) -> ANNResult<()>
         where
-            T: GraphDataType<VectorIdType = u32, VectorDataType: BuildElement>,
+            T: GraphDataType<VectorIdType = u32>,
             StorageProvider::Reader: Send,
         {
             let config = config::Builder::new_with(

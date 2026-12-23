@@ -22,7 +22,7 @@ use tracing::info;
 
 use crate::{
     build::builder::{
-        backend::{self, BuildElement, Sealed},
+        backend::VamanaBackend,
         core::{IndexBuildStrategy, MergedVamanaIndexBuilder, determine_build_strategy},
         inmem_builder::InmemRunner,
     },
@@ -138,7 +138,7 @@ where
 
 impl<Data, StorageProvider> DiskIndexBuilder<'_, Data, StorageProvider, VamanaBuildConfig>
 where
-    Data: GraphDataType<VectorIdType = u32, VectorDataType: BuildElement>,
+    Data: GraphDataType<VectorIdType = u32>,
     StorageProvider: StorageReadProvider<Reader: Send> + StorageWriteProvider + 'static,
 {
     /// Builds search-PQ, the Vamana graph, and the disk layout.
@@ -149,11 +149,7 @@ where
         let data_path = self.index_writer.get_dataset_file();
         let metadata = load_metadata_from_file(self.storage_provider, &data_path)?;
         let vamana = &self.config.graph;
-        info!(
-            "Training quantizer for {} quantized builds.",
-            vamana.build_quantization.to_string()
-        );
-        let quantizer = backend::train_quantizer::<Data::VectorDataType, _>(
+        let backend = VamanaBackend::new::<Data::VectorDataType, _>(
             &vamana.build_quantization,
             &self.config.common,
             metadata.npoints(),
@@ -161,23 +157,24 @@ where
             &self.index_writer.get_index_path_prefix(),
             self.storage_provider,
         )?;
-        let backend = Data::VectorDataType::backend(quantizer, self.config.common.metric)?;
+
         info!(
-            "Starting index build: R={} L={} Indexing RAM budget={} T={}",
+            "Starting index build: R={} L={} Indexing RAM budget={} T={} Quantization={}",
             vamana.graph.pruned_degree(),
             vamana.graph.l_build(),
             vamana.memory_budget.in_bytes(),
-            self.config.common.num_threads
+            self.config.common.num_threads,
+            vamana.build_quantization
         );
         self.build_with(metadata, |pool| {
-            let runner = InmemRunner::<Data::VectorDataType, _> {
-                backend: &backend,
-                num_threads: self.config.common.num_threads,
-                prefetch_lookahead: vamana.prefetch_lookahead,
-                seed: self.config.common.seed,
-                storage_provider: self.storage_provider,
+            let runner = InmemRunner::new(
+                self.config.common.metric,
+                self.config.common.num_threads,
+                vamana.prefetch_lookahead,
+                self.config.common.seed,
+                self.storage_provider,
                 pool,
-            };
+            )?;
             match determine_build_strategy::<Data>(metadata, vamana) {
                 IndexBuildStrategy::Merged => MergedVamanaIndexBuilder::<Data, _>::new(
                     &self.config.common,
@@ -189,10 +186,13 @@ where
                     metadata,
                     pool,
                     |graph, num_points, data_path, save_path| {
-                        runner.build(graph, num_points, data_path, save_path)
+                        runner.build::<Data::VectorDataType>(
+                            &backend, graph, num_points, data_path, save_path,
+                        )
                     },
                 ),
-                IndexBuildStrategy::OneShot => runner.build(
+                IndexBuildStrategy::OneShot => runner.build::<Data::VectorDataType>(
+                    &backend,
                     vamana.graph.clone(),
                     metadata.npoints(),
                     &data_path,

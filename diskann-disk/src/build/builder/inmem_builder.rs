@@ -30,44 +30,33 @@ use rayon::iter::IntoParallelIterator;
 use tracing::{debug, info};
 
 use super::{
-    backend::{QuantizedBackend, Sealed},
+    backend::{QuantizedBackend, VamanaBackend},
     build::start_point_from_medoid,
 };
 use crate::error::{ErrorKind, diskann_error};
 
-pub(super) struct InmemRunner<'a, T: Sealed, P> {
-    pub(super) backend: &'a T::Backend,
-    pub(super) num_threads: usize,
-    pub(super) prefetch_lookahead: Option<NonZeroUsize>,
-    pub(super) seed: Option<u64>,
-    pub(super) storage_provider: &'a P,
-    pub(super) pool: RayonThreadPoolRef<'a>,
-}
-
-/// Inputs specific to one graph, either the whole dataset or one shard.
-pub(super) struct GraphInput<'a, T: VectorRepr, P: StorageReadProvider> {
-    graph: Config,
-    capacity: Capacity,
+pub(super) struct InmemRunner<'a, P> {
+    metric: Metric,
     num_threads: NonZeroUsize,
-    vectors: VectorDataIterator<P, T>,
-    medoid: Vec<T>,
-    start_ids: Range,
-    save_path: &'a str,
+    prefetch_lookahead: Option<NonZeroUsize>,
+    seed: Option<u64>,
+    storage_provider: &'a P,
+    pool: RayonThreadPoolRef<'a>,
 }
 
-impl<T, P> InmemRunner<'_, T, P>
+impl<'a, P> InmemRunner<'a, P>
 where
-    T: Sealed,
     P: StorageReadProvider<Reader: Send> + StorageWriteProvider,
 {
-    pub(super) fn build(
-        &self,
-        graph: Config,
-        num_points: usize,
-        data_path: &str,
-        save_path: &str,
-    ) -> ANNResult<()> {
-        let num_threads = NonZeroUsize::new(self.num_threads)
+    pub(super) fn new(
+        metric: Metric,
+        num_threads: usize,
+        prefetch_lookahead: Option<NonZeroUsize>,
+        seed: Option<u64>,
+        storage_provider: &'a P,
+        pool: RayonThreadPoolRef<'a>,
+    ) -> ANNResult<Self> {
+        let num_threads = NonZeroUsize::new(num_threads)
             .or_else(|| std::thread::available_parallelism().ok())
             .ok_or_else(|| {
                 diskann_error!(
@@ -75,6 +64,122 @@ where
                     "Failed to determine number of threads"
                 )
             })?;
+        Ok(Self {
+            metric,
+            num_threads,
+            prefetch_lookahead,
+            seed,
+            storage_provider,
+            pool,
+        })
+    }
+
+    pub(super) fn build<T: VectorRepr>(
+        &self,
+        backend: &VamanaBackend,
+        graph: Config,
+        num_points: usize,
+        data_path: &str,
+        save_path: &str,
+    ) -> ANNResult<()> {
+        match backend {
+            VamanaBackend::FullF32 => {
+                self.build_full::<f32>(graph, num_points, data_path, save_path)
+            }
+            VamanaBackend::FullF16 => {
+                self.build_full::<half::f16>(graph, num_points, data_path, save_path)
+            }
+            VamanaBackend::FullU8 => self.build_full::<u8>(graph, num_points, data_path, save_path),
+            VamanaBackend::FullI8 => self.build_full::<i8>(graph, num_points, data_path, save_path),
+            VamanaBackend::Quantized(quantized) => {
+                self.build_quantized::<T>(quantized, graph, num_points, data_path, save_path)
+            }
+        }
+    }
+
+    fn build_full<T>(
+        &self,
+        graph: Config,
+        num_points: usize,
+        data_path: &str,
+        save_path: &str,
+    ) -> ANNResult<()>
+    where
+        T: VectorRepr + repr::FullPrecision,
+    {
+        self.run::<T, _, _>(
+            graph,
+            num_points,
+            data_path,
+            save_path,
+            |capacity, max_degree, medoid, start_ids| {
+                Ok(repr::Full::config(
+                    capacity,
+                    max_degree,
+                    self.metric,
+                    rowmajor::Ref::row_vector(medoid).to_rowmajor_owned(),
+                )?
+                .prefetch(self.prefetch_lookahead)
+                .store(store_config(self.num_threads))
+                .locate_start_point_ids_at(start_ids)?)
+            },
+            |index, id, vector| index.write()?.insert(vector, id),
+        )
+    }
+
+    fn build_quantized<T>(
+        &self,
+        backend: &QuantizedBackend,
+        graph: Config,
+        num_points: usize,
+        data_path: &str,
+        save_path: &str,
+    ) -> ANNResult<()>
+    where
+        T: VectorRepr,
+    {
+        self.run::<T, _, _>(
+            graph,
+            num_points,
+            data_path,
+            save_path,
+            |capacity, max_degree, medoid, start_ids| {
+                let start_point = {
+                    let data = T::as_f32(medoid).map_err(ANNError::new)?;
+                    rowmajor::Ref::row_vector(&data).to_rowmajor_owned()
+                };
+                Ok(repr::Quantized::config(
+                    backend.for_build(),
+                    capacity,
+                    max_degree,
+                    start_point,
+                    quantized::Rerank::None,
+                )?
+                .prefetch(self.prefetch_lookahead)
+                .store(store_config(self.num_threads))
+                .locate_start_point_ids_at(start_ids)?)
+            },
+            |index, id, vector| {
+                let vector = T::as_f32(vector).map_err(ANNError::new)?;
+                index.write()?.insert(&vector, id)
+            },
+        )
+    }
+
+    fn run<T, R, C>(
+        &self,
+        graph: Config,
+        num_points: usize,
+        data_path: &str,
+        save_path: &str,
+        make_config: impl FnOnce(Capacity, MaxDegree, &[T], Range) -> ANNResult<C>,
+        insert: impl Fn(&buildonly::Index<R>, u32, &[T]) -> ANNResult<()> + Sync,
+    ) -> ANNResult<()>
+    where
+        T: VectorRepr,
+        R: repr::Insert,
+        C: repr::RepresentationConfig<Representation = R>,
+    {
         let non_frozen_points = num_points.checked_sub(1).ok_or_else(|| {
             diskann_error!(
                 ErrorKind::IndexError,
@@ -82,87 +187,53 @@ where
             )
         })?;
         // Only the disk layout step needs the associated data stream.
-        let vectors = VectorDataIterator::new(data_path, None, self.storage_provider)?;
-        let (medoid, start_id) =
-            start_point_from_medoid(data_path, self.seed, self.storage_provider)?;
-        let start_ids = Range::start_plus(start_id, 1)
-            .ok_or_else(|| ANNError::message("start point ID should not be u32::MAX"))?;
-        T::build_graph(
-            self,
-            GraphInput {
-                graph,
-                capacity: Capacity::new(non_frozen_points),
-                num_threads,
-                vectors,
-                medoid,
+        let vectors = VectorDataIterator::<_, T>::new(data_path, None, self.storage_provider)?;
+        let (mut index, start_id) = {
+            let (medoid, start_id) =
+                start_point_from_medoid::<T, _>(data_path, self.seed, self.storage_provider)?;
+            let start_ids = Range::start_plus(start_id, 1)
+                .ok_or_else(|| ANNError::message("start point ID should not be u32::MAX"))?;
+            let config = make_config(
+                Capacity::new(non_frozen_points),
+                MaxDegree::new(graph.max_degree().get()),
+                &medoid,
                 start_ids,
-                save_path,
-            },
-        )
-    }
-
-    pub(super) fn full(&self, metric: Metric, input: GraphInput<'_, T, P>) -> ANNResult<()>
-    where
-        T: repr::FullPrecision,
-    {
-        let full = repr::Full::config(
-            input.capacity,
-            MaxDegree::new(input.graph.max_degree().get()),
-            metric,
-            rowmajor::Ref::row_vector(&input.medoid).to_rowmajor_owned(),
-        )?
-        .prefetch(self.prefetch_lookahead)
-        .store(store_config(input.num_threads))
-        .locate_start_point_ids_at(input.start_ids)?;
-
-        self.run(input, full, |index, id, vector| {
-            index.write()?.insert(vector, id)
-        })
-    }
-
-    pub(super) fn quantized(
-        &self,
-        backend: &QuantizedBackend,
-        input: GraphInput<'_, T, P>,
-    ) -> ANNResult<()> {
-        let backend = backend.for_build();
-        let start_point = {
-            let data = T::as_f32(&input.medoid).map_err(ANNError::new)?;
-            rowmajor::Ref::row_vector(&data).to_rowmajor_owned()
+            )?;
+            let index = buildonly::Index::new(config, graph)?;
+            debug!("Set start point to medoid ID: {}", start_id);
+            (index, start_id)
         };
-        let quantized = repr::Quantized::config(
-            backend,
-            input.capacity,
-            MaxDegree::new(input.graph.max_degree().get()),
-            start_point,
-            quantized::Rerank::None,
-        )?
-        .prefetch(self.prefetch_lookahead)
-        .store(store_config(input.num_threads))
-        .locate_start_point_ids_at(input.start_ids)?;
 
-        self.run(input, quantized, |index, id, vector| {
-            let vector: Box<[f32]> = (*T::as_f32(vector).map_err(ANNError::new)?).into();
-            index.write()?.insert(&vector, id)
-        })
+        self.insert_vectors(&index, start_id, vectors, insert)?;
+
+        #[cfg(debug_assertions)]
+        {
+            // Check graph integrity even when debug logging is disabled.
+            let reachable = count_reachable_nodes(index.inspect_neighbors(), start_id);
+            debug!("Number of points reachable in the graph: {}", reachable);
+        }
+
+        self.prune_graph(&index)?;
+        let writer = self.storage_provider.create_for_write(save_path)?;
+        save_graph(index.inspect_neighbors(), writer, start_id)?;
+        Ok(())
     }
 
-    fn run<R: repr::Insert>(
+    fn insert_vectors<T, R>(
         &self,
-        input: GraphInput<'_, T, P>,
-        config: impl repr::RepresentationConfig<Representation = R>,
+        index: &buildonly::Index<R>,
+        start_id: u32,
+        vectors: VectorDataIterator<P, T>,
         insert: impl Fn(&buildonly::Index<R>, u32, &[T]) -> ANNResult<()> + Sync,
-    ) -> ANNResult<()> {
-        let mut index = buildonly::Index::new(config, input.graph)?;
-        let start_id = input.start_ids.start();
-        debug!("Set start point to medoid ID: {}", start_id);
-        drop(input.medoid);
-        let total_points = index.id_limit().value().into_usize();
-        let num_tasks = input.num_threads;
-        let iterator = Mutex::new(input.vectors.enumerate());
-        (0..num_tasks.get()).into_par_iter().try_for_each_in_pool(
-            self.pool,
-            |_| -> ANNResult<()> {
+    ) -> ANNResult<()>
+    where
+        T: VectorRepr,
+        R: repr::Insert,
+    {
+        let iterator = Mutex::new(vectors.enumerate());
+        (0..self.num_threads.get())
+            .into_par_iter()
+            .try_for_each_in_pool(self.pool, |_| -> ANNResult<()> {
                 loop {
                     let next = iterator
                         .lock()
@@ -177,37 +248,31 @@ where
                     let id = u32_try_from(i)?;
                     // The representation already contains the medoid.
                     if id != start_id {
-                        insert(&index, id, &vector)?;
+                        insert(index, id, &vector)?;
                     }
                 }
                 Ok(())
-            },
-        )?;
-        info!("Linked all points. Num points: #{}", total_points);
-        drop(iterator);
+            })?;
+        info!(
+            "Linked all points. Num points: #{}",
+            index.id_limit().value().into_usize()
+        );
+        Ok(())
+    }
 
-        #[cfg(debug_assertions)]
-        {
-            // Check graph integrity even when debug logging is disabled.
-            let reachable = count_reachable_nodes(index.inspect_neighbors(), start_id);
-            debug!("Number of points reachable in the graph: {}", reachable);
-        }
-
-        (0..num_tasks.get()).into_par_iter().try_for_each_in_pool(
-            self.pool,
-            |task| -> ANNResult<()> {
-                let partition = async_tools::partition(total_points, num_tasks, task)?;
+    fn prune_graph<R: repr::Insert>(&self, index: &buildonly::Index<R>) -> ANNResult<()> {
+        let total_points = index.id_limit().value().into_usize();
+        (0..self.num_threads.get())
+            .into_par_iter()
+            .try_for_each_in_pool(self.pool, |task| -> ANNResult<()> {
+                let partition = async_tools::partition(total_points, self.num_threads, task)?;
                 if let Some(range) =
                     Range::new(u32_try_from(partition.start)?, u32_try_from(partition.end)?)
                 {
                     index.write()?.prune_range(range)?;
                 }
                 Ok(())
-            },
-        )?;
-        let writer = self.storage_provider.create_for_write(input.save_path)?;
-        save_graph(index.inspect_neighbors(), writer, start_id)?;
-        Ok(())
+            })
     }
 }
 

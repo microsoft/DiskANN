@@ -10,7 +10,7 @@ use diskann::{graph::config, utils::VectorRepr};
 use diskann_benchmark_runner::utils::MicroSeconds;
 use diskann_disk::{
     build::{
-        builder::{backend::BuildElement, build::DiskIndexBuilder},
+        builder::build::DiskIndexBuilder,
         configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
     },
     data_model::AdHoc,
@@ -58,7 +58,7 @@ pub(super) fn build_disk_index<T, StorageProviderType>(
     params: &DiskIndexBuild,
 ) -> anyhow::Result<DiskBuildStats>
 where
-    T: VectorRepr + BuildElement,
+    T: VectorRepr,
     StorageProviderType: StorageReadProvider + StorageWriteProvider + 'static,
     <StorageProviderType as StorageReadProvider>::Reader: std::marker::Send,
 {

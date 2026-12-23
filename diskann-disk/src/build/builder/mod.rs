@@ -4,7 +4,7 @@
  */
 
 //! Disk index builders and related functionality.
-pub mod backend;
+mod backend;
 pub mod build;
 pub(crate) mod core;
 
