@@ -21,12 +21,13 @@ use diskann_utils::io::Metadata;
 use tracing::info;
 
 use crate::{
-    build::builder::{
-        backend::VamanaBackend,
-        core::{IndexBuildStrategy, MergedVamanaIndexBuilder, determine_build_strategy},
-        inmem_builder::InmemRunner,
+    build::{
+        configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
+        vamana::{
+            IndexBuildStrategy, InmemRunner, MergedVamanaIndexBuilder, VamanaBackend,
+            determine_build_strategy,
+        },
     },
-    build::configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
     storage::{
         DiskIndexWriter,
         quant::{

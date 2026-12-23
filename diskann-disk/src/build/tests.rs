@@ -27,7 +27,7 @@ mod disk_index_build_tests {
 
     use crate::{
         QuantizationType, SphericalBits,
-        build::builder::core::disk_index_builder_tests::{
+        build::vamana::sharded::disk_index_builder_tests::{
             IndexBuildFixture, TestParams, new_vfs, verify_search_result_with_ground_truth,
         },
     };
@@ -342,7 +342,7 @@ mod disk_index_build_tests {
             32,
             |fixture| {
                 use crate::build::{
-                    builder::build::DiskIndexBuilder,
+                    DiskIndexBuilder,
                     configuration::{DiskIndexBuildConfig, NumPQChunks},
                 };
                 use crate::storage::DiskIndexWriter;
