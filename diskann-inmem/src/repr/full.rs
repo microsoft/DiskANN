@@ -488,31 +488,35 @@ where
     fn set(&'a self, v: &'a [T]) -> ANNResult<Guard<'a>> {
         self.check_dim(v.len())?;
 
-        let mut slot = self
+        let mut exclusive = self
             .store
             .acquire()
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
-        slot.data()
+        exclusive
+            .data()
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
-        Ok(Guard::new(slot))
+        let stage_publish = exclusive.stage_publish();
+        Ok(Guard::new(stage_publish))
     }
 
     fn set_at(&self, v: &[T], id: u32) -> ANNResult<Guard<'_>> {
         self.check_dim(v.len())?;
 
-        let mut slot = self
+        let mut exclusive = self
             .store
             .slot(id)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
-        slot.data()
+        exclusive
+            .data()
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
-        Ok(Guard::new(slot))
+        let stage_publish = exclusive.stage_publish();
+        Ok(Guard::new(stage_publish))
     }
 
     fn prune_accessor(

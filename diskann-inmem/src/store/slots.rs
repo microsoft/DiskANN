@@ -11,29 +11,34 @@
 //! that storage slots need to implement to be compatible. A state diagram is shown below:
 //!
 //! ```text
-//!         +--------------- `reclaim` ----------------+
-//!         |                                          |
-//!         V                                          |
-//!   +-----------+                               +----------+
-//!   | Available |<---+                          | Retiring |
-//!   +-----------+    |                          +----------+
-//!         |          |                               ^
-//!         |          |                               |
-//!         |       `abort`                         `retire`
-//!     `acquire`      |                               |
-//!         |          |                               |
-//!         |    +---------------+                   +-----------+
-//!         +--->| Exclusive<'_> |---- `publish` --->| Published |
-//!              +---------------+                   +-----------+
-//!                    |
-//!                 `freeze`
-//!                    |
-//!        +-----------+
-//!        |
-//!        V
-//!    +--------+
-//!    | Frozen |
-//!    +--------+
+//!         +------------------- `reclaim` ----------------+
+//!         |                                              |
+//!         V                                              |
+//!   +-----------+                                  +----------+
+//!   | Available |<---+--------------------+        | Retiring |
+//!   +-----------+    |                    |        +----------+
+//!     ^   |          |                    |              ^
+//!   +-+   |          |                    |              |
+//!   |     |       `abort`                 |           `retire`
+//!   | `acquire`      |                    |              |
+//!   |     |          |                    |              |
+//!   |     |    +---------------+          |        +-----------+
+//!   |     +--->| Exclusive<'_> |          |        | Published |
+//!   |          +---------------+          |        +-----------+
+//!   |             |         |             |              ^
+//! `abort`      `freeze`  `publish`        |              ∥
+//!   |             |         |             |           `commit`
+//!   |             V         |    +------------------+    ∥
+//!   |  +-----------------+  +--->| Staged (Publish) |====+
+//!   +--| Staged (Freeze) |       +------------------+
+//!      +-----------------+
+//!              ∥
+//!           `commit`
+//!              ∥
+//!              V
+//!         +--------+
+//!         | Frozen |
+//!         +--------+
 //! ```
 //!
 //! ## Readable States
@@ -64,10 +69,30 @@
 //! * `reclaim`: On a call to [`Slots::reclaim`], implementations may assume exclusive access
 //!   to the indicated slot for the duration of the function call.
 //!
+//! ## Staging States
+//!
+//! A [`Slots`] may be composed of several sub-slots that cannot change state atomically.
+//! Publishing and freezing therefore use a two-phase commit:
+//!
+//! 1. [`Exclusive::publish`] / [`Exclusive::freeze`] do potentially fallible work and
+//!    return a [`Staged`]. Nothing may become readable in this phase since [`Staged::abort`]
+//!    returns the slot to "available" immediately without an epoch boundary.
+//!
+//!    If this phase panics, the implementation must first return its slot to "available"
+//!    since [`super::Store`] will hand it out again.
+//!
+//! 2. [`Staged::commit`] makes data readable and must not panic. If it does, the store leaks
+//!    a slot: it remains "owned" forever, sub-slots may be partially readable, and uncommitted
+//!    sub-stages are aborted on a best-effort basis. This must remain memory safe.
+//!
+//! All `abort` methods may run from `Drop` and must not panic.
+//!
 //! ## Contracts
 //!
 //! Users of [`Slots`] must ensure that the lifecycle shown above is strictly observed.
-//! Furthermore, for [`Exclusive`]s, exactly one of the terminal methods **must** be called.
+//! Furthermore, for [`Exclusive`]s, exactly one of [`Exclusive::publish`],
+//! [`Exclusive::freeze`], or [`Exclusive::abort`] is called. For [`Staged`], exactly one
+//! of [`Staged::commit`] or [`Staged::abort`] is called except after a commit panic.
 //!
 //! State transitions are driven by the authoritative [`super::Store`]. Before invoking a
 //! transition, the store ensures the slot is not externally available in its previous
@@ -147,10 +172,18 @@ pub(crate) trait Slots: Debug + 'static {
     /// 1. The slot is in the implicit "available" state according to the [module docs](self).
     ///
     /// 2. Access to slot `i` is exclusive before invoking this method and that exclusivity
-    ///    is maintained until the returned [`Exclusive`] is consumed by a terminal method.
+    ///    is maintained until a final terminal method ([`Exclusive::abort`],
+    ///    [`Staged::commit`], or [`Staged::abort`]) returns, or forever if the slot is
+    ///    leaked per (4).
     ///
     /// 3. Exactly one of the [`Exclusive`] terminal methods is called. The [`Exclusive`]
     ///    **may not** be dropped or forgotten without one of these methods being called.
+    ///
+    /// 4. Either exactly one of the [`Staged`] terminal methods is called on a staged
+    ///    [`Exclusive::ToPublish`] / [`Exclusive::ToFreeze`] or this slot gets permanently
+    ///    removed from recycling.
+    ///
+    ///    The latter must only occur if a [`Staged::commit`] panics.
     unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Self::Exclusive<'_>;
 
     /// Transition slot `i` from the "published" state to the "retiring" state.
@@ -184,12 +217,36 @@ pub(crate) trait Slots: Debug + 'static {
 /// [`Exclusive`]s may assume that they have exclusive ownership of their slots for their
 /// duration in accordance with [`Slots::acquire`].
 pub(crate) trait Exclusive: Debug {
-    /// Mark this slot as readable, transition it to the "published" state.
-    fn publish(self, _: Lifecycle);
+    /// The [`Staged`] for publishing.
+    type ToPublish: Staged;
 
-    /// Mark this slot as "frozen".
-    fn freeze(self, _: Lifecycle);
+    /// The [`Staged`] for freezing.
+    type ToFreeze: Staged;
+
+    /// Perform the first stage of publishing and return a [`Staged`] commit.
+    ///
+    /// Data must not yet be marked as "published".
+    #[must_use = "one of the `Staged` terminal methods must be called"]
+    fn publish(self, _: Lifecycle) -> Self::ToPublish;
+
+    /// Perform the first stage of freezing and return a [`Staged`] commit.
+    ///
+    /// Data must not yet be marked as "frozen".
+    #[must_use = "one of the `Staged` terminal methods must be called"]
+    fn freeze(self, _: Lifecycle) -> Self::ToFreeze;
 
     /// Abort any action, returning the slot to "available".
+    fn abort(self, _: Lifecycle);
+}
+
+/// The first stage in a two-stage commit.
+///
+/// When in this state, the terminal method [`Self::commit`] cannot panic without leaking
+/// memory. Panicking in [`Self::abort`] will likely abort the program.
+pub(crate) trait Staged: Debug {
+    /// Commit the stage, marking the slot as readable.
+    fn commit(self, _: Lifecycle);
+
+    /// Abort the staged commit, leaving slots in an "available" state.
     fn abort(self, _: Lifecycle);
 }

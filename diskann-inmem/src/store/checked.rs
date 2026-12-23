@@ -66,11 +66,7 @@
 //!   read guards, and thus any data accessed while under the guard, since these are
 //!   outlived by a proper [`epoch::ReadGuard`].
 
-#![expect(
-    clippy::panic,
-    clippy::expect_used,
-    reason = "integration-test code is not production code"
-)]
+#![expect(clippy::panic, reason = "integration-test code is not production code")]
 
 use std::{
     assert_matches,
@@ -89,6 +85,7 @@ use super::{Lifecycle, slots};
 enum State {
     #[default]
     Available,
+    Exclusive,
     Published {
         value: u64,
     },
@@ -106,7 +103,7 @@ enum State {
 /// +=================+==========+===========+========================+
 /// |       Available |  false   | Available | unlocked               |
 /// +-----------------+----------+-----------+------------------------+
-/// |            Slot |  false   | Available | write-locked           |
+/// |            Slot |  false   | Exclusive | write-locked           |
 /// +-----------------+----------+-----------+------------------------+
 /// |       Published |  true    | Published | shared reads allowed   |
 /// +-----------------+----------+-----------+------------------------+
@@ -232,8 +229,8 @@ impl WriteEntry<'_> {
         let old = self.replace(State::Published { value });
         assert_matches!(
             old,
-            State::Available,
-            "\"publish\" must transition out of the \"available\" state",
+            State::Exclusive,
+            "\"publish\" must transition out of the \"exclusive\" state",
         );
 
         // The ordering here matters. `Reader` must be guaranteed to acquire the read guard
@@ -247,8 +244,8 @@ impl WriteEntry<'_> {
         let old = self.replace(State::Frozen { value });
         assert_matches!(
             old,
-            State::Available,
-            "\"freeze\" must transition out of the \"available\" state",
+            State::Exclusive,
+            "\"freeze\" must transition out of the \"exclusive\" state",
         );
 
         // See `Self::publish` for ordering details.
@@ -278,10 +275,6 @@ impl WriteEntry<'_> {
     fn replace(&mut self, mut state: State) -> State {
         std::mem::swap(&mut *self.guard, &mut state);
         state
-    }
-
-    fn state(&self) -> &State {
-        &self.guard
     }
 }
 
@@ -348,6 +341,19 @@ impl Checked {
             _guard: guard,
         }
     }
+
+    /// Return whether slot `i` is in the "available" state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i` is out-of-bounds or the slot is currently locked.
+    #[cfg(all(test, feature = "quantization"))]
+    pub(crate) fn is_available(&self, i: u32) -> bool {
+        let Some(state) = self.entries[i.into_usize()].state.try_read() else {
+            panic!("slot {i} should not be locked");
+        };
+        matches!(*state, State::Available)
+    }
 }
 
 /// A valid, readable entry of [`Checked`].
@@ -379,7 +385,7 @@ impl Reader<'_> {
         if let Some(entry) = self.parent.entries.get(i.into_usize())?.try_read() {
             let value = match entry.state() {
                 State::Frozen { value } | State::Published { value } => value,
-                State::Available => panic!("concurrency violation"),
+                State::Available | State::Exclusive => panic!("concurrency violation"),
             };
 
             Some(Value {
@@ -412,36 +418,188 @@ impl slots::Slots for Checked {
     }
 }
 
+//----------------//
+// Panic Messages //
+//----------------//
+
+/// Panic message when [`Exclusive::set`] was not called before staging.
+const VALUE_NOT_SET: &str = "`value` was not set";
+
+/// Panic message when [`Exclusive::panic_on_commit`] is armed.
+#[cfg(test)]
+const PANIC_ON_COMMIT: &str = "panicking on commit";
+
+/// Assert that `payload` came from staging an [`Exclusive`] without a value.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_value_not_set(payload: Box<dyn std::any::Any + Send>) {
+    assert_panic_message(payload, VALUE_NOT_SET);
+}
+
+/// Assert that `payload` came from an armed [`Exclusive::panic_on_commit`].
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_panic_on_commit(payload: Box<dyn std::any::Any + Send>) {
+    assert_panic_message(payload, PANIC_ON_COMMIT);
+}
+
+#[cfg(test)]
+#[track_caller]
+fn assert_panic_message(payload: Box<dyn std::any::Any + Send>, expected: &str) {
+    let message = if let Some(message) = payload.downcast_ref::<&str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.as_str()
+    } else {
+        panic!("panic payload is not a string");
+    };
+
+    assert_eq!(message, expected);
+}
+
+//-----------//
+// Exclusive //
+//-----------//
+
 /// A writable [`slots::Exclusive`] for [`Checked`].
 #[derive(Debug)]
 pub(crate) struct Exclusive<'a> {
     entry: WriteEntry<'a>,
     value: Option<u64>,
+
+    // We expect staged operations to never fail. However, if they manage to fail, we want
+    // to make sure we fail in as-safe a way as possible.
+    //
+    // Arming this flag will panic during commits to let us exercise our fail-closed logic.
+    #[cfg(test)]
+    panic_on_commit: bool,
 }
 
 impl<'a> Exclusive<'a> {
-    fn new(entry: WriteEntry<'a>) -> Self {
-        Self { entry, value: None }
+    fn new(mut entry: WriteEntry<'a>) -> Self {
+        let old = entry.replace(State::Exclusive);
+
+        assert_matches!(
+            old,
+            State::Available,
+            "\"exclusive\" must transition out of the \"available\" state",
+        );
+
+        Self {
+            entry,
+            value: None,
+            #[cfg(test)]
+            panic_on_commit: false,
+        }
     }
 
     /// Write `value` into the slot on a successful state transition.
     pub(crate) fn set(&mut self, value: u64) {
         self.value = Some(value)
     }
+
+    #[cfg(test)]
+    pub(crate) fn panic_on_commit(&mut self) {
+        self.panic_on_commit = true;
+    }
 }
 
-impl slots::Exclusive for Exclusive<'_> {
-    fn publish(self, _: Lifecycle) {
-        let value = self.value.expect("`value` was not set");
-        self.entry.publish(value);
+impl<'a> slots::Exclusive for Exclusive<'a> {
+    type ToPublish = ToPublish<'a>;
+    type ToFreeze = ToFreeze<'a>;
+
+    fn publish(mut self, _: Lifecycle) -> ToPublish<'a> {
+        // If the value was not set, we're committed to rolling back the change.
+        let value = match self.value {
+            Some(value) => value,
+            None => {
+                let _ = self.entry.replace(State::Available);
+                panic!("{VALUE_NOT_SET}");
+            }
+        };
+
+        ToPublish {
+            entry: self.entry,
+            value,
+            #[cfg(test)]
+            panic_on_commit: self.panic_on_commit,
+        }
     }
 
-    fn freeze(self, _: Lifecycle) {
-        let value = self.value.expect("`value` was not set");
-        self.entry.freeze(value);
+    fn freeze(mut self, _: Lifecycle) -> ToFreeze<'a> {
+        // If the value was not set, we're committed to rolling back the change.
+        let value = match self.value {
+            Some(value) => value,
+            None => {
+                let _ = self.entry.replace(State::Available);
+                panic!("{VALUE_NOT_SET}");
+            }
+        };
+
+        ToFreeze {
+            entry: self.entry,
+            value,
+            #[cfg(test)]
+            panic_on_commit: self.panic_on_commit,
+        }
     }
 
-    fn abort(self, _: Lifecycle) {
-        assert_matches!(self.entry.state(), State::Available);
+    fn abort(mut self, _: Lifecycle) {
+        let _ = self.entry.replace(State::Available);
+    }
+}
+
+//-----------//
+// ToPublish //
+//-----------//
+
+#[derive(Debug)]
+pub(crate) struct ToPublish<'a> {
+    entry: WriteEntry<'a>,
+    value: u64,
+    #[cfg(test)]
+    panic_on_commit: bool,
+}
+
+impl slots::Staged for ToPublish<'_> {
+    fn commit(self, _: Lifecycle) {
+        #[cfg(test)]
+        if self.panic_on_commit {
+            panic!("{PANIC_ON_COMMIT}");
+        }
+        self.entry.publish(self.value);
+    }
+
+    fn abort(mut self, _: Lifecycle) {
+        let old = self.entry.replace(State::Available);
+        assert_matches!(old, State::Exclusive);
+    }
+}
+
+//----------//
+// ToFreeze //
+//----------//
+
+#[derive(Debug)]
+pub(crate) struct ToFreeze<'a> {
+    entry: WriteEntry<'a>,
+    value: u64,
+    #[cfg(test)]
+    panic_on_commit: bool,
+}
+
+impl slots::Staged for ToFreeze<'_> {
+    fn commit(self, _: Lifecycle) {
+        #[cfg(test)]
+        if self.panic_on_commit {
+            panic!("{PANIC_ON_COMMIT}");
+        }
+
+        self.entry.freeze(self.value);
+    }
+
+    fn abort(mut self, _: Lifecycle) {
+        let old = self.entry.replace(State::Available);
+        assert_matches!(old, State::Exclusive);
     }
 }

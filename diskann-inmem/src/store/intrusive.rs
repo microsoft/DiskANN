@@ -450,6 +450,10 @@ impl<'a> Reader<'a> {
     }
 }
 
+//-----------//
+// Exclusive //
+//-----------//
+
 /// A [`slots::Exclusive`] for [`Intrusive`].
 #[derive(Debug)]
 pub(crate) struct Exclusive<'a> {
@@ -472,13 +476,56 @@ impl<'a> Exclusive<'a> {
     }
 }
 
-impl slots::Exclusive for Exclusive<'_> {
-    fn publish(self, _: Lifecycle) {
+impl<'a> slots::Exclusive for Exclusive<'a> {
+    type ToPublish = ToPublish<'a>;
+    type ToFreeze = ToFreeze<'a>;
+
+    fn publish(self, _: Lifecycle) -> ToPublish<'a> {
+        ToPublish { tag: self.tag }
+    }
+    fn freeze(self, _: Lifecycle) -> ToFreeze<'a> {
+        ToFreeze { tag: self.tag }
+    }
+    fn abort(self, _: Lifecycle) {
+        self.tag.store(Tag::AVAILABLE, Ordering::Release);
+    }
+}
+
+//-----------//
+// ToPublish //
+//-----------//
+
+/// A [`slots::Staged`] for commiting or aborting a publish
+#[derive(Debug)]
+pub(crate) struct ToPublish<'a> {
+    tag: &'a AtomicTag,
+}
+
+impl slots::Staged for ToPublish<'_> {
+    fn commit(self, _: Lifecycle) {
         self.tag.store(Tag::PUBLISHED, Ordering::Release);
     }
-    fn freeze(self, _: Lifecycle) {
+
+    fn abort(self, _: Lifecycle) {
+        self.tag.store(Tag::AVAILABLE, Ordering::Release);
+    }
+}
+
+//----------//
+// ToFreeze //
+//----------//
+
+/// A [`slots::Staged`] for commiting or aborting a publish
+#[derive(Debug)]
+pub(crate) struct ToFreeze<'a> {
+    tag: &'a AtomicTag,
+}
+
+impl slots::Staged for ToFreeze<'_> {
+    fn commit(self, _: Lifecycle) {
         self.tag.store(Tag::FROZEN, Ordering::Release);
     }
+
     fn abort(self, _: Lifecycle) {
         self.tag.store(Tag::AVAILABLE, Ordering::Release);
     }
@@ -583,7 +630,7 @@ mod tests {
             // Before the slot is dropped - we should not be able to read it.
             assert!(reader.read(idx).is_none());
             assert!(!s.can_read_approximate(idx).unwrap());
-            slot.publish();
+            slot.stage_publish().publish();
             idx
         };
 
@@ -670,7 +717,7 @@ mod tests {
 
         let idx = {
             let slot = s.acquire().unwrap();
-            slot.publish() as usize
+            slot.stage_publish().publish() as usize
         };
 
         let guard = s.write_guard().unwrap();
@@ -704,7 +751,7 @@ mod tests {
         // Claim all slots.
         let mut count = 0;
         while let Some(slot) = s.acquire() {
-            slot.publish();
+            slot.stage_publish().publish();
             count += 1;
         }
 
@@ -721,7 +768,7 @@ mod tests {
         // Verify that we can claim all slots again.
         let mut count = 0;
         while let Some(slot) = s.acquire() {
-            slot.publish();
+            slot.stage_publish().publish();
             count += 1;
         }
 

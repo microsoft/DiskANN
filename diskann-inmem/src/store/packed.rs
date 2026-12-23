@@ -487,12 +487,32 @@ impl Exclusive<'_> {
     }
 }
 
-impl slots::Exclusive for Exclusive<'_> {
-    fn publish(self, _: Lifecycle) {
-        self.tag.publish()
+/// Since the underlying data is POD, we need not worry that the data is actually populated.
+///
+/// Thus, there is nothing extra to do for staging.
+impl<'a> slots::Exclusive for Exclusive<'a> {
+    type ToPublish = Staged<'a>;
+    type ToFreeze = Staged<'a>;
+
+    fn publish(self, _: Lifecycle) -> Staged<'a> {
+        Staged { tag: self.tag }
     }
 
-    fn freeze(self, _: Lifecycle) {
+    fn freeze(self, _: Lifecycle) -> Staged<'a> {
+        Staged { tag: self.tag }
+    }
+
+    fn abort(self, _: Lifecycle) {}
+}
+
+/// A [`slots::Staged`] for commiting or aborting a transation.
+#[derive(Debug)]
+pub(crate) struct Staged<'a> {
+    tag: BitRef<'a>,
+}
+
+impl slots::Staged for Staged<'_> {
+    fn commit(self, _: Lifecycle) {
         self.tag.publish()
     }
 
@@ -553,7 +573,9 @@ mod tests {
         let mut slot = s.slot(i).unwrap();
         slot.data().as_mut_slice().copy_from_slice(&payload(i, tag));
 
-        assert_eq!(slot.publish(), i);
+        let stage_publish = slot.stage_publish();
+        assert_eq!(stage_publish.slot(), i);
+        assert_eq!(stage_publish.publish(), i);
     }
 
     fn is_set(x: &bool) -> bool {
@@ -702,7 +724,7 @@ mod tests {
                 slot.freeze();
                 num_frozen += 1;
             } else {
-                slot.publish();
+                slot.stage_publish().publish();
                 num_published += 1;
             }
         }
@@ -905,7 +927,7 @@ mod tests {
                 slot.data()
                     .as_mut_slice()
                     .copy_from_slice(&payload(i, generation));
-                slot.publish();
+                slot.stage_publish().publish();
             }
 
             assert!(seen[..frozen.into_usize()].iter().all(is_set));

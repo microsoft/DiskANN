@@ -253,6 +253,10 @@ impl<'a> Reader<'a> {
     }
 }
 
+//-----------//
+// Exclusive //
+//-----------//
+
 /// A [`slots::Exclusive`] for [`Simple`].
 #[derive(Debug)]
 pub(crate) struct Exclusive<'a> {
@@ -274,8 +278,30 @@ impl<'a> Exclusive<'a> {
 }
 
 impl slots::Exclusive for Exclusive<'_> {
-    fn publish(self, _: Lifecycle) {}
-    fn freeze(self, _: Lifecycle) {}
+    type ToPublish = Staged;
+    type ToFreeze = Staged;
+
+    fn publish(self, _: Lifecycle) -> Staged {
+        Staged
+    }
+    fn freeze(self, _: Lifecycle) -> Staged {
+        Staged
+    }
+    fn abort(self, _: Lifecycle) {}
+}
+
+//--------//
+// Staged //
+//--------//
+
+/// A [`slots::Staged`] for [`Simple`].
+///
+/// Since [`Simple`] mirrors the authoritative tag store, there is nothing to do.
+#[derive(Debug)]
+pub(crate) struct Staged;
+
+impl slots::Staged for Staged {
+    fn commit(self, _: Lifecycle) {}
     fn abort(self, _: Lifecycle) {}
 }
 
@@ -374,7 +400,7 @@ mod tests {
             // Before the slot is dropped - we should not be able to read it.
             assert!(reader.read(idx).is_none());
             assert!(!s.can_read_approximate(idx).unwrap());
-            slot.publish();
+            slot.stage_publish().publish();
             idx
         };
 
@@ -461,7 +487,7 @@ mod tests {
 
         let idx = {
             let slot = s.acquire().unwrap();
-            slot.publish() as usize
+            slot.stage_publish().publish() as usize
         };
 
         let guard = s.write_guard().unwrap();
@@ -494,7 +520,7 @@ mod tests {
         // Claim all slots.
         let mut count = 0;
         while let Some(slot) = s.acquire() {
-            slot.publish();
+            slot.stage_publish().publish();
             count += 1;
         }
 
@@ -511,7 +537,7 @@ mod tests {
         // Verify that we can claim all slots again.
         let mut count = 0;
         while let Some(slot) = s.acquire() {
-            slot.publish();
+            slot.stage_publish().publish();
             count += 1;
         }
 

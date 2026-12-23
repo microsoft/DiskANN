@@ -21,12 +21,19 @@ mod internal_docs {
     //!
     //! [`Store::acquire`] is used to find and claim an unused internal [`Exclusive`]. A
     //! [`Exclusive`] provides write access to its corresponding [`Exclusive::data`].
-    //! Either [`Exclusive::publish`] or [`Exclusive::freeze`] can be used to make data readable.
     //!
-    //! If a [`Exclusive`] is dropped, its corresponding slot is returned to the [`Store`]
-    //! without publishing its contents.
+    //! Data is made available in one of two ways:
     //!
-    //! The index of the slot chosen may be obtained via [`Exclusive::slot`].
+    //! * [`Exclusive::freeze`]: Mark the data as an internal "frozen" point. In this stage,
+    //!   data is readable.
+    //! * [`Exclusive::stage_publish`]: Perform the first part in a two-stage commit to
+    //!   publish data as readable. [`StagedPublish::publish`] must be called to finish the
+    //!   commit and make data readable.
+    //!
+    //! If either an [`Exclusive`] or [`StagedPublish`] is dropped, its corresponding slot
+    //! is returned to the [`Store`] without publishing its contents.
+    //!
+    //! The index of the slot chosen may be obtained via [`StagedPublish::slot`].
     //!
     //! ## Deleting
     //!
@@ -71,6 +78,7 @@ use thiserror::Error;
 
 use crate::{
     buffer::BufferError,
+    drop_guard::DropGuard,
     epoch::{self, Registry},
     freelist::{self, Freelist},
     neighbors::{Neighbors, NeighborsError},
@@ -589,6 +597,9 @@ where
                 //
                 // The `Exclusive` data structure ensures that exactly one of the terminal methods
                 // for `slot::Exclusive` is called.
+                //
+                // Additionally, when staged, the terminal methods of `slots::Stage` are called
+                // or we leak the slot.
                 let data = unsafe { slots::Slots::acquire(self.slots(), slot, Lifecycle::new()) };
 
                 Some(Exclusive {
@@ -612,6 +623,16 @@ where
         self.tags
             .get(i)
             .map(|tag| tag.load(Ordering::Relaxed).can_read())
+    }
+
+    /// Return the authoritative tag state for slot `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i` is out-of-bounds.
+    #[cfg(test)]
+    pub(crate) fn tag_for(&self, i: u32) -> Tag {
+        self.tags[i.into_usize()].load(Ordering::Acquire)
     }
 }
 
@@ -684,11 +705,15 @@ pub(crate) enum RetireError {
 
 diskann::convert_error!(RetireError);
 
+//-----------//
+// Exclusive //
+//-----------//
+
 /// A writable buffer into the data managed by a [`Store`], obtained from [`Store::acquire`].
 ///
 /// This is the only safe way to interact with a [`slots::Exclusive`] since this ensures that
 /// one of the terminal methods is called. Dropping a [`Exclusive`] without calling
-/// [`Exclusive::publish`] or [`Exclusive::freeze`] automatically invokes
+/// [`Exclusive::stage_publish`] or [`Exclusive::freeze`] automatically invokes
 /// [`slots::Exclusive::abort`].
 #[derive(Debug)]
 pub(crate) struct Exclusive<'a, T>
@@ -709,56 +734,140 @@ where
         &mut self.data
     }
 
+    /// Prepare to publish this slot without publishing.
+    ///
+    /// This runs validation step on the pending changes in a two-phased commit style.
+    /// If the preparation step fails via panic, the parent [`Store`] will be left in a valid
+    /// state.
+    pub(crate) fn stage_publish(self) -> StagedPublish<'a, T> {
+        let (tag, data, slot) = self.dismiss();
+
+        // Use a temporary guard to roll back the tag if first stage of the commit process
+        // fails. Since this runs *after* a failing publish step, the ordering is correct.
+        let tag = DropGuard::new(tag, |tag| tag.store(Tag::AVAILABLE, Ordering::Release));
+        let stage_publish = <_ as slots::Exclusive>::publish(data, Lifecycle::new());
+        let tag = DropGuard::dismiss(tag);
+
+        StagedPublish {
+            tag,
+            stage_publish: ManuallyDrop::new(stage_publish),
+            slot,
+        }
+    }
+
+    /// Stage and commit this slot as "frozen".
+    ///
+    /// If staging panics, the slot is returned to the parent [`Store`]. If committing
+    /// panics, the slot is leaked and remains "owned".
+    pub(crate) fn freeze(self) {
+        let (tag, data, _) = self.dismiss();
+
+        // Use a temporary guard to roll back the tag if first stage of the commit process
+        // fails. Since this runs *after* a failing publish step, the ordering is correct.
+        //
+        // We only keep the `tag` guard armed through the pre-commit step since in the
+        // unlikely event that `Staged::commit` panics, we do not want to restore the
+        // tag as `AVAILABLE` and instead leave it as `OWNED`.
+        let tag = DropGuard::new(tag, |tag| tag.store(Tag::AVAILABLE, Ordering::Release));
+        let to_freeze = <_ as slots::Exclusive>::freeze(data, Lifecycle::new());
+        let tag = DropGuard::dismiss(tag);
+        <_ as slots::Staged>::commit(to_freeze, Lifecycle::new());
+
+        tag.store(Tag::FROZEN, Ordering::Release);
+    }
+
+    fn dismiss(self) -> (&'a AtomicTag, T::Exclusive<'a>, u32) {
+        let mut me = ManuallyDrop::new(self);
+        // SAFETY: `data` is only taken in `Drop` or this method.
+        //
+        // Since we've suppressed `Drop`, the data is valid and won't be touched in the
+        // `ManuallyDrop` again.
+        let data = unsafe { ManuallyDrop::take(&mut me.data) };
+        (me.tag, data, me.slot)
+    }
+
+    // Test //
+
     /// Return the slot associated with this write.
+    #[cfg(test)]
     pub(crate) fn slot(&self) -> u32 {
         self.slot
     }
+}
 
-    pub(crate) fn freeze(self) {
-        // Suppress normal `Drop`.
-        let mut me = ManuallyDrop::new(self);
+// Drop order considerations: Abort the `slots::Exclusive` before marking the tag as available.
+impl<T> Drop for Exclusive<'_, T>
+where
+    T: slots::Slots,
+{
+    fn drop(&mut self) {
+        // SAFETY: `data` is only taken here or in `dismiss`, which suppresses `Drop`. So
+        // `data` is still valid and is not touched again.
+        let data = unsafe { ManuallyDrop::take(&mut self.data) };
+        slots::Exclusive::abort(data, Lifecycle::new());
+        self.tag.store(Tag::AVAILABLE, Ordering::Release);
+    }
+}
 
-        // Freeze the inner slot.
-        slots::Exclusive::freeze(
-            // SAFETY: The `ManuallyDrop` `data` is not used after this call.
-            unsafe { ManuallyDrop::take(&mut me.data) },
-            Lifecycle::new(),
-        );
+//---------------//
+// StagedPublish //
+//---------------//
 
-        // Update the authoritative store.
-        me.tag.store(Tag::FROZEN, Ordering::Release);
+/// A staged commit for publishing data.
+///
+/// Dropping a [`StagedPublish`] without calling [`StagedPublish::publish`] aborts the
+/// write and invokes [`slots::Staged::abort`].
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct StagedPublish<'a, T>
+where
+    T: slots::Slots,
+{
+    tag: &'a AtomicTag,
+    stage_publish: ManuallyDrop<<T::Exclusive<'a> as slots::Exclusive>::ToPublish>,
+    slot: u32,
+}
+
+impl<'a, T> StagedPublish<'a, T>
+where
+    T: slots::Slots,
+{
+    /// Return the slot associated with this write.
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot
     }
 
     /// Consume the slot and publish the written data for all readers.
     ///
     /// Return the internal slot ID.
     pub(crate) fn publish(self) -> u32 {
-        let id = self.slot();
+        let id = self.slot;
 
-        // Suppress normal `Drop`.
         let mut me = ManuallyDrop::new(self);
 
-        // Publish the inner slot.
-        slots::Exclusive::publish(
-            // SAFETY: The `ManuallyDrop` `data` is not used after this call.
-            unsafe { ManuallyDrop::take(&mut me.data) },
+        // Commit the inner slots.
+        <_ as slots::Staged>::commit(
+            // SAFETY: `stage_publish` is only taken in `Drop` or this method.
+            //
+            // Since we've suppressed `Drop`, the data is valid and won't be touched in the
+            // `ManuallyDrop` again.
+            unsafe { ManuallyDrop::take(&mut me.stage_publish) },
             Lifecycle::new(),
         );
 
-        // Update the authoritative store.
         me.tag.store(Tag::PUBLISHED, Ordering::Release);
         id
     }
 }
 
-impl<T> Drop for Exclusive<'_, T>
+impl<T> Drop for StagedPublish<'_, T>
 where
     T: slots::Slots,
 {
     fn drop(&mut self) {
-        slots::Exclusive::abort(
-            // SAFETY: The `ManuallyDrop` `data` is not used after this call.
-            unsafe { ManuallyDrop::take(&mut self.data) },
+        slots::Staged::abort(
+            // SAFETY: The `ManuallyDrop` `stage_publish` is not used after this call.
+            unsafe { ManuallyDrop::take(&mut self.stage_publish) },
             Lifecycle::new(),
         );
         self.tag.store(Tag::AVAILABLE, Ordering::Release);
@@ -776,7 +885,7 @@ where
 mod tests {
     use super::{checked::Checked, *};
 
-    use std::assert_matches;
+    use std::{assert_matches, panic::AssertUnwindSafe};
 
     /// A faulty config for [`Checked`] that doesn't respect the [`IdLimit`].
     #[derive(Debug)]
@@ -891,7 +1000,7 @@ mod tests {
             // Before the slot is dropped - we should not be able to read it.
             assert!(reader.read(idx).is_none());
             assert!(!s.can_read_approximate(idx.into_usize()).unwrap());
-            slot.publish();
+            slot.stage_publish().publish();
             idx
         };
 
@@ -920,6 +1029,99 @@ mod tests {
 
         assert!(reader.read(idx).is_none());
         assert!(!s.can_read_approximate(idx.into_usize()).unwrap());
+
+        // Repeat the above to move to `StagedPublish`.
+        let idx = {
+            let mut slot = s.acquire().expect("a fresh store has free slots");
+            slot.data().set(100);
+
+            // Before the slot is dropped - we should not be able to read it.
+            assert!(reader.read(idx).is_none());
+            assert!(!s.can_read_approximate(idx.into_usize()).unwrap());
+
+            let stage_publish = slot.stage_publish();
+            let idx = stage_publish.slot();
+
+            // NOTE: We do not explicitly publish the slot.
+            idx
+        };
+
+        assert!(reader.read(idx).is_none());
+        assert!(!s.can_read_approximate(idx.into_usize()).unwrap());
+    }
+
+    // A panic while staging returns the slot to the store.
+    #[test]
+    fn staging_panic_releases_slot() {
+        let s = store(4, 0).unwrap();
+        let reader = reader(&s);
+
+        // Panic during `freeze` //
+
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            s.slot(0).unwrap().freeze();
+        }))
+        .unwrap_err();
+
+        checked::assert_value_not_set(result);
+        assert!(reader.read(0).is_none());
+        assert_eq!(s.tag_for(0), Tag::AVAILABLE);
+
+        // Panic during `stage_publish` //
+
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = s.slot(0).unwrap().stage_publish();
+        }))
+        .unwrap_err();
+
+        checked::assert_value_not_set(result);
+        assert!(reader.read(0).is_none());
+        assert_eq!(s.tag_for(0), Tag::AVAILABLE);
+
+        // The slot is still usable.
+        let mut slot = s.slot(0).unwrap();
+        slot.data().set(10);
+        slot.stage_publish().publish();
+
+        assert_eq!(reader.read(0).unwrap().get(), 10);
+        assert_eq!(s.tag_for(0), Tag::PUBLISHED);
+    }
+
+    // A panic while committing leaks the slot instead of returning it to the store.
+    #[test]
+    fn commit_panic_leaks_slot() {
+        let s = store(4, 0).unwrap();
+        let reader = reader(&s);
+
+        // Panic during `freeze` //
+
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut slot = s.slot(0).unwrap();
+            slot.data().set(10);
+            slot.data().panic_on_commit();
+            slot.freeze();
+        }))
+        .unwrap_err();
+
+        checked::assert_panic_on_commit(result);
+        assert!(reader.read(0).is_none());
+        assert_eq!(s.tag_for(0), Tag::OWNED);
+        assert!(s.slot(0).is_none(), "slot should be effectively leaked");
+
+        // Panic during `publish` //
+
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut slot = s.slot(1).unwrap();
+            slot.data().set(10);
+            slot.data().panic_on_commit();
+            slot.stage_publish().publish();
+        }))
+        .unwrap_err();
+
+        checked::assert_panic_on_commit(result);
+        assert!(reader.read(1).is_none());
+        assert_eq!(s.tag_for(1), Tag::OWNED);
+        assert!(s.slot(1).is_none(), "slot should be effectively leaked");
     }
 
     #[test]
@@ -978,7 +1180,7 @@ mod tests {
         let idx = {
             let mut slot = s.acquire().unwrap();
             slot.data().set(101);
-            slot.publish()
+            slot.stage_publish().publish()
         };
 
         let guard = s.write_guard().unwrap();
@@ -1011,7 +1213,7 @@ mod tests {
         let mut count = 0;
         while let Some(mut slot) = s.acquire() {
             slot.data().set(count as u64);
-            slot.publish();
+            slot.stage_publish().publish();
             count += 1;
         }
 
@@ -1036,7 +1238,7 @@ mod tests {
         let mut count = 0;
         while let Some(mut slot) = s.acquire() {
             slot.data().set(count as u64);
-            slot.publish();
+            slot.stage_publish().publish();
             count += 1;
         }
 

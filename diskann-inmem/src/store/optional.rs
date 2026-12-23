@@ -93,25 +93,49 @@ where
     }
 }
 
+//-----------//
+// Exclusive //
+//-----------//
+
 impl<T> slots::Exclusive for Option<T>
 where
     T: slots::Exclusive,
 {
-    fn publish(self, _: Lifecycle) {
+    type ToPublish = Option<T::ToPublish>;
+    type ToFreeze = Option<T::ToFreeze>;
+
+    fn publish(self, lifecycle: Lifecycle) -> Option<T::ToPublish> {
+        self.map(|exclusive| exclusive.publish(lifecycle))
+    }
+
+    fn freeze(self, lifecycle: Lifecycle) -> Option<T::ToFreeze> {
+        self.map(|exclusive| exclusive.freeze(lifecycle))
+    }
+
+    fn abort(self, lifecycle: Lifecycle) {
         if let Some(exclusive) = self {
-            exclusive.publish(Lifecycle::new());
+            exclusive.abort(lifecycle);
+        }
+    }
+}
+
+//--------//
+// Staged //
+//--------//
+
+impl<T> slots::Staged for Option<T>
+where
+    T: slots::Staged,
+{
+    fn commit(self, lifecycle: Lifecycle) {
+        if let Some(staged) = self {
+            staged.commit(lifecycle);
         }
     }
 
-    fn freeze(self, _: Lifecycle) {
-        if let Some(exclusive) = self {
-            exclusive.freeze(Lifecycle::new());
-        }
-    }
-
-    fn abort(self, _: Lifecycle) {
-        if let Some(exclusive) = self {
-            exclusive.abort(Lifecycle::new());
+    fn abort(self, lifecycle: Lifecycle) {
+        if let Some(staged) = self {
+            staged.abort(lifecycle);
         }
     }
 }

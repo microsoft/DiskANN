@@ -695,13 +695,13 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
             )));
         }
 
-        let mut slot = self
+        let mut exclusive = self
             .store
             .acquire()
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
-        self.set(v, slot.data())?;
-        Ok(Guard::new(slot))
+        self.set(v, exclusive.data())?;
+        Ok(Guard::new(exclusive.stage_publish()))
     }
 
     fn set_at(&self, v: &[f32], id: u32) -> ANNResult<Guard<'_>> {
@@ -717,13 +717,13 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
             )));
         }
 
-        let mut slot = self
+        let mut exclusive = self
             .store
             .slot(id)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
-        self.set(v, slot.data())?;
-        Ok(Guard::new(slot))
+        self.set(v, exclusive.data())?;
+        Ok(Guard::new(exclusive.stage_publish()))
     }
 
     fn insert_search_accessor(

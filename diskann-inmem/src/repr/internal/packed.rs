@@ -321,9 +321,11 @@ mod tests {
                 .data()
                 .as_mut_slice()
                 .copy_from_slice(bytemuck::must_cast_slice(&data));
-            let slot = exclusive.slot();
+
+            let stage_publish = exclusive.stage_publish();
+            let slot = stage_publish.slot();
             reference.insert(LogicalId(i), SlotId(slot), &data);
-            exclusive.publish();
+            stage_publish.publish();
         }
 
         for (i, &slot) in frozen_slots.iter().enumerate() {
@@ -451,11 +453,11 @@ mod tests {
 
                 // Abort
                 let g2 = store.acquire().unwrap();
-                let g3 = store.acquire().unwrap();
+                let g3 = store.acquire().unwrap().stage_publish();
 
                 // Held
                 let g4 = store.acquire().unwrap();
-                let g5 = store.acquire().unwrap();
+                let g5 = store.acquire().unwrap().stage_publish();
 
                 let ids = test_ids(
                     &reference,
@@ -476,7 +478,7 @@ mod tests {
                 {
                     let guard = store.write_guard().unwrap();
                     for g in [g0, g1] {
-                        let id = g.publish();
+                        let id = g.stage_publish().publish();
                         store.retire(&guard, id.into_usize()).unwrap();
                     }
                 }
@@ -573,7 +575,7 @@ mod tests {
         let g0 = store.acquire().unwrap();
         let g1 = store.acquire().unwrap();
         let g2 = store.acquire().unwrap();
-        let g3 = store.acquire().unwrap();
+        let g3 = store.acquire().unwrap().stage_publish();
 
         let mut candidates = test_ids(
             &reference,
@@ -588,7 +590,7 @@ mod tests {
         {
             let guard = store.write_guard().unwrap();
             for g in [g0, g1] {
-                let id = g.publish();
+                let id = g.stage_publish().publish();
                 store.retire(&guard, id.into_usize()).unwrap();
             }
         }
