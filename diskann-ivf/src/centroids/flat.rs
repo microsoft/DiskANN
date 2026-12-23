@@ -91,33 +91,6 @@ impl Flat {
         }
     }
 
-    /// Make `edit` visible. [`Router::add`] or [`Router::retire`] validated it and the table
-    /// has not changed since, so this neither fails nor allocates.
-    fn apply(&mut self, edit: Edit) {
-        match edit {
-            Edit::Add { id, norm } => {
-                self.id_to_row.insert(id, self.row_to_id.len());
-                self.row_to_id.push(id);
-                self.norms.push(norm);
-                self.next_id = id.value().checked_add(1).map(ListId::new);
-            }
-            Edit::Retire { id, row } => {
-                self.id_to_row.remove(&id);
-                self.row_to_id.swap_remove(row);
-                self.norms.swap_remove(row);
-                // The last live list now occupies `row`; move its centroid there too.
-                if let Some(&moved) = self.row_to_id.get(row) {
-                    let dim = self.values.ncols();
-                    let last = self.row_to_id.len();
-                    self.values
-                        .as_mut_slice()
-                        .copy_within(last * dim..(last + 1) * dim, row * dim);
-                    self.id_to_row.insert(moved, row);
-                }
-            }
-        }
-    }
-
     /// Return the nearest live list to each of `rows`, which are as wide as the centroids, in row
     /// order.
     ///
@@ -172,7 +145,8 @@ impl Flat {
 
 impl Router for Flat {
     type Error = FlatError;
-    type Change<'a> = FlatChange<'a>;
+    type AddChange<'a> = AddChange<'a>;
+    type RetireChange<'a> = RetireChange<'a>;
 
     fn get(&self, id: ListId) -> Option<&[f32]> {
         let &row = self.id_to_row.get(&id)?;
@@ -191,7 +165,7 @@ impl Router for Flat {
         Centers::new(values).ok_or(FlatError::NoCandidates)
     }
 
-    fn add(&mut self, center: &[f32]) -> Result<FlatChange<'_>, Self::Error> {
+    fn add(&mut self, center: &[f32]) -> Result<AddChange<'_>, Self::Error> {
         DimensionMismatch::check(self.values.ncols(), center.len())?;
         let id = self.next_id.ok_or(FlatError::IdsExhausted)?;
         self.row_to_id.try_reserve(1)?;
@@ -201,6 +175,7 @@ impl Router for Flat {
         // Write the center into the first spare row, growing the table if none is left.
         let row = self.row_to_id.len();
         if row == self.values.nrows() {
+            self.values.try_reserve_rows(1)?;
             self.values.expand_rows_with(1, |_| 0.0)?;
         }
 
@@ -209,16 +184,14 @@ impl Router for Flat {
             .ok_or(FlatError::Inconsistent(id))?
             .copy_from_slice(center);
 
-        Ok(FlatChange {
+        Ok(AddChange {
             table: self,
-            edit: Edit::Add {
-                id,
-                norm: FastL2NormSquared.evaluate(center),
-            },
+            id,
+            norm: FastL2NormSquared.evaluate(center),
         })
     }
 
-    fn retire(&mut self, id: ListId) -> Result<FlatChange<'_>, Self::Error> {
+    fn retire(&mut self, id: ListId) -> Result<RetireChange<'_>, Self::Error> {
         let &row = self.id_to_row.get(&id).ok_or(FlatError::UnknownList(id))?;
 
         // Publishing moves the last live centroid into `row`, so both rows must exist.
@@ -226,9 +199,10 @@ impl Router for Flat {
             return Err(FlatError::Inconsistent(id));
         }
 
-        Ok(FlatChange {
+        Ok(RetireChange {
             table: self,
-            edit: Edit::Retire { id, row },
+            id,
+            row,
         })
     }
 
@@ -265,32 +239,63 @@ where
     }
 }
 
-/// A prepared [`Flat`] change.
+/// A prepared addition to a [`Flat`].
 #[derive(Debug)]
 #[must_use = "a prepared change takes effect only when published"]
-pub struct FlatChange<'a> {
+pub struct AddChange<'a> {
+    /// The first spare row holds the new centroid, and there is room for the list's bookkeeping.
     table: &'a mut Flat,
-    edit: Edit,
+    id: ListId,
+    norm: f32,
 }
 
-/// What a [`FlatChange`] does when published.
-#[derive(Debug, Clone, Copy)]
-enum Edit {
-    /// The first spare row holds the new centroid.
-    Add { id: ListId, norm: f32 },
-    /// `row` holds the retiring centroid.
-    Retire { id: ListId, row: usize },
-}
-
-impl Change for FlatChange<'_> {
+impl Change for AddChange<'_> {
     fn id(&self) -> ListId {
-        match self.edit {
-            Edit::Add { id, .. } | Edit::Retire { id, .. } => id,
-        }
+        self.id
     }
 
     fn publish(self) {
-        self.table.apply(self.edit);
+        let Self { table, id, norm } = self;
+        table.id_to_row.insert(id, table.row_to_id.len());
+        table.row_to_id.push(id);
+        table.norms.push(norm);
+        table.next_id = id.value().checked_add(1).map(ListId::new);
+    }
+}
+
+/// A prepared retirement from a [`Flat`].
+#[derive(Debug)]
+#[must_use = "a prepared change takes effect only when published"]
+pub struct RetireChange<'a> {
+    table: &'a mut Flat,
+    id: ListId,
+    /// The live row that holds the retiring centroid.
+    row: usize,
+}
+
+impl Change for RetireChange<'_> {
+    fn id(&self) -> ListId {
+        self.id
+    }
+
+    fn publish(self) {
+        let Self { table, id, row } = self;
+        table.id_to_row.remove(&id);
+        table.row_to_id.swap_remove(row);
+        table.norms.swap_remove(row);
+
+        // The last live list now occupies `row`; move its centroid there too.
+        if let Some(&moved) = table.row_to_id.get(row) {
+            let dim = table.values.ncols();
+            let last = table.row_to_id.len();
+
+            table
+                .values
+                .as_mut_slice()
+                .copy_within(last * dim..(last + 1) * dim, row * dim);
+
+            table.id_to_row.insert(moved, row);
+        }
     }
 }
 

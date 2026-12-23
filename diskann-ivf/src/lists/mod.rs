@@ -78,9 +78,9 @@ pub trait Postings: HasId {
         batch: &RoutedBatch<'_, Self::Id, Self::Element>,
     ) -> Result<(), ListError<Self::Id>>;
 
-    /// Move each point to its group's destination, in group and point order. Groups may share a
-    /// destination, an empty group needs no live destination, and a point already at its
-    /// destination stays.
+    /// Move each point to its group's destination. Implementations may apply the moves in any
+    /// order. Groups may share a destination, an empty group needs no live destination, and a
+    /// point already at its destination stays.
     ///
     /// # Errors
     ///

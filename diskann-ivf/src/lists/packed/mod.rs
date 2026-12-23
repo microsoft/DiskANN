@@ -14,7 +14,7 @@ use std::{
 };
 
 use diskann::{HasId, Id};
-use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+use diskann_utils::views::rowmajor::Matrix;
 
 use super::{format::Format, ListError, Moves, Postings, RoutedBatch};
 use crate::{clustering::DimensionMismatch, ListId};
@@ -115,21 +115,22 @@ impl<F: Format, I: Id> Postings for Packed<F, I> {
         {
             return Err(ListError::PointAlreadyPresent(id));
         }
-        self.lists.reserve(batch.arrivals())?;
+        self.lists.reserve(batch.arrivals_by_list())?;
         self.locations.try_reserve(rows.nrows())?;
 
         // Encode every row before the first change, so a row the format rejects changes nothing.
         let width = self.format.width().get();
-        let mut encoded =
-            rowmajor::Owned::try_from_element(rows.nrows(), width, F::Unit::default())?;
+        let mut encoded = Vec::new();
+        encoded.try_reserve_exact(rows.nrows().saturating_mul(width))?;
+        encoded.resize(rows.nrows() * width, F::Unit::default());
 
-        for (row, out) in rows.rows().zip(encoded.rows_mut()) {
+        for (row, out) in rows.rows().zip(encoded.chunks_exact_mut(width)) {
             self.format
                 .write_row(row, out)
                 .map_err(ListError::storage)?;
         }
 
-        for ((id, list), row) in batch.routes().zip(encoded.rows()) {
+        for ((id, list), row) in batch.routes().zip(encoded.chunks_exact(width)) {
             self.attach(id, list, row)?;
         }
         Ok(())
@@ -142,7 +143,7 @@ impl<F: Format, I: Id> Postings for Packed<F, I> {
         {
             return Err(ListError::UnknownPoint(id));
         }
-        self.lists.reserve(moves.arrivals())?;
+        self.lists.reserve(moves.arrivals_by_list())?;
 
         // Each move copies its encoded row, unchanged, through this buffer.
         let mut row = vec![F::Unit::default(); self.format.width().get()];
@@ -181,6 +182,7 @@ mod tests {
     use std::assert_matches;
 
     use diskann::ANNError;
+    use diskann_utils::views::rowmajor;
 
     use super::*;
     use crate::lists::{format::sealed::Sealed, MovesTo};
@@ -254,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn moves_apply_in_group_and_point_order() -> Result<(), ListError<u32>> {
+    fn rows_follow_points_that_earlier_moves_displaced() -> Result<(), ListError<u32>> {
         let mut lists = Packed::new(RejectNan);
         lists.create_list(LIST)?;
         lists.create_list(OTHER)?;
@@ -282,13 +284,22 @@ mod tests {
             ])
             .unwrap(),
         )?;
-        // 13 first fills 10's slot in LIST, then fills 20's slot in OTHER.
-        assert_eq!(lists.members(OTHER), Some([13, 21, 10, 11].as_slice()));
-        let expected = [4.0_f32, 6.0, 1.0, 2.0].map(f32::to_le_bytes);
-        assert_eq!(
-            lists.lists.get(OTHER)?.as_matrix()?.as_slice(),
-            expected.as_flattened()
-        );
+        // Moving 10 first displaces 13, the last member, which then moves too.
+        for (list, expected) in [
+            (LIST, vec![(12, 3.0_f32), (20, 5.0)]),
+            (OTHER, vec![(10, 1.0), (11, 2.0), (13, 4.0), (21, 6.0)]),
+        ] {
+            let stored = lists.lists.get(list)?;
+            let mut rows: Vec<_> = std::iter::zip(stored.ids(), stored.as_matrix()?.rows())
+                .map(|(&id, row)| (id, row.to_vec()))
+                .collect();
+            rows.sort_unstable();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(id, value)| (id, value.to_le_bytes().to_vec()))
+                .collect();
+            assert_eq!(rows, expected, "{list:?}");
+        }
         Ok(())
     }
 

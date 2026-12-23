@@ -341,20 +341,17 @@ where
             );
         }
 
-        let mut count = 0;
+        let mut found = BTreeSet::new();
         for &list in live.keys() {
             let members = lists.members(list).unwrap_or_default();
-            count += members.len();
+            for &id in members {
+                assert!(found.insert(id), "{ctx}: {list:?} repeats member {id:?}");
+                assert_eq!(lists.list_of(id), Some(list), "{ctx}: list of {id:?}");
+            }
             self.verify_rows(list, members, ctx);
         }
-        assert_eq!(count, self.points.len(), "{ctx}: live points in lists");
-        for &id in self.points.keys() {
-            let list = lists.list_of(id);
-            assert!(
-                list.is_some_and(|list| live.contains_key(&list)),
-                "{ctx}: {id:?} should be in a live list, not {list:?}"
-            );
-        }
+        let expected: BTreeSet<L::Id> = self.points.keys().copied().collect();
+        assert_eq!(found, expected, "{ctx}: live points in lists");
         for &id in &self.deleted {
             assert_eq!(lists.list_of(id), None, "{ctx}: {id:?} should be deleted");
         }

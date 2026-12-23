@@ -24,37 +24,36 @@ pub(crate) enum Call {
     Fit,
     AssignList,
     Reassign,
+    RetireList,
 }
 
-/// The call that fails next, and whether it reports broken bookkeeping rather than a storage
+/// The calls that fail next, and whether each reports broken bookkeeping rather than a storage
 /// failure. Shared with the test because the index lends out its lists only immutably.
 #[derive(Debug, Default)]
-pub(crate) struct Fault(Mutex<Option<(Call, bool)>>);
+pub(crate) struct Fault(Mutex<Vec<(Call, bool)>>);
 
 impl Fault {
     /// Fail the next `call`, once, as a storage failure.
     pub(crate) fn arm(&self, call: Call) {
-        *self.0.lock().unwrap() = Some((call, false));
+        self.0.lock().unwrap().push((call, false));
     }
 
     /// Fail the next `call`, once, as broken bookkeeping.
     pub(crate) fn arm_inconsistent(&self, call: Call) {
-        *self.0.lock().unwrap() = Some((call, true));
+        self.0.lock().unwrap().push((call, true));
     }
 
     fn check<I: Default>(&self, call: Call) -> Result<(), ListError<I>> {
         let mut armed = self.0.lock().unwrap();
-        match *armed {
-            Some((next, inconsistent)) if next == call => {
-                *armed = None;
-                Err(if inconsistent {
-                    ListError::Inconsistent(I::default())
-                } else {
-                    ListError::Storage(Injected(call).into())
-                })
-            }
-            _ => Ok(()),
-        }
+        let Some(next) = armed.iter().position(|&(next, _)| next == call) else {
+            return Ok(());
+        };
+        let (_, inconsistent) = armed.remove(next);
+        Err(if inconsistent {
+            ListError::Inconsistent(I::default())
+        } else {
+            ListError::Storage(Injected(call).into())
+        })
     }
 }
 
@@ -64,7 +63,7 @@ pub(crate) struct Injected(pub(crate) Call);
 
 diskann::convert_error!(Injected);
 
-/// `inner`, except that the call armed in `fault` fails once, as a storage failure.
+/// `inner`, except that each call armed in `fault` fails once.
 #[derive(Debug)]
 pub(crate) struct Faulty<L> {
     inner: L,
@@ -105,6 +104,7 @@ impl<L: Postings> Postings for Faulty<L> {
     }
 
     fn retire_list(&mut self, list: ListId) -> Result<(), ListError<L::Id>> {
+        self.fault.check(Call::RetireList)?;
         self.inner.retire_list(list)
     }
 

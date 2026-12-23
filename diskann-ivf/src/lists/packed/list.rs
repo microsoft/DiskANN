@@ -63,12 +63,13 @@ impl<U: Copy, I: Id> Lists<U, I> {
         Ok(())
     }
 
-    /// Make room for each list's arrivals, so that pushing them does not allocate.
+    /// Make room for the number of points that arrive in each list, so that pushing them does not
+    /// allocate.
     pub(super) fn reserve(
         &mut self,
-        arrivals: impl IntoIterator<Item = (ListId, usize)>,
+        arrivals_per_list: impl IntoIterator<Item = (ListId, usize)>,
     ) -> Result<(), ListError<I>> {
-        for (id, count) in arrivals {
+        for (id, count) in arrivals_per_list {
             let list = self.get_mut(id)?;
             make_room(&mut list.ids, count)?;
             make_room(&mut list.units, count.saturating_mul(list.width.get()))?;

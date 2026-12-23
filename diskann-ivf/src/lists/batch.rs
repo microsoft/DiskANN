@@ -52,7 +52,8 @@ pub struct RoutedBatch<'a, I, E> {
     ids: &'a [I],
     rows: rowmajor::Ref<'a, E>,
     destinations: &'a [ListId],
-    arrivals: BTreeMap<ListId, usize>,
+    /// The number of points bound for each destination list.
+    arrivals_by_list: BTreeMap<ListId, usize>,
 }
 
 impl<'a, I: Id, E> RoutedBatch<'a, I, E> {
@@ -81,7 +82,7 @@ impl<'a, I: Id, E> RoutedBatch<'a, I, E> {
                 rows: rows.nrows(),
             });
         }
-        let arrivals = count_arrivals(std::iter::zip(
+        let arrivals_by_list = count_arrivals(std::iter::zip(
             ids.iter().copied(),
             destinations.iter().copied(),
         ))?;
@@ -89,7 +90,7 @@ impl<'a, I: Id, E> RoutedBatch<'a, I, E> {
             ids,
             rows,
             destinations,
-            arrivals,
+            arrivals_by_list,
         })
     }
 
@@ -107,12 +108,14 @@ impl<'a, I: Id, E> RoutedBatch<'a, I, E> {
     }
 
     /// Return each destination and the number of points bound for it, in [`ListId`] order.
-    pub fn arrivals(&self) -> impl ExactSizeIterator<Item = (ListId, usize)> + '_ {
-        self.arrivals.iter().map(|(&list, &count)| (list, count))
+    pub fn arrivals_by_list(&self) -> impl ExactSizeIterator<Item = (ListId, usize)> + '_ {
+        self.arrivals_by_list
+            .iter()
+            .map(|(&list, &count)| (list, count))
     }
 }
 
-/// Members assigned to one destination, in the order they should move.
+/// The points that move to one destination.
 #[derive(Debug)]
 pub struct MovesTo<I> {
     /// The destination list.
@@ -126,7 +129,8 @@ pub struct MovesTo<I> {
 #[derive(Debug)]
 pub struct Moves<I> {
     groups: Vec<MovesTo<I>>,
-    arrivals: BTreeMap<ListId, usize>,
+    /// The number of points bound for each destination list.
+    arrivals_by_list: BTreeMap<ListId, usize>,
 }
 
 impl<I: Id> Moves<I> {
@@ -136,23 +140,28 @@ impl<I: Id> Moves<I> {
     ///
     /// Returns [`RepeatedPoint`] if a point appears more than once across the groups.
     pub fn try_new(groups: Vec<MovesTo<I>>) -> Result<Self, RepeatedPoint<I>> {
-        let arrivals = count_arrivals(routes(&groups))?;
-        Ok(Self { groups, arrivals })
+        let arrivals_by_list = count_arrivals(routes(&groups))?;
+        Ok(Self {
+            groups,
+            arrivals_by_list,
+        })
     }
 
-    /// Return each point and its destination, in group and point order.
+    /// Return each point and its destination, in no particular order.
     pub fn routes(&self) -> impl Iterator<Item = (I, ListId)> + '_ {
         routes(&self.groups)
     }
 
     /// Return each destination and the number of points bound for it, in [`ListId`] order. An
     /// empty group adds no destination.
-    pub fn arrivals(&self) -> impl ExactSizeIterator<Item = (ListId, usize)> + '_ {
-        self.arrivals.iter().map(|(&list, &count)| (list, count))
+    pub fn arrivals_by_list(&self) -> impl ExactSizeIterator<Item = (ListId, usize)> + '_ {
+        self.arrivals_by_list
+            .iter()
+            .map(|(&list, &count)| (list, count))
     }
 }
 
-/// Return each point in `groups` and its destination, in group and point order.
+/// Return each point in `groups` and its destination.
 fn routes<I: Copy>(groups: &[MovesTo<I>]) -> impl Iterator<Item = (I, ListId)> + '_ {
     groups
         .iter()
@@ -164,14 +173,14 @@ fn count_arrivals<I: Id>(
     routes: impl Iterator<Item = (I, ListId)>,
 ) -> Result<BTreeMap<ListId, usize>, RepeatedPoint<I>> {
     let mut seen = HashSet::with_capacity(routes.size_hint().0);
-    let mut arrivals = BTreeMap::new();
+    let mut arrivals_by_list = BTreeMap::new();
     for (id, to) in routes {
         if !seen.insert(id) {
             return Err(RepeatedPoint(id));
         }
-        *arrivals.entry(to).or_default() += 1;
+        *arrivals_by_list.entry(to).or_default() += 1;
     }
-    Ok(arrivals)
+    Ok(arrivals_by_list)
 }
 
 #[cfg(test)]
@@ -204,7 +213,10 @@ mod tests {
         let destinations = [high, low, high];
         let ids = [4u32, 9, 6];
         let batch = RoutedBatch::try_new(&ids, rows, &destinations).unwrap();
-        assert_eq!(batch.arrivals().collect::<Vec<_>>(), [(low, 1), (high, 2)]);
+        assert_eq!(
+            batch.arrivals_by_list().collect::<Vec<_>>(),
+            [(low, 1), (high, 2)]
+        );
 
         let ids = [4u32, 9, 4];
         assert_matches!(
@@ -227,9 +239,13 @@ mod tests {
             group(high, &[6]),
         ])
         .unwrap();
-        assert_eq!(moves.arrivals().collect::<Vec<_>>(), [(low, 1), (high, 2)]);
-        let routes = [(4u32, high), (9, low), (6, high)];
-        assert_eq!(moves.routes().collect::<Vec<_>>(), routes);
+        assert_eq!(
+            moves.arrivals_by_list().collect::<Vec<_>>(),
+            [(low, 1), (high, 2)]
+        );
+        let mut routes: Vec<_> = moves.routes().collect();
+        routes.sort_unstable();
+        assert_eq!(routes, [(4u32, high), (6, high), (9, low)]);
 
         assert_matches!(
             Moves::try_new(vec![group(high, &[4]), group(low, &[9, 4])]),

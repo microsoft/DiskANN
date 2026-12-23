@@ -55,8 +55,7 @@ const C: ListId = ListId::new(200);
 /// One pass through every operation:
 ///
 /// 1. Insert into two of three lists.
-/// 2. Move points, including a list's first member, whose place its last member takes before
-///    moving too, and a same-list no-op.
+/// 2. Move points, including a list's first and last members, and a same-list no-op.
 /// 3. Delete a batch that repeats an ID and empties a list, then retire that list.
 /// 4. Reject inserts that repeat a live ID or target a retired list.
 /// 5. Retry: reinsert a deleted ID with a new row, and insert another ID.

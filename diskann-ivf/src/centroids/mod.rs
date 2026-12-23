@@ -10,7 +10,7 @@ mod flat;
 use diskann::error::StandardError;
 use diskann_utils::views::rowmajor;
 
-pub use flat::{Flat, FlatChange, FlatError};
+pub use flat::{AddChange, Flat, FlatError, RetireChange};
 
 use crate::{clustering::Centers, ListId, Parallelism};
 
@@ -33,8 +33,13 @@ pub trait Router {
     /// Errors from the router's operations.
     type Error: StandardError;
 
-    /// The change prepared by [`Self::add`] and [`Self::retire`].
-    type Change<'a>: Change
+    /// The change prepared by [`Self::add`].
+    type AddChange<'a>: Change
+    where
+        Self: 'a;
+
+    /// The change prepared by [`Self::retire`].
+    type RetireChange<'a>: Change
     where
         Self: 'a;
 
@@ -58,14 +63,14 @@ pub trait Router {
     ///
     /// Returns an error if `center` is not as wide as the centroids, no list IDs are left, or
     /// space for the list cannot be reserved.
-    fn add(&mut self, center: &[f32]) -> Result<Self::Change<'_>, Self::Error>;
+    fn add(&mut self, center: &[f32]) -> Result<Self::AddChange<'_>, Self::Error>;
 
     /// Prepare to retire the live list `id`.
     ///
     /// # Errors
     ///
     /// Returns an error if `id` is not live.
-    fn retire(&mut self, id: ListId) -> Result<Self::Change<'_>, Self::Error>;
+    fn retire(&mut self, id: ListId) -> Result<Self::RetireChange<'_>, Self::Error>;
 
     /// Return up to `count` live lists nearest to the centroid of `anchor`, nearest first, among
     /// those for which `eligible` returns `true`. `anchor` is never included.

@@ -18,7 +18,7 @@ use super::{BatchError, Candidates, IVFIndex};
 use crate::{
     centroids::{Assign, Router},
     clustering::Centers,
-    lists::{AssignList, Fit, Moves, MovesTo, RoutedBatch},
+    lists::{AssignList, Fit, ListError, Moves, MovesTo, RoutedBatch},
     ListId, Parallelism,
 };
 
@@ -62,7 +62,11 @@ where
             .and_then(|destinations| {
                 let batch = RoutedBatch::try_new(ids, rows, &destinations)?;
                 self.lists.insert(&batch)?;
-                Ok(batch.arrivals().map(|(list, _)| list).collect::<Vec<_>>())
+
+                Ok(batch
+                    .arrivals_by_list()
+                    .map(|(list, _)| list)
+                    .collect::<Vec<_>>())
             })
             .map_err(BatchError::rejected::<L::Id>)?;
 
@@ -102,19 +106,17 @@ where
 
     /// Open a list per child, move each member to its child, and retire the parent. If a child
     /// can't open or the members can't move, retire the children opened so far, so that the split
-    /// changes nothing.
+    /// changes nothing. If the lists report broken bookkeeping, return that error at once.
     fn commit_split(&mut self, plan: SplitPlan<L::Id>) -> ANNResult<Vec<ListId>> {
         let mut children = Vec::new();
         if let Err(err) = self.open_children(plan.children, plan.members, &mut children) {
-            // Nothing moved into the children unless the lists broke, so retire the empty ones.
+            // Broken lists must be discarded, not cleaned up, and a failed cleanup would hide them.
+            if let Some(ListError::Inconsistent(_)) = err.downcast_ref::<ListError<L::Id>>() {
+                return Err(err);
+            }
+            // After any other error, nothing has moved, so the children are still empty.
             for &child in &children {
-                if self
-                    .lists
-                    .members(child)
-                    .is_some_and(|members| members.is_empty())
-                {
-                    self.retire_pair(child)?;
-                }
+                self.retire_pair(child)?;
             }
             return Err(err);
         }

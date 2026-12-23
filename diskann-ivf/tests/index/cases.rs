@@ -135,15 +135,25 @@ fn a_failed_split_keeps_its_parent() {
     assert_eq!(h.members(parent), None);
 }
 
-/// A list at 0 fills, but moving its points into its children reports broken bookkeeping.
+/// A list at 0 fills, but moving its points into its children fails, and so does retiring those
+/// children. Whichever failure reports broken bookkeeping, the other doesn't hide it.
 #[test]
 fn broken_bookkeeping_is_reported() {
-    let fault = Arc::<Fault>::default();
-    let lists = Faulty::new(packed(), fault.clone());
-    let mut h = splitting(lists, &[0.0], None, "broken bookkeeping");
-
-    fault.arm_inconsistent(Call::Reassign);
-    h.insert_broken(&[1, 2, 3, 4], &[-1.0, -0.5, 0.5, 4.0]);
+    let arm_moves_broken = |fault: &Fault| {
+        fault.arm_inconsistent(Call::Reassign);
+        fault.arm(Call::RetireList);
+    };
+    let arm_cleanup_broken = |fault: &Fault| {
+        fault.arm(Call::Reassign);
+        fault.arm_inconsistent(Call::RetireList);
+    };
+    for arm in [arm_moves_broken, arm_cleanup_broken] {
+        let fault = Arc::<Fault>::default();
+        let lists = Faulty::new(packed(), fault.clone());
+        let mut h = splitting(lists, &[0.0], None, "broken bookkeeping");
+        arm(&fault);
+        h.insert_broken(&[1, 2, 3, 4], &[-1.0, -0.5, 0.5, 4.0]);
+    }
 }
 
 /// Lists start at 0, 10 and 20. Deleting two of list 1's three points leaves it underfull. Its
