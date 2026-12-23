@@ -82,23 +82,12 @@
 //!
 //! When the "sync" feature is enabled, the [`sync`] module provides a synchronous version
 //! of this interface while sharing similar setup and result aggregation.
-//!
-//! # Built-In Runners
-//!
-//! ## Graph Index
-//!
-//! * [`graph::SingleInsert`] - A builder for inserting items into a [`diskann::graph::compat::DiskANNIndex`]
-//!   using [`diskann::graph::compat::DiskANNIndex::insert`].
-//!
-//! * [`graph::MultiInsert`] - A builder for inserting items into a [`diskann::graph::compat::DiskANNIndex`]
-//!   using [`diskann::graph::compat::DiskANNIndex::multi_insert`].
 
 mod api;
 pub use api::{
     AsProgress, BatchResult, Build, BuildResults, Parallelism, Progress, build, build_tracked,
 };
 
-pub mod graph;
 pub mod ids;
 
 #[cfg(feature = "sync")]

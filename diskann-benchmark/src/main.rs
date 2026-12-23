@@ -143,7 +143,7 @@ mod tests {
     use diskann_benchmark_runner::{app::Commands, output::Memory, testing::run_example};
     use diskann_utils::assert_contains;
 
-    #[cfg(any(feature = "disk-index", feature = "bftree"))]
+    #[cfg(feature = "disk-index")]
     fn load_from_file<T>(path: &std::path::Path) -> T
     where
         T: for<'a> serde::Deserialize<'a>,
@@ -153,7 +153,7 @@ mod tests {
         serde_json::from_reader(reader).unwrap()
     }
 
-    #[cfg(any(feature = "disk-index", feature = "bftree"))]
+    #[cfg(feature = "disk-index")]
     fn value_from_file(path: &std::path::Path) -> serde_json::Value {
         load_from_file(path)
     }
@@ -242,106 +242,6 @@ mod tests {
         .unwrap();
 
         assert!(!results.is_empty());
-    }
-
-    ////////////////////////////
-    //     BF-Tree Index      //
-    ////////////////////////////
-
-    #[test]
-    fn graph_index_bftree_integration() {
-        gated_test(
-            &example_directory().join("graph-index-bftree.json"),
-            cfg!(feature = "bftree"),
-            "bftree",
-        );
-    }
-
-    #[test]
-    fn graph_index_bftree_spherical_integration() {
-        gated_test(
-            &example_directory().join("graph-index-bftree-spherical.json"),
-            cfg!(feature = "bftree"),
-            "bftree",
-        );
-    }
-
-    #[test]
-    fn graph_index_bftree_stream_integration() {
-        gated_test(
-            &example_directory().join("graph-index-bftree-stream.json"),
-            cfg!(feature = "bftree"),
-            "bftree",
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "bftree")]
-    fn graph_index_bftree_save_load_roundtrip() {
-        let raw = value_from_file(&example_directory().join("graph-index-bftree.json"));
-        let (_tempdir, save_path) = run_bftree_save_roundtrip(raw);
-
-        // Verify the saved index can be loaded back.
-        use diskann_bftree::{BfTreeProvider, NoStore};
-        use diskann_providers::storage::{FileStorageProvider, LoadWith};
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let _loaded: BfTreeProvider<f32, NoStore> = rt
-            .block_on(<BfTreeProvider<f32, NoStore>>::load_with(
-                &FileStorageProvider,
-                &save_path.to_str().unwrap().to_owned(),
-            ))
-            .expect("saved full-precision bftree index should load back");
-    }
-
-    #[test]
-    #[cfg(feature = "bftree")]
-    fn graph_index_bftree_spherical_save_load_roundtrip() {
-        let raw = value_from_file(&example_directory().join("graph-index-bftree-spherical.json"));
-        let (_tempdir, save_path) = run_bftree_save_roundtrip(raw);
-
-        // Verify the saved index can be loaded back.
-        use diskann_bftree::{quant::QuantVectorProvider, BfTreeProvider};
-        use diskann_providers::storage::{FileStorageProvider, LoadWith};
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let _loaded: BfTreeProvider<f32, QuantVectorProvider> = rt
-            .block_on(<BfTreeProvider<f32, QuantVectorProvider>>::load_with(
-                &FileStorageProvider,
-                &save_path.to_str().unwrap().to_owned(),
-            ))
-            .expect("saved spherical bftree index should load back");
-    }
-
-    /// Run a bftree benchmark with `save_path` injected into the build config.
-    ///
-    /// Returns [`tempfile::TempDir`] to keep the temporary directory alive in the caller's
-    /// context.
-    #[cfg(feature = "bftree")]
-    fn run_bftree_save_roundtrip(
-        mut raw: serde_json::Value,
-    ) -> (tempfile::TempDir, std::path::PathBuf) {
-        let tempdir = tempfile::tempdir().unwrap();
-        let save_prefix = tempdir.path().join("bftree_roundtrip");
-        let save_prefix_str = save_prefix.to_str().unwrap();
-        raw["jobs"][0]["content"]["build"]["save_path"] =
-            serde_json::Value::String(save_prefix_str.to_string());
-
-        // Enable snapshots on each store config so save_with can snapshot the trees.
-        let content = &mut raw["jobs"][0]["content"];
-        for key in ["vector_store_config", "neighbor_store_config"] {
-            if let Some(cfg) = content[key].as_object_mut() {
-                cfg.insert("use_snapshot".into(), serde_json::Value::Bool(true));
-            }
-        }
-        if let Some(cfg) = content.get_mut("quant_store_config") {
-            if let Some(obj) = cfg.as_object_mut() {
-                obj.insert("use_snapshot".into(), serde_json::Value::Bool(true));
-            }
-        }
-
-        dbr::testing::run_value(&registry().unwrap(), &raw, &root_directory()).unwrap();
-        (tempdir, save_prefix)
     }
 
     //---------------//

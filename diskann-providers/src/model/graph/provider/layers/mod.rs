@@ -6,4 +6,3 @@
 //! Layers that can be added to existing accessors.
 
 pub mod betafilter;
-pub use betafilter::BetaFilter;

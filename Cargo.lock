@@ -548,7 +548,6 @@ dependencies = [
  "diskann",
  "diskann-benchmark-core",
  "diskann-benchmark-runner",
- "diskann-bftree",
  "diskann-disk",
  "diskann-inmem",
  "diskann-label-filter",
