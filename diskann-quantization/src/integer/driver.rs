@@ -15,8 +15,12 @@ use super::IntegerGemm;
 pub const MAX_BLOCK_ROWS: usize = 8;
 
 /// A checked matrix product with borrowed rows and prepared columns.
+///
+/// Use [`Gemm::from_codes`] for unsigned logical operands. [`Gemm::new`]
+/// accepts prepacked mixed-sign bytes. Both use the same block traversal
+/// and deliver complete products before any application-specific reduction.
 #[derive(Debug, Clone, Copy)]
-pub struct Gemm<'a, T, L> {
+pub struct Gemm<'a, T = [i8; 4], L = super::gemm::Bytes<'a>> {
     pub(super) rows: rowmajor::Ref<'a, T>,
     pub(super) n: usize,
     pub(super) columns: L,
