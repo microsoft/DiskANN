@@ -19,45 +19,16 @@
 //! product, one leader with a large norm wins every point. These leaves group
 //! points arbitrarily, which can lower recall.
 //!
-//! The partition kernel computes point-to-leader distances and selects the
-//! nearest leaders. This module samples leaders, gathers vectors, and groups the
-//! assignments into children.
-//!
-//! A split assigns its points in stripes. An assignment stripe is a batch of up
-//! to `ASSIGNMENT_STRIPE_POINTS` points that one job gathers as `f32` and ranks
-//! against all leaders of the split. With Rayon, the splits of one level and
-//! the stripes of one split run as parallel jobs.
-//!
-//! Buffer sizes use plain multiplication. The IDs of one split are distinct
-//! dataset rows, so a gathered `rows x dimensions` buffer is not larger than the
-//! dataset. An assignment buffer holds `points x fanout` IDs. The fanout of a
-//! split is below its leader count, which is at most its point count, so with at
-//! most `u32::MAX` points this count fits in a 64-bit `usize`.
+//! This module samples leaders and groups assignments. The kernel ranks
+//! points against the sampled leaders and returns positions in that sample.
+//! Rayon runs the splits of one level and the stripes of each split in parallel.
 
 use crate::{ANNResult, tracked_warn};
-use diskann_utils::{
-    object_pool::{AsPooled, ObjectPool},
-    views::rowmajor::{self, Matrix, MatrixMut},
-};
+use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use rand::{Rng, SeedableRng, prelude::IndexedRandom, rngs::StdRng};
 use rayon::prelude::*;
 
-use super::{
-    PartitionConfig, dataset::inner::Dataset, kernels::Kernels,
-    partition_kernel::PartitionKernelWorkspace, partition_metric::PartitionLeaders,
-    topk::UNASSIGNED,
-};
-
-/// Number of points in one assignment stripe. Short stripes repeat the fixed
-/// cost of a kernel call, and tall stripes overflow the last-level cache once
-/// every worker holds one. The height does not follow the detected cache size,
-/// because a virtual machine reports a last-level cache that other tenants
-/// share.
-#[cfg(not(test))]
-const ASSIGNMENT_STRIPE_POINTS: usize = 256;
-/// Unit tests use short stripes, so a few points fill several stripes and a tail.
-#[cfg(test)]
-const ASSIGNMENT_STRIPE_POINTS: usize = 8;
+use super::{PartitionConfig, kernels::Kernels, topk::UNASSIGNED};
 
 /// A cluster with more than `c_max` points that waits for its split.
 struct Cluster {
@@ -73,31 +44,6 @@ struct ClusterSplit {
     leaves: Vec<Vec<u32>>,
 }
 
-/// Scratch for one assignment stripe: the gathered `f32` points and the kernel
-/// workspace.
-#[derive(Default)]
-struct StripeBuffers {
-    points: rowmajor::Resizable<f32>,
-    kernel_workspace: PartitionKernelWorkspace,
-}
-
-impl AsPooled<()> for StripeBuffers {
-    fn create(_: ()) -> Self {
-        Self::default()
-    }
-
-    fn modify(&mut self, _: ()) {
-        // Keep the largest allocation across leases. `assign_point_stripe` sets
-        // the shape before each read.
-    }
-}
-
-/// Stripe scratch shared by all splits of a build.
-///
-/// `ObjectPool` locks only to give or take back a lease. Numerical work holds the
-/// lease, not the pool lock.
-type StripeBufferPool = ObjectPool<StripeBuffers>;
-
 /// Partition the dataset into leaves.
 ///
 /// A point whose distances to all leaders of a split are not rankable, for
@@ -107,17 +53,16 @@ type StripeBufferPool = ObjectPool<StripeBuffers>;
 /// cluster that is still larger than `c_max` after `max_depth` levels is cut
 /// into equal leaves in point order.
 pub(super) fn partition(
-    data: &dyn Dataset,
+    point_count: usize,
     kernels: &dyn Kernels,
     config: &PartitionConfig,
 ) -> ANNResult<Vec<Vec<u32>>> {
-    let initial_point_ids = (0..data.nrows() as u32).collect();
+    let initial_point_ids = (0..point_count as u32).collect();
     let c_max = config.c_max.get();
-    if data.nrows() <= c_max {
+    if point_count <= c_max {
         return Ok(vec![initial_point_ids]);
     }
 
-    let stripe_buffers = StripeBufferPool::new((), 0, None);
     let mut leaves = Vec::new();
     let mut pending = vec![Cluster {
         point_ids: initial_point_ids,
@@ -131,7 +76,7 @@ pub(super) fn partition(
         // Indexed parallel collection keeps the parent order.
         let splits: ANNResult<Vec<_>> = pending
             .into_par_iter()
-            .map(|cluster| split_cluster(data, kernels, config, fanout, cluster, &stripe_buffers))
+            .map(|cluster| split_cluster(kernels, config, fanout, cluster))
             .collect();
 
         pending = Vec::new();
@@ -157,12 +102,10 @@ pub(super) fn partition(
 
 /// Split one cluster into leaves and clusters for the next level.
 fn split_cluster(
-    data: &dyn Dataset,
     kernels: &dyn Kernels,
     config: &PartitionConfig,
     fanout: usize,
     cluster: Cluster,
-    stripe_buffers: &StripeBufferPool,
 ) -> ANNResult<ClusterSplit> {
     let c_max = config.c_max.get();
     let mut rng = StdRng::seed_from_u64(cluster.seed);
@@ -177,14 +120,7 @@ fn split_cluster(
         vec![cluster.point_ids]
     } else {
         let leaders = sample_leaders(&cluster.point_ids, leader_count, &mut rng);
-        assign_to_leaders(
-            data,
-            kernels,
-            &cluster.point_ids,
-            &leaders,
-            fanout,
-            stripe_buffers,
-        )?
+        assign_to_leaders(kernels, &cluster.point_ids, &leaders, fanout)?
     };
 
     let mut split = ClusterSplit {
@@ -232,63 +168,18 @@ fn sampled_leader_count(points: usize, sampling_fraction: f64, max_leaders: usiz
 /// Stripes of points run in parallel. Each child keeps the input order of its
 /// points, so the next split samples the same leaders for any thread count.
 fn assign_to_leaders(
-    data: &dyn Dataset,
     kernels: &dyn Kernels,
     point_ids: &[u32],
     leader_ids: &[u32],
     fanout: usize,
-    stripe_buffers: &StripeBufferPool,
 ) -> ANNResult<Vec<Vec<u32>>> {
-    let mut leader_values =
-        rowmajor::Owned::from_element(leader_ids.len(), data.dimensions(), 0.0f32);
-    data.gather(leader_ids, leader_values.as_view_mut())?;
-
-    let leaders = kernels.create_leaders(leader_values.as_view());
-    let leader_count = leaders.leader_count();
-
-    let mut assignments = rowmajor::Owned::from_element(point_ids.len(), fanout, 0u32);
-    // A lease for each stripe takes one lock, which costs far less than the
-    // GEMM and ranking of the stripe.
-    assignments
-        .par_window_iter_mut(ASSIGNMENT_STRIPE_POINTS)
-        .zip(point_ids.par_chunks(ASSIGNMENT_STRIPE_POINTS))
-        .try_for_each(|(stripe_assignments, stripe_ids)| {
-            assign_point_stripe(
-                data,
-                stripe_ids,
-                kernels,
-                &leaders,
-                &mut stripe_buffers.get_ref(()),
-                stripe_assignments,
-            )
-        })?;
-
+    let mut assignments = rowmajor::Owned::try_from_element(point_ids.len(), fanout, UNASSIGNED)?;
+    kernels.assign_leaders(point_ids, leader_ids, assignments.as_view_mut())?;
     Ok(group_by_leader(
         point_ids,
         assignments.as_view(),
-        leader_count,
+        leader_ids.len(),
     ))
-}
-
-/// Gather one stripe of points as `f32` and write the leader columns of the
-/// nearest leaders of each point to its row of `assignments`, one per column.
-#[inline]
-fn assign_point_stripe(
-    data: &dyn Dataset,
-    point_ids: &[u32],
-    kernels: &dyn Kernels,
-    leaders: &PartitionLeaders<'_>,
-    buffers: &mut StripeBuffers,
-    assignments: rowmajor::Mut<'_, u32>,
-) -> ANNResult<()> {
-    buffers.points.resize(point_ids.len(), data.dimensions())?;
-    data.gather(point_ids, buffers.points.as_view_mut())?;
-    kernels.assign_leaders(
-        buffers.points.as_view(),
-        leaders,
-        assignments,
-        &mut buffers.kernel_workspace,
-    )
 }
 
 /// Group the points by assigned leader. Unassigned slots join no child.
@@ -321,14 +212,11 @@ fn group_by_leader(
 mod tests {
     use super::*;
     use crate::graph::pipnn::{
-        Builder, Config, Dataset as _, dataset::Rows, kernels, test_support::nz,
+        Builder, Config, Rows,
+        kernels::{self, ASSIGNMENT_STRIPE_POINTS},
+        test_support::nz,
     };
     use diskann_vector::distance::Metric;
-    use std::collections::BTreeSet;
-
-    fn as_set(ids: &[u32]) -> BTreeSet<u32> {
-        ids.iter().copied().collect()
-    }
 
     /// Sort each leaf and then the list of leaves. Neither order is part of the
     /// result. Repeated leaves and points stay, so a comparison still catches
@@ -369,17 +257,8 @@ mod tests {
         leaders: &[u32],
         fanout: usize,
     ) -> Vec<Vec<u32>> {
-        let initial_buffers = 0;
-        let buffers = StripeBufferPool::new((), initial_buffers, None);
-        assign_to_leaders(
-            Rows::new(data, Metric::L2).backend().dataset(),
-            &*kernels::select(Metric::L2),
-            ids,
-            leaders,
-            fanout,
-            &buffers,
-        )
-        .unwrap()
+        let rows = Rows::new(data, Metric::L2);
+        assign_to_leaders(&*kernels::select(&rows), ids, leaders, fanout).unwrap()
     }
 
     /// Split the cluster of `point_ids` with `fanout` in one-dimensional L2
@@ -391,32 +270,19 @@ mod tests {
         fanout: usize,
     ) -> ClusterSplit {
         let dimensions = 1;
-        let initial_buffers = 0;
         let data = rowmajor::Ref::try_from_data(x, x.len(), dimensions).unwrap();
         let parent = Cluster {
             point_ids,
             seed: 1290,
         };
-        let buffers = StripeBufferPool::new((), initial_buffers, None);
-        split_cluster(
-            Rows::new(data, Metric::L2).backend().dataset(),
-            &*kernels::select(Metric::L2),
-            config,
-            fanout,
-            parent,
-            &buffers,
-        )
-        .unwrap()
+        let rows = Rows::new(data, Metric::L2);
+        split_cluster(&*kernels::select(&rows), config, fanout, parent).unwrap()
     }
 
     /// Partition `data` under L2.
     fn partition_l2(data: rowmajor::Ref<'_, f32>, config: &PartitionConfig) -> Vec<Vec<u32>> {
-        partition(
-            Rows::new(data, Metric::L2).backend().dataset(),
-            &*kernels::select(Metric::L2),
-            config,
-        )
-        .unwrap()
+        let rows = Rows::new(data, Metric::L2);
+        partition(data.nrows(), &*kernels::select(&rows), config).unwrap()
     }
 
     #[test]
@@ -512,58 +378,6 @@ mod tests {
         let actual = assign_l2(data, &ids, &leaders, fanout);
 
         assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn reused_stripe_buffers_do_not_carry_points() {
-        // x[i] is the one-dimensional vector of point i.
-        let x = [100.0, 0.0, 8.0, 10.0, 2.0];
-        let first_ids = [4, 2, 0, 3, 1];
-        let ids = [0, 3];
-        let leader_x = [0.0, 10.0, 100.0];
-        let dimensions = 1;
-        let fanout = 2;
-        let initial_assignment = 0;
-        let rows = Rows::new(
-            rowmajor::Ref::try_from_data(x.as_slice(), x.len(), dimensions).unwrap(),
-            Metric::L2,
-        );
-        let backend = rows.backend();
-        let data = backend.dataset();
-        let kernels = kernels::select(Metric::L2);
-        let leaders = kernels.create_leaders(
-            rowmajor::Ref::try_from_data(leader_x.as_slice(), leader_x.len(), dimensions).unwrap(),
-        );
-        let mut buffers = StripeBuffers::default();
-        let mut first_assignments =
-            rowmajor::Owned::from_element(first_ids.len(), fanout, initial_assignment);
-        let mut assignments = rowmajor::Owned::from_element(ids.len(), fanout, initial_assignment);
-        // The first stripe grows the buffers with points at 2 and 8 first.
-        // The smaller stripe uses points at 100 and 10, so its first leader set
-        // is {1, 2}, not the stale prefix's {0, 1}.
-        let expected = vec![BTreeSet::from([1, 2]), BTreeSet::from([0, 1])];
-
-        assign_point_stripe(
-            data,
-            &first_ids,
-            &*kernels,
-            &leaders,
-            &mut buffers,
-            first_assignments.as_view_mut(),
-        )
-        .unwrap();
-        assign_point_stripe(
-            data,
-            &ids,
-            &*kernels,
-            &leaders,
-            &mut buffers,
-            assignments.as_view_mut(),
-        )
-        .unwrap();
-
-        let actual: Vec<_> = assignments.rows().map(as_set).collect();
-        assert_eq!(actual, expected, "points {ids:?}");
     }
 
     #[test]

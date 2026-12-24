@@ -5,20 +5,16 @@
 
 //! Rows of a PiPNN build.
 //!
-//! Users describe their rows with the public [`Dataset`] trait. The build steps
-//! read them through `inner::Dataset`, which a [`Backend`] holds as one trait
-//! object, so the steps compile once for every row type. One call gathers a
-//! whole stripe or leaf, so the dynamic dispatch costs nothing measurable next
-//! to the conversion.
-//!
-//! The public trait describes the build by its [`Metric`]. The inner trait
-//! hands out what the metric selects instead: the kernels and the occlusion
-//! rule of final pruning. A future backend that no `Metric` variant describes
-//! can construct a `Backend` from its own inner implementation, without a new
-//! `Metric` variant.
+//! The public [`Dataset`] supplies coordinates and pair distances. Its backend
+//! selects the operations that use them. Graph construction passes point IDs
+//! to these operations and does not depend on the coordinate type.
 
 use std::fmt::Debug;
 
+use super::{
+    DatasetError,
+    kernels::{self, Kernels},
+};
 use crate::ANNResult;
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use diskann_vector::{
@@ -44,7 +40,8 @@ pub trait Dataset: Debug + Sync {
     /// Number of `f32` values in each row that [`Dataset::gather`] writes.
     fn dimensions(&self) -> usize;
 
-    /// Metric of the search that the graph is built for.
+    /// The metric used by [`Self::distance`] on the gathered coordinates.
+    /// Report `CosineNormalized` only when these coordinates have unit norm.
     fn metric(&self) -> Metric;
 
     /// Write rows `ids` as `f32` values, one row of `output` for each ID.
@@ -70,13 +67,14 @@ pub trait Dataset: Debug + Sync {
 
     /// Prepare the dataset for [`build_graph`](super::build_graph).
     fn backend(&self) -> Backend<'_> {
-        Backend::new(self)
+        Backend::new(Borrowed(self))
     }
 }
 
 /// Types that [`build_graph`](super::build_graph) builds from.
 ///
-/// A reference to any [`Dataset`] implements it, and so does a [`Backend`].
+/// Pass a [`Dataset`] reference, a [`Backend`], or a `QuantizedRows`
+/// reference with the `pipnn-quantized` feature.
 pub trait IntoBackend<'a> {
     /// Prepare the rows for [`build_graph`](super::build_graph).
     fn into_backend(self) -> Backend<'a>;
@@ -97,91 +95,79 @@ impl<'a> IntoBackend<'a> for Backend<'a> {
     }
 }
 
-/// A [`Dataset`] prepared for [`build_graph`](super::build_graph).
+/// Rows prepared for [`build_graph`](super::build_graph).
 ///
-/// Create it with [`Dataset::backend`].
+/// Create this with [`Dataset::backend`] or from validated quantized rows.
 #[derive(Debug)]
 pub struct Backend<'a> {
-    inner: Box<dyn inner::Dataset + 'a>,
+    pub(super) input: Box<dyn BuildInput + 'a>,
 }
 
 impl<'a> Backend<'a> {
-    fn new<D>(data: &'a D) -> Self
-    where
-        D: Dataset + ?Sized,
-    {
+    pub(super) fn new(input: impl BuildInput + 'a) -> Self {
         Self {
-            inner: Box::new(inner::Super(data)),
+            input: Box::new(input),
         }
-    }
-
-    /// The rows as the build steps read them.
-    pub(super) fn dataset(&self) -> &(dyn inner::Dataset + 'a) {
-        &*self.inner
     }
 }
 
-pub(super) mod inner {
-    use std::fmt::Debug;
+/// The build schedules point IDs. The input supplies ranking and pruning
+/// operations, not a metric that the scheduler must interpret.
+pub(super) trait BuildInput: Debug + Sync {
+    /// Check the ID range and dimensions before allocating graph storage.
+    fn point_count(&self) -> ANNResult<usize>;
+    fn kernels(&self) -> Box<dyn Kernels + '_>;
+}
 
-    use crate::{ANNResult, graph::config::PruneKind};
-    use diskann_utils::views::rowmajor;
+// A Dataset may itself be unsized. Box its reference, not the rows, so
+// Dataset::backend also works on a trait object without a Self: Sized bound.
+#[derive(Debug)]
+struct Borrowed<'a, D: ?Sized>(&'a D);
 
-    use super::super::kernels::{self, Kernels};
-
-    /// The rows of a build as the build steps read them.
-    ///
-    /// The methods mirror [`super::Dataset`], except that the metric is
-    /// replaced by the parts of the build that it selects.
-    pub(in crate::graph::pipnn) trait Dataset: Debug + Sync {
-        fn nrows(&self) -> usize;
-
-        fn dimensions(&self) -> usize;
-
-        /// See [`super::Dataset::gather`].
-        fn gather(&self, ids: &[u32], output: rowmajor::Mut<'_, f32>) -> ANNResult<()>;
-
-        /// See [`super::Dataset::distance`].
-        fn distance(&self, source: u32, target: u32) -> f32;
-
-        /// Occlusion rule of final pruning.
-        fn prune_kind(&self) -> PruneKind;
-
-        /// Partition and leaf kernels for the running CPU.
-        fn kernels(&self) -> Box<dyn Kernels>;
+impl<D: Dataset + ?Sized> BuildInput for Borrowed<'_, D> {
+    fn point_count(&self) -> ANNResult<usize> {
+        let count = self.0.nrows();
+        if count == 0 {
+            return Err(DatasetError::NoPoints.into());
+        }
+        if self.0.dimensions() == 0 {
+            return Err(DatasetError::NoDimensions.into());
+        }
+        if count > u32::MAX as usize {
+            return Err(DatasetError::TooManyPoints(count).into());
+        }
+        Ok(count)
     }
 
-    /// Bridges a public [`super::Dataset`] into [`Dataset`].
-    #[derive(Debug)]
-    pub(super) struct Super<'a, D: ?Sized>(pub(super) &'a D);
+    fn kernels(&self) -> Box<dyn Kernels + '_> {
+        kernels::select(self)
+    }
+}
 
-    impl<D> Dataset for Super<'_, D>
-    where
-        D: super::Dataset + ?Sized,
-    {
-        fn nrows(&self) -> usize {
-            self.0.nrows()
-        }
+impl<D: Dataset + ?Sized> Dataset for Borrowed<'_, D> {
+    fn nrows(&self) -> usize {
+        self.0.nrows()
+    }
 
-        fn dimensions(&self) -> usize {
-            self.0.dimensions()
-        }
+    fn dimensions(&self) -> usize {
+        self.0.dimensions()
+    }
 
-        fn gather(&self, ids: &[u32], output: rowmajor::Mut<'_, f32>) -> ANNResult<()> {
-            self.0.gather(ids, output)
-        }
+    fn gather(&self, ids: &[u32], output: rowmajor::Mut<'_, f32>) -> ANNResult<()> {
+        self.0.gather(ids, output)
+    }
 
-        fn distance(&self, source: u32, target: u32) -> f32 {
-            self.0.distance(source, target)
-        }
+    fn distance(&self, source: u32, target: u32) -> f32 {
+        self.0.distance(source, target)
+    }
 
-        fn prune_kind(&self) -> PruneKind {
-            PruneKind::from_metric(self.0.metric())
-        }
+    fn metric(&self) -> Metric {
+        self.0.metric()
+    }
 
-        fn kernels(&self) -> Box<dyn Kernels> {
-            kernels::select(self.0.metric())
-        }
+    // Do not wrap this adapter again when called through a dataset object.
+    fn backend(&self) -> Backend<'_> {
+        self.0.backend()
     }
 }
 
@@ -190,6 +176,10 @@ pub(super) mod inner {
 /// Non-scalar or compressed representations should implement [`Dataset`]
 /// directly with upfront layout validation.
 pub trait Element: Copy + Debug + DistanceProvider<Self> + Send + Sync + 'static {
+    /// Whether [`DistanceProvider`] uses the unit-norm shortcut for this type.
+    /// For integer coordinates, search computes ordinary cosine instead.
+    const SUPPORTS_NORMALIZED_COSINE: bool = true;
+
     /// Convert rows `ids` from `data` into `f32`, writing one row into `output` for each ID.
     fn gather(data: rowmajor::Ref<'_, Self>, ids: &[u32], output: rowmajor::Mut<'_, f32>);
 }
@@ -217,12 +207,16 @@ impl Element for f32 {
 }
 
 impl Element for u8 {
+    const SUPPORTS_NORMALIZED_COSINE: bool = false;
+
     fn gather(data: rowmajor::Ref<'_, Self>, ids: &[u32], output: rowmajor::Mut<'_, f32>) {
         gather_into(data, ids, output);
     }
 }
 
 impl Element for i8 {
+    const SUPPORTS_NORMALIZED_COSINE: bool = false;
+
     fn gather(data: rowmajor::Ref<'_, Self>, ids: &[u32], output: rowmajor::Mut<'_, f32>) {
         gather_into(data, ids, output);
     }
@@ -272,7 +266,12 @@ pub struct Rows<'a, T: Element> {
 
 impl<'a, T: Element> Rows<'a, T> {
     /// Use `data` as the rows of a build for search under `metric`.
+    /// As in search, `CosineNormalized` means `Cosine` for `u8` and `i8`.
     pub fn new(data: rowmajor::Ref<'a, T>, metric: Metric) -> Self {
+        let metric = match metric {
+            Metric::CosineNormalized if !T::SUPPORTS_NORMALIZED_COSINE => Metric::Cosine,
+            metric => metric,
+        };
         Self {
             data,
             metric,
@@ -310,6 +309,22 @@ impl<T: Element> Dataset for Rows<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_cosine_ranks_by_angle_even_with_the_normalized_hint() {
+        fn check<T: Element>(values: &[T]) {
+            // From (1, 0), (2, 0) has the same angle but (3, 4) has a larger dot.
+            let data = rowmajor::Ref::try_from_data(values, 3, 2).unwrap();
+            let rows = Rows::new(data, Metric::CosineNormalized);
+            assert_eq!(rows.metric(), Metric::Cosine);
+            assert!(rows.distance(0, 1) < rows.distance(0, 2));
+        }
+        check(&[1_u8, 0, 2, 0, 3, 4]);
+        check(&[1_i8, 0, 2, 0, 3, 4]);
+        let unit = rowmajor::Ref::row_vector(&[1.0_f32, 0.0]);
+        let rows = Rows::new(unit, Metric::CosineNormalized);
+        assert_eq!(rows.metric(), Metric::CosineNormalized);
+    }
 
     #[test]
     fn gathered_rows_follow_requested_ids() {
