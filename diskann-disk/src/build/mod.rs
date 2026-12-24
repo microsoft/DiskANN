@@ -11,5 +11,15 @@
 pub mod builder;
 pub mod configuration;
 
+mod graph_io;
+pub(crate) mod vamana;
+
+#[cfg(feature = "pipnn")]
+pub mod pipnn;
+
+#[cfg(test)]
+mod tests;
+
 // Re-export key types for convenience
-pub use configuration::{QuantizationType, SphericalBits, disk_index_build_parameter};
+pub use builder::DiskIndexBuilder;
+pub use configuration::{QuantizationType, SphericalBits, parameters};

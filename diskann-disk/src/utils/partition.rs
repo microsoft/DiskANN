@@ -14,8 +14,8 @@ use rand::Rng;
 use tracing::info;
 
 use crate::{
-    disk_index_build_parameter::BYTES_IN_GB,
     error::{ErrorKind, diskann_error},
+    parameters::BYTES_IN_GB,
     storage::DiskIndexWriter,
 };
 

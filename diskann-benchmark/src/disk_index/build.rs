@@ -10,11 +10,11 @@ use diskann::{graph::config, utils::VectorRepr};
 use diskann_benchmark_runner::utils::MicroSeconds;
 use diskann_disk::{
     build::{
-        builder::build::DiskIndexBuilder,
         configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
+        DiskIndexBuilder,
     },
     data_model::AdHoc,
-    disk_index_build_parameter::{MemoryBudget, NumPQChunks, DISK_SECTOR_LEN},
+    parameters::{MemoryBudget, NumPQChunks, DISK_SECTOR_LEN},
     storage::DiskIndexWriter,
 };
 use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};

@@ -30,7 +30,7 @@ use tracing::info;
 use crate::{
     QuantizationType, SphericalBits,
     build::configuration::{CommonBuildConfig, VamanaBuildConfig},
-    disk_index_build_parameter::BYTES_IN_GB,
+    parameters::BYTES_IN_GB,
     storage::DiskIndexWriter,
     utils::instrumentation::{BuildMergedVamanaIndexCheckpoint, PerfLogger},
     utils::partition_with_ram_budget,
@@ -71,7 +71,7 @@ fn estimate_build_index_ram_usage(
 }
 
 /// Builds a merged Vamana index from overlapping dataset shards.
-pub(super) struct MergedVamanaIndexBuilder<'a, Data, StorageProvider>
+pub(in crate::build) struct MergedVamanaIndexBuilder<'a, Data, StorageProvider>
 where
     Data: GraphDataType<VectorIdType = u32>,
     StorageProvider: StorageReadProvider + StorageWriteProvider,
@@ -88,7 +88,7 @@ where
     Data: GraphDataType<VectorIdType = u32>,
     StorageProvider: StorageReadProvider<Reader: Send> + StorageWriteProvider + 'static,
 {
-    pub(super) fn new(
+    pub(in crate::build) fn new(
         config: &'a CommonBuildConfig,
         index_writer: &'a DiskIndexWriter,
         storage_provider: &'a StorageProvider,
@@ -102,7 +102,7 @@ where
         }
     }
 
-    pub(super) fn build(
+    pub(in crate::build) fn build(
         mut self,
         vamana: &VamanaBuildConfig,
         metadata: Metadata,
@@ -552,11 +552,11 @@ pub(crate) mod disk_index_builder_tests {
     use super::*;
     use crate::{
         build::{
-            builder::build::DiskIndexBuilder,
+            DiskIndexBuilder,
             configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
         },
         data_model::{CachingStrategy, GraphHeader},
-        disk_index_build_parameter::{MemoryBudget, NumPQChunks},
+        parameters::{MemoryBudget, NumPQChunks},
         search::provider::{
             aligned_file_reader::VirtualAlignedReaderFactory, disk_provider::DiskIndexSearcher,
             disk_vertex_provider_factory::DiskVertexProviderFactory,

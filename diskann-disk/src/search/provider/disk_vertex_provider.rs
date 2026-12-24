@@ -281,11 +281,11 @@ mod disk_vertex_provider_tests {
     use crate::{
         QuantizationType,
         build::{
-            builder::build::DiskIndexBuilder,
+            DiskIndexBuilder,
             configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
         },
         data_model::{CachingStrategy, GraphHeader},
-        disk_index_build_parameter::{DISK_SECTOR_LEN, MemoryBudget, NumPQChunks},
+        parameters::{DISK_SECTOR_LEN, MemoryBudget, NumPQChunks},
         search::provider::aligned_file_reader::VirtualAlignedReaderFactory,
         search::{
             provider::disk_vertex_provider_factory::DiskVertexProviderFactory,

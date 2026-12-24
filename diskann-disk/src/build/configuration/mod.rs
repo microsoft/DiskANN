@@ -4,11 +4,11 @@
  */
 const DEFAULT_DATA_COMPRESSION_CHUNK_VECTOR_COUNT: usize = 25_000;
 
-mod disk_index_build_config;
-pub use disk_index_build_config::{CommonBuildConfig, DiskIndexBuildConfig, VamanaBuildConfig};
+mod build_config;
+pub use build_config::{CommonBuildConfig, DiskIndexBuildConfig, VamanaBuildConfig};
 
-pub mod disk_index_build_parameter;
-pub use disk_index_build_parameter::{MemoryBudget, NumPQChunks};
+pub mod parameters;
+pub use parameters::{MemoryBudget, NumPQChunks};
 
-pub mod quantization_types;
-pub use quantization_types::{QuantizationType, SphericalBits};
+pub mod quantization;
+pub use quantization::{QuantizationType, SphericalBits};
