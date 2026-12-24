@@ -11,10 +11,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use diskann::HasId;
-use diskann_ivf::{
+use diskann::{ANNResult, HasId};
+
+use crate::{
     clustering::{Centers, KMeans},
-    lists::{AssignList, Fit, ListError, Moves, Postings, RoutedBatch},
+    lists::{AssignList, Fit, Moves, Postings, RoutedBatch},
     ListId,
 };
 
@@ -24,36 +25,25 @@ pub(crate) enum Call {
     Fit,
     AssignList,
     Reassign,
-    RetireList,
 }
 
-/// The calls that fail next, and whether each reports broken bookkeeping rather than a storage
-/// failure. Shared with the test because the index lends out its lists only immutably.
+/// The calls that fail next. Shared with the test because the index lends out its lists only
+/// immutably.
 #[derive(Debug, Default)]
-pub(crate) struct Fault(Mutex<Vec<(Call, bool)>>);
+pub(crate) struct Fault(Mutex<Vec<Call>>);
 
 impl Fault {
-    /// Fail the next `call`, once, as a storage failure.
+    /// Fail the next `call`, once.
     pub(crate) fn arm(&self, call: Call) {
-        self.0.lock().unwrap().push((call, false));
+        self.0.lock().unwrap().push(call);
     }
 
-    /// Fail the next `call`, once, as broken bookkeeping.
-    pub(crate) fn arm_inconsistent(&self, call: Call) {
-        self.0.lock().unwrap().push((call, true));
-    }
-
-    fn check<I: Default>(&self, call: Call) -> Result<(), ListError<I>> {
+    fn check(&self, call: Call) -> Result<(), Injected> {
         let mut armed = self.0.lock().unwrap();
-        let Some(next) = armed.iter().position(|&(next, _)| next == call) else {
-            return Ok(());
-        };
-        let (_, inconsistent) = armed.remove(next);
-        Err(if inconsistent {
-            ListError::Inconsistent(I::default())
-        } else {
-            ListError::Storage(Injected(call).into())
-        })
+        match armed.iter().position(|&next| next == call) {
+            Some(next) => Err(Injected(armed.remove(next))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -66,7 +56,9 @@ diskann::convert_error!(Injected);
 /// `inner`, except that each call armed in `fault` fails once.
 #[derive(Debug)]
 pub(crate) struct Faulty<L> {
+    /// The lists that handle every call that doesn't fail.
     inner: L,
+    /// The calls that fail next.
     fault: Arc<Fault>,
 }
 
@@ -99,45 +91,37 @@ impl<L: Postings> Postings for Faulty<L> {
         self.inner.list_of(id)
     }
 
-    fn create_list(&mut self, list: ListId) -> Result<(), ListError<L::Id>> {
+    fn create_list(&mut self, list: ListId) -> ANNResult<()> {
         self.inner.create_list(list)
     }
 
-    fn retire_list(&mut self, list: ListId) -> Result<(), ListError<L::Id>> {
-        self.fault.check(Call::RetireList)?;
+    fn retire_list(&mut self, list: ListId) -> ANNResult<()> {
         self.inner.retire_list(list)
     }
 
-    fn insert(
-        &mut self,
-        batch: &RoutedBatch<'_, L::Id, L::Element>,
-    ) -> Result<(), ListError<L::Id>> {
+    fn insert(&mut self, batch: &RoutedBatch<'_, L::Id, L::Element>) -> ANNResult<()> {
         self.inner.insert(batch)
     }
 
-    fn reassign(&mut self, moves: &Moves<L::Id>) -> Result<(), ListError<L::Id>> {
+    fn reassign(&mut self, moves: &Moves<L::Id>) -> ANNResult<()> {
         self.fault.check(Call::Reassign)?;
         self.inner.reassign(moves)
     }
 
-    fn delete(&mut self, ids: &[L::Id]) -> Result<Vec<ListId>, ListError<L::Id>> {
+    fn delete(&mut self, ids: &[L::Id]) -> ANNResult<Vec<ListId>> {
         self.inner.delete(ids)
     }
 }
 
 impl<L: Fit> Fit for Faulty<L> {
-    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError<L::Id>> {
+    fn fit(&self, list: ListId, kmeans: &KMeans) -> ANNResult<Centers> {
         self.fault.check(Call::Fit)?;
         self.inner.fit(list, kmeans)
     }
 }
 
 impl<L: AssignList> AssignList for Faulty<L> {
-    fn assign_list(
-        &self,
-        list: ListId,
-        centers: &Centers,
-    ) -> Result<Vec<Vec<L::Id>>, ListError<L::Id>> {
+    fn assign_list(&self, list: ListId, centers: &Centers) -> ANNResult<Vec<Vec<L::Id>>> {
         self.fault.check(Call::AssignList)?;
         self.inner.assign_list(list, centers)
     }

@@ -6,20 +6,19 @@
 //! Drives posting lists alongside an independent model of their expected state.
 
 use std::{
-    assert_matches,
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
 };
 
-use diskann_ivf::{
-    clustering::{Centers, KMeans},
-    lists::{AssignList, Fit, ListError, Moves, MovesTo, Postings, RoutedBatch},
-    ListId,
-};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use rand::{rngs::StdRng, SeedableRng};
 
-use crate::common::{self, point_ids, Element, Steps, TestId};
+use crate::{
+    clustering::{Centers, KMeans},
+    lists::{AssignList, Fit, Moves, MovesTo, Postings, RoutedBatch},
+    test::{self, point_ids, Element, Steps, TestId},
+    ListId,
+};
 
 /// The expected state of posting lists, kept independently of them.
 ///
@@ -31,7 +30,9 @@ struct Reference<I, T> {
     lists: BTreeMap<ListId, BTreeSet<I>>,
     /// The list and inserted row of each live point.
     points: BTreeMap<I, (ListId, Vec<T>)>,
+    /// Lists that were live and are now retired.
     retired: BTreeSet<ListId>,
+    /// Points that were live and are now deleted.
     deleted: BTreeSet<I>,
 }
 
@@ -109,9 +110,13 @@ pub(crate) fn moves_to<I: TestId>(to: ListId, ids: &[u32]) -> MovesTo<I> {
 /// Rows come from an RNG seeded by the scenario. The checks expect each row to read back
 /// exactly, as the plain formats do; a lossy format needs its own expectation.
 pub(crate) struct Harness<L: Postings> {
+    /// The lists under test.
     lists: L,
+    /// What the lists should hold.
     reference: Reference<L::Id, L::Element>,
+    /// The source of rows and choices.
     rng: StdRng,
+    /// Numbers the steps in assertion messages.
     steps: Steps,
 }
 
@@ -158,7 +163,7 @@ where
     /// `count` rows of elements from the RNG, one after another.
     pub(crate) fn sample_rows(&mut self, count: usize) -> Vec<L::Element> {
         let dim = self.dim();
-        common::sample_rows(&mut self.rng, count, dim)
+        test::sample_rows(&mut self.rng, count, dim)
     }
 
     pub(crate) fn create_lists(&mut self, lists: &[ListId]) {
@@ -189,9 +194,8 @@ where
         let data = self.sample_rows(ids.len());
         let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
         let ids: Vec<L::Id> = point_ids(ids);
-        let batch = RoutedBatch::try_new(&ids, rows, lists).unwrap();
         self.lists
-            .insert(&batch)
+            .insert(&RoutedBatch::new(&ids, rows, lists))
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
         for ((&id, &list), row) in ids.iter().zip(lists).zip(rows.rows()) {
             self.reference.insert(id, list, row.to_vec());
@@ -199,20 +203,9 @@ where
         self.verify(&ctx);
     }
 
-    /// Attempt an insert of new rows that the lists must reject, and return the error.
-    pub(crate) fn insert_rejected(&mut self, ids: &[u32], lists: &[ListId]) -> ListError<L::Id> {
-        let data = self.sample_rows(ids.len());
-        let rows = rowmajor::Ref::try_from_data(data.as_slice(), ids.len(), self.dim()).unwrap();
-        let points: Vec<L::Id> = point_ids(ids);
-        let batch = RoutedBatch::try_new(&points, rows, lists).unwrap();
-        self.rejected(&format!("insert of {ids:?} into {lists:?}"), |l| {
-            l.insert(&batch)
-        })
-    }
-
     pub(crate) fn reassign(&mut self, groups: Vec<MovesTo<L::Id>>) {
         let ctx = self.steps.begin(format_args!("reassign {groups:?}"));
-        let moves = Moves::try_new(groups).unwrap_or_else(|err| panic!("{ctx}: {err}"));
+        let moves = Moves::new(groups);
         self.lists
             .reassign(&moves)
             .unwrap_or_else(|err| panic!("{ctx}: {err}"));
@@ -239,39 +232,9 @@ where
         self.verify(&ctx);
     }
 
-    /// Attempt a call that the lists must reject. Check that it changed nothing, not even the
-    /// order of a list's members, and return its error.
-    pub(crate) fn rejected<T>(
-        &mut self,
-        call: &str,
-        attempt: impl FnOnce(&mut L) -> Result<T, ListError<L::Id>>,
-    ) -> ListError<L::Id> {
-        let ctx = self.steps.begin(format_args!("rejected {call}"));
-        let before = self.snapshot();
-        let Err(err) = attempt(&mut self.lists) else {
-            panic!("{ctx}: the lists accepted the call");
-        };
-        assert_eq!(
-            self.snapshot(),
-            before,
-            "{ctx}: the rejected call changed the lists"
-        );
-        self.verify(&ctx);
-        err
-    }
-
     /// One center at the origin, as wide as the stored rows.
-    pub(crate) fn origin(&self) -> Centers {
+    fn origin(&self) -> Centers {
         Centers::new(rowmajor::Owned::from_element(1, self.dim(), 0.0)).unwrap()
-    }
-
-    /// The members of every live list, in member order.
-    fn snapshot(&self) -> BTreeMap<ListId, Vec<L::Id>> {
-        self.reference
-            .lists
-            .keys()
-            .map(|&list| (list, self.lists.members(list).unwrap_or_default().to_vec()))
-            .collect()
     }
 
     /// Check everything a caller can observe against the reference:
@@ -300,11 +263,6 @@ where
         }
         for &list in &r.retired {
             assert_eq!(l.members(list), None, "{ctx}: {list:?} should be retired");
-            assert_matches!(
-                l.assign_list(list, &self.origin()),
-                Err(ListError::UnknownList(unknown)) if unknown == list,
-                "{ctx}: grouping retired {list:?}"
-            );
         }
 
         for (&id, &(list, _)) in &r.points {

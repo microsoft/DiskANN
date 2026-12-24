@@ -7,28 +7,20 @@
 //! lists.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     num::NonZeroUsize,
 };
 
-use diskann::{error::IntoANNResult, ANNResult};
-use diskann_utils::views::rowmajor;
+use diskann::ANNResult;
+use diskann_utils::views::rowmajor::{self, Matrix};
 
-use super::{BatchError, Candidates, IVFIndex};
+use super::{BatchError, Candidates, IVFIndex, InvalidBatch};
 use crate::{
     centroids::{Assign, Router},
-    clustering::Centers,
-    lists::{AssignList, Fit, ListError, Moves, MovesTo, RoutedBatch},
+    clustering::{Centers, DimensionMismatch},
+    lists::{AssignList, Fit, Moves, MovesTo, RoutedBatch},
     ListId, Parallelism,
 };
-
-/// A split planned from a parent's rows: one child per center, and the members nearest each.
-struct SplitPlan<I> {
-    parent: ListId,
-    children: Centers,
-    /// Group `i` holds the members nearest child `i`.
-    members: Vec<Vec<I>>,
-}
 
 impl<L, C> IVFIndex<L, C>
 where
@@ -43,9 +35,16 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`BatchError::Rejected`], and changes nothing, if the rows cannot be routed or
-    /// inserted. Returns [`BatchError::Unfinished`] if maintenance fails after the points are
-    /// inserted, and [`BatchError::Broken`] if the posting lists report broken bookkeeping.
+    /// Returns [`BatchError::Rejected`], and changes nothing, if:
+    ///
+    /// * `rows` does not hold one row per ID, or is not as wide as the index's rows.
+    /// * An ID repeats or is already live.
+    /// * The rows cannot be routed or stored, for example because memory runs out.
+    ///
+    /// Returns [`BatchError::Unfinished`] if the points are inserted, but a split or reassignment
+    /// then fails. Rows that are not finite, or are too large to measure distances to, are
+    /// accepted, but a list that holds one fails to split; see
+    /// [`KMeans::fit`](crate::KMeans::fit).
     pub fn insert_batch(
         &mut self,
         ids: &[L::Id],
@@ -55,20 +54,36 @@ where
     where
         C: Assign<L::Element>,
     {
-        let touched = self
+        if rows.nrows() != ids.len() {
+            return Err(InvalidBatch::<L::Id>::RowCountMismatch {
+                ids: ids.len(),
+                rows: rows.nrows(),
+            }
+            .into());
+        }
+        DimensionMismatch::check(self.lists.dim().get(), rows.ncols())
+            .map_err(InvalidBatch::<L::Id>::from)?;
+
+        let mut seen = HashSet::with_capacity(ids.len());
+
+        for &id in ids {
+            if !seen.insert(id) {
+                return Err(InvalidBatch::RepeatedPoint(id).into());
+            }
+            if self.lists.list_of(id).is_some() {
+                return Err(InvalidBatch::AlreadyLive(id).into());
+            }
+        }
+
+        let destinations = self
             .centroids
             .assign(rows, parallelism)
-            .into_ann_result()
-            .and_then(|destinations| {
-                let batch = RoutedBatch::try_new(ids, rows, &destinations)?;
-                self.lists.insert(&batch)?;
+            .map_err(BatchError::Rejected)?;
 
-                Ok(batch
-                    .arrivals_by_list()
-                    .map(|(list, _)| list)
-                    .collect::<Vec<_>>())
-            })
-            .map_err(BatchError::rejected::<L::Id>)?;
+        let batch = RoutedBatch::new(ids, rows, &destinations);
+        self.lists.insert(&batch).map_err(BatchError::Rejected)?;
+
+        let touched = batch.arrivals_by_list().map(|(list, _)| list);
 
         let threshold = self.config.split().threshold.get();
         let parents = self.select_lists(touched, |len| len >= threshold);
@@ -78,54 +93,60 @@ where
                 Some(neighbors) => self.reassign(&children, neighbors, parallelism),
                 None => Ok(()),
             })
-            .map_err(BatchError::unfinished::<L::Id>)
+            .map_err(BatchError::Unfinished)
     }
 
-    /// Split each of `parents`, in order, and return the new lists.
+    /// Split each of `parents`, in order, and return the new lists: fit its children, move each of
+    /// its members to the nearest child, and retire it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a split cannot be planned, a child cannot open, or the members cannot
+    /// move. The failing parent keeps its members, and earlier splits stay.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a parent is not live or repeats.
     fn split(&mut self, parents: &[ListId], parallelism: Parallelism) -> ANNResult<Vec<ListId>> {
-        let plans = parallelism.try_map(parents.len(), |i| self.plan_split(parents[i]))?;
+        let plans = parallelism.try_map(parents.len(), |i| -> ANNResult<_> {
+            let centers = self.lists.fit(parents[i], &self.config.split().kmeans)?;
+            let members = self.lists.assign_list(parents[i], &centers)?;
+
+            Ok((centers, members))
+        })?;
 
         let mut children = Vec::new();
-        for plan in plans {
-            children.extend(self.commit_split(plan)?);
-        }
-        Ok(children)
-    }
 
-    /// Fit `parent`'s children and group its members by their nearest child, without changing
-    /// anything.
-    fn plan_split(&self, parent: ListId) -> ANNResult<SplitPlan<L::Id>> {
-        let children = self.lists.fit(parent, &self.config.split().kmeans)?;
-        let members = self.lists.assign_list(parent, &children)?;
-        Ok(SplitPlan {
-            parent,
-            children,
-            members,
-        })
-    }
+        for (&parent, (centers, members)) in parents.iter().zip(plans) {
+            let mut opened = Vec::new();
 
-    /// Open a list per child, move each member to its child, and retire the parent. If a child
-    /// can't open or the members can't move, retire the children opened so far, so that the split
-    /// changes nothing. If the lists report broken bookkeeping, return that error at once.
-    fn commit_split(&mut self, plan: SplitPlan<L::Id>) -> ANNResult<Vec<ListId>> {
-        let mut children = Vec::new();
-        if let Err(err) = self.open_children(plan.children, plan.members, &mut children) {
-            // Broken lists must be discarded, not cleaned up, and a failed cleanup would hide them.
-            if let Some(ListError::Inconsistent(_)) = err.downcast_ref::<ListError<L::Id>>() {
+            if let Err(err) = self.open_children(centers, members, &mut opened) {
+                // Nothing has moved, so the children are still empty.
+                for child in opened {
+                    self.retire_pair(child)?;
+                }
+
                 return Err(err);
             }
-            // After any other error, nothing has moved, so the children are still empty.
-            for &child in &children {
-                self.retire_pair(child)?;
-            }
-            return Err(err);
+
+            self.retire_pair(parent)?;
+            children.extend(opened);
         }
-        self.retire_pair(plan.parent)?;
+
         Ok(children)
     }
 
     /// Open a list per center, recording each in `children`, and move each group of members to
     /// its list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a list cannot open or the members cannot move. No member has moved, and
+    /// `children` holds the lists opened so far, for the caller to retire.
+    ///
+    /// # Preconditions
+    ///
+    /// `members` must hold one group per center. This is not checked.
     fn open_children(
         &mut self,
         centers: Centers,
@@ -138,13 +159,20 @@ where
             moves.push(MovesTo { to: child, points });
             children.push(child);
         }
-        self.lists.reassign(&Moves::try_new(moves)?)?;
-        Ok(())
+        self.lists.reassign(&Moves::new(moves))
     }
 
     /// Let points move between each new child and its `neighbors` nearest lists: a child's
     /// members may move to the lists it chose, and a chosen list's members may move to the
     /// children that chose it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the moves cannot be planned or applied. No point has moved.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a child is not live.
     fn reassign(
         &mut self,
         children: &[ListId],
@@ -154,7 +182,6 @@ where
         let chosen = parallelism.try_map(children.len(), |i| {
             self.centroids
                 .nearest_lists(children[i], neighbors.get(), |_| true)
-                .into_ann_result()
         })?;
 
         // Link each child and each list it chose, in both directions. The sets keep each list's
@@ -177,8 +204,7 @@ where
             .collect();
 
         let plans = parallelism.try_map(candidates.len(), |i| self.plan_moves(&candidates[i]))?;
-        let moves = Moves::try_new(plans.into_iter().flatten().collect())?;
-        self.lists.reassign(&moves)?;
-        Ok(())
+        let moves = Moves::new(plans.into_iter().flatten().collect());
+        self.lists.reassign(&moves)
     }
 }

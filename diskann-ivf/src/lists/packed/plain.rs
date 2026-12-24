@@ -5,15 +5,15 @@
 
 //! List maintenance on plain rows, whose stored units are their coordinates.
 
-use diskann::Id;
+use diskann::{ANNError, ANNResult, Id};
 use diskann_linalg::Transpose;
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use diskann_vector::{norm::FastL2NormSquared, Norm};
 
 use super::Packed;
 use crate::{
-    clustering::{Centers, DimensionMismatch, KMeans},
-    lists::{format::Format, AssignList, Fit, ListError, Plain},
+    clustering::{Centers, KMeans},
+    lists::{format::Format, AssignList, Fit, Plain},
     AsF32, ListId,
 };
 
@@ -23,11 +23,10 @@ where
     I: Id,
     Plain<T>: Format<Unit = T>,
 {
-    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError<I>> {
-        let rows = self.lists.get(list)?.as_matrix()?;
+    fn fit(&self, list: ListId, kmeans: &KMeans) -> ANNResult<Centers> {
+        let rows = self.lists.live(list).as_matrix()?;
         let widened = T::as_f32(rows.as_slice());
-        let rows = rowmajor::Ref::try_from_data(&widened, rows.nrows(), rows.ncols())
-            .map_err(|err| ListError::storage(err.as_static()))?;
+        let rows = rowmajor::Ref::try_from_data(&widened, rows.nrows(), rows.ncols())?;
         Ok(kmeans.fit(rows)?)
     }
 }
@@ -38,14 +37,13 @@ where
     I: Id,
     Plain<T>: Format<Unit = T>,
 {
-    fn assign_list(&self, list: ListId, centers: &Centers) -> Result<Vec<Vec<I>>, ListError<I>> {
-        let list = self.lists.get(list)?;
+    fn assign_list(&self, list: ListId, centers: &Centers) -> ANNResult<Vec<Vec<I>>> {
+        let list = self.lists.live(list);
         let rows = list.as_matrix()?;
         let centers = centers.as_matrix();
-        DimensionMismatch::check(rows.ncols(), centers.ncols())?;
 
-        // `|x - c|^2 = |x|^2 + |c|^2 - 2<x, c>`, and a member's own norm is the same for every
-        // center, so `|c|^2 - 2<x, c>` ranks them. One product computes every `-2<x, c>`.
+        // `|x - c|^2 = |x|^2 + |c|^2 - 2<x, c>`, and `products` holds `-2<x, c>` for each member
+        // and center. `|x|^2` is the same for every center, so it doesn't affect which is nearest.
         let mut products = rowmajor::Owned::try_from_element(rows.nrows(), centers.nrows(), 0.0)?;
 
         diskann_linalg::sgemm(
@@ -60,7 +58,7 @@ where
             None,
             products.as_mut_slice(),
         )
-        .map_err(ListError::storage)?;
+        .map_err(ANNError::new)?;
 
         let norms: Vec<f32> = centers
             .rows()
@@ -81,10 +79,7 @@ where
                     }
                 },
             );
-            groups
-                .get_mut(nearest)
-                .ok_or(ListError::Inconsistent(id))?
-                .push(id);
+            groups[nearest].push(id);
         }
         Ok(groups)
     }
@@ -105,7 +100,7 @@ mod tests {
     /// Small-integer coordinates make every score exact and ties common, so assignment must
     /// agree with direct squared distances, and the first of equally near centers must win.
     #[test]
-    fn members_join_the_first_of_their_nearest_centers() -> Result<(), ListError<u32>> {
+    fn members_join_the_first_of_their_nearest_centers() -> ANNResult<()> {
         let seed = 0x6a09_e667_f3bc_c908;
         let mut rng = StdRng::seed_from_u64(seed);
         let mut sample = |len: usize| -> Vec<f32> {
@@ -120,7 +115,7 @@ mod tests {
             lists.create_list(LIST)?;
             let rows = sample(ids.len() * dim);
             let view = rowmajor::Ref::try_from_data(rows.as_slice(), ids.len(), dim).unwrap();
-            lists.insert(&RoutedBatch::try_new(&ids, view, &destinations).unwrap())?;
+            lists.insert(&RoutedBatch::new(&ids, view, &destinations))?;
 
             for count in [1, 2, 5] {
                 let ctx = format!("seed {seed:#x}, dim {dim}, {count} centers");
@@ -146,14 +141,13 @@ mod tests {
     }
 
     #[test]
-    fn assigning_f16_rows_preserves_center_precision() -> Result<(), ListError<u32>> {
+    fn assigning_f16_rows_preserves_center_precision() -> ANNResult<()> {
         let mut lists = Packed::new(Plain::<f16>::new(NonZeroUsize::MIN));
         lists.create_list(LIST)?;
         let ids = [9u32, 2, 4];
         let rows = [2048.0, 2050.0, 2048.0].map(f16::from_f32);
         let destinations = [LIST; 3];
-        let batch =
-            RoutedBatch::try_new(&ids, rowmajor::Ref::column_vector(&rows), &destinations).unwrap();
+        let batch = RoutedBatch::new(&ids, rowmajor::Ref::column_vector(&rows), &destinations);
         lists.insert(&batch)?;
 
         // All three centers would round to 2048 in f16.

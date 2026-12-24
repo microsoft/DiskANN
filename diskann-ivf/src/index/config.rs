@@ -17,7 +17,9 @@ use crate::clustering::KMeans;
 /// children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
+    /// When and how lists split.
     split: SplitConfig,
+    /// When and how lists merge.
     merge: MergeConfig,
 }
 
@@ -28,16 +30,14 @@ pub struct SplitConfig {
     pub threshold: NonZeroUsize,
     /// Fits the children of a splitting list, one per center.
     pub kmeans: KMeans,
-    /// The number of nearby lists that each new child exchanges points with. With `None`, points
-    /// move only from the parent to its children.
+    /// The number of nearby lists that each new child exchanges points with, if any.
     pub reassign_neighbors: Option<NonZeroUsize>,
 }
 
 /// The merge policy: when a list merges into its neighbors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergeConfig {
-    /// A list that a delete batch touches merges once it holds fewer than this many points; at 1,
-    /// only emptied lists merge.
+    /// A list that a delete batch touches merges once it holds fewer than this many points.
     pub threshold: NonZeroUsize,
     /// The number of nearest surviving lists that its points may move to.
     pub neighbors: NonZeroUsize,
@@ -60,10 +60,15 @@ diskann::convert_error!(ConfigError);
 /// A builder for [`Config`]. Every parameter is required, and [`Self::build`] checks them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Builder {
+    /// See [`SplitConfig::threshold`].
     split_threshold: usize,
+    /// See [`SplitConfig::kmeans`].
     kmeans: KMeans,
+    /// See [`SplitConfig::reassign_neighbors`].
     reassign_neighbors: Option<usize>,
+    /// See [`MergeConfig::threshold`].
     merge_threshold: usize,
+    /// See [`MergeConfig::neighbors`].
     merge_neighbors: usize,
 }
 

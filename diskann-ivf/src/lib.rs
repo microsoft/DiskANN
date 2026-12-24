@@ -5,19 +5,32 @@
 
 //! Online, in-memory inverted-file (IVF) indexing for DiskANN.
 
+#![cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use std::ops::Deref;
 
 use diskann_vector::conversion::CastFromSlice;
 use half::f16;
 
-pub mod centroids;
+// The router and the posting lists trust their caller, so only the index may call them. Export
+// their types for building an index, but not the traits that operate on them.
+mod centroids;
+mod lists;
+
 pub mod clustering;
 mod index;
-pub mod lists;
 mod parallel;
 
+#[cfg(test)]
+mod test;
+
+pub use centroids::Flat;
 pub use clustering::{DimensionMismatch, KMeans};
-pub use index::{config, BatchError, Config, IVFIndex, SeedError};
+pub use index::{config, BatchError, Config, IVFIndex, InvalidBatch, SeedError};
+pub use lists::{Packed, Plain};
 pub use parallel::Parallelism;
 
 /// The identifier of a posting list and its centroid, independent of where either is stored.

@@ -3,7 +3,12 @@
  * Licensed under the MIT license.
  */
 
-//! Test support shared by the integration test targets.
+//! Tests that drive several modules together, sorted by the module they test, and the support that
+//! they share. Tests of a single module are in that module's file.
+
+pub(crate) mod alloc;
+mod index;
+mod lists;
 
 use diskann::Id;
 use half::f16;
@@ -87,7 +92,9 @@ pub(crate) fn point_ids<I: TestId>(numbers: &[u32]) -> Vec<I> {
 
 /// Numbered steps, for assertion messages.
 pub(crate) struct Steps {
+    /// Names the run in assertion messages.
     ctx: String,
+    /// The number of steps so far.
     step: usize,
 }
 
@@ -104,8 +111,8 @@ impl Steps {
     }
 }
 
-/// Invokes `$scenarios!` with every posting-lists configuration, so that each test target runs
-/// its scenarios on all of them. `dim` is the row width of every configuration but the
+/// Invokes `$scenarios!` with every posting-lists configuration, so that each set of
+/// scenarios runs on all of them. `dim` is the row width of every configuration but the
 /// one-dimensional one, and point IDs are `u32` in every configuration but the `u64` one.
 ///
 /// A configuration names everything by its full path, so it builds in whatever module
@@ -113,14 +120,14 @@ impl Steps {
 macro_rules! for_each_lists {
     ($scenarios:ident, dim = $dim:literal) => {
         $scenarios! {
-            packed_f32 => $crate::common::for_each_lists!(@packed f32, u32, $dim),
-            packed_f16 => $crate::common::for_each_lists!(@packed ::half::f16, u32, $dim),
-            packed_f32_dim1 => $crate::common::for_each_lists!(@packed f32, u32, 1),
-            packed_f32_u64 => $crate::common::for_each_lists!(@packed f32, u64, $dim),
+            packed_f32 => $crate::test::for_each_lists!(@packed f32, u32, $dim),
+            packed_f16 => $crate::test::for_each_lists!(@packed ::half::f16, u32, $dim),
+            packed_f32_dim1 => $crate::test::for_each_lists!(@packed f32, u32, 1),
+            packed_f32_u64 => $crate::test::for_each_lists!(@packed f32, u64, $dim),
         }
     };
     (@packed $element:ty, $id:ty, $dim:literal) => {
-        ::diskann_ivf::lists::Packed::<_, $id>::new(::diskann_ivf::lists::Plain::<$element>::new(
+        $crate::lists::Packed::<_, $id>::new($crate::lists::Plain::<$element>::new(
             ::std::num::NonZeroUsize::new($dim).unwrap(),
         ))
     };

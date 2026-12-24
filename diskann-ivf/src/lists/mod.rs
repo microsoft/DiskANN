@@ -10,18 +10,16 @@ mod batch;
 mod format;
 mod packed;
 
-use std::{collections::TryReserveError, num::NonZeroUsize};
+use std::num::NonZeroUsize;
 
-use diskann::{ANNError, HasId, Id};
-use diskann_utils::views::rowmajor::LayoutError;
-use thiserror::Error;
+use diskann::{ANNResult, HasId};
 
-pub use batch::{Moves, MovesTo, RepeatedPoint, RoutedBatch, RoutedBatchError};
+pub use batch::{Moves, MovesTo, RoutedBatch};
 pub use format::Plain;
 pub use packed::Packed;
 
 use crate::{
-    clustering::{Centers, DimensionMismatch, KMeans, KMeansError},
+    clustering::{Centers, KMeans},
     ListId,
 };
 
@@ -29,10 +27,9 @@ use crate::{
 ///
 /// # Contract
 ///
-/// * A call that returns an error changes nothing, except [`ListError::Inconsistent`], which
-///   reports a bug; discard the lists after one.
-/// * A call that adds points or lists reports a failure to reserve space for them as
-///   [`ListError::Reserve`], rather than aborting.
+/// * A call that returns an error changes nothing. Besides the errors listed for it, any call may
+///   fail if the storage behind the lists does.
+/// * A panic is a bug in the caller. Discard the lists after one.
 /// * The caller chooses list IDs; the lists never issue or recycle them.
 /// * Member order is unspecified and may change with any mutation.
 pub trait Postings: HasId {
@@ -55,46 +52,55 @@ pub trait Postings: HasId {
     ///
     /// # Errors
     ///
-    /// Returns [`ListError::ListAlreadyExists`] if `list` is live.
-    fn create_list(&mut self, list: ListId) -> Result<(), ListError<Self::Id>>;
+    /// Returns an error if space for the list cannot be reserved.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `list` is live.
+    fn create_list(&mut self, list: ListId) -> ANNResult<()>;
 
     /// Retire the empty list `list`.
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// Returns [`ListError::UnknownList`] if `list` is not live, and [`ListError::ListNotEmpty`]
-    /// if it holds points.
-    fn retire_list(&mut self, list: ListId) -> Result<(), ListError<Self::Id>>;
+    /// Panics if `list` is not live or holds points.
+    fn retire_list(&mut self, list: ListId) -> ANNResult<()>;
 
     /// Insert each of the batch's points into its destination list.
     ///
     /// # Errors
     ///
-    /// Returns [`ListError::DimensionMismatch`] if the rows are not [`Self::dim`] wide,
-    /// [`ListError::PointAlreadyPresent`] if a point is already live, [`ListError::UnknownList`]
-    /// if a destination is not live, and [`ListError::Storage`] if the storage rejects a row.
-    fn insert(
-        &mut self,
-        batch: &RoutedBatch<'_, Self::Id, Self::Element>,
-    ) -> Result<(), ListError<Self::Id>>;
+    /// Returns an error if space for the points cannot be reserved, or if the storage rejects a
+    /// row.
+    ///
+    /// # Preconditions
+    ///
+    /// No point may be live. Release builds may not check this.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rows are not [`Self::dim`] wide or a destination is not live.
+    fn insert(&mut self, batch: &RoutedBatch<'_, Self::Id, Self::Element>) -> ANNResult<()>;
 
     /// Move each point to its group's destination. Implementations may apply the moves in any
-    /// order. Groups may share a destination, an empty group needs no live destination, and a
-    /// point already at its destination stays.
+    /// order.
     ///
     /// # Errors
     ///
-    /// Returns [`ListError::UnknownPoint`] if a point is not live, and [`ListError::UnknownList`]
-    /// if a destination with points is not live.
-    fn reassign(&mut self, moves: &Moves<Self::Id>) -> Result<(), ListError<Self::Id>>;
+    /// Returns an error if space for the points cannot be reserved.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a point, or the destination of a group with points, is not live.
+    fn reassign(&mut self, moves: &Moves<Self::Id>) -> ANNResult<()>;
 
-    /// Delete the points `ids` and return the distinct lists they left, in [`ListId`] order. A
+    /// Delete the points `ids`, and return the distinct lists they left, in [`ListId`] order. A
     /// repeated ID is deleted once.
     ///
-    /// # Errors
+    /// # Preconditions
     ///
-    /// Returns [`ListError::UnknownPoint`] if an ID is not live.
-    fn delete(&mut self, ids: &[Self::Id]) -> Result<Vec<ListId>, ListError<Self::Id>>;
+    /// Every point must be live. Release builds may not check this.
+    fn delete(&mut self, ids: &[Self::Id]) -> ANNResult<Vec<ListId>>;
 }
 
 /// [`Postings`] that can fit centers to a list's stored rows.
@@ -103,75 +109,29 @@ pub trait Fit: Postings {
     ///
     /// # Errors
     ///
-    /// Returns [`ListError::UnknownList`] if `list` is not live, [`ListError::Fit`] if
-    /// [`KMeans::fit`] fails, or another error if the rows cannot be read.
-    fn fit(&self, list: ListId, kmeans: &KMeans) -> Result<Centers, ListError<Self::Id>>;
+    /// Returns the errors described by [`KMeans::fit`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `list` is not live.
+    fn fit(&self, list: ListId, kmeans: &KMeans) -> ANNResult<Centers>;
 }
 
 /// [`Postings`] that can group a list's members by their nearest center.
 pub trait AssignList: Postings {
-    /// Return one group per center, including empty groups, without moving any point. Each
-    /// member appears in the group of its nearest center by squared L2, in
+    /// Return one group per center, including empty groups, without moving any point.
+    ///
+    /// Each member appears in the group of its nearest center by squared L2, in
     /// [`Postings::members`] order. Of centers at the same computed distance, the first wins.
     /// Computed distances may round differently from a direct squared-L2 computation, for
     /// example when one matrix product computes them all.
     ///
     /// # Errors
     ///
-    /// Returns [`ListError::UnknownList`] if `list` is not live, [`ListError::DimensionMismatch`]
-    /// if `centers` are not [`Postings::dim`] wide, or another error if the rows cannot be read.
-    fn assign_list(
-        &self,
-        list: ListId,
-        centers: &Centers,
-    ) -> Result<Vec<Vec<Self::Id>>, ListError<Self::Id>>;
-}
-
-/// Errors from posting-list storage, fitting, and assignment, for points identified by `I`.
-/// [`Self::Storage`] carries an implementation's own failure.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum ListError<I> {
-    #[error("{0:?} is already live")]
-    ListAlreadyExists(ListId),
-    #[error("unknown list {0:?}")]
-    UnknownList(ListId),
-    #[error("cannot retire nonempty {list:?} ({members} members)")]
-    ListNotEmpty { list: ListId, members: usize },
-    #[error(transparent)]
-    DimensionMismatch(#[from] DimensionMismatch),
-    #[error("point {0} is already live")]
-    PointAlreadyPresent(I),
-    #[error("unknown point {0}")]
-    UnknownPoint(I),
-    #[error("could not reserve space for the lists")]
-    Reserve(#[from] TryReserveError),
-    #[error("a posting-list matrix is too large")]
-    TooLarge(#[from] LayoutError),
-    #[error("could not fit centers to a list")]
-    Fit(#[from] KMeansError),
-    /// The storage behind the lists failed, for example because a row format rejected a row.
-    /// Converting to `ANNError` forwards this error unchanged.
-    #[error("the storage behind the lists failed")]
-    Storage(#[source] ANNError),
-    /// Internal bookkeeping is broken. This is a bug, not bad input; discard the lists.
-    #[error("list bookkeeping is inconsistent for point {0}")]
-    Inconsistent(I),
-}
-
-impl<I> ListError<I> {
-    /// Wrap an implementation's own failure in [`Self::Storage`].
-    fn storage(error: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::Storage(ANNError::new(error))
-    }
-}
-
-impl<I: Id> From<ListError<I>> for ANNError {
-    #[track_caller]
-    fn from(error: ListError<I>) -> Self {
-        match error {
-            ListError::Storage(source) => source,
-            other => Self::new(other),
-        }
-    }
+    /// Returns an error if `centers` are not [`Postings::dim`] wide.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `list` is not live.
+    fn assign_list(&self, list: ListId, centers: &Centers) -> ANNResult<Vec<Vec<Self::Id>>>;
 }

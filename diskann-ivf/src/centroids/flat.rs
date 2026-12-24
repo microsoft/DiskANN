@@ -5,21 +5,15 @@
 
 //! Every live centroid in one dense table, searched exhaustively.
 
-use std::{
-    collections::{HashMap, TryReserveError},
-    num::NonZeroUsize,
-};
+use std::{collections::HashMap, num::NonZeroUsize};
 
-use diskann_linalg::{SgemmError, Transpose};
-use diskann_utils::views::rowmajor::{self, ExpandRowsError, LayoutError, Matrix, MatrixMut};
+use diskann::{ANNError, ANNResult};
+use diskann_linalg::Transpose;
+use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use diskann_vector::{distance::SquaredL2, norm::FastL2NormSquared, Norm, PureDistanceFunction};
-use thiserror::Error;
 
 use super::{Assign, Change, Router};
-use crate::{
-    clustering::{Centers, DimensionMismatch},
-    AsF32, ListId, Parallelism,
-};
+use crate::{clustering::Centers, AsF32, ListId, Parallelism};
 
 /// The number of rows that [`Flat::assign_batch`] routes at a time, which is also the unit of
 /// parallel work in [`Flat::assign`](Assign::assign).
@@ -35,35 +29,8 @@ const ROW_BATCH: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 /// together with a batch of rows, while every row is compared with it.
 const CENTROID_BATCH: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
-/// Errors from [`Flat`]. A rejected call leaves the live centroids unchanged.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum FlatError {
-    #[error(transparent)]
-    DimensionMismatch(#[from] DimensionMismatch),
-    #[error("unknown list {0:?}")]
-    UnknownList(ListId),
-    #[error("no candidate lists")]
-    NoCandidates,
-    #[error("every list ID has been issued")]
-    IdsExhausted,
-    #[error("could not grow the centroid table")]
-    Grow(#[from] ExpandRowsError),
-    #[error("could not reserve space for centroids")]
-    Reserve(#[from] TryReserveError),
-    #[error("too many centroids to gather")]
-    TooLarge(#[from] LayoutError),
-    #[error("could not score rows against the centroids")]
-    Score(#[from] SgemmError),
-    /// Internal bookkeeping is broken. This is a bug, not bad input.
-    #[error("centroid bookkeeping is inconsistent for {0:?}")]
-    Inconsistent(ListId),
-}
-
-diskann::convert_error!(FlatError);
-
-/// A [`Router`] that keeps every live centroid in one dense `f32` table and searches it
-/// exhaustively.
+/// Routes points for an [`IVFIndex`](crate::IVFIndex): keeps the centroid of every live list in one
+/// dense `f32` table, and searches it exhaustively.
 ///
 /// List IDs are issued in increasing order from 0.
 #[derive(Debug)]
@@ -71,9 +38,11 @@ diskann::convert_error!(FlatError);
 pub struct Flat {
     /// Rows `0..row_to_id.len()` are live; the rest are spare.
     values: rowmajor::Resizable<f32>,
+    /// The list whose centroid is in each live row.
     row_to_id: Vec<ListId>,
     /// The squared L2 norm of each live centroid, in row order.
     norms: Vec<f32>,
+    /// The row that holds each live list's centroid.
     id_to_row: HashMap<ListId, usize>,
     /// The ID of the next addition, or `None` once every ID has been issued.
     next_id: Option<ListId>,
@@ -91,13 +60,16 @@ impl Flat {
         }
     }
 
-    /// Return the nearest live list to each of `rows`, which are as wide as the centroids, in row
-    /// order.
+    /// Return the nearest live list to each of `rows`, in row order.
     ///
     /// # Errors
     ///
-    /// Returns [`FlatError::NoCandidates`] if there are rows but no live lists.
-    fn assign_batch<E>(&self, rows: rowmajor::Ref<'_, E>) -> Result<Vec<ListId>, FlatError>
+    /// Returns an error if there are rows but no live lists.
+    ///
+    /// # Preconditions
+    ///
+    /// The rows must be as wide as the centroids. [`Flat::assign`](Assign::assign) checks this.
+    fn assign_batch<E>(&self, rows: rowmajor::Ref<'_, E>) -> ANNResult<Vec<ListId>>
     where
         E: AsF32,
     {
@@ -124,7 +96,8 @@ impl Flat {
                 &centroids.as_slice()[..ids.len() * rows.ncols()],
                 None,
                 products,
-            )?;
+            )
+            .map_err(ANNError::new)?;
 
             for (products, nearest) in products.chunks_exact(ids.len()).zip(&mut nearest) {
                 for ((&id, norm), product) in ids.iter().zip(norms).zip(products.iter()) {
@@ -138,15 +111,22 @@ impl Flat {
 
         nearest
             .into_iter()
-            .map(|nearest| nearest.map(|(_, id)| id).ok_or(FlatError::NoCandidates))
+            .map(|nearest| {
+                nearest
+                    .map(|(_, id)| id)
+                    .ok_or_else(|| ANNError::message("there are no live lists to route rows to"))
+            })
             .collect()
     }
 }
 
 impl Router for Flat {
-    type Error = FlatError;
     type AddChange<'a> = AddChange<'a>;
     type RetireChange<'a> = RetireChange<'a>;
+
+    fn dim(&self) -> usize {
+        self.values.ncols()
+    }
 
     fn get(&self, id: ListId) -> Option<&[f32]> {
         let &row = self.id_to_row.get(&id)?;
@@ -157,32 +137,36 @@ impl Router for Flat {
         self.row_to_id.iter().copied().zip(self.values.rows())
     }
 
-    fn gather(&self, lists: &[ListId]) -> Result<Centers, Self::Error> {
-        let mut values = rowmajor::Owned::try_from_element(lists.len(), self.values.ncols(), 0.0)?;
-        for (&id, row) in lists.iter().zip(values.rows_mut()) {
-            row.copy_from_slice(self.get(id).ok_or(FlatError::UnknownList(id))?);
+    #[expect(clippy::expect_used, reason = "callers gather at least one list")]
+    fn gather(&self, lists: &[ListId]) -> Centers {
+        let mut values = rowmajor::Owned::from_element(lists.len(), self.dim(), 0.0);
+
+        for (id, row) in lists.iter().zip(values.rows_mut()) {
+            row.copy_from_slice(self.values.row(self.id_to_row[id]));
         }
-        Centers::new(values).ok_or(FlatError::NoCandidates)
+
+        Centers::new(values).expect("there are no lists to gather")
     }
 
-    fn add(&mut self, center: &[f32]) -> Result<AddChange<'_>, Self::Error> {
-        DimensionMismatch::check(self.values.ncols(), center.len())?;
-        let id = self.next_id.ok_or(FlatError::IdsExhausted)?;
+    fn add(&mut self, center: &[f32]) -> ANNResult<AddChange<'_>> {
+        let id = self
+            .next_id
+            .ok_or_else(|| ANNError::message("every list ID has been issued"))?;
         self.row_to_id.try_reserve(1)?;
         self.norms.try_reserve(1)?;
         self.id_to_row.try_reserve(1)?;
 
         // Write the center into the first spare row, growing the table if none is left.
         let row = self.row_to_id.len();
+
         if row == self.values.nrows() {
             self.values.try_reserve_rows(1)?;
-            self.values.expand_rows_with(1, |_| 0.0)?;
+            self.values
+                .expand_rows_with(1, |_| 0.0)
+                .map_err(ANNError::new)?;
         }
 
-        self.values
-            .get_row_mut(row)
-            .ok_or(FlatError::Inconsistent(id))?
-            .copy_from_slice(center);
+        self.values.row_mut(row).copy_from_slice(center);
 
         Ok(AddChange {
             table: self,
@@ -191,14 +175,8 @@ impl Router for Flat {
         })
     }
 
-    fn retire(&mut self, id: ListId) -> Result<RetireChange<'_>, Self::Error> {
-        let &row = self.id_to_row.get(&id).ok_or(FlatError::UnknownList(id))?;
-
-        // Publishing moves the last live centroid into `row`, so both rows must exist.
-        if self.row_to_id.get(row) != Some(&id) || self.row_to_id.len() > self.values.nrows() {
-            return Err(FlatError::Inconsistent(id));
-        }
-
+    fn retire(&mut self, id: ListId) -> ANNResult<RetireChange<'_>> {
+        let row = self.id_to_row[&id];
         Ok(RetireChange {
             table: self,
             id,
@@ -211,8 +189,8 @@ impl Router for Flat {
         anchor: ListId,
         count: usize,
         eligible: impl Fn(ListId) -> bool,
-    ) -> Result<Vec<ListId>, Self::Error> {
-        let center = self.get(anchor).ok_or(FlatError::UnknownList(anchor))?;
+    ) -> ANNResult<Vec<ListId>> {
+        let center = self.values.row(self.id_to_row[&anchor]);
         let mut ranked: Vec<(f32, ListId)> = self
             .iter_live()
             .filter(|&(id, _)| id != anchor && eligible(id))
@@ -233,8 +211,12 @@ where
         &self,
         rows: rowmajor::Ref<'_, E>,
         parallelism: Parallelism,
-    ) -> Result<Vec<ListId>, Self::Error> {
-        DimensionMismatch::check(self.values.ncols(), rows.ncols())?;
+    ) -> ANNResult<Vec<ListId>> {
+        assert_eq!(
+            rows.ncols(),
+            self.dim(),
+            "rows must be as wide as the centroids"
+        );
         parallelism.try_map_windows(rows, ROW_BATCH, |rows| self.assign_batch(rows))
     }
 }
@@ -245,7 +227,9 @@ where
 pub struct AddChange<'a> {
     /// The first spare row holds the new centroid, and there is room for the list's bookkeeping.
     table: &'a mut Flat,
+    /// The ID issued to the new list.
     id: ListId,
+    /// The squared L2 norm of the new centroid.
     norm: f32,
 }
 
@@ -267,7 +251,9 @@ impl Change for AddChange<'_> {
 #[derive(Debug)]
 #[must_use = "a prepared change takes effect only when published"]
 pub struct RetireChange<'a> {
+    /// The table that holds the retiring centroid.
     table: &'a mut Flat,
+    /// The list to retire.
     id: ListId,
     /// The live row that holds the retiring centroid.
     row: usize,
@@ -305,7 +291,10 @@ impl Change for RetireChange<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, collections::BTreeMap, fmt::Debug};
+    use std::{
+        collections::{BTreeMap, TryReserveError},
+        fmt::Debug,
+    };
 
     use half::f16;
     use rand::{
@@ -315,7 +304,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::parallel::tests::EVERY;
+    use crate::{
+        parallel::tests::EVERY,
+        test::alloc::{failing, LARGE},
+    };
 
     /// A row element. Samples are small integers, so every distance is exact: the table's kernels
     /// and the reference agree bit for bit, including on the ties that small integers make common.
@@ -353,8 +345,11 @@ mod tests {
     /// The live centroids that the table should hold, kept independently of it.
     #[derive(Debug, Default)]
     struct Reference {
+        /// The centroid of each live list.
         live: BTreeMap<ListId, Vec<f32>>,
+        /// Every list retired so far.
         retired: Vec<ListId>,
+        /// The ID that the table should issue next.
         next_id: u32,
     }
 
@@ -398,10 +393,15 @@ mod tests {
 
     /// A table and its reference, changed together and checked after every step.
     struct Harness {
+        /// The table under test.
         table: Flat,
+        /// What the table should hold.
         reference: Reference,
+        /// The source of centers, rows, and choices.
         rng: StdRng,
+        /// Names the run in assertion messages.
         ctx: String,
+        /// The number of steps so far.
         step: usize,
     }
 
@@ -540,10 +540,7 @@ mod tests {
             lists.extend(lists.first().copied());
             lists.shuffle(&mut self.rng);
 
-            let centers = self
-                .table
-                .gather(&lists)
-                .unwrap_or_else(|err| panic!("{ctx}: {err}"));
+            let centers = self.table.gather(&lists);
             let expected: Vec<&[f32]> = lists
                 .iter()
                 .map(|id| self.reference.live[id].as_slice())
@@ -675,73 +672,39 @@ mod tests {
     }
 
     #[test]
-    fn rejected_calls_change_nothing() {
-        use FlatError::*;
-
-        let mut table = Flat::new(NonZeroUsize::new(2).unwrap());
+    fn only_an_empty_batch_routes_without_live_lists() {
+        let table = Flat::new(NonZeroUsize::new(2).unwrap());
         let rows = rowmajor::Ref::row_vector(&[1.0f32, 2.0]);
         let empty = rowmajor::Ref::<f32>::try_from_data(&[], 0, 2).unwrap();
-
-        // With no live lists, rows have no candidates, but an empty batch is fine.
         for &parallelism in EVERY {
-            assert_matches!(table.assign(rows, parallelism), Err(NoCandidates));
+            assert!(table.assign(rows, parallelism).is_err());
             assert_eq!(table.assign(empty, parallelism).unwrap(), []);
         }
+    }
 
-        let a = add(&mut table, &[0.0, 0.0]);
-        let b = add(&mut table, &[4.0, 4.0]);
-        table.retire(b).unwrap().publish();
-        let before = table.clone();
-
-        assert_matches!(
-            table.add(&[0.0; 3]),
-            Err(DimensionMismatch(crate::DimensionMismatch {
-                expected: 2,
-                actual: 3
-            }))
-        );
-        assert_matches!(table.retire(b), Err(UnknownList(id)) if id == b);
-        let wide = rowmajor::Ref::row_vector(&[0.0f32; 3]);
-        assert_matches!(
-            table.assign(wide, Parallelism::Sequential),
-            Err(DimensionMismatch(crate::DimensionMismatch {
-                expected: 2,
-                actual: 3
-            }))
-        );
-        assert_matches!(table.gather(&[a, b]), Err(UnknownList(id)) if id == b);
-        assert_matches!(table.gather(&[]), Err(NoCandidates));
-        assert_matches!(table.nearest_lists(b, 1, |_| true), Err(UnknownList(id)) if id == b);
-        // The anchor is never its own neighbor.
-        assert_eq!(table.nearest_lists(a, 1, |_| true).unwrap(), []);
-        assert_eq!(table, before);
-
-        // The last ID can be issued, and then none are left.
+    #[test]
+    fn the_last_list_id_is_issued_once() {
+        let mut table = Flat::new(NonZeroUsize::new(2).unwrap());
         table.next_id = Some(ListId::new(u32::MAX));
         assert_eq!(add(&mut table, &[1.0, 1.0]), ListId::new(u32::MAX));
+
         let before = table.clone();
-        assert_matches!(table.add(&[1.0, 1.0]), Err(IdsExhausted));
+        assert!(table.add(&[1.0, 1.0]).is_err());
         assert_eq!(table, before);
     }
 
     #[test]
-    fn broken_bookkeeping_is_reported_instead_of_panicking() {
-        use FlatError::Inconsistent;
+    fn a_centroid_that_does_not_fit_is_not_added() {
+        let mut table = Flat::new(NonZeroUsize::new(LARGE).unwrap());
+        let center = vec![1.0; LARGE];
 
-        let mut table = Flat::new(NonZeroUsize::new(2).unwrap());
-        let a = add(&mut table, &[0.0, 0.0]);
+        let (result, failed) = failing(0, || table.add(&center).map(Change::publish));
+        assert!(failed);
+        let err = result.unwrap_err();
+        assert!(err.downcast_ref::<TryReserveError>().is_some(), "{err}");
+        assert_eq!(table.iter_live().len(), 0);
 
-        // `a` maps to a row past the live prefix.
-        let mut broken = table.clone();
-        broken.id_to_row.insert(a, 5);
-        assert_matches!(broken.retire(a), Err(Inconsistent(id)) if id == a);
-
-        // A live list without a row, so there is no last centroid to move or spare row to fill.
-        let mut broken = table.clone();
-        let phantom = ListId::new(7);
-        broken.row_to_id.push(phantom);
-        broken.id_to_row.insert(phantom, 1);
-        assert_matches!(broken.retire(a), Err(Inconsistent(id)) if id == a);
-        assert_matches!(broken.add(&[0.0, 0.0]), Err(Inconsistent(_)));
+        let id = add(&mut table, &center);
+        assert_eq!(table.get(id), Some(center.as_slice()));
     }
 }

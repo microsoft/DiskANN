@@ -3,13 +3,14 @@
  * Licensed under the MIT license.
  */
 
-//! Centers, the k-means fitter that finds them for a list that splits, and the width error
-//! that every component reports.
+//! Centers, the k-means fitter that finds them for a list that splits, and the width error that
+//! the index reports.
 
 use std::num::NonZeroUsize;
 
 use diskann_quantization::algorithms::kmeans::lloyds::{lloyds, LloydsError};
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+use diskann_vector::{norm::FastL2NormSquared, Norm};
 use thiserror::Error;
 
 /// One or more `f32` centers of equal width, in order.
@@ -69,6 +70,8 @@ impl DimensionMismatch {
 pub enum KMeansError {
     #[error("seeding {k} centers needs at least {k} rows, but found {rows}")]
     TooFewRows { rows: usize, k: usize },
+    #[error("distances to row {row} may not be finite")]
+    NonFiniteDistance { row: usize },
     #[error("Lloyd's algorithm could not pack the rows")]
     Lloyds(#[from] LloydsError),
 }
@@ -78,7 +81,9 @@ diskann::convert_error!(KMeansError);
 /// k-means by Lloyd's algorithm, seeded with the first `k` rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KMeans {
+    /// The number of centers to fit.
     k: NonZeroUsize,
+    /// The number of rounds of Lloyd's algorithm to run.
     iterations: usize,
 }
 
@@ -101,8 +106,13 @@ impl KMeans {
     ///
     /// # Errors
     ///
-    /// Returns [`KMeansError::TooFewRows`] if `rows` has fewer than `k` rows, and
-    /// [`KMeansError::Lloyds`] if Lloyd's algorithm cannot pack them.
+    /// Returns [`KMeansError::TooFewRows`] if `rows` has fewer than `k` rows.
+    ///
+    /// Returns the following only if there are iterations to run:
+    ///
+    /// * [`KMeansError::NonFiniteDistance`] if a row holds NaN or infinity, or is so large that
+    ///   distances to it may overflow.
+    /// * [`KMeansError::Lloyds`] if Lloyd's algorithm cannot pack the rows.
     pub fn fit(&self, rows: rowmajor::Ref<'_, f32>) -> Result<Centers, KMeansError> {
         let k = self.k.get();
         let mut values = rows
@@ -112,6 +122,19 @@ impl KMeans {
                 k,
             })?
             .to_rowmajor_owned();
+        if self.iterations == 0 {
+            return Ok(Centers { values });
+        }
+
+        // Lloyd's algorithm panics on a distance that isn't finite. It computes
+        // `|x|^2 + |c|^2 - 2<x, c>`, and no center is longer than the longest row, so no term or
+        // partial sum exceeds 4 times the largest `|x|^2`. A factor of 8 leaves room for rounding.
+        if let Some(row) = rows
+            .rows()
+            .position(|row| !(8.0 * FastL2NormSquared.evaluate(row)).is_finite())
+        {
+            return Err(KMeansError::NonFiniteDistance { row });
+        }
 
         // Only the centers are kept: Lloyd's own assignments predate its last update.
         lloyds(rows, values.as_view_mut(), self.iterations)?;
@@ -163,6 +186,32 @@ mod tests {
             let centers = kmeans(3, iterations).fit(rows).unwrap();
             assert_eq!(values(&centers), means.concat(), "iterations {iterations}");
         }
+    }
+
+    #[test]
+    fn rows_without_finite_distances_are_rejected() {
+        // The square of 1e20 overflows. Opposite rows overflow only in the distance between them.
+        let limit = (f32::MAX / 2.0).sqrt();
+        for (data, bad) in [
+            ([0.0, 1.0, f32::NAN], 2),
+            ([0.0, f32::INFINITY, 1.0], 1),
+            ([1e20, 1e20, 0.0], 0),
+            ([limit, -limit, 0.0], 0),
+        ] {
+            let rows = rowmajor::Ref::column_vector(&data);
+            assert_matches!(
+                kmeans(2, 1).fit(rows),
+                Err(KMeansError::NonFiniteDistance { row }) if row == bad,
+                "{data:?}"
+            );
+            assert!(kmeans(2, 0).fit(rows).is_ok(), "{data:?}");
+        }
+
+        // Rows as large as the check allows.
+        let data = [1.0, -1.0, 0.5].map(|x| x * (f32::MAX / 8.5).sqrt());
+        assert!(kmeans(2, 3)
+            .fit(rowmajor::Ref::column_vector(&data))
+            .is_ok());
     }
 
     #[test]

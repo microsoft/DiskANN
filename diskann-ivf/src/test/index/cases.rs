@@ -7,19 +7,18 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc};
 
-use diskann::ANNResult;
-use diskann_ivf::{
-    centroids::{Change, Flat, Router},
-    config,
-    lists::{AssignList, Fit, Packed, Plain, Postings},
-    DimensionMismatch, IVFIndex, KMeans, ListId, Parallelism, SeedError,
-};
 use diskann_utils::views::rowmajor;
 
-use crate::{
-    common::TestId,
+use super::{
     faulty::{Call, Fault, Faulty, Injected},
     harness::Harness,
+};
+use crate::{
+    clustering::KMeansError,
+    config,
+    lists::{AssignList, Fit, Packed, Plain},
+    test::TestId,
+    InvalidBatch, KMeans, ListId, Parallelism,
 };
 
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
@@ -39,8 +38,8 @@ fn ids(ids: &[u32]) -> Option<BTreeSet<u32>> {
     Some(ids.iter().copied().collect())
 }
 
-/// Lists at `seeds` over the one-coordinate rows of `lists`, which split in two at 4 points. The
-/// cases that use them delete nothing, so nothing merges.
+/// Lists at `seeds` over the one-coordinate rows of `lists`, which split in two at 4 points. A
+/// delete merges a list only if it empties it.
 fn splitting<L>(lists: L, seeds: &[f32], reassign_neighbors: Option<usize>, ctx: &str) -> Harness<L>
 where
     L: Fit<Element = f32> + AssignList + Sync,
@@ -135,25 +134,52 @@ fn a_failed_split_keeps_its_parent() {
     assert_eq!(h.members(parent), None);
 }
 
-/// A list at 0 fills, but moving its points into its children fails, and so does retiring those
-/// children. Whichever failure reports broken bookkeeping, the other doesn't hide it.
+/// Four points fill a list, but one is so large that no split can measure distances to it. The list
+/// keeps its points, and splits once that point is gone.
 #[test]
-fn broken_bookkeeping_is_reported() {
-    let arm_moves_broken = |fault: &Fault| {
-        fault.arm_inconsistent(Call::Reassign);
-        fault.arm(Call::RetireList);
-    };
-    let arm_cleanup_broken = |fault: &Fault| {
-        fault.arm(Call::Reassign);
-        fault.arm_inconsistent(Call::RetireList);
-    };
-    for arm in [arm_moves_broken, arm_cleanup_broken] {
-        let fault = Arc::<Fault>::default();
-        let lists = Faulty::new(packed(), fault.clone());
-        let mut h = splitting(lists, &[0.0], None, "broken bookkeeping");
-        arm(&fault);
-        h.insert_broken(&[1, 2, 3, 4], &[-1.0, -0.5, 0.5, 4.0]);
-    }
+fn a_row_too_large_to_split_on_is_reported() {
+    let mut h = splitting(packed(), &[0.0], None, "large row");
+    let list = ListId::new(0);
+
+    let err = h.insert_failing(&[1, 2, 3, 4], &[-1.0, -0.5, 1e20, 0.5]);
+    assert!(
+        matches!(
+            err.downcast_ref(),
+            Some(KMeansError::NonFiniteDistance { .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(h.members(list), ids(&[1, 2, 3, 4]));
+
+    h.delete(&[3]);
+    h.insert(&[5], &[1.0]);
+    assert_eq!(h.members(list), None);
+}
+
+/// Every mistake that a caller can make in a batch is reported by variant and changes nothing, even
+/// when valid entries come before it.
+#[test]
+fn invalid_batches_are_rejected() {
+    use InvalidBatch::*;
+
+    let mut h = splitting(packed(), &[0.0], None, "invalid batches");
+    h.insert(&[1], &[1.0]);
+    let two = rowmajor::Ref::column_vector(&[2.0, 3.0]);
+
+    assert_eq!(
+        h.insert_rejected(&[2], two),
+        RowCountMismatch { ids: 1, rows: 2 }
+    );
+    assert_eq!(
+        h.insert_rejected(&[2], rowmajor::Ref::row_vector(&[2.0, 3.0])),
+        DimensionMismatch(crate::DimensionMismatch {
+            expected: 1,
+            actual: 2
+        })
+    );
+    assert_eq!(h.insert_rejected(&[2, 2], two), RepeatedPoint(2));
+    assert_eq!(h.insert_rejected(&[2, 1], two), AlreadyLive(1));
+    assert_eq!(h.delete_rejected(&[1, 2]), UnknownPoint(2));
 }
 
 /// Lists start at 0, 10 and 20. Deleting two of list 1's three points leaves it underfull. Its
@@ -227,44 +253,4 @@ fn a_failed_merge_keeps_its_list() {
     h.delete(&[4]);
     assert_eq!(h.members(middle), None);
     assert_eq!(h.members(high), ids(&[5, 6]));
-}
-
-#[test]
-fn seeds_must_fit_empty_lists_and_an_empty_router() {
-    type Index = IVFIndex<Packed<Plain<f32>>>;
-
-    let config = config::Builder::new(4, kmeans(2, 1), Some(1), 1, 1)
-        .build()
-        .unwrap();
-    let error = |result: ANNResult<Index>| result.unwrap_err().downcast::<SeedError>().unwrap();
-    let seeds = rowmajor::Ref::column_vector(&[1.0]);
-
-    let mut busy = Flat::new(DIM);
-    busy.add(&[0.0]).unwrap().publish();
-    let result = Index::with_seeds(config, packed(), busy, seeds);
-    assert_eq!(error(result), SeedError::RouterNotEmpty);
-
-    let mut busy = packed();
-    busy.create_list(ListId::new(0)).unwrap();
-    let result = Index::with_seeds(config, busy, Flat::new(DIM), seeds);
-    assert_eq!(error(result), SeedError::ListsNotEmpty);
-
-    let none = rowmajor::Ref::<f32>::try_from_data(&[], 0, 1).unwrap();
-    let result = Index::with_seeds(config, packed(), Flat::new(DIM), none);
-    assert_eq!(error(result), SeedError::NoSeeds);
-
-    let wide = rowmajor::Ref::row_vector(&[0.0f32, 0.0]);
-    let result = Index::with_seeds(
-        config,
-        packed(),
-        Flat::new(NonZeroUsize::new(2).unwrap()),
-        wide,
-    );
-    assert_eq!(
-        error(result),
-        SeedError::DimensionMismatch(DimensionMismatch {
-            expected: 1,
-            actual: 2
-        })
-    );
 }

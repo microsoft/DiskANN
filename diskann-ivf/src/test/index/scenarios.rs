@@ -8,21 +8,19 @@
 
 use std::num::NonZeroUsize;
 
-use diskann_ivf::{
-    centroids::{Assign, Flat},
-    config,
-    lists::{AssignList, Fit},
-    KMeans, Parallelism,
-};
 use diskann_utils::views::rowmajor;
 use rand::{rngs::StdRng, seq::IndexedRandom, SeedableRng};
 
+use super::harness::{Harness, Snapshot};
 use crate::{
-    common::{self, Element, TestId},
-    harness::{Harness, Snapshot},
+    centroids::{Assign, Flat},
+    config,
+    lists::{AssignList, Fit},
+    test::{self, Element, TestId},
+    InvalidBatch, KMeans, Parallelism,
 };
 
-/// Runs every scenario on each lists configuration that `common::for_each_lists!` supplies, so
+/// Runs every scenario on each lists configuration that `test::for_each_lists!` supplies, so
 /// the configurations can't drift apart. Each configuration becomes a module of tests named after
 /// the scenarios.
 macro_rules! lists {
@@ -47,7 +45,7 @@ macro_rules! lists {
     )+};
 }
 
-crate::common::for_each_lists!(lists, dim = 4);
+crate::test::for_each_lists!(lists, dim = 4);
 
 /// Rounds of random inserts and deletes: lists fill and split, and deletes leave lists underfull
 /// so that they merge. Each round also tries batches that must be rejected whole: an insert that
@@ -75,7 +73,7 @@ where
 
     let dim = lists.dim().get();
     let mut rng = StdRng::seed_from_u64(SEED);
-    let seeds: Vec<f32> = common::sample_rows(&mut rng, 3, dim);
+    let seeds: Vec<f32> = test::sample_rows(&mut rng, 3, dim);
     let seeds = rowmajor::Ref::try_from_data(seeds.as_slice(), 3, dim).unwrap();
     let mut h = Harness::new(config, parallelism, lists, seeds, SEED, ctx);
 
@@ -87,11 +85,20 @@ where
         let live = h.live_points();
         let fresh = (round + 1) * BATCH;
         let data = h.sample_rows(2);
-        h.insert_rejected(&[fresh, live[0]], &data);
+        let rows = rowmajor::Ref::try_from_data(data.as_slice(), 2, dim).unwrap();
+        let cause = h.insert_rejected(&[fresh, live[0]], rows);
+        assert_eq!(
+            cause,
+            InvalidBatch::AlreadyLive(TestId::from_number(live[0]))
+        );
 
         let victims: Vec<u32> = live.choose_multiple(h.rng(), 6).copied().collect();
         h.delete(&victims);
-        h.delete_rejected(&victims[..1]);
+        let cause = h.delete_rejected(&victims[..1]);
+        assert_eq!(
+            cause,
+            InvalidBatch::UnknownPoint(TestId::from_number(victims[0]))
+        );
     }
 
     let (splits, merges) = h.maintenance();

@@ -5,9 +5,9 @@
 
 //! Deletes: remove points, then merge the lists that they leave underfull into their neighbors.
 
-use diskann::{error::IntoANNResult, ANNResult};
+use diskann::ANNResult;
 
-use super::{BatchError, Candidates, IVFIndex};
+use super::{BatchError, Candidates, IVFIndex, InvalidBatch};
 use crate::{
     centroids::Router,
     lists::{AssignList, Moves},
@@ -16,7 +16,9 @@ use crate::{
 
 /// A merge planned from a list's rows: every member moves to its nearest surviving neighbor.
 struct MergePlan<I> {
+    /// The list to merge away.
     list: ListId,
+    /// Where each of its members goes.
     moves: Moves<I>,
 }
 
@@ -33,18 +35,18 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`BatchError::Rejected`], and changes nothing, if a point is not live. Returns
-    /// [`BatchError::Unfinished`] if a merge fails after the points are deleted, and
-    /// [`BatchError::Broken`] if the posting lists report broken bookkeeping.
+    /// Returns [`BatchError::Rejected`], and changes nothing, if a point is not live or the points
+    /// cannot be deleted. Returns [`BatchError::Unfinished`] if the points are deleted, but a merge
+    /// then fails. The failing list keeps its members, and earlier merges stay.
     pub fn delete_batch(
         &mut self,
         ids: &[L::Id],
         parallelism: Parallelism,
     ) -> Result<(), BatchError> {
-        let touched = self
-            .lists
-            .delete(ids)
-            .map_err(BatchError::rejected::<L::Id>)?;
+        if let Some(&id) = ids.iter().find(|&&id| self.lists.list_of(id).is_none()) {
+            return Err(InvalidBatch::UnknownPoint(id).into());
+        }
+        let touched = self.lists.delete(ids).map_err(BatchError::Rejected)?;
 
         let threshold = self.config.merge().threshold.get();
         let underfull = self.select_lists(touched, |len| len < threshold);
@@ -59,11 +61,15 @@ where
                     self.retire_pair(plan.list)
                 })
             })
-            .map_err(BatchError::unfinished::<L::Id>)
+            .map_err(BatchError::Unfinished)
     }
 
     /// Plan to move each member of `list` to the nearest of the `merge.neighbors` lists nearest
     /// to `list` outside `underfull`, or return `None` if there are none.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `list` is not live.
     fn plan_merge(
         &self,
         list: ListId,
@@ -73,17 +79,16 @@ where
 
         let neighbors = self
             .centroids
-            .nearest_lists(list, count, |id| !underfull.contains(&id))
-            .into_ann_result()?;
+            .nearest_lists(list, count, |id| !underfull.contains(&id))?;
 
         if neighbors.is_empty() {
             return Ok(None);
         }
 
-        let moves = Moves::try_new(self.plan_moves(&Candidates {
+        let moves = Moves::new(self.plan_moves(&Candidates {
             list,
             destinations: neighbors,
-        })?)?;
+        })?);
 
         Ok(Some(MergePlan { list, moves }))
     }

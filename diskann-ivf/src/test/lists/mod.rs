@@ -3,11 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Index behavior through its public API.
+//! The posting-list contract, checked on every implementation.
 
-mod cases;
-#[path = "../common/mod.rs"]
-mod common;
-mod faulty;
 mod harness;
 mod scenarios;
