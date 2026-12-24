@@ -3,16 +3,15 @@
  * Licensed under the MIT license.
  */
 
-use diskann_vector::{
-    PreprocessedDistanceFunction,
-    distance::simd::{SIMDSchema, Strategy4x1, simd_op},
-};
-use diskann_wide::{ARCH, Architecture, Const, SIMDDotProduct, SIMDSumTree, SIMDVector};
+use diskann_vector::{PreprocessedDistanceFunction, PureDistanceFunction};
 
-use super::{Coefficients, DataRef};
+use super::{
+    Coefficients, DataRef, MinMaxCosine, MinMaxCosineNormalized, MinMaxIP, MinMaxL2Squared,
+    vectors::expanded_ip_8,
+};
 use crate::distances;
 
-/// A MinMax8 query for repeated inner products against 8-bit vectors.
+/// A MinMax8 query for repeated distance computations against 8-bit vectors.
 ///
 /// The query is widened once so each dot product only widens the stored codes.
 /// The stored representation is unchanged. As with [`super::MinMaxIP`],
@@ -21,10 +20,13 @@ use crate::distances;
 pub struct MinMax8Query {
     codes: Box<[i16]>,
     coefficients: Coefficients<f32>,
+    norm_squared: f32,
+    norm: f32,
 }
 
 impl MinMax8Query {
     pub fn new(query: DataRef<'_, 8>) -> Self {
+        let meta = query.meta();
         Self {
             codes: query
                 .vector()
@@ -33,7 +35,9 @@ impl MinMax8Query {
                 .copied()
                 .map(i16::from)
                 .collect(),
-            coefficients: query.meta().into(),
+            coefficients: meta.into(),
+            norm_squared: meta.norm_squared,
+            norm: meta.norm_squared.sqrt(),
         }
     }
 
@@ -43,20 +47,12 @@ impl MinMax8Query {
     /// Returns [`distances::UnequalLengths`] when the dimensions differ.
     #[inline]
     pub fn inner_product(&self, other: DataRef<'_, 8>) -> distances::Result<f32> {
-        let len = self.codes.len();
-        if len != other.len() {
-            return Err(distances::UnequalLengths);
-        }
-        let codes = other.vector();
-        let rhs = codes.as_slice();
-        let dot = match len {
-            256 => simd_op(&ExpandedIP, ARCH, &self.codes[..256], &rhs[..256]),
-            896 => simd_op(&ExpandedIP, ARCH, &self.codes[..896], &rhs[..896]),
-            _ => simd_op(&ExpandedIP, ARCH, &*self.codes, rhs),
-        };
-        Ok(self
-            .coefficients
-            .compensate_inner_product(other.meta().into(), dot, len as f32))
+        let dot = expanded_ip_8(&self.codes, other.vector().as_slice())?;
+        Ok(self.coefficients.compensate_inner_product(
+            other.meta().into(),
+            dot,
+            self.codes.len() as f32,
+        ))
     }
 }
 
@@ -67,34 +63,42 @@ impl PreprocessedDistanceFunction<DataRef<'_, 8>, distances::Result<f32>> for Mi
     }
 }
 
-#[derive(Clone, Copy)]
-struct ExpandedIP;
-
-impl<A: Architecture> SIMDSchema<i16, u8, A> for ExpandedIP {
-    type SIMDWidth = Const<16>;
-    type Left = A::i16x16;
-    type Right = A::u8x16;
-    type Accumulator = A::i32x8;
-    type Return = f32;
-    type Main = Strategy4x1;
-
-    #[inline(always)]
-    fn init(&self, arch: A) -> Self::Accumulator {
-        Self::Accumulator::default(arch)
+impl PureDistanceFunction<&MinMax8Query, DataRef<'_, 8>, distances::Result<f32>> for MinMaxIP {
+    #[inline]
+    fn evaluate(query: &MinMax8Query, row: DataRef<'_, 8>) -> distances::Result<f32> {
+        query.evaluate_similarity(row)
     }
+}
 
-    #[inline(always)]
-    fn accumulate(
-        &self,
-        x: Self::Left,
-        y: Self::Right,
-        acc: Self::Accumulator,
-    ) -> Self::Accumulator {
-        acc.dot_simd(x, A::i16x16::from(y))
+impl PureDistanceFunction<&MinMax8Query, DataRef<'_, 8>, distances::Result<f32>>
+    for MinMaxCosineNormalized
+{
+    #[inline]
+    fn evaluate(query: &MinMax8Query, row: DataRef<'_, 8>) -> distances::Result<f32> {
+        Ok(1.0 - query.inner_product(row)?)
     }
+}
 
-    #[inline(always)]
-    fn reduce(&self, x: Self::Accumulator) -> f32 {
-        x.sum_tree() as f32
+impl PureDistanceFunction<&MinMax8Query, DataRef<'_, 8>, distances::Result<f32>> for MinMaxCosine {
+    #[inline]
+    fn evaluate(query: &MinMax8Query, row: DataRef<'_, 8>) -> distances::Result<f32> {
+        Ok(Self::from_inner_product(
+            query.inner_product(row)?,
+            query.norm,
+            row.meta().norm_squared.sqrt(),
+        ))
+    }
+}
+
+impl PureDistanceFunction<&MinMax8Query, DataRef<'_, 8>, distances::Result<f32>>
+    for MinMaxL2Squared
+{
+    #[inline]
+    fn evaluate(query: &MinMax8Query, row: DataRef<'_, 8>) -> distances::Result<f32> {
+        Ok(Self::from_inner_product(
+            query.inner_product(row)?,
+            query.norm_squared,
+            row.meta().norm_squared,
+        ))
     }
 }

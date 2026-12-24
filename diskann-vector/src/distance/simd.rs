@@ -2070,6 +2070,37 @@ impl SIMDSchema<i8, i8, Scalar> for IP {
     }
 }
 
+/// Inner product with an already widened left operand. The caller must keep
+/// the partial sums and final reduction within the signed 32-bit range.
+impl<A: Architecture> SIMDSchema<i16, u8, A> for IP {
+    type SIMDWidth = Const<16>;
+    type Accumulator = A::i32x8;
+    type Left = A::i16x16;
+    type Right = A::u8x16;
+    type Return = f32;
+    type Main = Strategy4x1;
+
+    #[inline(always)]
+    fn init(&self, arch: A) -> Self::Accumulator {
+        Self::Accumulator::default(arch)
+    }
+
+    #[inline(always)]
+    fn accumulate(
+        &self,
+        x: Self::Left,
+        y: Self::Right,
+        acc: Self::Accumulator,
+    ) -> Self::Accumulator {
+        acc.dot_simd(x, A::i16x16::from(y))
+    }
+
+    #[inline(always)]
+    fn reduce(&self, x: Self::Accumulator) -> Self::Return {
+        x.sum_tree().as_f32_lossy()
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 impl SIMDSchema<u8, u8, V4> for IP {
     type SIMDWidth = Const<32>;

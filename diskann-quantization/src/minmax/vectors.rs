@@ -5,7 +5,11 @@
 
 use std::ops::{Add, Mul};
 
-use diskann_vector::{MathematicalValue, PureDistanceFunction};
+use diskann_vector::{
+    MathematicalValue, PureDistanceFunction,
+    distance::simd::{IP, SIMDSchema, simd_op},
+};
+use diskann_wide::ARCH;
 use thiserror::Error;
 
 use crate::{
@@ -13,6 +17,7 @@ use crate::{
     bits::{BitSlice, Dense, Representation, Unsigned},
     distances,
     distances::{InnerProduct, MV},
+    matrix_kernels::maxsim::packed_minmax_x_unpacked_minmax::max_k,
     meta::{self, slice},
 };
 
@@ -229,6 +234,36 @@ pub type FullQueryMut<'a> = slice::SliceMut<'a, f32, FullQueryMeta>;
 ///////////////////////////
 // Compensated Distances //
 ///////////////////////////
+const MAX_IP_DIM_8: usize = max_k(8, 8);
+
+#[inline]
+pub(super) fn expanded_ip_8(x: &[i16], y: &[u8]) -> distances::Result<f32> {
+    let len = distances::check_lengths!(x, y)?;
+    // Keep constant lengths visible to the compiler for these common dimensions.
+    match len {
+        256 => Ok(simd_op(&IP, ARCH, &x[..256], &y[..256])),
+        896 => Ok(simd_op(&IP, ARCH, &x[..896], &y[..896])),
+        ..=MAX_IP_DIM_8 => Ok(simd_op(&IP, ARCH, x, y)),
+        _ => chunked_ip_8(x, y),
+    }
+}
+
+/// Both MinMax8 kernels return f32. Each block stays below 2^24 even with
+/// all codes set to 255, so its integer dot product is represented exactly.
+fn chunked_ip_8<T>(x: &[T], y: &[u8]) -> distances::Result<f32>
+where
+    IP: SIMDSchema<T, u8, Return = f32>,
+{
+    distances::check_lengths!(x, y)?;
+    const BLOCK: usize = 256;
+    let sum: u64 = x
+        .chunks(BLOCK)
+        .zip(y.chunks(BLOCK))
+        .map(|(a, b)| simd_op(&IP, ARCH, a, b) as u64)
+        .sum();
+    Ok(sum as f32)
+}
+
 #[inline(always)]
 fn kernel<const NBITS: usize, const MBITS: usize, F>(
     x: DataRef<'_, NBITS>,
@@ -244,13 +279,13 @@ where
         >,
     F: Fn(f32, &MinMaxCompensation, &MinMaxCompensation) -> f32,
 {
-    let raw_product = InnerProduct::evaluate(x.vector(), y.vector())?;
+    let dot = if NBITS == 8 && MBITS == 8 && x.len() > MAX_IP_DIM_8 {
+        chunked_ip_8(x.vector().as_slice(), y.vector().as_slice())?
+    } else {
+        InnerProduct::evaluate(x.vector(), y.vector())?.into_inner() as f32
+    };
     let (xm, ym) = (x.meta(), y.meta());
-    let v = Coefficients::from(xm).compensate_inner_product(
-        ym.into(),
-        raw_product.into_inner() as f32,
-        x.len() as f32,
-    );
+    let v = Coefficients::from(xm).compensate_inner_product(ym.into(), dot, x.len() as f32);
     Ok(MV::new(f(v, &xm, &ym)))
 }
 
@@ -333,6 +368,13 @@ where
 
 pub struct MinMaxL2Squared;
 
+impl MinMaxL2Squared {
+    #[inline]
+    pub(super) fn from_inner_product(ip: f32, x_norm_squared: f32, y_norm_squared: f32) -> f32 {
+        -2.0 * ip + x_norm_squared + y_norm_squared
+    }
+}
+
 impl<const NBITS: usize, const MBITS: usize>
     PureDistanceFunction<DataRef<'_, NBITS>, DataRef<'_, MBITS>, distances::MathematicalResult<f32>>
     for MinMaxL2Squared
@@ -350,7 +392,7 @@ where
         y: DataRef<'_, MBITS>,
     ) -> distances::MathematicalResult<f32> {
         kernel(x, y, |v, xm, ym| {
-            -2.0 * v + xm.norm_squared + ym.norm_squared
+            Self::from_inner_product(v, xm.norm_squared, ym.norm_squared)
         })
     }
 }
@@ -420,6 +462,13 @@ where
 
 pub struct MinMaxCosine;
 
+impl MinMaxCosine {
+    #[inline]
+    pub(super) fn from_inner_product(ip: f32, x_norm: f32, y_norm: f32) -> f32 {
+        1.0 - ip / (x_norm * y_norm)
+    }
+}
+
 impl<const NBITS: usize, const MBITS: usize>
     PureDistanceFunction<DataRef<'_, NBITS>, DataRef<'_, MBITS>, distances::Result<f32>>
     for MinMaxCosine
@@ -436,7 +485,11 @@ where
     fn evaluate(x: DataRef<'_, NBITS>, y: DataRef<'_, MBITS>) -> distances::Result<f32> {
         let ip: MV<f32> = MinMaxIP::evaluate(x, y)?;
         let (xm, ym) = (x.meta(), y.meta());
-        Ok(1.0 - ip.into_inner() / (xm.norm_squared.sqrt() * ym.norm_squared.sqrt()))
+        Ok(Self::from_inner_product(
+            ip.into_inner(),
+            xm.norm_squared.sqrt(),
+            ym.norm_squared.sqrt(),
+        ))
     }
 }
 

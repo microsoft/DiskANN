@@ -182,21 +182,22 @@ where
     }
 
     fn query_distance(query: &[Self], metric: Metric) -> Self::QueryDistance {
-        // Only select the widened kernel for the AVX2 workloads measured so far.
-        // Keep the original path for other bit widths, metrics and architectures.
+        // Four 16-lane loads per iteration. Keep small queries and partial
+        // blocks on the packed path, using the dimension before row padding.
         if cfg!(all(
             target_arch = "x86_64",
             target_feature = "avx2",
             not(target_feature = "avx512f")
         )) && NBITS == 8
-            && matches!(metric, Metric::InnerProduct | Metric::CosineNormalized)
             && let Ok(raw) = MinMax8::from_raw(bytemuck::must_cast_slice(query))
-            && matches!(raw.len(), 256 | 896)
+            && raw.len() >= 256
+            && raw.len().is_multiple_of(64)
         {
-            let f = if metric == Metric::CosineNormalized {
-                expanded_distance::<NBITS, true>
-            } else {
-                expanded_distance::<NBITS, false>
+            let f = match metric {
+                Metric::InnerProduct => expanded_distance::<MinMaxIP, NBITS>,
+                Metric::CosineNormalized => expanded_distance::<MinMaxCosineNormalized, NBITS>,
+                Metric::Cosine => expanded_distance::<MinMaxCosine, NBITS>,
+                Metric::L2 => expanded_distance::<MinMaxL2Squared, NBITS>,
             };
             return BufferedFnPtr(BufferedQuery::Expanded(MinMax8Query::new(raw), f));
         }
@@ -392,13 +393,19 @@ enum BufferedQuery<T> {
     clippy::unwrap_used,
     reason = "same infallible scoring contract as as_fn_pointer_minmax"
 )]
-fn expanded_distance<const NBITS: usize, const NORMALIZED: bool>(
+fn expanded_distance<T, const NBITS: usize>(
     query: &MinMax8Query,
     row: &[MinMaxElement<NBITS>],
-) -> f32 {
+) -> f32
+where
+    T: for<'a, 'b> PureDistanceFunction<
+            &'a MinMax8Query,
+            DataRef<'b, 8>,
+            diskann_quantization::distances::Result<f32>,
+        >,
+{
     let row = MinMax8::from_raw(bytemuck::must_cast_slice(row)).unwrap();
-    let dot = query.inner_product(row).unwrap();
-    if NORMALIZED { 1.0 - dot } else { -dot }
+    T::evaluate(query, row).unwrap()
 }
 
 impl<T> diskann_vector::PreprocessedDistanceFunction<&[T]> for BufferedFnPtr<T> {
