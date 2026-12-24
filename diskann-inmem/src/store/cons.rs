@@ -7,235 +7,300 @@
 //!
 //! See: <https://en.wikipedia.org/wiki/Cons>
 
-use thiserror::Error;
+use diskann::{ANNError, ANNResult};
+use diskann_utils::lazy_format;
 
 use crate::{
-    drop_guard::DropGuard,
     epoch,
     num::IdLimit,
     store::{Lifecycle, slots},
     tag,
+    tuple::{Apply, Map, TryApply},
 };
 
-/// A [`slots::SlotsConfig`] for [`Cons`].
-#[derive(Debug)]
-pub(crate) struct Config<F, S> {
-    first: F,
-    second: S,
-}
+macro_rules! cons {
+    ($($Ts:ident),+ $(,)?) => {
+        /// Tuple slots-config.
+        impl<$($Ts,)+> slots::SlotsConfig for ($($Ts,)+)
+        where
+            $($Ts: slots::SlotsConfig,)+
+        {
+            type Slots = ($($Ts::Slots,)+);
+            type Error = ANNError;
 
-impl<F, S> Config<F, S> {
-    /// Create a new [`Config`] containing the `first` and `second` configs.
-    pub(crate) fn new(first: F, second: S) -> Self {
-        Self { first, second }
-    }
-}
+            unsafe fn build(
+                self,
+                handle: epoch::RegistryHandle,
+                tags: &tag::Authoritative,
+            ) -> Result<Self::Slots, Self::Error> {
+                let build = ops::Build { handle, tags };
 
-impl<F, S> slots::SlotsConfig for Config<F, S>
-where
-    F: slots::SlotsConfig,
-    S: slots::SlotsConfig,
-{
-    type Slots = Cons<F::Slots, S::Slots>;
-    type Error = ConsError<F::Error, S::Error>;
+                let cons = Map::new(self).try_apply(&build)?;
 
-    unsafe fn build(
-        self,
-        handle: epoch::RegistryHandle,
-        tags: &tag::Authoritative,
-    ) -> Result<Self::Slots, Self::Error> {
-        // SAFETY: Inherited from caller.
-        let first = unsafe { self.first.build(handle.clone(), tags) }.map_err(ConsError::First)?;
-        // SAFETY: Inherited from caller.
-        let second = unsafe { self.second.build(handle, tags) }.map_err(ConsError::Second)?;
+                let limits: [IdLimit; _] = cons
+                    .by_ref()
+                    .apply(&ops::GetIdLimit)
+                    .into_inner()
+                    .into();
 
-        let first_limit = slots::Slots::id_limit(&first);
-        let second_limit = slots::Slots::id_limit(&second);
-        if first_limit != second_limit {
-            return Err(ConsError::MismatchLimits {
-                first: first_limit,
-                second: second_limit,
-            });
+                ops::check_limits(&limits)?;
+
+                Ok(cons.into_inner())
+            }
         }
 
-        Ok(Cons::new(first, second))
-    }
-}
+        impl<$($Ts,)+> slots::Slots for ($($Ts,)+)
+        where
+            $($Ts: slots::Slots,)+
+        {
+            type Exclusive<'a> = ($($Ts::Exclusive<'a>,)+);
 
-#[derive(Debug, Error)]
-pub(crate) enum ConsError<F, S> {
-    #[error("couldn't construct first slots")]
-    First(#[source] F),
-    #[error("couldn't construct second slots")]
-    Second(#[source] S),
-    #[error(
-        "id-limit for first ({}) not equal to the id-limit for second ({})",
-        first,
-        second
-    )]
-    MismatchLimits { first: IdLimit, second: IdLimit },
-}
+            fn id_limit(&self) -> IdLimit {
+                self.0.id_limit()
+            }
 
-/// A [`slots::Slots`] that combines two other [`slots::Slots`].
-///
-/// Lifecycle operations will first be applied to `first`, then to `second`.
-#[derive(Debug)]
-pub(crate) struct Cons<F, S> {
-    first: F,
-    second: S,
-}
+            unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Self::Exclusive<'_> {
+                Map::new(self).apply(&ops::Acquire(i)).into_inner()
+            }
 
-impl<F, S> Cons<F, S> {
-    fn new(first: F, second: S) -> Self {
-        Self { first, second }
-    }
+            unsafe fn retire(&self, i: u32, _: Lifecycle) {
+                Map::new(self).apply(&ops::Retire(i));
+            }
 
-    /// Return the first entry in `self`.
-    pub(crate) fn first(&self) -> &F {
-        &self.first
-    }
-
-    /// Return the second entry in `self`.
-    pub(crate) fn second(&self) -> &S {
-        &self.second
-    }
-}
-
-impl<F, S> slots::Slots for Cons<F, S>
-where
-    F: slots::Slots,
-    S: slots::Slots,
-{
-    type Exclusive<'a> = Exclusive<F::Exclusive<'a>, S::Exclusive<'a>>;
-
-    fn id_limit(&self) -> IdLimit {
-        self.first.id_limit()
-    }
-
-    unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Self::Exclusive<'_> {
-        // SAFETY: Inherited from caller.
-        unsafe {
-            Exclusive::new(
-                self.first.acquire(i, Lifecycle::new()),
-                self.second.acquire(i, Lifecycle::new()),
-            )
+            unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
+                Map::new(self).apply(&ops::Reclaim(i));
+            }
         }
-    }
 
-    unsafe fn retire(&self, i: u32, _: Lifecycle) {
-        // SAFETY: Inherited from caller.
-        unsafe {
-            self.first.retire(i, Lifecycle::new());
-            self.second.retire(i, Lifecycle::new());
+        impl<$($Ts,)+> slots::Exclusive for ($($Ts,)+)
+        where
+            $($Ts: slots::Exclusive,)+
+        {
+            type ToPublish = ($($Ts::ToPublish,)+);
+            type ToFreeze = ($($Ts::ToFreeze,)+);
+
+            fn publish(self, _: Lifecycle) -> Self::ToPublish {
+                Map::new(self)
+                    .apply(&ops::WrapTxExclusive)
+                    .apply(&ops::Publish)
+                    .apply(&ops::Dismiss)
+                    .into_inner()
+            }
+
+            fn freeze(self, _: Lifecycle) -> Self::ToFreeze {
+                Map::new(self)
+                    .apply(&ops::WrapTxExclusive)
+                    .apply(&ops::Freeze)
+                    .apply(&ops::Dismiss)
+                    .into_inner()
+            }
+
+            fn abort(self, _: Lifecycle) {
+                Map::new(self).apply(&ops::WrapTxExclusive);
+            }
         }
-    }
 
-    unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
-        // SAFETY: Inherited from caller.
-        unsafe {
-            self.first.reclaim(i, Lifecycle::new());
-            self.second.reclaim(i, Lifecycle::new());
+        impl<$($Ts,)+> slots::Staged for ($($Ts,)+)
+        where
+            $($Ts: slots::Staged,)+
+        {
+            fn commit(self, _: Lifecycle) {
+                Map::new(self)
+                    .apply(&ops::WrapTxStaged)
+                    .apply(&ops::Commit);
+            }
+
+            fn abort(self, _: Lifecycle) {
+                Map::new(self).apply(&ops::WrapTxStaged);
+            }
         }
     }
 }
+
+cons!(T0, T1);
+cons!(T0, T1, T2);
 
 //-----------//
-// Exclusive //
+// Operators //
 //-----------//
 
-/// A [`slots::Exclusive`] for [`Cons`].
-///
-/// The exclusive for [`Cons::first`] is available via [`Exclusive::first`]. Similarly,
-/// [`Cons::second`]'s is available via [`Exclusive::second`].
-#[derive(Debug)]
-pub(crate) struct Exclusive<F, S> {
-    first: F,
-    second: S,
-}
+mod ops {
+    use super::*;
 
-impl<F, S> Exclusive<F, S> {
-    fn new(first: F, second: S) -> Self {
-        Self { first, second }
+    /// Operator for [`slots::SlotsConfig::build`]
+    pub(super) struct Build<'a> {
+        pub(super) handle: epoch::RegistryHandle,
+        pub(super) tags: &'a tag::Authoritative,
     }
 
-    /// Return the [`slots::Exclusive`] for the first entry in `self`.
-    pub(crate) fn first(&mut self) -> &mut F {
-        &mut self.first
-    }
+    impl<T> TryApply<Build<'_>> for T
+    where
+        T: slots::SlotsConfig,
+    {
+        type Output = T::Slots;
+        type Error = T::Error;
 
-    /// Return the [`slots::Exclusive`] for the second entry in `self`.
-    pub(crate) fn second(&mut self) -> &mut S {
-        &mut self.second
-    }
-}
-
-impl<F, S> slots::Exclusive for Exclusive<F, S>
-where
-    F: slots::Exclusive,
-    S: slots::Exclusive,
-{
-    type ToPublish = Staged<F::ToPublish, S::ToPublish>;
-    type ToFreeze = Staged<F::ToFreeze, S::ToFreeze>;
-
-    fn publish(self, _: Lifecycle) -> Self::ToPublish {
-        let first = slots::TxExclusive::new(self.first);
-        let second = slots::TxExclusive::new(self.second);
-
-        let first = first.publish(Lifecycle::new());
-        let second = second.publish(Lifecycle::new());
-
-        Staged {
-            first: first.dismiss(),
-            second: second.dismiss(),
+        fn try_apply(self, op: &Build<'_>) -> Result<T::Slots, T::Error> {
+            unsafe { self.build(op.handle.clone(), op.tags) }
         }
     }
 
-    fn freeze(self, _: Lifecycle) -> Self::ToFreeze {
-        let first = slots::TxExclusive::new(self.first);
-        let second = slots::TxExclusive::new(self.second);
+    /// Operator for [`slots::Slots::id_limit`]
+    pub(super) struct GetIdLimit;
 
-        let first = first.freeze(Lifecycle::new());
-        let second = second.freeze(Lifecycle::new());
+    impl<T> Apply<GetIdLimit> for &T
+    where
+        T: slots::Slots,
+    {
+        type Output = IdLimit;
 
-        Staged {
-            first: first.dismiss(),
-            second: second.dismiss(),
+        fn apply(self, _: &GetIdLimit) -> IdLimit {
+            self.id_limit()
         }
     }
 
-    fn abort(self, _: Lifecycle) {
-        let _first = slots::TxExclusive::new(self.first);
-        let _second = slots::TxExclusive::new(self.second);
-    }
-}
+    /// Operator for [`slots::Slots::acquire`].
+    pub(super) struct Acquire(pub(super) u32);
 
-//--------//
-// Staged //
-//--------//
+    impl<'a, T> Apply<Acquire> for &'a T
+    where
+        T: slots::Slots,
+    {
+        type Output = T::Exclusive<'a>;
 
-/// A [`slots::Staged`] for [`Cons`].
-#[derive(Debug)]
-pub(crate) struct Staged<F, S> {
-    first: F,
-    second: S,
-}
-
-impl<F, S> slots::Staged for Staged<F, S>
-where
-    F: slots::Staged,
-    S: slots::Staged,
-{
-    fn commit(self, _: Lifecycle) {
-        let first = slots::TxStaged::new(self.first);
-        let second = slots::TxStaged::new(self.second);
-
-        first.commit(Lifecycle::new());
-        second.commit(Lifecycle::new());
+        fn apply(self, op: &Acquire) -> T::Exclusive<'a> {
+            unsafe { self.acquire(op.0, Lifecycle::new()) }
+        }
     }
 
-    fn abort(self, _: Lifecycle) {
-        let _first = slots::TxStaged::new(self.first);
-        let _second = slots::TxStaged::new(self.second);
+    /// Operator for [`slots::Slots::retire`].
+    pub(super) struct Retire(pub(super) u32);
+
+    impl<'a, T> Apply<Retire> for &'a T
+    where
+        T: slots::Slots,
+    {
+        type Output = ();
+
+        fn apply(self, op: &Retire) {
+            unsafe { self.retire(op.0, Lifecycle::new()) }
+        }
+    }
+
+    /// Operator for [`slots::Slots::reclaim`].
+    pub(super) struct Reclaim(pub(super) u32);
+
+    impl<'a, T> Apply<Reclaim> for &'a T
+    where
+        T: slots::Slots,
+    {
+        type Output = ();
+
+        fn apply(self, op: &Reclaim) {
+            unsafe { self.reclaim(op.0, Lifecycle::new()) }
+        }
+    }
+
+    /// Operator for [`slots::TxExclusive::new`].
+    pub(super) struct WrapTxExclusive;
+
+    impl<T> Apply<WrapTxExclusive> for T
+    where
+        T: slots::Exclusive,
+    {
+        type Output = slots::TxExclusive<T>;
+
+        fn apply(self, _: &WrapTxExclusive) -> slots::TxExclusive<T> {
+            slots::TxExclusive::new(self)
+        }
+    }
+
+    /// Operator for [`slots::TxExclusive::publish`].
+    pub(super) struct Publish;
+
+    impl<T> Apply<Publish> for slots::TxExclusive<T>
+    where
+        T: slots::Exclusive,
+    {
+        type Output = slots::TxStaged<T::ToPublish>;
+
+        fn apply(self, _: &Publish) -> slots::TxStaged<T::ToPublish> {
+            self.publish(Lifecycle::new())
+        }
+    }
+
+    /// Operator for [`slots::TxExclusive::freeze`].
+    pub(super) struct Freeze;
+
+    impl<T> Apply<Freeze> for slots::TxExclusive<T>
+    where
+        T: slots::Exclusive,
+    {
+        type Output = slots::TxStaged<T::ToFreeze>;
+
+        fn apply(self, _: &Freeze) -> slots::TxStaged<T::ToFreeze> {
+            self.freeze(Lifecycle::new())
+        }
+    }
+
+    /// Operator for [`slots::TxStaged::new`].
+    pub(super) struct WrapTxStaged;
+
+    impl<T> Apply<WrapTxStaged> for T
+    where
+        T: slots::Staged,
+    {
+        type Output = slots::TxStaged<T>;
+
+        fn apply(self, _: &WrapTxStaged) -> slots::TxStaged<T> {
+            slots::TxStaged::new(self)
+        }
+    }
+
+    /// Operator for [`slots::TxStaged::dismiss`].
+    pub(super) struct Dismiss;
+
+    impl<T> Apply<Dismiss> for slots::TxStaged<T>
+    where
+        T: slots::Staged,
+    {
+        type Output = T;
+
+        fn apply(self, _: &Dismiss) -> T {
+            self.dismiss()
+        }
+    }
+
+    /// Operator for [`slots::TxStaged::commit`].
+    pub(super) struct Commit;
+
+    impl<T> Apply<Commit> for slots::TxStaged<T>
+    where
+        T: slots::Staged,
+    {
+        type Output = ();
+
+        fn apply(self, _: &Commit) -> () {
+            self.commit(Lifecycle::new())
+        }
+    }
+
+    pub(super) fn check_limits(limits: &[IdLimit]) -> ANNResult<()> {
+        if let Some((first, rest)) = limits.split_first() {
+            for (i, item) in rest.iter().enumerate() {
+                if item != first {
+                    let first = *first;
+                    let item = *item;
+                    let index = i + 1;
+
+                    return Err(ANNError::message(lazy_format!(
+                        move,
+                        "first slots has {first} but entry {index} as {item}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -263,8 +328,8 @@ mod tests {
         tag::Tag,
     };
 
-    fn cons_store() -> Store<Cons<Checked, Checked>> {
-        let slots = Config::new(checked::Config::new(), checked::Config::new());
+    fn cons_store() -> Store<(Checked, Checked)> {
+        let slots = (checked::Config::new(), checked::Config::new());
         let config =
             store::Config::__exhaustive(NonZeroUsize::new(4).unwrap(), NonZeroU32::new(8).unwrap());
 
@@ -290,8 +355,8 @@ mod tests {
         // Get the two `Checked` slots.
         //
         // Initially, all slots should not be readable.
-        let first = store.slots().first().reader(guard.read_guard().share());
-        let second = store.slots().second().reader(guard.read_guard().share());
+        let first = store.slots().0.reader(guard.read_guard().share());
+        let second = store.slots().1.reader(guard.read_guard().share());
 
         let assert_all_unreadable = || {
             for id in ids {
@@ -315,8 +380,8 @@ mod tests {
 
         // ToPublish::drop
         let mut exclusive = store.slot(0).unwrap();
-        exclusive.data().first().set(10);
-        exclusive.data().second().set(20);
+        exclusive.data().0.set(10);
+        exclusive.data().1.set(20);
         drop(exclusive.stage_publish());
 
         assert_all_unreadable();
@@ -326,7 +391,7 @@ mod tests {
         // First for freeze - we write the first slot but not the second slot.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(0).unwrap();
-            exclusive.data().first().set(10);
+            exclusive.data().0.set(10);
 
             exclusive.freeze();
         }))
@@ -338,7 +403,7 @@ mod tests {
         // Now freeze the second slot but not the first.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(0).unwrap();
-            exclusive.data().second().set(10);
+            exclusive.data().1.set(10);
 
             exclusive.freeze();
         }))
@@ -350,7 +415,7 @@ mod tests {
         // Now try publish - skip the `second`.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(0).unwrap();
-            exclusive.data().first().set(10);
+            exclusive.data().0.set(10);
             let _ = exclusive.stage_publish();
         }))
         .unwrap_err();
@@ -361,7 +426,7 @@ mod tests {
         // Finally, skip `first`.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(0).unwrap();
-            exclusive.data().second().set(10);
+            exclusive.data().1.set(10);
             let _ = exclusive.stage_publish();
         }))
         .unwrap_err();
@@ -371,8 +436,8 @@ mod tests {
 
         // After all this, the slot should still be usable.
         let mut exclusive = store.slot(0).unwrap();
-        exclusive.data().first().set(10);
-        exclusive.data().second().set(20);
+        exclusive.data().0.set(10);
+        exclusive.data().1.set(20);
         exclusive.stage_publish().publish();
 
         assert_eq!(first.read(0).unwrap().get(), 10);
@@ -391,17 +456,17 @@ mod tests {
         assert!(store.id_limit().value() > 2);
 
         let guard = store.write_guard().unwrap();
-        let first = store.slots().first().reader(guard.read_guard().share());
-        let second = store.slots().second().reader(guard.read_guard().share());
+        let first = store.slots().0.reader(guard.read_guard().share());
+        let second = store.slots().1.reader(guard.read_guard().share());
 
         // Panic during `freeze` //
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(0).unwrap();
             let data = exclusive.data();
-            data.first().set(10);
-            data.second().set(20);
-            data.second().panic_on_commit();
+            data.0.set(10);
+            data.1.set(20);
+            data.1.panic_on_commit();
             exclusive.freeze();
         }))
         .unwrap_err();
@@ -427,9 +492,9 @@ mod tests {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(1).unwrap();
             let data = exclusive.data();
-            data.first().set(10);
-            data.second().set(20);
-            data.second().panic_on_commit();
+            data.0.set(10);
+            data.1.set(20);
+            data.1.panic_on_commit();
             let _ = exclusive.stage_publish().publish();
         }))
         .unwrap_err();
@@ -453,8 +518,8 @@ mod tests {
         }
 
         let guard = store.read_guard().unwrap();
-        let first = store.slots().first().reader(guard.share());
-        let second = store.slots().second().reader(guard);
+        let first = store.slots().0.reader(guard.share());
+        let second = store.slots().1.reader(guard);
 
         assert_eq!(first.read(0).unwrap().get(), 10);
         assert_eq!(first.read(1).unwrap().get(), 10);
@@ -472,17 +537,17 @@ mod tests {
         let store = cons_store();
 
         let guard = store.write_guard().unwrap();
-        let first = store.slots().first().reader(guard.read_guard().share());
-        let second = store.slots().second().reader(guard.read_guard().share());
+        let first = store.slots().0.reader(guard.read_guard().share());
+        let second = store.slots().1.reader(guard.read_guard().share());
 
         // Panic during `freeze` //
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(0).unwrap();
             let data = exclusive.data();
-            data.first().set(10);
-            data.second().set(20);
-            data.first().panic_on_commit();
+            data.0.set(10);
+            data.1.set(20);
+            data.0.panic_on_commit();
             exclusive.freeze();
         }))
         .unwrap_err();
@@ -493,8 +558,8 @@ mod tests {
         assert!(second.read(0).is_none());
 
         // `first` was left mid-commit while `second` was aborted.
-        assert!(!store.slots().first().is_available(0));
-        assert!(store.slots().second().is_available(0));
+        assert!(!store.slots().0.is_available(0));
+        assert!(store.slots().1.is_available(0));
 
         assert_eq!(store.tag_for(0), Tag::OWNED);
         assert!(store.slot(0).is_none(), "slot should be effectively leaked");
@@ -504,9 +569,9 @@ mod tests {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(1).unwrap();
             let data = exclusive.data();
-            data.first().set(10);
-            data.second().set(20);
-            data.first().panic_on_commit();
+            data.0.set(10);
+            data.1.set(20);
+            data.0.panic_on_commit();
             exclusive.stage_publish().publish();
         }))
         .unwrap_err();
@@ -516,8 +581,8 @@ mod tests {
         assert!(first.read(1).is_none());
         assert!(second.read(1).is_none());
 
-        assert!(!store.slots().first().is_available(1));
-        assert!(store.slots().second().is_available(1));
+        assert!(!store.slots().0.is_available(1));
+        assert!(store.slots().1.is_available(1));
 
         assert_eq!(store.tag_for(1), Tag::OWNED);
         assert!(store.slot(1).is_none(), "slot should be effectively leaked");

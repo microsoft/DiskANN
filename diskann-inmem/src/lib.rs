@@ -19,6 +19,7 @@ mod ids;
 mod neighbors;
 mod prefetch;
 mod tag;
+mod tuple;
 
 pub mod index;
 

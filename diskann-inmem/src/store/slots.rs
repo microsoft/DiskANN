@@ -114,7 +114,7 @@
 //!   [`Slots`]. Implementations can use [`tag::Authoritative::read_only`] to obtain a
 //!   read-only, synchronizing view into the authoritative tag collection.
 
-use std::{mem::ManuallyDrop, fmt::Debug};
+use std::{fmt::Debug, mem::ManuallyDrop};
 
 use crate::{epoch, num::IdLimit, tag};
 

@@ -8,18 +8,13 @@
 //! This uses a concretely typed layer held by [`crate::Index`] and a generic layer exposed
 //! to the various [`crate::repr::Representation`]s.
 
-use std::{
-    any::{Any},
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    sync::Arc,
-};
+use std::{any::Any, cell::UnsafeCell, mem::MaybeUninit, sync::Arc};
 
 use diskann::{error::Infallible, utils::IntoUsize};
 
 use crate::{
     epoch,
-    num::{IdLimit},
+    num::IdLimit,
     store::{Lifecycle, slots},
     tag,
 };

@@ -62,7 +62,6 @@ use crate::{
     repr::{self, internal::Calf},
     store::{
         self, Store,
-        cons::{self, Cons},
         optional::Optional,
         packed::{self, Packed},
     },
@@ -319,7 +318,7 @@ pub struct Full<T>
 where
     T: 'static,
 {
-    store: Store<Cons<Packed, Optional<store::ids::Slots>>>,
+    store: Store<(Packed, Optional<store::ids::Slots>)>,
     start_point_ids: Range,
     capacity: Capacity,
     metric: Metric,
@@ -366,7 +365,7 @@ where
 
         let bytes = Bytes::new(start_points.ncols() * std::mem::size_of::<T>());
         let packed = Packed::config(bytes);
-        let store = Store::new(layout, store, cons::Config::new(packed, ids))?;
+        let store = Store::new(layout, store, (packed, ids))?;
 
         // Initialize start points.
         for (i, row) in std::iter::zip(start_point_ids, start_points.rows()) {
@@ -378,7 +377,7 @@ where
                 .slot(i)
                 .expect("internal store should leave frozen-points available for writing");
             slot.data()
-                .first()
+                .0
                 .as_mut_slice()
                 .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(row));
 
@@ -402,7 +401,7 @@ where
 
     /// Return the number of payload bytes in each stored vector.
     pub fn bytes(&self) -> Bytes {
-        self.store.slots().first().bytes()
+        self.store.slots().0.bytes()
     }
 
     /// Return the [`Metric`] for this representation.
@@ -427,7 +426,7 @@ where
     ///
     /// Panics if `guard` is provided and was not obtained from `self.store`.
     fn reader<'a>(&'a self, guard: epoch::ReadGuard<'a>) -> packed::Reader<'a> {
-        self.store.slots().first().reader(guard)
+        self.store.slots().0.reader(guard)
     }
 }
 
@@ -458,7 +457,7 @@ repr::internal::macros::representation!(
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Full`].
-    Cons<Packed, Optional<store::ids::Slots>>
+    (Packed, Optional<store::ids::Slots>)
 );
 
 impl<'a, T> repr::private::Search<'a, &'a [T]> for Full<T>
@@ -502,12 +501,12 @@ where
         let data = exclusive.data();
 
         // Assign data
-        data.first()
+        data.0
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
         // Assign IDs.
-        match data.second() {
+        match &mut data.1 {
             Some(ids) => ids.write(id),
             None => return Err(ANNError::message("ID translation is not configured")),
         }
@@ -526,7 +525,7 @@ where
 
         exclusive
             .data()
-            .first()
+            .0
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
