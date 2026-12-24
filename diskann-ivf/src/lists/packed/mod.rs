@@ -25,7 +25,8 @@ use list::{List, Lists};
 ///
 /// Removing a point moves its list's last member into its place. Moving a point copies its
 /// encoded row without decoding it. Every call encodes new rows and reserves room before its first
-/// change, so committing a call neither fails nor allocates.
+/// change, so committing a call neither fails nor allocates. A call that takes points out of a list
+/// then gives back the list's excess room.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub struct Packed<F: Format, I: Id = u32> {
@@ -151,6 +152,7 @@ impl<F: Format, I: Id> Postings for Packed<F, I> {
     fn reassign(&mut self, moves: &Moves<I>) -> ANNResult<()> {
         self.lists.reserve(moves.arrivals_by_list())?;
 
+        let mut left = BTreeSet::new();
         // Each move copies its encoded row, unchanged, through this buffer.
         let mut row = vec![F::Unit::default(); self.format.width().get()];
         for (id, to) in moves.routes() {
@@ -160,8 +162,10 @@ impl<F: Format, I: Id> Postings for Packed<F, I> {
                 row.copy_from_slice(self.lists.live(from.list).row(from.offset));
                 self.detach(id, from);
                 self.attach(id, to, &row);
+                left.insert(from.list);
             }
         }
+        self.lists.trim(left);
         Ok(())
     }
 
@@ -178,6 +182,9 @@ impl<F: Format, I: Id> Postings for Packed<F, I> {
                 self.detach(id, at);
             }
         }
+        self.lists.trim(touched.iter().copied());
+        // This rehashes only if a smaller table has room for twice the points.
+        self.locations.shrink_to(2 * self.locations.len());
         Ok(touched.into_iter().collect())
     }
 }
@@ -325,5 +332,44 @@ mod tests {
             lists.insert(&batch).unwrap();
             assert_eq!(lists.members(LIST), Some([7].as_slice()));
         }
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_trimmed_keeps_its_room() {
+        let rows = vec![1.0f32; 4 * LARGE];
+        let rows = rowmajor::Ref::try_from_data(&rows, 4, LARGE).unwrap();
+        let mut lists = Packed::new(Plain::<f32>::new(NonZeroUsize::new(LARGE).unwrap()));
+        lists.create_list(LIST).unwrap();
+        lists.create_list(OTHER).unwrap();
+        lists
+            .insert(&RoutedBatch::new(&[1u32, 2, 3, 4], rows, &[LIST; 4]))
+            .unwrap();
+
+        // The first large allocations make room in the destination and buffer a row.
+        let moves = Moves::new(vec![MovesTo {
+            to: OTHER,
+            points: vec![1, 2],
+        }]);
+        let (result, failed) = failing(2, || lists.reassign(&moves));
+        assert!(failed, "the move should trim the list that the points left");
+        result.unwrap();
+        assert_eq!(lists.members(LIST), Some([4, 3].as_slice()));
+
+        let (result, failed) = failing(0, || lists.delete(&[3]));
+        assert!(failed, "the delete should trim the list");
+        assert_eq!(result.unwrap(), [LIST]);
+        assert_eq!(lists.members(LIST), Some([4].as_slice()));
+    }
+
+    #[test]
+    fn deletes_shrink_the_location_table() {
+        let ids: Vec<u32> = (0..1000).collect();
+        let mut lists = Packed::new(RejectNan);
+        lists.create_list(LIST).unwrap();
+        insert_column(&mut lists, &ids, &[1.0; 1000], &[LIST; 1000]).unwrap();
+
+        lists.delete(&ids[100..]).unwrap();
+        let small = HashMap::<u32, Location>::with_capacity(200).capacity();
+        assert!(lists.locations.capacity() <= small);
     }
 }

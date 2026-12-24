@@ -112,6 +112,19 @@ impl<U: Copy, I: Id> Lists<U, I> {
         }
         Ok(())
     }
+
+    /// Give back the excess room of each of `lists` that is at most half full.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a list is not live.
+    pub(super) fn trim(&mut self, lists: impl IntoIterator<Item = ListId>) {
+        for id in lists {
+            let list = self.live_mut(id);
+            trim(&mut list.ids);
+            trim(&mut list.units);
+        }
+    }
 }
 
 /// Make room in `v` for `count` more elements. A vector that must grow takes a quarter more room
@@ -127,6 +140,18 @@ fn make_room<T>(v: &mut Vec<T>, count: usize) -> Result<(), TryReserveError> {
         v.try_reserve_exact(grown - v.len())?;
     }
     Ok(())
+}
+
+/// If `v` is at most half full, leave it room for a quarter more than it holds. If that smaller
+/// space cannot be reserved, `v` keeps the room it has.
+fn trim<T: Copy>(v: &mut Vec<T>) {
+    if v.len() <= v.capacity() / 2 {
+        let mut trimmed = Vec::new();
+        if trimmed.try_reserve_exact(v.len() + v.len() / 4).is_ok() {
+            trimmed.extend_from_slice(v);
+            *v = trimmed;
+        }
+    }
 }
 
 /// A list's members and their encoded rows, in the same order: row `i` encodes `ids[i]`.
@@ -273,6 +298,32 @@ mod tests {
         lists.reserve([(LIST, 5)])?;
         assert_eq!(capacity(&lists), (13, 26));
         Ok(())
+    }
+
+    #[test]
+    fn a_list_at_most_half_full_is_trimmed_to_a_quarter_more_than_it_holds() {
+        let mut lists = one_list();
+        lists.reserve([(LIST, 16)]).unwrap();
+        let list = lists.live_mut(LIST);
+        for i in 0..9 {
+            list.push(i, &[i, i]);
+        }
+
+        for (len, ids, units) in [(9, 16, 32), (8, 10, 20), (5, 6, 12), (0, 0, 0)] {
+            let list = lists.live_mut(LIST);
+            while list.ids().len() > len {
+                let last = list.ids().len() - 1;
+                list.swap_remove(list.ids()[last], last);
+            }
+            lists.trim([LIST]);
+
+            let list = lists.live(LIST);
+            assert_eq!(list.ids.capacity(), ids, "{len} members");
+            assert_eq!(list.units.capacity(), units, "{len} members");
+            for (offset, &id) in list.ids().iter().enumerate() {
+                assert_eq!(list.row(offset), [id, id], "{len} members");
+            }
+        }
     }
 
     #[test]
