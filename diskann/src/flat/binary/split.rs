@@ -3,16 +3,27 @@
  * Licensed under the MIT license.
  */
 
-use super::{BinaryScan, DenseSignatures};
-use crate::{ANNError, ANNResult, provider::HasId};
-use diskann_quantization::{
-    binary::split::{SignSplitCodec, SignSplitStorage},
-    bits::{Binary, BitSlice},
-};
+use std::num::NonZeroUsize;
 
-/// A query-local visitor for unfiltered, zero-based rows. Use the same logical
-/// query for the raw-sign prefilter and the scorer. The scorer can capture a
-/// prepared query in its native representation (including MinMax8).
+use super::{
+    BinaryScan, BinarySearchStats, DenseSignatures, binary_knn_search, unweighted_binary_knn_search,
+};
+use crate::{
+    ANNError, ANNResult, HasId,
+    graph::{SearchOutputBuffer, glue::CopyIds},
+};
+use diskann_quantization::{
+    CompressInto,
+    alloc::GlobalAllocator,
+    binary::split::{F16Codec, SignSplitCodec, SignSplitStorage},
+    bits::{Binary, BitSlice},
+    distances,
+    minmax::{DataRef, FullQuery, FullQueryRef, MinMax8Codec, MinMaxQuantizer},
+};
+use diskann_utils::{Reborrow, ReborrowMut};
+
+/// A query-local visitor for unfiltered, zero-based rows. Use the same query
+/// for the raw-sign prefilter and the scorer. For MinMax8, use [`MinMax8Scan`].
 /// Only shortlisted rows are decoded, all into the same scratch buffer.
 ///
 /// # Example
@@ -46,26 +57,38 @@ pub struct SplitScan<'a, C: SignSplitCodec, F> {
     score: F,
 }
 
-impl<'a, C: SignSplitCodec, F> SplitScan<'a, C, F>
+impl<'a, F> SplitScan<'a, F16Codec, F>
 where
-    F: FnMut(&[C::Element]) -> ANNResult<f32>,
+    F: FnMut(&[half::f16]) -> ANNResult<f32>,
 {
     /// # Errors
     /// Returns an error if the scratch length differs from the stored row length
     /// or if any row index would exceed the u32 ID range.
     pub fn new(
+        store: &'a SignSplitStorage<F16Codec>,
+        scratch: &'a mut [half::f16],
+        score: F,
+    ) -> ANNResult<Self> {
+        Self::from_prepared(store, scratch, score)
+    }
+}
+
+impl<'a, C: SignSplitCodec, F> SplitScan<'a, C, F>
+where
+    F: FnMut(&[C::Element]) -> ANNResult<f32>,
+{
+    /// Low-level entry point for queries already in the stored coordinate system.
+    /// For transformed rows the caller must apply the index transform to the query
+    /// passed to both search stages. [`MinMax8Scan`] does this automatically for MinMax8.
+    ///
+    /// # Errors
+    /// Returns an error for invalid scratch length or row IDs exceeding u32.
+    pub fn from_prepared(
         store: &'a SignSplitStorage<C>,
         scratch: &'a mut [C::Element],
         score: F,
     ) -> ANNResult<Self> {
-        if scratch.len() != store.row_len() {
-            return Err(ANNError::message(
-                "split scan scratch must hold exactly one row",
-            ));
-        }
-        if u32::try_from(store.len().saturating_sub(1)).is_err() {
-            return Err(ANNError::message("split scan row IDs exceed u32"));
-        }
+        validate_split_scan(store, scratch)?;
         Ok(Self {
             store,
             scratch,
@@ -73,6 +96,155 @@ where
         })
     }
 }
+
+fn validate_split_scan<C: SignSplitCodec>(
+    store: &SignSplitStorage<C>,
+    scratch: &[C::Element],
+) -> ANNResult<()> {
+    if scratch.len() != store.row_len() {
+        return Err(ANNError::message(
+            "split scan scratch must hold exactly one row",
+        ));
+    }
+    if u32::try_from(store.len().saturating_sub(1)).is_err() {
+        return Err(ANNError::message("split scan row IDs exceed u32"));
+    }
+    Ok(())
+}
+
+/// Search MinMax8 rows using the quantizer that produced them. The sign bits
+/// represent reconstructed coordinates after the index transform. Both stages
+/// borrow the same transformed query, including when the transform changes size.
+///
+/// # Example
+///
+/// ```rust
+/// # use std::num::NonZeroUsize;
+/// use diskann::{flat::MinMax8Scan, neighbor::Neighbor};
+/// use diskann_quantization::minmax::{MinMax8Codec, MinMaxIP, MinMaxQuantizer};
+/// use diskann_quantization::binary::split::SignSplitStorage;
+/// use diskann_vector::PureDistanceFunction;
+/// # async fn example(rows: &SignSplitStorage<MinMax8Codec>, quantizer: &MinMaxQuantizer, query: &[f32]) -> diskann::ANNResult<()> {
+/// let mut scratch = vec![0; rows.row_len()];
+/// let mut scan = MinMax8Scan::new(rows, &mut scratch, quantizer, |q, row| {
+///     MinMaxIP::evaluate(q, row)
+/// })?;
+/// let mut output = Vec::<Neighbor<u32>>::new();
+/// scan.search(query, NonZeroUsize::MIN, NonZeroUsize::MIN, &mut output).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct MinMax8Scan<'a, F> {
+    store: &'a SignSplitStorage<MinMax8Codec>,
+    scratch: &'a mut [u8],
+    quantizer: &'a MinMaxQuantizer,
+    query: FullQuery,
+    score: F,
+}
+
+impl<'a, F> MinMax8Scan<'a, F>
+where
+    F: FnMut(FullQueryRef<'_>, DataRef<'_, 8>) -> distances::Result<f32> + Send + Sync,
+{
+    /// Supply the original index quantizer and a distance function such as
+    /// [`MinMaxIP`](diskann_quantization::minmax::MinMaxIP). Smaller scores win.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible dimensions, scratch length, row IDs
+    /// or query allocation failure.
+    pub fn new(
+        store: &'a SignSplitStorage<MinMax8Codec>,
+        scratch: &'a mut [u8],
+        quantizer: &'a MinMaxQuantizer,
+        score: F,
+    ) -> ANNResult<Self> {
+        validate_split_scan(store, scratch)?;
+        if store.dim() != quantizer.output_dim() {
+            return Err(ANNError::message(
+                "MinMax8 store and quantizer dimensions differ",
+            ));
+        }
+        let query = FullQuery::new_in(store.dim(), GlobalAllocator).map_err(ANNError::new)?;
+        Ok(Self {
+            store,
+            scratch,
+            quantizer,
+            query,
+            score,
+        })
+    }
+
+    /// Accepts original coordinates. The quantizer applies its transform once per search.
+    ///
+    /// # Errors
+    /// Returns an error for invalid query coordinates or scoring failures.
+    pub async fn search(
+        &mut self,
+        query: &[f32],
+        k: NonZeroUsize,
+        rescoring_factor: NonZeroUsize,
+        output: &mut (impl SearchOutputBuffer<u32> + Send + ?Sized),
+    ) -> ANNResult<BinarySearchStats> {
+        self.run(query, k, rescoring_factor, output, true).await
+    }
+
+    /// Uses ordinary Hamming distance with the same query preparation as [`Self::search`].
+    ///
+    /// # Errors
+    /// See [`Self::search`].
+    pub async fn unweighted_search(
+        &mut self,
+        query: &[f32],
+        k: NonZeroUsize,
+        rescoring_factor: NonZeroUsize,
+        output: &mut (impl SearchOutputBuffer<u32> + Send + ?Sized),
+    ) -> ANNResult<BinarySearchStats> {
+        self.run(query, k, rescoring_factor, output, false).await
+    }
+
+    async fn run(
+        &mut self,
+        query: &[f32],
+        k: NonZeroUsize,
+        factor: NonZeroUsize,
+        output: &mut (impl SearchOutputBuffer<u32> + Send + ?Sized),
+        weighted: bool,
+    ) -> ANNResult<BinarySearchStats> {
+        if query.len() != self.quantizer.dim() {
+            return Err(ANNError::message("wrong MinMax8 input dimension"));
+        }
+        // Subsampling can discard non-finite inputs. The transform itself can also overflow.
+        if !query.iter().all(|x| x.is_finite()) {
+            return Err(ANNError::message("non-finite MinMax8 query coordinates"));
+        }
+        self.quantizer
+            .compress_into(query, self.query.reborrow_mut())
+            .map_err(ANNError::new)?;
+        let prepared = self.query.reborrow();
+        if !prepared.vector().iter().all(|x| x.is_finite()) {
+            return Err(ANNError::message(
+                "non-finite transformed MinMax8 coordinates",
+            ));
+        }
+        let score = |row: &[u8]| {
+            let data =
+                DataRef::<8>::from_canonical_front(row, prepared.len()).map_err(ANNError::new)?;
+            (self.score)(prepared, data).map_err(ANNError::new)
+        };
+        let mut scan = SplitScan {
+            store: self.store,
+            scratch: self.scratch,
+            score,
+        };
+        if weighted {
+            binary_knn_search(&mut scan, k, factor, CopyIds, prepared.vector(), output).await
+        } else {
+            unweighted_binary_knn_search(&mut scan, k, factor, CopyIds, prepared.vector(), output)
+                .await
+        }
+    }
+}
+
 impl<C: SignSplitCodec, F> HasId for SplitScan<'_, C, F> {
     type Id = u32;
 }
@@ -141,14 +313,116 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        flat::{binary_knn_search, unweighted_binary_knn_search},
-        graph::glue::CopyIds,
-        neighbor::Neighbor,
+    use crate::neighbor::Neighbor;
+    use diskann_quantization::{
+        algorithms::{
+            Transform,
+            transforms::{DoubleHadamard, TargetDim},
+        },
+        minmax::{DataMutRef, MinMaxIP},
+        num::POSITIVE_ONE_F32,
     };
-    use diskann_quantization::binary::split::F16Codec;
+    use diskann_vector::PureDistanceFunction;
     use half::f16;
-    use std::num::NonZeroUsize;
+    use rand::{SeedableRng, rngs::StdRng};
+
+    fn minmax_quantizer(target: TargetDim) -> MinMaxQuantizer {
+        let rotation = DoubleHadamard::new(
+            NonZeroUsize::new(8).unwrap(),
+            target,
+            &mut StdRng::seed_from_u64(1),
+            GlobalAllocator,
+        )
+        .unwrap();
+        MinMaxQuantizer::new(Transform::DoubleHadamard(rotation), POSITIVE_ONE_F32)
+    }
+
+    #[tokio::test]
+    async fn minmax_prefilter_and_rescore_share_the_index_transform() {
+        // With this seed, comparing the raw query to the rotated signatures picks -q.
+        let q = [1.0f32, 2., -3., 4., 5., -6., 7., 8.];
+        let opposite = q.map(|x| -x);
+        for target in [
+            TargetDim::Same,
+            TargetDim::Override(NonZeroUsize::new(4).unwrap()),
+        ] {
+            let quantizer = minmax_quantizer(target);
+            let dim = quantizer.output_dim();
+            let mut store = SignSplitStorage::new(MinMax8Codec, dim, 13).unwrap();
+            let mut row = vec![0; store.row_len()];
+            for vector in std::iter::repeat_n(&opposite, 12).chain([&q]) {
+                let dst = DataMutRef::<8>::from_canonical_front_mut(&mut row, dim).unwrap();
+                quantizer.compress_into(vector.as_slice(), dst).unwrap();
+                store.push(&row).unwrap();
+            }
+            let mut scratch = vec![0; store.row_len()];
+            let mut scan = MinMax8Scan::new(&store, &mut scratch, &quantizer, |query, row| {
+                MinMaxIP::evaluate(query, row)
+            })
+            .unwrap();
+            let k = NonZeroUsize::MIN;
+            for query in [&q, &opposite] {
+                let mut reference = FullQuery::new_in(dim, GlobalAllocator).unwrap();
+                quantizer
+                    .compress_into(query.as_slice(), reference.reborrow_mut())
+                    .unwrap();
+                let expected = (0..store.len())
+                    .map(|id| {
+                        store.decode_into(id, &mut row).unwrap();
+                        let data = DataRef::<8>::from_canonical_front(&row, dim).unwrap();
+                        let distance: distances::Result<f32> =
+                            MinMaxIP::evaluate(reference.reborrow(), data);
+                        distance.unwrap()
+                    })
+                    .reduce(f32::min)
+                    .unwrap();
+                for factor in [1, 12] {
+                    let factor = NonZeroUsize::new(factor).unwrap();
+                    for weighted in [true, false] {
+                        let mut out = Vec::<Neighbor<u32>>::new();
+                        let stats = if weighted {
+                            scan.search(query, k, factor, &mut out).await
+                        } else {
+                            scan.unweighted_search(query, k, factor, &mut out).await
+                        }
+                        .unwrap();
+                        assert_eq!(stats.candidates_to_rescore, factor.get());
+                        assert_eq!(out.len(), 1);
+                        assert_eq!(*out[0].distance(), expected);
+                        assert_eq!(*out[0].id() == 12, query == &q);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn minmax_validates_dimensions_and_coordinates_before_scanning() {
+        let quantizer = minmax_quantizer(TargetDim::Same);
+        let wrong = SignSplitStorage::new(MinMax8Codec, 4, 0).unwrap();
+        let mut scratch = vec![0; wrong.row_len()];
+        assert!(MinMax8Scan::new(&wrong, &mut scratch, &quantizer, |_, _| Ok(0.)).is_err());
+        let store = SignSplitStorage::new(MinMax8Codec, 8, 0).unwrap();
+        assert!(MinMax8Scan::new(&store, &mut scratch, &quantizer, |_, _| Ok(0.)).is_err());
+        scratch.resize(store.row_len(), 0);
+        let mut scan = MinMax8Scan::new(&store, &mut scratch, &quantizer, |_, _| Ok(0.)).unwrap();
+        let mut out = vec![Neighbor::new(42u32, 0.5)];
+        let k = NonZeroUsize::MIN;
+        for invalid in [
+            &[0.0f32; 7][..],
+            &[f32::NAN; 8],
+            &[f32::INFINITY; 8],
+            &[f32::MAX; 8],
+        ] {
+            assert!(scan.search(invalid, k, k, &mut out).await.is_err());
+            assert!(
+                scan.unweighted_search(invalid, k, k, &mut out)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(out[0].as_tuple(), (42, 0.5));
+        }
+    }
 
     #[tokio::test]
     async fn dense_and_streamed_candidates_are_scored_from_restored_rows() {
@@ -280,14 +554,15 @@ mod tests {
         let query = [-1f32; 32];
         let k = NonZeroUsize::MIN;
         let factor = NonZeroUsize::new(12).unwrap();
-        let mut scan = SplitScan::new(&store, &mut scratch, |v| Ok(f32::from(v[51]))).unwrap();
+        let mut scan =
+            SplitScan::from_prepared(&store, &mut scratch, |v| Ok(f32::from(v[51]))).unwrap();
         binary_knn_search(&mut scan, k, factor, CopyIds, &query, &mut out)
             .await
             .unwrap();
         assert_eq!(*out[0].id(), 14);
         assert_eq!(*out[0].distance(), 0.);
         out.clear();
-        let mut failing = SplitScan::new(&store, &mut scratch, |_| {
+        let mut failing = SplitScan::from_prepared(&store, &mut scratch, |_| {
             Err(ANNError::message("scorer failed"))
         })
         .unwrap();

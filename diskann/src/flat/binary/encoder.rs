@@ -63,9 +63,9 @@ impl BinarySignatureEncoder {
         transform: &DoubleHadamard<GlobalAllocator>,
         values: &[T],
     ) -> ANNResult<Vec<f32>> {
-        if values.len() != transform.input_dim() {
+        if values.len() != transform.input_dim() || values.len() != transform.output_dim() {
             return Err(ANNError::message(
-                "wrong dimension for binary signature rotation",
+                "binary signature rotation must preserve the input dimension",
             ));
         }
         let src: Vec<f32> = values.iter().map(|&x| x.as_() as f32).collect();
@@ -123,6 +123,26 @@ mod tests {
     use super::*;
     use diskann_quantization::bits::BoxedBitSlice;
     use diskann_utils::{Reborrow, ReborrowMut};
+
+    #[test]
+    fn dimension_changing_rotations_fail_before_encoding() {
+        let values = [1u8; 8];
+        for output_dim in [4, 16] {
+            let rotation = DoubleHadamard::new(
+                NonZeroUsize::new(values.len()).unwrap(),
+                TargetDim::Override(NonZeroUsize::new(output_dim).unwrap()),
+                &mut StdRng::seed_from_u64(42),
+                GlobalAllocator,
+            )
+            .unwrap();
+            let encoder = BinarySignatureEncoder::Rotated(rotation);
+            let mut bytes = [0x55];
+            let dst = MutBitSlice::new(&mut bytes[..], values.len()).unwrap();
+            assert!(encoder.encode_into(&values, dst).is_err());
+            assert_eq!(bytes, [0x55]);
+            assert!(encoder.weighted_query(&values).is_err());
+        }
+    }
 
     #[test]
     fn basis_follows_the_logical_type_and_the_seed() {

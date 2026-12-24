@@ -8,6 +8,8 @@ use crate::binary::split::{SignSplitCodec, SplitError, expand, put_seven, suffix
 
 /// Split canonical, metadata-first MinMax8 records into positive-coordinate
 /// bits and residuals. Use the same logical dimension for the whole store.
+/// Signs describe the quantizer's output coordinates. Apply the same transform
+/// to the query with [`MinMaxQuantizer`](super::MinMaxQuantizer) before comparing signs.
 /// The original dimension field holds the exceptional magnitude digits or
 /// a reserved tag. A tagged row keeps its true signs and spills only its
 /// final signature-width plus eight bytes. No lookup is needed during scan.

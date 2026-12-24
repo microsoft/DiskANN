@@ -12,17 +12,16 @@ mod split;
 
 pub use dense::DenseSignatures;
 pub use encoder::BinarySignatureEncoder;
-pub use split::SplitScan;
+pub use split::{MinMax8Scan, SplitScan};
 
 use diskann_quantization::bits::{Binary, BitSlice, BoxedBitSlice};
 use diskann_utils::{Reborrow, ReborrowMut, future::SendFuture};
 
 use crate::{
-    ANNError, ANNResult,
+    ANNError, ANNResult, HasId,
     error::{ErrorExt, IntoANNResult, ToRanked},
     graph::{SearchOutputBuffer, glue::SearchPostProcess},
     neighbor::{Neighbor, NeighborPriorityQueue},
-    provider::HasId,
 };
 
 /// Access to precomputed sign signatures and the corresponding vectors in one snapshot.
@@ -104,19 +103,19 @@ pub struct BinarySearchStats {
 /// Returns an error for unequal dimensions, queries exceeding `u32::MAX` dimensions,
 /// non-finite query coordinates, or failures during scanning, rescoring or post-processing. Neither scan stage writes
 /// partial results to `output`.
-pub async fn binary_knn_search<'q, V, T, O, PP, OB>(
+pub async fn binary_knn_search<V, T, O, PP, OB>(
     visitor: &mut V,
     k: NonZeroUsize,
     rescoring_factor: NonZeroUsize,
     processor: PP,
-    query: &'q [T],
+    query: &[T],
     output: &mut OB,
 ) -> ANNResult<BinarySearchStats>
 where
     V: BinaryScan<T>,
     T: num_traits::AsPrimitive<f64> + Send + Sync,
     O: Send,
-    PP: SearchPostProcess<V, &'q [T], O> + Send + Sync,
+    PP: SearchPostProcess<V, O> + Send + Sync,
     OB: SearchOutputBuffer<O> + Send + ?Sized,
 {
     let scorer = visitor.signature_encoder().weighted_query(query)?;
@@ -137,19 +136,19 @@ where
 ///
 /// # Errors
 /// Returns an error for unequal or unsupported dimensions or visitor/processor failures.
-pub async fn unweighted_binary_knn_search<'q, V, T, O, PP, OB>(
+pub async fn unweighted_binary_knn_search<V, T, O, PP, OB>(
     visitor: &mut V,
     k: NonZeroUsize,
     rescoring_factor: NonZeroUsize,
     processor: PP,
-    query: &'q [T],
+    query: &[T],
     output: &mut OB,
 ) -> ANNResult<BinarySearchStats>
 where
     V: BinaryScan<T>,
     T: num_traits::AsPrimitive<f64> + Default + PartialOrd + Send + Sync,
     O: Send,
-    PP: SearchPostProcess<V, &'q [T], O> + Send + Sync,
+    PP: SearchPostProcess<V, O> + Send + Sync,
     OB: SearchOutputBuffer<O> + Send + ?Sized,
 {
     // The Hamming kernel accumulates the number of differing bits in a u32.
@@ -177,29 +176,29 @@ where
 ///
 /// # Errors
 /// See [`binary_knn_search`].
-pub async fn weighted_binary_knn_search<'q, V, O, PP, OB>(
+pub async fn weighted_binary_knn_search<V, O, PP, OB>(
     visitor: &mut V,
     k: NonZeroUsize,
     rescoring_factor: NonZeroUsize,
     processor: PP,
-    query: &'q [f32],
+    query: &[f32],
     output: &mut OB,
 ) -> ANNResult<BinarySearchStats>
 where
     V: BinaryScan<f32>,
     O: Send,
-    PP: SearchPostProcess<V, &'q [f32], O> + Send + Sync,
+    PP: SearchPostProcess<V, O> + Send + Sync,
     OB: SearchOutputBuffer<O> + Send + ?Sized,
 {
     binary_knn_search(visitor, k, rescoring_factor, processor, query, output).await
 }
 
-async fn search_by_signature<'q, V, T, O, PP, OB>(
+async fn search_by_signature<V, T, O, PP, OB>(
     visitor: &mut V,
     k: NonZeroUsize,
     rescoring_factor: NonZeroUsize,
     processor: PP,
-    query: &'q [T],
+    query: &[T],
     output: &mut OB,
     scores: shortlist::Scores<'_>,
 ) -> ANNResult<BinarySearchStats>
@@ -207,7 +206,7 @@ where
     V: BinaryScan<T>,
     T: Send + Sync,
     O: Send,
-    PP: SearchPostProcess<V, &'q [T], O> + Send + Sync,
+    PP: SearchPostProcess<V, O> + Send + Sync,
     OB: SearchOutputBuffer<O> + Send + ?Sized,
 {
     let max_score = scores.max(query.len());
@@ -259,7 +258,7 @@ where
         best.batch_insert(&mut pending);
     }
     let result_count = processor
-        .post_process(visitor, query, best.iter(), output)
+        .post_process(visitor, best.iter(), output)
         .await
         .into_ann_result()?;
     Ok(BinarySearchStats {
