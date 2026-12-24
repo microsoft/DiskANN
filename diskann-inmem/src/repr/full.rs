@@ -452,7 +452,7 @@ where
 // }
 
 repr::internal::macros::representation!(
-    { T } Full<T> where T: FullPrecision
+    { T } Full<T> { ids = 1 } where T: FullPrecision
 );
 
 repr::internal::macros::set_guard!(

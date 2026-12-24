@@ -673,7 +673,7 @@ struct AccessorArgs {
     insert: bool,
 }
 
-repr::internal::macros::representation!(Quantized);
+repr::internal::macros::representation!(Quantized { ids = 2 });
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Quantized`].

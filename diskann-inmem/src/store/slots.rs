@@ -255,16 +255,26 @@ pub(crate) trait Staged: Debug {
 // Transaction Support //
 //---------------------//
 
+/// The [`Exclusive`] trait requires on of the terminal methods to be called and does not
+/// require that implementation to take action on `Drop`, makind it tricky to use for
+/// multi-stage operations.
+///
+/// This struct comes to the rescue: it works as both a drop-guard for an [`Exclusive`]
+/// and a safe way to transition to [`Staged`] with it's friend [`TxStaged`].
 pub(super) struct TxExclusive<T: Exclusive>(ManuallyDrop<T>);
 
 impl<T> TxExclusive<T>
 where
     T: Exclusive,
 {
+    /// Create a new `TxExclusive` around `exclusive`.
+    ///
+    /// When dropped, [`Exclusive::abort`] will be called.
     pub(super) fn new(exclusive: T) -> Self {
         Self(ManuallyDrop::new(exclusive))
     }
 
+    /// Complete the first
     pub(super) fn publish(self, lifecycle: Lifecycle) -> TxStaged<T::ToPublish> {
         TxStaged::new(self.dismiss().publish(lifecycle))
     }

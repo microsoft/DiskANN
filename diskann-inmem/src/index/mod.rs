@@ -197,6 +197,10 @@ where
     representation: R,
     // ID translation.
     mapping: IdMap<M>,
+
+    // Internal to Exernal IDs.
+    to_external: store::ids::Ids<M>,
+
     // The graph configuration.
     graph: diskann::graph::Config,
 
@@ -218,10 +222,16 @@ where
         // TODO: Reconcile graph and representation configuration, including degree limits.
         let representation =
             <_ as repr::RepresentationConfig>::build(config, Some(store::ids::Config::new::<M>()))?;
+
+        // Get the epoch protected ID map.
+        let to_external =
+            <_ as repr::private::Representation>::try_ids::<M>(&representation).unwrap();
+
         let mapping = IdMap::new(representation.id_limit());
         Ok(Self {
             representation,
             mapping,
+            to_external,
             graph,
             counters: Counters::new(),
         })
@@ -409,6 +419,8 @@ where
         R: repr::Search,
         O: SearchOutputBuffer<M> + Send + ?Sized,
     {
+        let translator = self.index.to_external.reader(self.guard.share());
+
         let mut accessor = repr::private::Search::search_accessor(
             &self.index.representation,
             query,
@@ -419,7 +431,7 @@ where
         let fut = <_ as diskann::graph::search::Search<u32>>::search(
             knn,
             &mut accessor,
-            Translate(self.index.mapping()),
+            &translator,
             output,
         );
 
@@ -448,6 +460,8 @@ where
         R: repr::Search,
         F: FnMut(&M) -> bool,
     {
+        let translator = self.index.to_external.reader(self.guard.share());
+
         // FIXME: Make this infallible?
         let search = repr::private::Search::search_accessor(
             &self.index.representation,
@@ -456,10 +470,10 @@ where
             self.index.local_counters(),
         )?;
 
-        let filter = self.evaluate(predicate);
+        let filter = self.evaluate(&translator, predicate);
         Ok(Filtered {
             accessor: accessors::Filtered::new(search, filter),
-            translate: Translate(self.index.mapping()),
+            translator,
         })
     }
 
@@ -467,7 +481,7 @@ where
     ///
     /// Return a [`BitVector`] of length [`Index::id_limit`] with entries set to 1 if and
     /// only if the associated external-id satisfies `predicate`.
-    fn evaluate<F>(&self, mut predicate: F) -> BitVector
+    fn evaluate<F>(&self, ids: &store::ids::Reader<'_, M>, mut predicate: F) -> BitVector
     where
         R: repr::Representation,
         F: FnMut(&M) -> bool,
@@ -476,17 +490,8 @@ where
             &self.index.representation,
         ));
 
-        // We need to protect against the case where a predicate also tries to insert and
-        // delete items, which would acquire the ID translation locks.
-        //
-        // If we were holding these locks when that happened, this would deadlock.
-        //
-        // Instead, we acquire and release locks for each item.
-        //
-        // FIXME: This is slow and can be fixed by moving internal-to-external ID translation
-        // behind the epoch boundary, then we can read through it without locks.
         for internal in 0..self.index.id_limit().value() {
-            if let Some(external) = self.index.mapping().to_external(internal)
+            if let Some(external) = ids.read(internal)
                 && predicate(&external)
             {
                 bitvec.set_true(internal);
@@ -501,18 +506,7 @@ where
 // Id translation //
 //----------------//
 
-#[derive(Debug)]
-struct Translate<'a, M: Id>(&'a IdMap<M>);
-
-impl<M: Id> Clone for Translate<'_, M> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<M: Id> Copy for Translate<'_, M> {}
-
-impl<M> glue::SearchPostProcess<accessors::Search<'_>, M> for Translate<'_, M>
+impl<M> glue::SearchPostProcess<accessors::Search<'_>, M> for &store::ids::Reader<'_, M>
 where
     M: Id,
 {
@@ -528,11 +522,11 @@ where
         I: Iterator<Item = Neighbor<u32>> + Send,
         B: SearchOutputBuffer<M> + Send + ?Sized,
     {
-        ready(|| accessor.post_process_as(*self, candidates, output))
+        ready(|| accessor.post_process_as(&self, candidates, output))
     }
 }
 
-impl<M> glue::SearchPostProcess<accessors::Filtered<'_>, M> for Translate<'_, M>
+impl<M> glue::SearchPostProcess<accessors::Filtered<'_>, M> for &store::ids::Reader<'_, M>
 where
     M: Id,
 {
@@ -548,7 +542,7 @@ where
         I: Iterator<Item = Neighbor<u32>> + Send,
         B: SearchOutputBuffer<M> + Send + ?Sized,
     {
-        ready(|| accessor.search().post_process_as(*self, candidates, output))
+        ready(|| accessor.search().post_process_as(&self, candidates, output))
     }
 }
 
@@ -561,7 +555,7 @@ where
     M: Id,
 {
     accessor: accessors::Filtered<'a>,
-    translate: Translate<'a, M>,
+    translator: store::ids::Reader<'a, M>,
 }
 
 impl<M> Filtered<'_, M>
@@ -581,7 +575,7 @@ where
         let fut = <_ as diskann::graph::search::FilteredSearch<u32>>::filtered_search(
             params,
             &mut self.accessor,
-            self.translate,
+            &self.translator,
             output,
         );
 
@@ -601,7 +595,7 @@ where
         let fut = <_ as diskann::graph::search::FilteredSearch<u32>>::filtered_search(
             params,
             &mut self.accessor,
-            self.translate,
+            &self.translator,
             output,
         );
 

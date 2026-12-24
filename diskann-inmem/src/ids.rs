@@ -29,10 +29,6 @@ where
     // The external ID space for `I` is not guaranteed to be contiguous - use `DashMap`.
     forward: DashMap<I, u32>,
 
-    // Since we know the internal IDs are contiguous from `[0..self.id_limit)`, we can
-    // use a lighter-weight `backward` ID map than a full `DashMap`.
-    backward: Vec<BackShard<I>>,
-
     // The maximum internal ID accepted.
     id_limit: IdLimit,
 }
@@ -42,18 +38,8 @@ where
     I: Hash + Eq,
 {
     pub(crate) fn new(id_limit: IdLimit) -> Self {
-        let backward = std::iter::repeat_with(|| {
-            let shard = std::iter::repeat_with(|| None)
-                .take(SHARD_SIZE.into_usize())
-                .collect();
-            CachePadded::new(RwLock::new(shard))
-        })
-        .take(id_limit.value().div_ceil(SHARD_SIZE).into_usize())
-        .collect();
-
         Self {
             forward: DashMap::new(),
-            backward,
             id_limit,
         }
     }
@@ -73,39 +59,12 @@ where
             return Err(InsertError::OutOfBounds);
         }
 
-        let Shard { outer, inner } = self.shard(internal);
-
-        // Take the forward entry first and hold it vacant until the reverse slot is
-        // confirmed empty. This makes the pair-write atomic with respect to other
-        // `insert` callers: another thread racing on the same `external` will block
-        // on the dashmap shard, and another thread racing on the same `internal` will
-        // block on the backward shard's write lock.
-        let forward = match self.forward.entry(external.clone()) {
+        match self.forward.entry(external) {
             entry::Entry::Occupied(_) => return Err(InsertError::ExternalExists),
-            entry::Entry::Vacant(vacant) => vacant,
+            entry::Entry::Vacant(vacant) => vacant.insert(internal),
         };
 
-        let mut shard = self.backward[outer].write();
-        if shard[inner].is_some() {
-            // Forward entry drops as vacant — no insertion happened.
-            return Err(InsertError::InternalExists);
-        }
-        shard[inner] = Some(external);
-        forward.insert(internal);
         Ok(())
-    }
-
-    /// Look up the external id for an internal id.
-    pub(crate) fn to_external(&self, internal: u32) -> Option<I>
-    where
-        I: Clone,
-    {
-        if internal >= self.id_limit.value() {
-            return None;
-        }
-
-        let Shard { outer, inner } = self.shard(internal);
-        self.backward[outer].read()[inner].clone()
     }
 
     /// Validate that a mapping exists for `external` and return an [`Entry`] if successful.
@@ -119,30 +78,8 @@ where
         match self.forward.entry(external) {
             entry::Entry::Vacant(_) => None,
             entry::Entry::Occupied(forward) => {
-                let internal = *forward.get();
-                let Shard { outer, inner } = self.shard(internal);
-                let backward = self.backward[outer].write();
-                assert!(
-                    backward[inner].is_some(),
-                    "id {} removed improperly",
-                    internal
-                );
-
-                Some(Entry {
-                    forward,
-                    backward,
-                    entry: inner,
-                })
+                Some(Entry { forward })
             }
-        }
-    }
-
-    fn shard(&self, i: u32) -> Shard {
-        let i = i.into_usize();
-        let num_shards = self.backward.len();
-        Shard {
-            outer: i % num_shards,
-            inner: i / num_shards,
         }
     }
 
@@ -152,19 +89,12 @@ where
     }
 }
 
-struct Shard {
-    outer: usize,
-    inner: usize,
-}
-
 #[derive(Debug, Error)]
 pub(crate) enum InsertError {
     #[error("internal id is out of bounds")]
     OutOfBounds,
     #[error("the external id is already mapped")]
     ExternalExists,
-    #[error("the internal id is already mapped")]
-    InternalExists,
 }
 
 diskann::convert_error!(InsertError);
@@ -178,8 +108,6 @@ where
     I: Eq + Hash,
 {
     forward: OccupiedEntry<'a, I, u32>,
-    backward: RwLockWriteGuard<'a, Box<[Option<I>]>>,
-    entry: usize,
 }
 
 impl<'a, I> Entry<'a, I>
@@ -192,7 +120,6 @@ where
 
     pub(crate) fn delete(mut self) {
         self.forward.remove();
-        self.backward[self.entry] = None;
     }
 
     #[cfg(test)]
@@ -227,7 +154,6 @@ mod tests {
         let map = IdMap::<u32>::new(IdLimit::new(16));
         assert!(map.insert(100, 3).is_ok());
 
-        assert_eq!(map.to_external(3), Some(100));
         {
             let entry = map.occupied_entry(100).unwrap();
             assert_eq!(entry.external(), &100);
@@ -235,7 +161,6 @@ mod tests {
         }
 
         // Unmapped ids return nothing.
-        assert_eq!(map.to_external(4), None);
         assert!(map.occupied_entry(101).is_none());
     }
 
@@ -261,29 +186,6 @@ mod tests {
 
         // The failed insert must not have established any partial mapping.
         assert_eq!(map.occupied_entry(7).unwrap().internal(), 5);
-        assert_eq!(map.to_external(6), None);
-    }
-
-    #[test]
-    fn insert_rejects_duplicate_internal_and_preserves_state() {
-        let map = IdMap::<u32>::new(IdLimit::new(16));
-        map.insert(7, 5).unwrap();
-
-        assert!(matches!(map.insert(8, 5), Err(InsertError::InternalExists)));
-
-        // The failed insert must not have established any partial mapping.
-        assert_eq!(map.occupied_entry(7).unwrap().internal(), 5);
-        assert!(map.occupied_entry(8).is_none());
-        assert_eq!(map.to_external(5), Some(7));
-    }
-
-    #[test]
-    fn to_external_handles_bounds_and_empty_slots() {
-        let map = IdMap::<u32>::new(IdLimit::new(16));
-        // In-bounds but unmapped slot.
-        assert_eq!(map.to_external(5), None);
-        // Out-of-bounds slot.
-        assert_eq!(map.to_external(16), None);
     }
 
     #[test]
@@ -306,8 +208,6 @@ mod tests {
         }
 
         for (external, &internal) in ids.iter().enumerate() {
-            assert_eq!(map.to_external(internal), Some(external as u32));
-
             let entry = map.occupied_entry(external as u32).unwrap();
             assert_eq!(entry.external(), &(external as u32));
             assert_eq!(entry.internal(), internal);
@@ -349,15 +249,11 @@ mod tests {
         map.insert(42, 9).unwrap();
 
         // Just creating and dropping an `occupied_entry` does not clear it.
-        {
-            assert_eq!(map.occupied_entry(42).unwrap().internal(), 9);
-            assert_eq!(map.to_external(9), Some(42));
-        }
+        assert_eq!(map.occupied_entry(42).unwrap().internal(), 9);
 
         map.occupied_entry(42).expect("entry should exist").delete();
 
         assert!(map.occupied_entry(42).is_none());
-        assert_eq!(map.to_external(9), None);
 
         // The freed external and internal ids can be reused.
         assert!(map.insert(42, 9).is_ok());

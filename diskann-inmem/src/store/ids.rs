@@ -119,7 +119,9 @@ impl<'a, I> Reader<'a, I> {
     /// 1. Index `i` is out-of-bounds.
     /// 2. The read cannot be guaranteed to be race-free.
     #[inline]
-    pub(crate) fn read(&self, i: usize) -> Option<&I> {
+    pub(crate) fn read(&self, i: u32) -> Option<&I> {
+        let i = i.into_usize();
+
         // It's very important that we only check `Tag::PUBLISHED` ids.
         //
         // Frozen points do not have IDs and thus it would be invalid to read from them.
