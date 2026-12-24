@@ -4,9 +4,9 @@
  */
 
 //! Disk index builders and related functionality.
-pub mod backend;
+mod backend;
 pub mod build;
-pub mod core;
+pub(crate) mod core;
 
 mod inmem_builder;
 

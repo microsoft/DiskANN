@@ -8,13 +8,19 @@
 mod disk_index_build_tests {
     use std::io::{Read, Write};
 
-    use crate::test_utils::{GraphDataF32VectorUnitData, GraphDataMinMaxVectorUnitData};
-    use diskann::ANNResult;
+    use crate::{
+        data_model::AdHoc,
+        test_utils::{GraphDataF32VectorUnitData, GraphDataMinMaxVectorUnitData},
+    };
+    use diskann::{ANNResult, utils::VectorRepr};
     use diskann_providers::storage::{
         StorageReadProvider, StorageWriteProvider, VirtualStorageProvider, get_compressed_pq_file,
         get_pq_pivot_file,
     };
-    use diskann_utils::io::Metadata;
+    use diskann_utils::{
+        io::{Metadata, read_bin, write_bin},
+        views::rowmajor::{self, Matrix},
+    };
     use diskann_vector::distance::Metric;
     use rstest::rstest;
     use vfs::OverlayFS;
@@ -228,6 +234,49 @@ mod disk_index_build_tests {
         .unwrap();
     }
 
+    #[test]
+    fn test_disk_index_builder_fp_scalar_types() {
+        fn check<T: VectorRepr + bytemuck::Pod>(
+            base: rowmajor::Ref<'_, f32>,
+            convert: impl Fn(f32) -> T,
+        ) {
+            let storage = new_vfs();
+            let data: Vec<T> = base.as_slice().iter().copied().map(convert).collect();
+            let matrix = rowmajor::Ref::try_from_data(&data, base.nrows(), base.ncols()).unwrap();
+            let data_path = "/fp_scalar.bin".to_string();
+            write_bin(matrix, &mut storage.create_for_write(&data_path).unwrap()).unwrap();
+
+            let params = TestParams {
+                l_build: 64,
+                max_degree: 16,
+                data_path,
+                ..TestParams::default()
+            };
+            let fixture = IndexBuildFixture::new(storage, params).unwrap();
+            fixture.build::<AdHoc<T>>().unwrap();
+            verify_search_result_with_ground_truth::<AdHoc<T>>(
+                &fixture.params,
+                10,
+                32,
+                &fixture.storage_provider,
+            )
+            .unwrap();
+        }
+
+        let base = read_bin::<f32>(
+            &mut new_vfs()
+                .open_reader(&TestParams::default().data_path)
+                .unwrap(),
+        )
+        .unwrap();
+        check(base.as_view(), half::f16::from_f32);
+        // Keep values > 127 for u8 and < 0 for i8 so swapping FullU8/FullI8 breaks search.
+        check(base.as_view(), |v| v.round().clamp(0.0, 255.0) as u8);
+        check(base.as_view(), |v| {
+            (v - 128.0).round().clamp(-128.0, 127.0) as i8
+        });
+    }
+
     //////////////////////////////
     // MinMax Integration Tests //
     //////////////////////////////
@@ -249,6 +298,27 @@ mod disk_index_build_tests {
             10,
             32,
             |fixture| fixture.build::<GraphDataMinMaxVectorUnitData>(),
+        );
+    }
+
+    #[test]
+    fn test_disk_minmax_rejects_full_precision_graph() {
+        let params = TestParams {
+            dim: 148,
+            full_dim: 128,
+            data_path: "/sift/siftsmall_learn_256pts_minmax.fbin".to_string(),
+            index_path_prefix: "/disk_index_build/test_minmax_fp_rejected".to_string(),
+            build_quantization_type: QuantizationType::FP,
+            ..TestParams::default()
+        };
+        let fixture = IndexBuildFixture::new(new_vfs(), params).unwrap();
+        let err = fixture
+            .build::<GraphDataMinMaxVectorUnitData>()
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("full-precision Vamana builds only support"),
+            "{err}"
         );
     }
 
