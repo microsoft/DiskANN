@@ -3,14 +3,17 @@
  * Licensed under the MIT license.
  */
 
+//! Utilities for applying operations across heterogeneous tuples.
+
 use diskann::{ANNError, ANNResult};
 
+/// Apply the operation specified by `T`.
 pub(crate) trait Apply<T> {
     type Output;
-
     fn apply(self, op: &T) -> Self::Output;
 }
 
+/// Try to apply the operation specified by `T`.
 pub(crate) trait TryApply<T> {
     type Output;
     type Error: std::error::Error + Send + Sync + 'static;
@@ -18,6 +21,7 @@ pub(crate) trait TryApply<T> {
     fn try_apply(self, op: &T) -> Result<Self::Output, Self::Error>;
 }
 
+/// A container for tuples that implements [`Apply`] and [`TryApply`] as member-wise operations.
 #[derive(Debug)]
 #[repr(transparent)]
 pub(crate) struct Map<T>(T);
@@ -96,3 +100,5 @@ macro_rules! map {
 
 map!({T0, T1} {0, 1});
 map!({T0, T1, T2} {0, 1, 2});
+
+

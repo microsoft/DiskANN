@@ -70,12 +70,12 @@ pub trait RepresentationConfig {
     type Representation: Representation;
 
     /// Build the target [`Representation`].
-    fn build(self, payload: Payload) -> ANNResult<Self::Representation>;
+    fn build(self, options: Options) -> ANNResult<Self::Representation>;
 }
 
 /// A hidden payload provided to [`RepresentationConfig`].
 #[derive(Debug)]
-pub struct Payload {
+pub struct Options {
     pub(crate) ids: Option<store::ids::Config>,
 }
 

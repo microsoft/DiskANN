@@ -380,3 +380,17 @@ impl slots::Staged for Noop {
     fn commit(self, _: Lifecycle) {}
     fn abort(self, _: Lifecycle) {}
 }
+
+///////////
+// Tests //
+///////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_miri() {
+        let store =
+    }
+}

@@ -139,6 +139,10 @@
 
 use std::num::NonZeroUsize;
 
+use dashmap::{
+    DashMap,
+    mapref::entry::Entry,
+};
 use diskann::{
     ANNError, ANNResult,
     graph::{SearchOutputBuffer, glue},
@@ -153,9 +157,8 @@ use crate::{
     bitvector::BitVector,
     counters::{Counters, LocalCounters},
     epoch,
-    ids::IdMap,
     num::{Capacity, IdLimit, MaxDegree},
-    repr, store,
+    repr, store::ids,
 };
 
 //------------//
@@ -195,11 +198,12 @@ where
 {
     // Data representation and storage
     representation: R,
-    // ID translation.
-    mapping: IdMap<M>,
 
-    // Internal to Exernal IDs.
-    to_external: store::ids::Ids<M>,
+    // External to internal ID translation.
+    to_internal: DashMap<M, u32>,
+
+    // Internal to external ID translation.
+    to_external: ids::Ids<M>,
 
     // The graph configuration.
     graph: diskann::graph::Config,
@@ -219,21 +223,20 @@ where
     where
         C: repr::RepresentationConfig<Representation = R>,
     {
-        let payload = repr::Payload {
-            ids: Some(store::ids::Config::new::<M>()),
+        let options = repr::Options {
+            ids: Some(ids::Config::new::<M>()),
         };
 
         // TODO: Reconcile graph and representation configuration, including degree limits.
-        let representation = <_ as repr::RepresentationConfig>::build(config, payload)?;
+        let representation = <_ as repr::RepresentationConfig>::build(config, options)?;
 
         // Get the epoch protected ID map.
         let to_external =
             <_ as repr::private::Representation>::try_ids::<M>(&representation).unwrap();
 
-        let mapping = IdMap::new(representation.id_limit());
         Ok(Self {
             representation,
-            mapping,
+            to_internal: DashMap::new(),
             to_external,
             graph,
             counters: Counters::new(),
@@ -308,22 +311,20 @@ where
         // we know it's also safe to retire the internal slot.
         //
         // This ensures both either succeed or are aborted.
-        let entry = match self.mapping().occupied_entry(id.clone()) {
-            None => {
-                return Err(ANNError::message("id already deleted"));
-            }
-            Some(e) => e,
+        let entry = match self.to_internal.entry(id.clone()) {
+            Entry::Occupied(occupied) => occupied,
+            Entry::Vacant(_) => return Err(ANNError::message("id already deleted")),
         };
 
         // The internal ID.
-        let internal = entry.internal();
+        let internal = *entry.get();
 
         // An early return here will cause `entry` to be dropped, which will *not* cause
         // the delete to commit.
         repr::private::Representation::retire(&self.representation, guard, internal)?;
 
         // Successfully retired the internal slot. We can safely release the ID mapping.
-        entry.delete();
+        entry.remove();
         Ok(internal)
     }
 
@@ -379,10 +380,6 @@ where
     /// A local set of counters that update the provider-wide counters in bulk.
     fn local_counters(&self) -> LocalCounters<'_> {
         self.counters.local()
-    }
-
-    fn mapping(&self) -> &IdMap<M> {
-        &self.mapping
     }
 }
 
@@ -484,7 +481,7 @@ where
     ///
     /// Return a [`BitVector`] of length [`Index::id_limit`] with entries set to 1 if and
     /// only if the associated external-id satisfies `predicate`.
-    fn evaluate<F>(&self, ids: &store::ids::Reader<'_, M>, mut predicate: F) -> BitVector
+    fn evaluate<F>(&self, ids: &ids::Reader<'_, M>, mut predicate: F) -> BitVector
     where
         R: repr::Representation,
         F: FnMut(&M) -> bool,
@@ -506,7 +503,7 @@ where
 // Id translation //
 //----------------//
 
-impl<M> glue::SearchPostProcess<accessors::Search<'_>, M> for &store::ids::Reader<'_, M>
+impl<M> glue::SearchPostProcess<accessors::Search<'_>, M> for &ids::Reader<'_, M>
 where
     M: Id,
 {
@@ -526,7 +523,7 @@ where
     }
 }
 
-impl<M> glue::SearchPostProcess<accessors::Filtered<'_>, M> for &store::ids::Reader<'_, M>
+impl<M> glue::SearchPostProcess<accessors::Filtered<'_>, M> for &ids::Reader<'_, M>
 where
     M: Id,
 {
@@ -555,7 +552,7 @@ where
     M: Id,
 {
     accessor: accessors::Filtered<'a>,
-    translator: store::ids::Reader<'a, M>,
+    translator: ids::Reader<'a, M>,
 }
 
 impl<M> Filtered<'_, M>
@@ -641,7 +638,12 @@ where
         // `set_element` returns.
         let guard = repr::private::Insert::set(&self.index.representation, vector, id.clone())?;
         let internal = <_ as repr::Guard>::id(&guard);
-        self.index.mapping().insert(id, internal)?;
+
+        // Set external to internal mapping.
+        match self.index.to_internal.entry(id) {
+            Entry::Occupied(_) => return Err(ANNError::message("external ID already exists")),
+            Entry::Vacant(vacant) => vacant.insert(internal),
+        };
 
         // Now that insert has succeeded - publish the slot. This method cannot fail, so
         // we do not need to worry about potentially unwinding the ID mapping.
@@ -927,7 +929,7 @@ mod tests {
         // We can't insert an existing ID.
         assert_contains!(
             write.insert(&[10.0, 10.0], 1).unwrap_err().to_string(),
-            "external id is already mapped",
+            "external ID already exists",
         );
 
         // If we insert a new ID but the query vector is too long - make sure we leave the

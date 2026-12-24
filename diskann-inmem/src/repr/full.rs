@@ -210,11 +210,11 @@ impl<T> Config<T> {
     }
 
     /// Construct a [`Full`] from the [`Config`].
-    pub fn build(self, payload: repr::Payload) -> ANNResult<Full<T>>
+    pub fn build(self, options: repr::Options) -> ANNResult<Full<T>>
     where
         T: FullPrecision,
     {
-        let repr::Payload { ids } = payload;
+        let repr::Options { ids } = options;
         Full::new(self, ids)
     }
 }
@@ -292,8 +292,8 @@ where
 {
     type Representation = Full<T>;
 
-    fn build(self, payload: repr::Payload) -> ANNResult<Full<T>> {
-        <Config<T>>::build(self, payload)
+    fn build(self, options: repr::Options) -> ANNResult<Full<T>> {
+        <Config<T>>::build(self, options)
     }
 }
 
@@ -1025,7 +1025,7 @@ mod tests {
             let full = make_config()
                 .locate_start_point_ids_at(at)
                 .unwrap()
-                .build(repr::Payload { ids: None })
+                .build(repr::Options { ids: None })
                 .unwrap();
             let guard = repr::private::Representation::read_guard(&full).unwrap();
             let reader = full.reader(guard);
@@ -1074,7 +1074,7 @@ mod tests {
         start_points.row_mut(0).fill(-2.0);
         start_points.row_mut(1).fill(2.0);
 
-        let payload = repr::Payload { ids: Some(IDS) };
+        let options = repr::Options { ids: Some(IDS) };
 
         let full = <_ as repr::RepresentationConfig>::build(
             Full::<f32>::config(
@@ -1084,7 +1084,7 @@ mod tests {
                 start_points.clone(),
             )
             .unwrap(),
-            payload,
+            options,
         )
         .unwrap();
 
@@ -1480,7 +1480,7 @@ mod tests {
         let start_point = gen_vec::<T>(dim, &mut rng);
         let query = gen_vec::<T>(dim, &mut rng);
 
-        let payload = repr::Payload { ids: Some(IDS) };
+        let options = repr::Options { ids: Some(IDS) };
 
         let full = <_ as repr::RepresentationConfig>::build(
             Full::<T>::config(
@@ -1490,7 +1490,7 @@ mod tests {
                 rowmajor::Owned::<T>::row_vector(start_point.clone().into()),
             )
             .unwrap(),
-            payload,
+            options,
         )
         .unwrap();
 
