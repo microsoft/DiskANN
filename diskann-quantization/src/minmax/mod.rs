@@ -125,6 +125,7 @@
 //! let chamfer = Chamfer::evaluate(query_mv.into(), doc_mv);
 //! ```
 mod multi;
+mod prepared;
 mod quantizer;
 mod recompress;
 mod vectors;
@@ -136,6 +137,7 @@ mod vectors;
 pub use multi::{
     MinMaxKernel, MinMaxKernelFactory, MinMaxMaxSim, MinMaxMeta, build_minmax_max_sim,
 };
+pub use prepared::MinMax8Query;
 pub use quantizer::{L2Loss, MinMaxQuantizer};
 pub use recompress::{RecompressError, Recompressor};
 pub(crate) use vectors::Coefficients;

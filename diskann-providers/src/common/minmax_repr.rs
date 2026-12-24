@@ -26,8 +26,8 @@ use diskann_quantization::{
     distances::InnerProduct,
     meta::NotCanonical,
     minmax::{
-        Data, DataRef, DecompressError, MetaParseError, MinMaxCompensation, MinMaxCosine,
-        MinMaxCosineNormalized, MinMaxIP, MinMaxL2Squared,
+        Data, DataRef, DecompressError, MetaParseError, MinMax8Query, MinMaxCompensation,
+        MinMaxCosine, MinMaxCosineNormalized, MinMaxIP, MinMaxL2Squared,
     },
 };
 use diskann_utils::lazy_format;
@@ -182,10 +182,28 @@ where
     }
 
     fn query_distance(query: &[Self], metric: Metric) -> Self::QueryDistance {
-        BufferedFnPtr {
-            query: query.into(),
-            f: Self::distance_comparer(metric),
+        // Only select the widened kernel for the AVX2 workloads measured so far.
+        // Keep the original path for other bit widths, metrics and architectures.
+        if cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        )) && NBITS == 8
+            && matches!(metric, Metric::InnerProduct | Metric::CosineNormalized)
+            && let Ok(raw) = MinMax8::from_raw(bytemuck::must_cast_slice(query))
+            && matches!(raw.len(), 256 | 896)
+        {
+            let f = if metric == Metric::CosineNormalized {
+                expanded_distance::<NBITS, true>
+            } else {
+                expanded_distance::<NBITS, false>
+            };
+            return BufferedFnPtr(BufferedQuery::Expanded(MinMax8Query::new(raw), f));
         }
+        BufferedFnPtr(BufferedQuery::Packed(
+            query.into(),
+            Self::distance_comparer(metric),
+        ))
     }
 
     /// Extracts the original vector dimension from a MinMax quantized vector slice.
@@ -358,21 +376,38 @@ impl<T> diskann_vector::DistanceFunction<&[T], &[T], f32> for FnPtr<T> {
     }
 }
 
-/// An implementation of [`diskann_vector::PreprocessedDistanceFunction`] for full-precision
-/// distances.
-///
-/// As a [`diskann_vector::PreprocessedDistanceFunction`], this implementation needs to work
-/// in a standalone manner, meaning that we need to keep a copy of the query.
+/// Owns the packed or pre-expanded query and its scoring function.
 #[derive(Debug)]
-pub struct BufferedFnPtr<T> {
-    query: Box<[T]>,
-    f: fn(&[T], &[T]) -> f32,
+pub struct BufferedFnPtr<T>(BufferedQuery<T>);
+
+#[derive(Debug)]
+enum BufferedQuery<T> {
+    Packed(Box<[T]>, fn(&[T], &[T]) -> f32),
+    Expanded(MinMax8Query, fn(&MinMax8Query, &[T]) -> f32),
+}
+
+// Installed only for 8-bit queries. Preserve the packed path's validation of
+// each row, including its support for trailing padding.
+#[expect(
+    clippy::unwrap_used,
+    reason = "same infallible scoring contract as as_fn_pointer_minmax"
+)]
+fn expanded_distance<const NBITS: usize, const NORMALIZED: bool>(
+    query: &MinMax8Query,
+    row: &[MinMaxElement<NBITS>],
+) -> f32 {
+    let row = MinMax8::from_raw(bytemuck::must_cast_slice(row)).unwrap();
+    let dot = query.inner_product(row).unwrap();
+    if NORMALIZED { 1.0 - dot } else { -dot }
 }
 
 impl<T> diskann_vector::PreprocessedDistanceFunction<&[T]> for BufferedFnPtr<T> {
     #[inline(always)]
     fn evaluate_similarity(&self, x: &[T]) -> f32 {
-        (self.f)(&self.query, x)
+        match &self.0 {
+            BufferedQuery::Packed(query, f) => f(query, x),
+            BufferedQuery::Expanded(query, f) => f(query, x),
+        }
     }
 }
 
@@ -632,6 +667,34 @@ mod tests {
     }
 
     expand_to_bitrates!(test_mm_distance_fns_happy, test_mm_distance_fns_happy_bits);
+
+    #[test]
+    fn expanded_minmax8_query_preserves_padded_distances() {
+        let mut rng = create_rnd_from_seed_in_tests(0x5a91);
+        for dim in [256, 896] {
+            let mut query =
+                minmax_compress_vector::<8>(&create_random_vector(dim, &mut rng, -1.0, 1.0));
+            let mut row =
+                minmax_compress_vector::<8>(&create_random_vector(dim, &mut rng, -1.0, 1.0));
+            query.extend([MinMax8::default(); 11]);
+            row.extend([MinMax8::default(); 7]);
+            for metric in [Metric::InnerProduct, Metric::CosineNormalized] {
+                let prepared = MinMax8::query_distance(&query, metric);
+                let expected =
+                    MinMax8::distance(metric, Some(dim)).evaluate_similarity(&query, &row);
+                assert_eq!(
+                    prepared.evaluate_similarity(&row).to_bits(),
+                    expected.to_bits()
+                );
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    not(target_feature = "avx512f")
+                ))]
+                assert!(matches!(prepared.0, BufferedQuery::Expanded(..)));
+            }
+        }
+    }
 
     fn test_mm_distance_fns_panic_bits<const N: usize>()
     where

@@ -765,6 +765,53 @@ mod minmax_vector_tests {
     test_minmax_compensated!(unsigned_minmax_compensated_test_u4, 4, 0xf60c0c8d1aadc126);
     test_minmax_compensated!(unsigned_minmax_compensated_test_u8, 8, 0x09fa14c42a9d7d98);
 
+    #[test]
+    fn prepared_minmax8_matches_packed_query() {
+        use crate::minmax::MinMax8Query;
+        use diskann_vector::PreprocessedDistanceFunction;
+
+        let mut rng = StdRng::seed_from_u64(0xa18997);
+        for dim in [
+            1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 255, 256, 257, 895, 896, 897,
+        ] {
+            let (q, _) = random_minmax_vector::<8>(dim, &mut rng);
+            let prepared = MinMax8Query::new(q.reborrow());
+            for _ in 0..4 {
+                let (row, _) = random_minmax_vector::<8>(dim, &mut rng);
+                let expected: distances::Result<f32> =
+                    MinMaxIP::evaluate(q.reborrow(), row.reborrow());
+                let actual = prepared.evaluate_similarity(row.reborrow()).unwrap();
+                assert_eq!(actual.to_bits(), expected.unwrap().to_bits(), "dim={dim}");
+            }
+            let (wrong, _) = random_minmax_vector::<8>(dim + 1, &mut rng);
+            assert!(prepared.inner_product(wrong.reborrow()).is_err());
+        }
+    }
+
+    #[test]
+    fn prepared_minmax8_preserves_unsigned_codes_and_rounding() {
+        use crate::minmax::MinMax8Query;
+
+        // Maximal codes exercise both the signed widening and the f32 rounding
+        // above 2^24. Use one different code to make the raw sum odd.
+        let mut row = Data::<8>::new_boxed(896);
+        row.set_meta(MinMaxCompensation {
+            a: 1.0,
+            dim: 896,
+            ..Default::default()
+        });
+        for i in 0..896 {
+            row.vector_mut().set(i, 255).unwrap();
+        }
+        let query = MinMax8Query::new(row.reborrow());
+        row.vector_mut().set(895, 254).unwrap();
+        let expected = (895 * 255 * 255 + 255 * 254) as f32;
+        assert_eq!(
+            query.inner_product(row.reborrow()).unwrap().to_bits(),
+            expected.to_bits()
+        );
+    }
+
     /// Test the heterogeneous MinMax kernel for N-bit queries × M-bit database vectors.
     ///
     /// Verifies that `kernel::<N, M, _>` produces inner-product and squared-L2
