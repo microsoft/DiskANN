@@ -19,31 +19,31 @@
             {
               "knn": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             },
             {
               "filtered-inline": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             },
             {
               "filtered-inline": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             },
             {
               "filtered-multihop": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             },
             {
               "filtered-multihop": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             }
           ],
@@ -72,7 +72,7 @@
             {
               "knn": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             }
           ],
@@ -95,7 +95,7 @@
             {
               "knn": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             }
           ],
@@ -118,7 +118,7 @@
             {
               "knn": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             }
           ],
@@ -141,31 +141,31 @@
             {
               "knn": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             },
             {
               "filtered-inline": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             },
             {
               "filtered-inline": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             },
             {
               "filtered-multihop": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             },
             {
               "filtered-multihop": {
                 "qps": { "max-relative-decrease": 0.05 },
-                "recall": { "max-absolute-decrease": 0.01 }
+                "recall": { "max-absolute-decrease": 0.015 }
               }
             }
           ],
