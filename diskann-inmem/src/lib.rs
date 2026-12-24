@@ -12,7 +12,6 @@ pub mod num;
 mod bitvector;
 mod buffer;
 mod counters;
-mod drop_guard;
 mod epoch;
 mod freelist;
 mod ids;

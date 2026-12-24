@@ -333,7 +333,8 @@ impl Config {
     }
 
     /// Build the [`Quantized`] from `self`.
-    pub fn build(self, ids: Option<store::ids::Config>) -> ANNResult<Quantized> {
+    pub fn build(self, payload: repr::Payload) -> ANNResult<Quantized> {
+        let repr::Payload { ids } = payload;
         Quantized::new(self, ids)
     }
 }
@@ -341,8 +342,8 @@ impl Config {
 impl repr::RepresentationConfig for Config {
     type Representation = Quantized;
 
-    fn build(self, ids: Option<store::ids::Config>) -> ANNResult<Quantized> {
-        <Config>::build(self, ids)
+    fn build(self, payload: repr::Payload) -> ANNResult<Quantized> {
+        <Config>::build(self, payload)
     }
 }
 
@@ -1218,7 +1219,7 @@ mod tests {
             let quantized = make_config()
                 .locate_start_point_ids_at(at)
                 .unwrap()
-                .build(None)
+                .build(repr::Payload { ids: None })
                 .unwrap();
             let reader = quantized
                 .store
@@ -1272,7 +1273,9 @@ mod tests {
         )
         .unwrap();
 
-        let quantized = config.build(Some(IDS)).unwrap();
+        let payload = repr::Payload { ids: Some(IDS) };
+
+        let quantized = config.build(payload).unwrap();
 
         assert_eq!(
             repr::private::Representation::id_limit(&quantized),
@@ -1624,7 +1627,9 @@ mod tests {
         )
         .unwrap();
 
-        let err = repr::RepresentationConfig::build(config, Some(IDS)).unwrap_err();
+        let payload = repr::Payload { ids: Some(IDS) };
+
+        let err = repr::RepresentationConfig::build(config, payload).unwrap_err();
         let msg = err.to_string();
         assert_contains!(
             msg,

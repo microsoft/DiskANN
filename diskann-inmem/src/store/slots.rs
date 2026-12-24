@@ -261,6 +261,7 @@ pub(crate) trait Staged: Debug {
 ///
 /// This struct comes to the rescue: it works as both a drop-guard for an [`Exclusive`]
 /// and a safe way to transition to [`Staged`] with it's friend [`TxStaged`].
+#[derive(Debug)]
 pub(super) struct TxExclusive<T: Exclusive>(ManuallyDrop<T>);
 
 impl<T> TxExclusive<T>
@@ -274,11 +275,12 @@ where
         Self(ManuallyDrop::new(exclusive))
     }
 
-    /// Complete the first
+    /// Complete the first commit phase, handing `Drop` responsibility to [`TxStaged`].
     pub(super) fn publish(self, lifecycle: Lifecycle) -> TxStaged<T::ToPublish> {
         TxStaged::new(self.dismiss().publish(lifecycle))
     }
 
+    /// Complete the first commit phase, handing `Drop` responsibility to [`TxStaged`].
     pub(super) fn freeze(self, lifecycle: Lifecycle) -> TxStaged<T::ToFreeze> {
         TxStaged::new(self.dismiss().freeze(lifecycle))
     }
@@ -286,6 +288,26 @@ where
     fn dismiss(self) -> T {
         let mut me = ManuallyDrop::new(self);
         unsafe { ManuallyDrop::take(&mut me.0) }
+    }
+}
+
+impl<T> std::ops::Deref for TxExclusive<T>
+where
+    T: Exclusive,
+{
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for TxExclusive<T>
+where
+    T: Exclusive,
+{
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }
 
@@ -298,20 +320,29 @@ where
     }
 }
 
+/// A drop guard for [`Staged`].
+///
+/// See also: [`TxExclusive`].
+#[derive(Debug)]
 pub(super) struct TxStaged<T: Staged>(ManuallyDrop<T>);
 
 impl<T> TxStaged<T>
 where
     T: Staged,
 {
+    /// Create a new `TxStaged` around `staged`.
+    ///
+    /// When dropped, [`Staged::abort`] will be called.
     pub(super) fn new(staged: T) -> Self {
         Self(ManuallyDrop::new(staged))
     }
 
+    /// Complete the transaction.
     pub(super) fn commit(self, lifecycle: Lifecycle) {
         <_ as Staged>::commit(self.dismiss(), lifecycle)
     }
 
+    /// Dismiss the guard, returning the [`Slots`].
     pub(super) fn dismiss(self) -> T {
         let mut me = ManuallyDrop::new(self);
         unsafe { ManuallyDrop::take(&mut me.0) }

@@ -155,7 +155,7 @@ use crate::{
     epoch,
     ids::IdMap,
     num::{Capacity, IdLimit, MaxDegree},
-    repr,
+    repr, store,
 };
 
 //------------//
@@ -219,9 +219,12 @@ where
     where
         C: repr::RepresentationConfig<Representation = R>,
     {
+        let payload = repr::Payload {
+            ids: Some(store::ids::Config::new::<M>()),
+        };
+
         // TODO: Reconcile graph and representation configuration, including degree limits.
-        let representation =
-            <_ as repr::RepresentationConfig>::build(config, Some(store::ids::Config::new::<M>()))?;
+        let representation = <_ as repr::RepresentationConfig>::build(config, payload)?;
 
         // Get the epoch protected ID map.
         let to_external =
@@ -486,10 +489,7 @@ where
         R: repr::Representation,
         F: FnMut(&M) -> bool,
     {
-        let mut bitvec = BitVector::new(repr::private::Representation::id_limit(
-            &self.index.representation,
-        ));
-
+        let mut bitvec = BitVector::new(self.index.id_limit());
         for internal in 0..self.index.id_limit().value() {
             if let Some(external) = ids.read(internal)
                 && predicate(&external)

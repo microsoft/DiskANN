@@ -5,20 +5,13 @@
 
 use std::hash::Hash;
 
-use crossbeam_utils::CachePadded;
 use dashmap::{
     DashMap,
     mapref::entry::{self, OccupiedEntry},
 };
-use diskann::utils::IntoUsize;
-use parking_lot::{RwLock, RwLockWriteGuard};
 use thiserror::Error;
 
 use crate::num::IdLimit;
-
-const SHARD_SIZE: u32 = 1024;
-
-type BackShard<I> = CachePadded<RwLock<Box<[Option<I>]>>>;
 
 /// Bidirectional mapping between an external id `I` and a dense internal `u32` id.
 #[derive(Debug)]
@@ -77,9 +70,7 @@ where
     {
         match self.forward.entry(external) {
             entry::Entry::Vacant(_) => None,
-            entry::Entry::Occupied(forward) => {
-                Some(Entry { forward })
-            }
+            entry::Entry::Occupied(forward) => Some(Entry { forward }),
         }
     }
 
@@ -118,7 +109,7 @@ where
         *self.forward.get()
     }
 
-    pub(crate) fn delete(mut self) {
+    pub(crate) fn delete(self) {
         self.forward.remove();
     }
 
@@ -134,16 +125,7 @@ mod tests {
 
     #[test]
     fn new_reports_id_limit() {
-        for id_limit in [
-            0,
-            1,
-            SHARD_SIZE - 1,
-            SHARD_SIZE,
-            SHARD_SIZE + 1,
-            3 * SHARD_SIZE,
-        ]
-        .map(IdLimit::new)
-        {
+        for id_limit in [0, 1, 10, 1000].map(IdLimit::new) {
             let map = IdMap::<u32>::new(id_limit);
             assert_eq!(map.id_limit(), id_limit);
         }
@@ -186,32 +168,6 @@ mod tests {
 
         // The failed insert must not have established any partial mapping.
         assert_eq!(map.occupied_entry(7).unwrap().internal(), 5);
-    }
-
-    #[test]
-    fn mappings_span_shard_boundaries() {
-        let id_limit = IdLimit::new(3 * SHARD_SIZE);
-        let map = IdMap::<u32>::new(id_limit);
-
-        // Ids straddling every internal shard boundary.
-        let ids: [u32; 6] = [
-            0,
-            SHARD_SIZE - 1,
-            SHARD_SIZE,
-            2 * SHARD_SIZE - 1,
-            2 * SHARD_SIZE,
-            id_limit.value() - 1,
-        ];
-
-        for (external, &internal) in ids.iter().enumerate() {
-            map.insert(external as u32, internal).unwrap();
-        }
-
-        for (external, &internal) in ids.iter().enumerate() {
-            let entry = map.occupied_entry(external as u32).unwrap();
-            assert_eq!(entry.external(), &(external as u32));
-            assert_eq!(entry.internal(), internal);
-        }
     }
 
     #[test]

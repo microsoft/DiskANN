@@ -78,7 +78,6 @@ use thiserror::Error;
 
 use crate::{
     buffer::BufferError,
-    drop_guard::DropGuard,
     epoch::{self, Registry},
     freelist::{self, Freelist},
     neighbors::{Neighbors, NeighborsError},
@@ -600,8 +599,8 @@ where
                 let data = unsafe { slots::Slots::acquire(self.slots(), slot, Lifecycle::new()) };
 
                 Some(Exclusive {
-                    tag,
-                    data: ManuallyDrop::new(data),
+                    data: slots::TxExclusive::new(data),
+                    tag: TagGuard(tag),
                     slot,
                 })
             }
@@ -706,19 +705,42 @@ diskann::convert_error!(RetireError);
 // Exclusive //
 //-----------//
 
+/// Protect an [`AtomicTag`], marking it as [`Tag::AVAILABLE`] when dropped.
+#[derive(Debug)]
+struct TagGuard<'a>(&'a AtomicTag);
+
+impl<'a> TagGuard<'a> {
+    #[must_use]
+    fn dismiss(self) -> &'a AtomicTag {
+        let me = ManuallyDrop::new(self);
+        me.0
+    }
+}
+
+impl Drop for TagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(Tag::AVAILABLE, Ordering::Release);
+    }
+}
+
 /// A writable buffer into the data managed by a [`Store`], obtained from [`Store::acquire`].
 ///
 /// This is the only safe way to interact with a [`slots::Exclusive`] since this ensures that
 /// one of the terminal methods is called. Dropping a [`Exclusive`] without calling
 /// [`Exclusive::stage_publish`] or [`Exclusive::freeze`] automatically invokes
 /// [`slots::Exclusive::abort`].
+///
+/// # Safety
+///
+/// The `tag` field **must** be located after `data` to ensure that `data` gets dropped
+/// first. This will effectively abort any pending operations *before* the tag gets reset.
 #[derive(Debug)]
 pub(crate) struct Exclusive<'a, T>
 where
     T: slots::Slots,
 {
-    tag: &'a AtomicTag,
-    data: ManuallyDrop<T::Exclusive<'a>>,
+    data: slots::TxExclusive<T::Exclusive<'a>>,
+    tag: TagGuard<'a>,
     slot: u32,
 }
 
@@ -737,17 +759,11 @@ where
     /// If the preparation step fails via panic, the parent [`Store`] will be left in a valid
     /// state.
     pub(crate) fn stage_publish(self) -> StagedPublish<'a, T> {
-        let (tag, data, slot) = self.dismiss();
-
-        // Use a temporary guard to roll back the tag if first stage of the commit process
-        // fails. Since this runs *after* a failing publish step, the ordering is correct.
-        let tag = DropGuard::new(tag, |tag| tag.store(Tag::AVAILABLE, Ordering::Release));
-        let stage_publish = <_ as slots::Exclusive>::publish(data, Lifecycle::new());
-        let tag = DropGuard::dismiss(tag);
+        let Self { data, tag, slot } = self;
 
         StagedPublish {
+            staged: data.publish(Lifecycle::new()),
             tag,
-            stage_publish: ManuallyDrop::new(stage_publish),
             slot,
         }
     }
@@ -757,30 +773,24 @@ where
     /// If staging panics, the slot is returned to the parent [`Store`]. If committing
     /// panics, the slot is leaked and remains "owned".
     pub(crate) fn freeze(self) {
-        let (tag, data, _) = self.dismiss();
+        let Self { data, tag, .. } = self;
 
-        // Use a temporary guard to roll back the tag if first stage of the commit process
-        // fails. Since this runs *after* a failing publish step, the ordering is correct.
+        // Keep the `tag` guard alive for the first stage of the commit.
         //
-        // We only keep the `tag` guard armed through the pre-commit step since in the
-        // unlikely event that `Staged::commit` panics, we do not want to restore the
-        // tag as `AVAILABLE` and instead leave it as `OWNED`.
-        let tag = DropGuard::new(tag, |tag| tag.store(Tag::AVAILABLE, Ordering::Release));
-        let to_freeze = <_ as slots::Exclusive>::freeze(data, Lifecycle::new());
-        let tag = DropGuard::dismiss(tag);
-        <_ as slots::Staged>::commit(to_freeze, Lifecycle::new());
+        // At this point, it's still safe to roll back.
+        let staged = data.freeze(Lifecycle::new());
 
+        // Disarm the `tag` guard for the next stage. If this stage fails, the transaction
+        // could be partially completed and we don't know where it failed.
+        //
+        // The best we do is leak the slot.
+        let tag = tag.dismiss();
+
+        // Finish the commit.
+        staged.commit(Lifecycle::new());
+
+        // At this stage, the transaction is complete and we can mark the slot as readable.
         tag.store(Tag::FROZEN, Ordering::Release);
-    }
-
-    fn dismiss(self) -> (&'a AtomicTag, T::Exclusive<'a>, u32) {
-        let mut me = ManuallyDrop::new(self);
-        // SAFETY: `data` is only taken in `Drop` or this method.
-        //
-        // Since we've suppressed `Drop`, the data is valid and won't be touched in the
-        // `ManuallyDrop` again.
-        let data = unsafe { ManuallyDrop::take(&mut me.data) };
-        (me.tag, data, me.slot)
     }
 
     // Test //
@@ -792,20 +802,6 @@ where
     }
 }
 
-// Drop order considerations: Abort the `slots::Exclusive` before marking the tag as available.
-impl<T> Drop for Exclusive<'_, T>
-where
-    T: slots::Slots,
-{
-    fn drop(&mut self) {
-        // SAFETY: `data` is only taken here or in `dismiss`, which suppresses `Drop`. So
-        // `data` is still valid and is not touched again.
-        let data = unsafe { ManuallyDrop::take(&mut self.data) };
-        slots::Exclusive::abort(data, Lifecycle::new());
-        self.tag.store(Tag::AVAILABLE, Ordering::Release);
-    }
-}
-
 //---------------//
 // StagedPublish //
 //---------------//
@@ -814,14 +810,19 @@ where
 ///
 /// Dropping a [`StagedPublish`] without calling [`StagedPublish::publish`] aborts the
 /// write and invokes [`slots::Staged::abort`].
+///
+/// # SAFETY
+///
+/// The `tag` field **must** be located after `data` to ensure that `data` gets dropped
+/// first. This will effectively abort any pending operations *before* the tag gets reset.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct StagedPublish<'a, T>
 where
     T: slots::Slots,
 {
-    tag: &'a AtomicTag,
-    stage_publish: ManuallyDrop<<T::Exclusive<'a> as slots::Exclusive>::ToPublish>,
+    staged: slots::TxStaged<<T::Exclusive<'a> as slots::Exclusive>::ToPublish>,
+    tag: TagGuard<'a>,
     slot: u32,
 }
 
@@ -838,36 +839,20 @@ where
     ///
     /// Return the internal slot ID.
     pub(crate) fn publish(self) -> u32 {
-        let id = self.slot;
+        let Self { staged, tag, slot } = self;
 
-        let mut me = ManuallyDrop::new(self);
+        // Dismiss the guard on `tag`.
+        //
+        // If the commit fails, it could be partially completed and we don't know where
+        // it failed. The best we can do is to leak the slot.
+        let tag = tag.dismiss();
 
-        // Commit the inner slots.
-        <_ as slots::Staged>::commit(
-            // SAFETY: `stage_publish` is only taken in `Drop` or this method.
-            //
-            // Since we've suppressed `Drop`, the data is valid and won't be touched in the
-            // `ManuallyDrop` again.
-            unsafe { ManuallyDrop::take(&mut me.stage_publish) },
-            Lifecycle::new(),
-        );
+        // Commit the transaction.
+        staged.commit(Lifecycle::new());
 
-        me.tag.store(Tag::PUBLISHED, Ordering::Release);
-        id
-    }
-}
-
-impl<T> Drop for StagedPublish<'_, T>
-where
-    T: slots::Slots,
-{
-    fn drop(&mut self) {
-        slots::Staged::abort(
-            // SAFETY: The `ManuallyDrop` `stage_publish` is not used after this call.
-            unsafe { ManuallyDrop::take(&mut self.stage_publish) },
-            Lifecycle::new(),
-        );
-        self.tag.store(Tag::AVAILABLE, Ordering::Release);
+        // The transaction is complete. Mark the slot as readable.
+        tag.store(Tag::PUBLISHED, Ordering::Release);
+        slot
     }
 }
 

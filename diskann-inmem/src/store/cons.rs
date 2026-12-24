@@ -60,15 +60,15 @@ macro_rules! cons {
             }
 
             unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Self::Exclusive<'_> {
-                Map::new(self).apply(&ops::Acquire(i)).into_inner()
+                Map::new(self).apply(&unsafe { ops::Acquire::new(i) }).into_inner()
             }
 
             unsafe fn retire(&self, i: u32, _: Lifecycle) {
-                Map::new(self).apply(&ops::Retire(i));
+                Map::new(self).apply(&unsafe { ops::Retire::new(i) });
             }
 
             unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
-                Map::new(self).apply(&ops::Reclaim(i));
+                Map::new(self).apply(&unsafe { ops::Reclaim::new(i) });
             }
         }
 
@@ -80,6 +80,20 @@ macro_rules! cons {
             type ToFreeze = ($($Ts::ToFreeze,)+);
 
             fn publish(self, _: Lifecycle) -> Self::ToPublish {
+                // What's happening here is subtle:
+                //
+                // 1. All members get wrapped in `TxExclusive`. This operation is infallible
+                //    and arms automatic "abort on drop".
+                //
+                // 2. The first stage of the publishing transaction runs. This executes
+                //    member by member. Each processed member is wrapped in a `TxStaged`.
+                //
+                //    At any point if a panic occurs, the processed members will be aborted
+                //    by `TxStaged`'s drop logic while the unprocessed members are still in
+                //    `TxExclusive` and thus will be aborted as well.
+                //
+                // 3. Once all members have staged successfully, the entire stack is dismissed
+                //    which is an infallible operation.
                 Map::new(self)
                     .apply(&ops::WrapTxExclusive)
                     .apply(&ops::Publish)
@@ -88,6 +102,7 @@ macro_rules! cons {
             }
 
             fn freeze(self, _: Lifecycle) -> Self::ToFreeze {
+                // See the description in `publish` for what's happening.
                 Map::new(self)
                     .apply(&ops::WrapTxExclusive)
                     .apply(&ops::Freeze)
@@ -105,6 +120,11 @@ macro_rules! cons {
             $($Ts: slots::Staged,)+
         {
             fn commit(self, _: Lifecycle) {
+                // Like `Exclusive::publish`, this is a multi-step process with rollback.
+                //
+                // 1. Arm all members with a `TxStaged` to abort when dropped.
+                // 2. Call `TxStaged::commit` one by one. If a panic occurs, all remaining
+                //    unprocessed members will be aborted.
                 Map::new(self)
                     .apply(&ops::WrapTxStaged)
                     .apply(&ops::Commit);
@@ -160,7 +180,13 @@ mod ops {
     }
 
     /// Operator for [`slots::Slots::acquire`].
-    pub(super) struct Acquire(pub(super) u32);
+    pub(super) struct Acquire(u32);
+
+    impl Acquire {
+        pub(super) unsafe fn new(slot: u32) -> Self {
+            Self(slot)
+        }
+    }
 
     impl<'a, T> Apply<Acquire> for &'a T
     where
@@ -174,7 +200,13 @@ mod ops {
     }
 
     /// Operator for [`slots::Slots::retire`].
-    pub(super) struct Retire(pub(super) u32);
+    pub(super) struct Retire(u32);
+
+    impl Retire {
+        pub(super) unsafe fn new(slot: u32) -> Self {
+            Self(slot)
+        }
+    }
 
     impl<'a, T> Apply<Retire> for &'a T
     where
@@ -188,7 +220,13 @@ mod ops {
     }
 
     /// Operator for [`slots::Slots::reclaim`].
-    pub(super) struct Reclaim(pub(super) u32);
+    pub(super) struct Reclaim(u32);
+
+    impl Reclaim {
+        pub(super) unsafe fn new(slot: u32) -> Self {
+            Self(slot)
+        }
+    }
 
     impl<'a, T> Apply<Reclaim> for &'a T
     where

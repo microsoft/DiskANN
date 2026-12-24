@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-use diskann::{ANNError, ANNResult, error::ErrorContext};
+use diskann::{ANNError, ANNResult};
 
 pub(crate) trait Apply<T> {
     type Output;
@@ -37,21 +37,6 @@ impl<T> Map<T> {
         Map(&self.0)
     }
 }
-
-// pub(crate) trait Call<T> {
-//     type Output;
-//
-//     fn call(&self, v: T) -> Self::Output;
-// }
-//
-// pub(crate) trait TryCall<T> {
-//     type Output;
-//     type Error: std::error::Error + Send + Sync + 'static;
-//
-//     fn try_call(&self, v: T) -> Result<Self::Output, Self::Error>;
-// }
-//
-// pub(crate) struct Map<T>(pub(crate) T);
 
 macro_rules! map {
     (

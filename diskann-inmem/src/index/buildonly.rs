@@ -39,7 +39,9 @@ where
     where
         C: repr::RepresentationConfig<Representation = R>,
     {
-        let representation = <_ as repr::RepresentationConfig>::build(config, None)?;
+        let payload = repr::Payload { ids: None };
+
+        let representation = <_ as repr::RepresentationConfig>::build(config, payload)?;
         Ok(Self {
             representation,
             graph,
