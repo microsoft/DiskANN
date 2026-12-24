@@ -245,20 +245,15 @@ pub(super) fn offer_pairs<A, Nearest>(
                 let nearest = neighborhoods[source].as_mut();
                 kth_distance =
                     offer_group(arch, nearest, first, group_distances, values, kth_distance);
-                // Each lane compares with the k-th distance of its own target. The
-                // source has no effect on this decision. Each lane also updates a
-                // different target, so the mask stays correct while lanes insert.
-                // `offer_group` must check again, because all its lanes share one set.
-                let target_kth = load_group(arch, &kth_distances.as_chunks::<LANES>().0[group]);
-                let mut eligible = A::active_lanes(values.lt_simd(target_kth));
-                while eligible != 0 {
-                    let lane = eligible.trailing_zeros() as usize;
-                    eligible &= eligible - 1;
-                    let candidate = Candidate::new(source as u32, group_distances[lane]);
-                    let target = first + lane;
-                    kth_distances[target] =
-                        insert_candidate(neighborhoods[target].as_mut(), candidate);
-                }
+                offer_columns(
+                    arch,
+                    source,
+                    group,
+                    group_distances,
+                    values,
+                    neighborhoods,
+                    kth_distances,
+                );
             }
             // The tail has fewer than `LANES` pairs. Offer each pair to both points
             // without SIMD.
@@ -287,6 +282,31 @@ pub(super) fn offer_pairs<A, Nearest>(
 fn insert_candidate(nearest: &mut [Candidate], candidate: Candidate) -> f32 {
     insert_sorted(nearest, candidate, |a, b| a.distance < b.distance);
     nearest.last().map_or(f32::INFINITY, |c| c.distance)
+}
+
+/// Offer one SIMD group to the target columns. Each lane owns a different
+/// target, so accepting a pair cannot invalidate another lane's threshold.
+/// The last group requires a full vector of thresholds. Mask any inactive
+/// scores with positive infinity. Active lanes must match `distances`.
+#[inline(always)]
+pub(super) fn offer_columns<A: Simd, Nearest: AsMut<[Candidate]>>(
+    arch: A,
+    source: usize,
+    group: usize,
+    distances: &[f32; LANES],
+    values: A::Vector,
+    neighborhoods: &mut [Nearest],
+    kth_distances: &mut [f32],
+) {
+    let target_kth = load_group(arch, &kth_distances.as_chunks::<LANES>().0[group]);
+    let mut eligible = A::active_lanes(values.lt_simd(target_kth));
+    while eligible != 0 {
+        let lane = eligible.trailing_zeros() as usize;
+        eligible &= eligible - 1;
+        let target = group * LANES + lane;
+        let candidate = Candidate::new(source as u32, distances[lane]);
+        kth_distances[target] = insert_candidate(neighborhoods[target].as_mut(), candidate);
+    }
 }
 
 /// Offer the candidates of one group to a nearest set, and return the new k-th
