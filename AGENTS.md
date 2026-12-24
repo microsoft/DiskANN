@@ -52,6 +52,7 @@ The repository uses a Cargo workspace with crates organized into functional tier
 
 **Tier 3: Algorithm & Storage**
 - `diskann/` - Core ANN graph algorithm and in-memory indexing (CENTRAL crate)
+- `diskann-ivf/` - Online in-memory inverted-file index
 - `diskann-providers/` - Storage abstraction layer
 - `diskann-disk/` - Disk-based indexing with io_uring support
 - `diskann-label-filter/` - Inverted index for filtered search

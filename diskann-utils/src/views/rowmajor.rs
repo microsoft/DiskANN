@@ -3,7 +3,10 @@
  * Licensed under the MIT license.
  */
 
-use std::{marker::PhantomData, mem::ManuallyDrop, num::NonZeroUsize, ptr::NonNull};
+use std::{
+    collections::TryReserveError, marker::PhantomData, mem::ManuallyDrop, num::NonZeroUsize,
+    ptr::NonNull,
+};
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
@@ -1168,6 +1171,20 @@ impl<T> Resizable<T> {
         T: Default,
     {
         self.resize_with(nrows, ncols, T::default)
+    }
+
+    /// Reserve room for `additional` more rows, so that appending them with
+    /// [`Self::expand_rows_with`] does not allocate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and leaves the matrix unchanged, if the capacity overflows or the
+    /// allocator fails.
+    pub fn try_reserve_rows(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        // An overflowing count saturates to one that is too large to reserve.
+        let elements = additional.saturating_mul(self.ncols());
+        let spare = self.data.len() - self.layout.num_elements();
+        self.data.try_reserve(elements.saturating_sub(spare))
     }
 
     /// Append `by` rows, preserving the column count and all existing rows.
@@ -2857,6 +2874,28 @@ mod tests {
             assert_eq!(m.as_slice(), &expected[..len]);
             assert_eq!(indices.len(), expected.len() - len);
         }
+    }
+
+    #[test]
+    fn test_resizable_try_reserve_rows() {
+        let mut m: Resizable<usize> = Owned::from_fn(2, 3, |rc| 10 * rc.row + rc.col).into();
+        let before = m.clone();
+        m.try_reserve_rows(4).unwrap();
+        assert_eq!(m, before);
+
+        // Elements left over from a larger shape count as room.
+        let capacity = m.capacity();
+        assert!(capacity >= 6 * 3);
+        m.expand_rows_with(4, |_| 0).unwrap();
+        m.resize(1, 3).unwrap();
+        m.try_reserve_rows(5).unwrap();
+        m.expand_rows_with(5, |_| 0).unwrap();
+        assert_eq!(m.capacity(), capacity);
+
+        let before = m.clone();
+        assert!(m.try_reserve_rows(usize::MAX).is_err());
+        assert!(m.try_reserve_rows(usize::MAX / 8).is_err());
+        assert_eq!(m, before);
     }
 
     #[test]

@@ -1,0 +1,284 @@
+/*
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT license.
+ */
+
+//! Packed posting lists and their lookup by list ID.
+
+use std::{
+    collections::{HashMap, TryReserveError},
+    num::NonZeroUsize,
+};
+
+use diskann::{ANNResult, Id};
+use diskann_utils::views::rowmajor;
+
+use crate::ListId;
+
+/// The live lists, keyed by list ID. Point locations are kept by the caller.
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone, PartialEq))]
+pub(super) struct Lists<U, I> {
+    /// Each live list, by its ID.
+    lists: HashMap<ListId, List<U, I>>,
+}
+
+impl<U: Copy, I: Id> Lists<U, I> {
+    /// Return `true` if no list is live.
+    pub(super) fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
+
+    /// Return the list `id`, or `None` if it is not live.
+    pub(super) fn get(&self, id: ListId) -> Option<&List<U, I>> {
+        self.lists.get(&id)
+    }
+
+    /// Return the list `id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not live.
+    #[expect(clippy::panic, reason = "using a list that is not live is a bug")]
+    pub(super) fn live(&self, id: ListId) -> &List<U, I> {
+        self.lists
+            .get(&id)
+            .unwrap_or_else(|| panic!("{id:?} is not live"))
+    }
+
+    /// Return the list `id` mutably.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not live.
+    #[expect(clippy::panic, reason = "using a list that is not live is a bug")]
+    pub(super) fn live_mut(&mut self, id: ListId) -> &mut List<U, I> {
+        self.lists
+            .get_mut(&id)
+            .unwrap_or_else(|| panic!("{id:?} is not live"))
+    }
+
+    /// Open the empty list `id` of rows that are `width` units wide.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if space for the list cannot be reserved.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is live.
+    pub(super) fn insert(
+        &mut self,
+        id: ListId,
+        width: NonZeroUsize,
+    ) -> Result<(), TryReserveError> {
+        self.lists.try_reserve(1)?;
+        let replaced = self.lists.insert(id, List::new(width));
+        assert!(replaced.is_none(), "{id:?} is already live");
+        Ok(())
+    }
+
+    /// Remove the empty list `id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not live or holds points.
+    pub(super) fn remove_empty(&mut self, id: ListId) {
+        let removed = self.lists.remove(&id);
+        assert!(
+            removed.is_some_and(|list| list.ids.is_empty()),
+            "{id:?} must be live and empty to retire"
+        );
+    }
+
+    /// Make room for the number of points that arrive in each list, so that pushing them does not
+    /// allocate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the space cannot be reserved. No list's contents change.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a list is not live.
+    pub(super) fn reserve(
+        &mut self,
+        arrivals_per_list: impl IntoIterator<Item = (ListId, usize)>,
+    ) -> Result<(), TryReserveError> {
+        for (id, count) in arrivals_per_list {
+            let list = self.live_mut(id);
+            make_room(&mut list.ids, count)?;
+            make_room(&mut list.units, count.saturating_mul(list.width.get()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Make room in `v` for `count` more elements. A vector that must grow takes a quarter more room
+/// than it had, or exactly what it needs if that is more.
+///
+/// # Errors
+///
+/// Returns an error if the space cannot be reserved.
+fn make_room<T>(v: &mut Vec<T>, count: usize) -> Result<(), TryReserveError> {
+    let needed = v.len().saturating_add(count);
+    if needed > v.capacity() {
+        let grown = needed.max(v.capacity() + v.capacity() / 4);
+        v.try_reserve_exact(grown - v.len())?;
+    }
+    Ok(())
+}
+
+/// A list's members and their encoded rows, in the same order: row `i` encodes `ids[i]`.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq))]
+pub(super) struct List<U, I> {
+    /// The members, in row order.
+    ids: Vec<I>,
+    /// `ids.len()` rows of `width` units each.
+    units: Vec<U>,
+    /// The number of units in an encoded row.
+    width: NonZeroUsize,
+}
+
+impl<U: Copy, I: Id> List<U, I> {
+    /// Construct an empty list of rows that are `width` units wide.
+    pub(super) fn new(width: NonZeroUsize) -> Self {
+        Self {
+            ids: Vec::new(),
+            units: Vec::new(),
+            width,
+        }
+    }
+
+    /// Return the members, in row order.
+    pub(super) fn ids(&self) -> &[I] {
+        &self.ids
+    }
+
+    /// Borrow the packed units as one matrix, with one encoded row per member.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the units do not hold one row per member, which is a bug.
+    pub(super) fn as_matrix(&self) -> ANNResult<rowmajor::Ref<'_, U>> {
+        let rows = rowmajor::Ref::try_from_data(&self.units, self.ids.len(), self.width.get())?;
+        Ok(rows)
+    }
+
+    /// Return the encoded row of the member at `offset`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `offset` is out of bounds.
+    pub(super) fn row(&self, offset: usize) -> &[U] {
+        let width = self.width.get();
+        &self.units[offset * width..(offset + 1) * width]
+    }
+
+    /// Append `id` with its encoded `row`, and return its offset.
+    ///
+    /// # Preconditions
+    ///
+    /// `row` must hold `width` units. Only debug builds check this.
+    pub(super) fn push(&mut self, id: I, row: &[U]) -> usize {
+        debug_assert_eq!(row.len(), self.width.get());
+        self.ids.push(id);
+        self.units.extend_from_slice(row);
+        self.ids.len() - 1
+    }
+
+    /// Remove `id` from `offset` by moving the last member and its row into the gap, and return
+    /// that member, if any.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not at `offset`.
+    pub(super) fn swap_remove(&mut self, id: I, offset: usize) -> Option<I> {
+        assert_eq!(
+            self.ids.get(offset),
+            Some(&id),
+            "a point's recorded location must match its list"
+        );
+        let width = self.width.get();
+        self.ids.swap_remove(offset);
+        let end = self.ids.len() * width;
+        self.units.copy_within(end.., offset * width);
+        self.units.truncate(end);
+        self.ids.get(offset).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use diskann_utils::views::rowmajor::Matrix;
+
+    use super::*;
+
+    const LIST: ListId = ListId::new(1);
+
+    /// One empty list, `LIST`, of rows that hold two units.
+    fn one_list() -> Lists<u32, u32> {
+        let mut lists = Lists::default();
+        lists.insert(LIST, NonZeroUsize::new(2).unwrap()).unwrap();
+        lists
+    }
+
+    #[test]
+    fn rows_stay_with_their_members() -> ANNResult<()> {
+        let mut lists = one_list();
+        let list = lists.live_mut(LIST);
+        assert_eq!(list.push(1, &[10, 11]), 0);
+        assert_eq!(list.push(2, &[20, 21]), 1);
+        assert_eq!(list.push(3, &[30, 31]), 2);
+
+        // The last member and its row take the place of a removed member.
+        assert_eq!(list.swap_remove(1, 0), Some(3));
+        assert_eq!(list.ids(), [3, 2]);
+        let rows = list.as_matrix()?;
+        assert_eq!(rows.as_slice().as_ptr(), list.units.as_ptr());
+        assert_eq!(rows.rows().collect::<Vec<_>>(), [[30, 31], [20, 21]]);
+        assert_eq!(list.row(1), [20, 21]);
+
+        // Removing the last member moves nothing.
+        assert_eq!(list.swap_remove(2, 1), None);
+        assert_eq!(list.swap_remove(3, 0), None);
+        assert!(list.ids().is_empty() && list.as_matrix()?.nrows() == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_list_grows_by_a_quarter_or_to_what_it_needs() -> Result<(), TryReserveError> {
+        let mut lists = one_list();
+        let capacity = |lists: &Lists<u32, u32>| {
+            let list = lists.live(LIST);
+            (list.ids.capacity(), list.units.capacity())
+        };
+
+        // An empty list takes exactly what it needs.
+        lists.reserve([(LIST, 8)])?;
+        assert_eq!(capacity(&lists), (8, 16));
+        let list = lists.live_mut(LIST);
+        for i in 0..8 {
+            list.push(i, &[i, i]);
+        }
+
+        // A full list grows by a quarter, and room it already has needs no growth.
+        lists.reserve([(LIST, 1)])?;
+        assert_eq!(capacity(&lists), (10, 20));
+        lists.reserve([(LIST, 2)])?;
+        assert_eq!(capacity(&lists), (10, 20));
+
+        // A list that needs more than a quarter grows to exactly what it needs.
+        lists.reserve([(LIST, 5)])?;
+        assert_eq!(capacity(&lists), (13, 26));
+        Ok(())
+    }
+
+    #[test]
+    fn an_impossible_reservation_is_an_error() {
+        let mut lists = one_list();
+        assert!(lists.reserve([(LIST, usize::MAX / 2)]).is_err());
+        assert!(lists.reserve([(LIST, 4)]).is_ok());
+    }
+}
