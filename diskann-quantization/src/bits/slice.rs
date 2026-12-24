@@ -870,6 +870,20 @@ where
             });
         }
         let packed = self.as_slice();
+        // A fixed block exposes all 32 independent nibble pairs to the
+        // vectorizer. Use the general decoder for a partial row instead
+        // of starting two loops. Even 63 codes occupy 32 input bytes.
+        if NBITS == 4
+            && let (blocks, []) = output.as_chunks_mut::<64>()
+        {
+            for (dst, src) in blocks.iter_mut().zip(packed.as_chunks::<32>().0) {
+                for (pair, &byte) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                    pair[0] = convert(byte & 15);
+                    pair[1] = convert(byte >> 4);
+                }
+            }
+            return Ok(());
+        }
         let divisor = 1usize << NBITS.trailing_zeros();
         let codes_per_block = 8 / divisor;
         let bytes_per_block = NBITS / divisor;
@@ -888,6 +902,15 @@ where
             for (i, out) in block.iter_mut().enumerate() {
                 *out = convert(((word >> (i * NBITS)) & mask) as u8);
             }
+        }
+        // A one-byte block needs no word assembly for the last field.
+        // Keep the multi-byte path separate. An extra tail branch there
+        // changes the AVX2 loop for complete seven-bit groups.
+        if bytes_per_block == 1
+            && let [out] = tail
+        {
+            *out = convert(rest[0] & mask as u8);
+            return Ok(());
         }
         let word = rest
             .iter()
@@ -1011,7 +1034,9 @@ mod tests {
     where
         Unsigned: Representation<NBITS>,
     {
-        for len in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 255, 256, 257, 513] {
+        for len in [
+            0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 513,
+        ] {
             for offset in [0, 1, 7] {
                 let byte_count = BitSlice::<NBITS, Unsigned>::bytes_for(len);
                 let mut bytes = vec![0xff; offset + byte_count];
