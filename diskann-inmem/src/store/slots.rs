@@ -114,7 +114,7 @@
 //!   [`Slots`]. Implementations can use [`tag::Authoritative::read_only`] to obtain a
 //!   read-only, synchronizing view into the authoritative tag collection.
 
-use std::fmt::Debug;
+use std::{mem::ManuallyDrop, fmt::Debug};
 
 use crate::{epoch, num::IdLimit, tag};
 
@@ -249,4 +249,70 @@ pub(crate) trait Staged: Debug {
 
     /// Abort the staged commit, leaving slots in an "available" state.
     fn abort(self, _: Lifecycle);
+}
+
+//---------------------//
+// Transaction Support //
+//---------------------//
+
+pub(super) struct TxExclusive<T: Exclusive>(ManuallyDrop<T>);
+
+impl<T> TxExclusive<T>
+where
+    T: Exclusive,
+{
+    pub(super) fn new(exclusive: T) -> Self {
+        Self(ManuallyDrop::new(exclusive))
+    }
+
+    pub(super) fn publish(self, lifecycle: Lifecycle) -> TxStaged<T::ToPublish> {
+        TxStaged::new(self.dismiss().publish(lifecycle))
+    }
+
+    pub(super) fn freeze(self, lifecycle: Lifecycle) -> TxStaged<T::ToFreeze> {
+        TxStaged::new(self.dismiss().freeze(lifecycle))
+    }
+
+    fn dismiss(self) -> T {
+        let mut me = ManuallyDrop::new(self);
+        unsafe { ManuallyDrop::take(&mut me.0) }
+    }
+}
+
+impl<T> Drop for TxExclusive<T>
+where
+    T: Exclusive,
+{
+    fn drop(&mut self) {
+        <_ as Exclusive>::abort(unsafe { ManuallyDrop::take(&mut self.0) }, Lifecycle::new())
+    }
+}
+
+pub(super) struct TxStaged<T: Staged>(ManuallyDrop<T>);
+
+impl<T> TxStaged<T>
+where
+    T: Staged,
+{
+    pub(super) fn new(staged: T) -> Self {
+        Self(ManuallyDrop::new(staged))
+    }
+
+    pub(super) fn commit(self, lifecycle: Lifecycle) {
+        <_ as Staged>::commit(self.dismiss(), lifecycle)
+    }
+
+    pub(super) fn dismiss(self) -> T {
+        let mut me = ManuallyDrop::new(self);
+        unsafe { ManuallyDrop::take(&mut me.0) }
+    }
+}
+
+impl<T> Drop for TxStaged<T>
+where
+    T: Staged,
+{
+    fn drop(&mut self) {
+        <_ as Staged>::abort(unsafe { ManuallyDrop::take(&mut self.0) }, Lifecycle::new())
+    }
 }

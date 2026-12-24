@@ -178,36 +178,34 @@ where
     type ToFreeze = Staged<F::ToFreeze, S::ToFreeze>;
 
     fn publish(self, _: Lifecycle) -> Self::ToPublish {
-        // We need to be careful and ensure that if `first.publish()` panics that we still
-        // abort `second`.
-        let second = DropGuard::new(self.second, |exclusive| exclusive.abort(Lifecycle::new()));
+        let first = slots::TxExclusive::new(self.first);
+        let second = slots::TxExclusive::new(self.second);
 
-        // After publishing `first`, wrap it in an aborting `DropGuard` so if `second` panics,
-        // it gets aborted.
-        let first = DropGuard::new(self.first.publish(Lifecycle::new()), |stage_publish| {
-            <_ as slots::Staged>::abort(stage_publish, Lifecycle::new())
-        });
+        let first = first.publish(Lifecycle::new());
+        let second = second.publish(Lifecycle::new());
 
-        let second = DropGuard::dismiss(second).publish(Lifecycle::new());
-        let first = DropGuard::dismiss(first);
-
-        Staged { first, second }
+        Staged {
+            first: first.dismiss(),
+            second: second.dismiss(),
+        }
     }
 
     fn freeze(self, _: Lifecycle) -> Self::ToFreeze {
-        let second = DropGuard::new(self.second, |exclusive| exclusive.abort(Lifecycle::new()));
-        let first = DropGuard::new(self.first.freeze(Lifecycle::new()), |to_freeze| {
-            <_ as slots::Staged>::abort(to_freeze, Lifecycle::new())
-        });
+        let first = slots::TxExclusive::new(self.first);
+        let second = slots::TxExclusive::new(self.second);
 
-        let second = DropGuard::dismiss(second).freeze(Lifecycle::new());
-        let first = DropGuard::dismiss(first);
-        Staged { first, second }
+        let first = first.freeze(Lifecycle::new());
+        let second = second.freeze(Lifecycle::new());
+
+        Staged {
+            first: first.dismiss(),
+            second: second.dismiss(),
+        }
     }
 
     fn abort(self, _: Lifecycle) {
-        self.first.abort(Lifecycle::new());
-        self.second.abort(Lifecycle::new());
+        let _first = slots::TxExclusive::new(self.first);
+        let _second = slots::TxExclusive::new(self.second);
     }
 }
 
@@ -228,15 +226,16 @@ where
     S: slots::Staged,
 {
     fn commit(self, _: Lifecycle) {
-        // Abort `second` if `first` decides to panic.
-        let second = DropGuard::new(self.second, |staged| staged.abort(Lifecycle::new()));
-        self.first.commit(Lifecycle::new());
-        DropGuard::dismiss(second).commit(Lifecycle::new());
+        let first = slots::TxStaged::new(self.first);
+        let second = slots::TxStaged::new(self.second);
+
+        first.commit(Lifecycle::new());
+        second.commit(Lifecycle::new());
     }
 
     fn abort(self, _: Lifecycle) {
-        self.first.abort(Lifecycle::new());
-        self.second.abort(Lifecycle::new());
+        let _first = slots::TxStaged::new(self.first);
+        let _second = slots::TxStaged::new(self.second);
     }
 }
 

@@ -159,6 +159,11 @@ pub(crate) mod private {
 
         /// Return a snapshot of the current adjacency list.
         fn inspect_neighbors(&mut self) -> NeighborSnapshot<'_>;
+
+        // /// Return the stored IDs if they exist and have the requested type.
+        // fn try_ids<I>(&self) -> Option<Arc<Ids<I>>>
+        // where
+        //     I: Send + 'static;
     }
 
     pub(crate) trait Search<'a, T>: 'static {
