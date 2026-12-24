@@ -5,20 +5,39 @@
 
 use std::{collections::BinaryHeap, num::NonZeroUsize};
 
+use diskann_quantization::{
+    binary::QueryWeightedHamming,
+    bits::{Binary, BitSlice},
+    distances::{self, Hamming},
+};
+use diskann_vector::PureDistanceFunction;
+
 use crate::ANNResult;
 
 // The smallest weighted factor measured to benefit from histogram selection on the
 // million-row benchmarks. This is a policy choice, not a universal crossover.
 pub(super) const FIRST_HISTOGRAM_FACTOR: usize = 12;
 
-pub(super) struct Scores<F> {
-    pub(super) max: u64,
-    pub(super) distance: F,
+pub(super) enum Scores<'a> {
+    Weighted(&'a QueryWeightedHamming),
+    Unweighted(BitSlice<'a, 1, Binary>),
 }
 
-impl<F> Scores<F> {
-    pub(super) fn new(max: u64, distance: F) -> Self {
-        Self { max, distance }
+impl Scores<'_> {
+    pub(super) fn max(&self, dim: usize) -> u64 {
+        match self {
+            Self::Weighted(_) => 15 * dim as u64,
+            Self::Unweighted(_) => dim as u64,
+        }
+    }
+    #[inline]
+    pub(super) fn distance(&self, bits: BitSlice<'_, 1, Binary>) -> distances::Result<u64> {
+        match self {
+            Self::Weighted(query) => query.distance(bits),
+            Self::Unweighted(query) => {
+                Hamming::evaluate(*query, bits).map(|d| u64::from(d.into_inner()))
+            }
+        }
     }
 }
 

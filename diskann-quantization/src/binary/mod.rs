@@ -15,6 +15,7 @@
 //! for binary vectors.
 
 mod quantizer;
+pub mod split;
 mod weighted;
 
 /////////////

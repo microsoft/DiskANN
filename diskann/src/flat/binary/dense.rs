@@ -3,10 +3,7 @@
  * Licensed under the MIT license.
  */
 
-use diskann_quantization::{
-    bits::{Binary, BitSlice},
-    distances::UnequalLengths,
-};
+use diskann_quantization::{bits::BitSlice, distances::UnequalLengths};
 
 use super::shortlist::Scores;
 use crate::{ANNError, ANNResult};
@@ -46,17 +43,13 @@ impl<'a, I> DenseSignatures<'a, I> {
         })
     }
 
-    pub(super) fn select<D, F>(
+    pub(super) fn select(
         &self,
         query_dim: usize,
         limit: usize,
         max: u16,
-        scorer: &Scores<F>,
-    ) -> ANNResult<(Vec<I>, usize)>
-    where
-        F: Fn(BitSlice<'_, 1, Binary>) -> diskann_quantization::distances::Result<D>,
-        D: Into<u64>,
-    {
+        scorer: &Scores<'_>,
+    ) -> ANNResult<(Vec<I>, usize)> {
         if self.rows != 0 && self.dim != query_dim {
             return Err(ANNError::new(UnequalLengths));
         }
@@ -64,25 +57,21 @@ impl<'a, I> DenseSignatures<'a, I> {
         if count == self.rows || self.dim == 0 {
             return Ok(((0..count).map(self.row_id).collect(), self.rows));
         }
-        let stride = self.dim.div_ceil(8);
-        // The constructor validates the entire matrix, and the query dimension was
-        // checked above. Each row therefore satisfies both scalar kernels' length
-        // contract. Keeping errors outside this loop lets Vec preallocate once and
-        // the compiler specialize the packed loads and bit counting together.
-        macro_rules! fixed_words {
-            ($($bits:literal),+) => {
-                match self.dim {
-                    $( $bits => self.bytes.as_chunks::<{ $bits / 8 }>().0.iter()
-                        .map(|row| score(row, $bits, &scorer.distance)).collect::<Vec<_>>(), )+
-                    _ => self.bytes.chunks_exact(stride)
-                        .map(|row| score(row, self.dim, &scorer.distance)).collect(),
+        let mut values = vec![0u16; self.rows];
+        match scorer {
+            Scores::Weighted(weighted) => {
+                weighted
+                    .score_rows(self.bytes, &mut values)
+                    .ok_or_else(|| ANNError::new(UnequalLengths))?;
+            }
+            Scores::Unweighted(_) => {
+                let stride = self.dim.div_ceil(8);
+                for (row, score) in self.bytes.chunks_exact(stride).zip(&mut values) {
+                    let bits = BitSlice::new(row, self.dim).map_err(ANNError::new)?;
+                    *score = scorer.distance(bits).map_err(ANNError::new)? as u16;
                 }
             }
         }
-        let values = fixed_words!(
-            64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1536,
-            2048
-        );
         let mut hist = vec![0usize; usize::from(max) + 1];
         for &v in &values {
             hist[usize::from(v)] += 1;
@@ -90,7 +79,45 @@ impl<'a, I> DenseSignatures<'a, I> {
         let (cutoff, mut remaining) = super::shortlist::cutoff(&hist, count);
         let cutoff = cutoff as u16;
         let mut ids = Vec::with_capacity(count);
-        for (row, v) in values.into_iter().enumerate() {
+        let mut first = 0;
+        // Signed comparisons are sufficient for ordinary embedding widths.
+        // Iterate the set bits in row order, including any ties at the cutoff.
+        if max <= i16::MAX as u16 {
+            use diskann_wide::{ARCH, SIMDMask, SIMDPartialEq, SIMDPartialOrd, SIMDVector};
+            diskann_wide::alias!(Scores16 = i16x16);
+            let threshold = Scores16::splat(ARCH, cutoff as i16);
+            for group in values.as_chunks::<64>().0 {
+                // One extraction loop per 64 rows keeps sparse shortlists from
+                // branching on many small groups that contain no winners.
+                let mut mask = 0u64;
+                let mut ties = 0u64;
+                for (i, chunk) in group.as_chunks::<16>().0.iter().enumerate() {
+                    let scores = Scores16::from_array(ARCH, chunk.map(|v| v as i16));
+                    mask |= u64::from(scores.lt_simd(threshold).bitmask().0) << (16 * i);
+                    ties |= u64::from(scores.eq_simd(threshold).bitmask().0) << (16 * i);
+                }
+                if remaining != 0 {
+                    let n = ties.count_ones() as usize;
+                    if n <= remaining {
+                        remaining -= n;
+                        mask |= ties;
+                    } else {
+                        // Only one group can straddle the last accepted tie.
+                        for _ in 0..remaining {
+                            mask |= ties & ties.wrapping_neg();
+                            ties &= ties - 1;
+                        }
+                        remaining = 0;
+                    }
+                }
+                while mask != 0 {
+                    ids.push((self.row_id)(first + mask.trailing_zeros() as usize));
+                    mask &= mask - 1;
+                }
+                first += 64;
+            }
+        }
+        for (row, &v) in values.iter().enumerate().skip(first) {
             if v < cutoff {
                 ids.push((self.row_id)(row));
             } else if v == cutoff && remaining != 0 {
@@ -102,36 +129,23 @@ impl<'a, I> DenseSignatures<'a, I> {
     }
 }
 
-#[inline(always)]
-fn score<D: Into<u64>>(
-    bytes: &[u8],
-    dim: usize,
-    distance: &impl Fn(BitSlice<'_, 1, Binary>) -> diskann_quantization::distances::Result<D>,
-) -> u16 {
-    // Both checks follow from validated shape/query length and an exact-size row.
-    // A failure here is an internal invariant violation, not a row read error.
-    #[expect(clippy::expect_used)]
-    let bits = BitSlice::new(bytes, dim).expect("validated packed row width");
-    #[expect(clippy::expect_used)]
-    let d = distance(bits).expect("validated packed query dimension");
-    d.into() as u16
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use diskann_quantization::{
-        CompressInto, binary::BinaryQuantizer, binary::QueryWeightedHamming, bits::BoxedBitSlice,
-        distances::Hamming,
+        CompressInto,
+        binary::BinaryQuantizer,
+        binary::QueryWeightedHamming,
+        bits::{Binary, BoxedBitSlice},
     };
     use diskann_utils::{Reborrow, ReborrowMut};
-    use diskann_vector::PureDistanceFunction;
 
     #[test]
     fn packed_selection_matches_score_and_id_for_full_and_partial_bytes() {
-        let rows = 73;
+        let rows = 259;
         let row_id = |i: usize| 9000u64 + 3 * i as u64;
         for dim in [
-            0usize, 1, 7, 9, 64, 127, 128, 255, 256, 301, 900, 1536, 2056,
+            0usize, 1, 7, 9, 64, 127, 128, 255, 256, 257, 301, 900, 1536, 2056, 4096, 4369,
         ] {
             // Deliberate duplicates, nonzero padding, and only 13 distinct rows.
             let stride = dim.div_ceil(8);
@@ -143,25 +157,20 @@ mod tests {
             let mut query = BoxedBitSlice::<1, Binary>::new_boxed(dim);
             let Ok(()) = BinaryQuantizer.compress_into(q.as_slice(), query.reborrow_mut());
             let w = QueryWeightedHamming::new(&q).unwrap();
-            for weighted in [false, true] {
-                let scorer = Scores::new((dim * 15) as u64, |b: BitSlice<'_, 1, Binary>| {
-                    if weighted {
-                        w.distance(b)
-                    } else {
-                        Hamming::evaluate(query.reborrow(), b).map(|x| u64::from(x.into_inner()))
-                    }
-                });
+            for scorer in [Scores::Unweighted(query.reborrow()), Scores::Weighted(&w)] {
                 let mut reference: Vec<_> = (0..rows)
                     .map(|i| {
                         let bits = BitSlice::new(&data[i * stride..(i + 1) * stride], dim).unwrap();
-                        ((scorer.distance)(bits).unwrap(), row_id(i))
+                        (scorer.distance(bits).unwrap(), row_id(i))
                     })
                     .collect();
                 reference.sort_unstable();
-                for limit in [1, 12, 23, rows, usize::MAX] {
+                for limit in [1, 12, 16, 23, 64, 72, 128, 257, rows, usize::MAX] {
                     let mut want: Vec<_> = reference.iter().take(limit).map(|r| r.1).collect();
                     want.sort_unstable();
-                    let (ids, n) = view.select(dim, limit, scorer.max as u16, &scorer).unwrap();
+                    let (ids, n) = view
+                        .select(dim, limit, scorer.max(dim) as u16, &scorer)
+                        .unwrap();
                     assert_eq!(n, rows);
                     assert_eq!(ids, want);
                 }

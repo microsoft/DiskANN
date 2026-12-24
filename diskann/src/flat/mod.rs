@@ -28,8 +28,8 @@
 mod binary;
 #[cfg(feature = "binary-flat-search")]
 pub use binary::{
-    BinaryScan, BinarySearchStats, BinarySignatureEncoder, DenseSignatures, binary_knn_search,
-    unweighted_binary_knn_search, weighted_binary_knn_search,
+    BinaryScan, BinarySearchStats, BinarySignatureEncoder, DenseSignatures, SplitScan,
+    binary_knn_search, unweighted_binary_knn_search, weighted_binary_knn_search,
 };
 
 pub mod index;

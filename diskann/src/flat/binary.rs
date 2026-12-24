@@ -8,16 +8,14 @@ use std::{fmt::Debug, num::NonZeroUsize};
 mod dense;
 mod encoder;
 mod shortlist;
+mod split;
 
 pub use dense::DenseSignatures;
 pub use encoder::BinarySignatureEncoder;
+pub use split::SplitScan;
 
-use diskann_quantization::{
-    bits::{Binary, BitSlice, BoxedBitSlice},
-    distances::Hamming,
-};
+use diskann_quantization::bits::{Binary, BitSlice, BoxedBitSlice};
 use diskann_utils::{Reborrow, ReborrowMut, future::SendFuture};
-use diskann_vector::PureDistanceFunction;
 
 use crate::{
     ANNError, ANNResult,
@@ -129,9 +127,7 @@ where
         processor,
         query,
         output,
-        shortlist::Scores::new(15 * query.len() as u64, |bits: BitSlice<'_, 1, Binary>| {
-            scorer.distance(bits)
-        }),
+        shortlist::Scores::Weighted(&scorer),
     )
     .await
 }
@@ -172,9 +168,7 @@ where
         processor,
         query,
         output,
-        shortlist::Scores::new(query.len() as u64, |bits: BitSlice<'_, 1, Binary>| {
-            Hamming::evaluate(signature.reborrow(), bits).map(|v| v.into_inner())
-        }),
+        shortlist::Scores::Unweighted(signature.reborrow()),
     )
     .await
 }
@@ -200,16 +194,14 @@ where
     binary_knn_search(visitor, k, rescoring_factor, processor, query, output).await
 }
 
-async fn search_by_signature<'q, V, T, O, PP, OB, D>(
+async fn search_by_signature<'q, V, T, O, PP, OB>(
     visitor: &mut V,
     k: NonZeroUsize,
     rescoring_factor: NonZeroUsize,
     processor: PP,
     query: &'q [T],
     output: &mut OB,
-    scores: shortlist::Scores<
-        impl Fn(BitSlice<'_, 1, Binary>) -> diskann_quantization::distances::Result<D> + Send + Sync,
-    >,
+    scores: shortlist::Scores<'_>,
 ) -> ANNResult<BinarySearchStats>
 where
     V: BinaryScan<T>,
@@ -217,10 +209,10 @@ where
     O: Send,
     PP: SearchPostProcess<V, &'q [T], O> + Send + Sync,
     OB: SearchOutputBuffer<O> + Send + ?Sized,
-    D: Ord + Copy + Into<u64> + Send,
 {
+    let max_score = scores.max(query.len());
     let dense = if rescoring_factor.get() >= shortlist::FIRST_HISTOGRAM_FACTOR
-        && let Ok(max) = u16::try_from(scores.max)
+        && let Ok(max) = u16::try_from(max_score)
         && let Some(view) = visitor.dense_signatures()?
     {
         Some(view.select(
@@ -237,19 +229,35 @@ where
     } else {
         let entries = visitor.signatures().map(|entry| {
             let (id, bits) = entry.escalate("binary flat scan must complete")?;
-            Ok((id, (scores.distance)(bits).map_err(ANNError::new)?))
+            Ok((id, scores.distance(bits).map_err(ANNError::new)?))
         });
-        shortlist::select(entries, k, rescoring_factor, scores.max)?
+        shortlist::select(entries, k, rescoring_factor, max_score)?
     };
 
     let candidates_to_rescore = ids.len();
     let mut best = NeighborPriorityQueue::new(k.get().min(candidates_to_rescore));
+    // Merging a batch amortizes shifts in large queues and preserves the
+    // arrival order semantics for ties. Avoid the buffer on small searches.
+    const BATCH: usize = 1024;
+    let batched = k.get() >= 256 && candidates_to_rescore >= 2 * BATCH;
+    let mut pending = Vec::with_capacity(if batched { BATCH } else { 0 });
     visitor
         .rescore(query, ids.into_iter(), |id, distance| {
-            best.insert(Neighbor::new(id, distance));
+            let neighbor = Neighbor::new(id, distance);
+            if batched {
+                pending.push(neighbor);
+                if pending.len() == BATCH {
+                    best.batch_insert(&mut pending);
+                }
+            } else {
+                best.insert(neighbor);
+            }
         })
         .await
         .escalate("binary flat search must finish rescoring its candidates")?;
+    if !pending.is_empty() {
+        best.batch_insert(&mut pending);
+    }
     let result_count = processor
         .post_process(visitor, query, best.iter(), output)
         .await
