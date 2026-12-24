@@ -347,7 +347,7 @@ impl Checked {
     /// # Panics
     ///
     /// Panics if `i` is out-of-bounds or the slot is currently locked.
-    #[cfg(all(test, feature = "quantization"))]
+    #[cfg(test)]
     pub(crate) fn is_available(&self, i: u32) -> bool {
         let Some(state) = self.entries[i.into_usize()].state.try_read() else {
             panic!("slot {i} should not be locked");

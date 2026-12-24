@@ -87,18 +87,15 @@ use crate::{
 };
 
 // Unconditional
+pub(crate) mod cons;
+pub(crate) mod ids;
+pub(crate) mod optional;
 pub(crate) mod packed;
 pub(crate) mod slots;
 
 // Quantization
 #[cfg(any(feature = "quantization", feature = "integration-test"))]
 pub(super) mod intrusive;
-
-#[cfg(feature = "quantization")]
-pub(crate) mod cons;
-
-#[cfg(feature = "quantization")]
-pub(crate) mod optional;
 
 #[cfg(any(test, feature = "quantization", feature = "integration-test"))]
 pub(crate) mod simple;

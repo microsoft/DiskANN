@@ -62,6 +62,8 @@ use crate::{
     repr::{self, internal::Calf},
     store::{
         self, Store,
+        cons::{self, Cons},
+        optional::Optional,
         packed::{self, Packed},
     },
 };
@@ -209,11 +211,11 @@ impl<T> Config<T> {
     }
 
     /// Construct a [`Full`] from the [`Config`].
-    pub fn build(self) -> ANNResult<Full<T>>
+    pub fn build(self, ids: Option<store::ids::Config>) -> ANNResult<Full<T>>
     where
         T: FullPrecision,
     {
-        Full::new(self)
+        Full::new(self, ids)
     }
 }
 
@@ -290,8 +292,8 @@ where
 {
     type Representation = Full<T>;
 
-    fn build(self) -> ANNResult<Full<T>> {
-        <Config<T>>::build(self)
+    fn build(self, ids: Option<store::ids::Config>) -> ANNResult<Full<T>> {
+        <Config<T>>::build(self, ids)
     }
 }
 
@@ -317,7 +319,7 @@ pub struct Full<T>
 where
     T: 'static,
 {
-    store: Store<Packed>,
+    store: Store<Cons<Packed, Optional<store::ids::Slots>>>,
     start_point_ids: Range,
     capacity: Capacity,
     metric: Metric,
@@ -348,7 +350,7 @@ where
     /// Create a new full-precision representation from `config`.
     ///
     /// See: [`Config::build`].
-    fn new(config: Config<T>) -> ANNResult<Self>
+    fn new(config: Config<T>, ids: Option<store::ids::Config>) -> ANNResult<Self>
     where
         T: FullPrecision,
     {
@@ -364,7 +366,7 @@ where
 
         let bytes = Bytes::new(start_points.ncols() * std::mem::size_of::<T>());
         let packed = Packed::config(bytes);
-        let store = Store::new(layout, store, packed)?;
+        let store = Store::new(layout, store, cons::Config::new(packed, ids))?;
 
         // Initialize start points.
         for (i, row) in std::iter::zip(start_point_ids, start_points.rows()) {
@@ -376,6 +378,7 @@ where
                 .slot(i)
                 .expect("internal store should leave frozen-points available for writing");
             slot.data()
+                .first()
                 .as_mut_slice()
                 .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(row));
 
@@ -399,7 +402,7 @@ where
 
     /// Return the number of payload bytes in each stored vector.
     pub fn bytes(&self) -> Bytes {
-        self.store.slots().bytes()
+        self.store.slots().first().bytes()
     }
 
     /// Return the [`Metric`] for this representation.
@@ -424,7 +427,7 @@ where
     ///
     /// Panics if `guard` is provided and was not obtained from `self.store`.
     fn reader<'a>(&'a self, guard: epoch::ReadGuard<'a>) -> packed::Reader<'a> {
-        self.store.slots().reader(guard)
+        self.store.slots().first().reader(guard)
     }
 }
 
@@ -455,7 +458,7 @@ repr::internal::macros::representation!(
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Full`].
-    Packed
+    Cons<Packed, Optional<store::ids::Slots>>
 );
 
 impl<'a, T> repr::private::Search<'a, &'a [T]> for Full<T>
@@ -485,7 +488,10 @@ where
 {
     type Guard = Guard<'a>;
 
-    fn set(&'a self, v: &'a [T]) -> ANNResult<Guard<'a>> {
+    fn set<I>(&'a self, v: &'a [T], id: I) -> ANNResult<Guard<'a>>
+    where
+        I: Send + 'static,
+    {
         self.check_dim(v.len())?;
 
         let mut exclusive = self
@@ -493,10 +499,18 @@ where
             .acquire()
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
-        exclusive
-            .data()
+        let data = exclusive.data();
+
+        // Assign data
+        data.first()
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
+
+        // Assign IDs.
+        match data.second() {
+            Some(ids) => ids.write(id),
+            None => return Err(ANNError::message("ID translation is not configured")),
+        }
 
         let stage_publish = exclusive.stage_publish();
         Ok(Guard::new(stage_publish))
@@ -512,6 +526,7 @@ where
 
         exclusive
             .data()
+            .first()
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
@@ -969,6 +984,8 @@ mod tests {
     // Config //
     //--------//
 
+    const IDS: store::ids::Config = store::ids::Config::new::<usize>();
+
     #[test]
     fn test_locate_start_point_ids_at() {
         let mut start_points = rowmajor::Owned::from_element(2, 2, -2.0f32);
@@ -1008,7 +1025,7 @@ mod tests {
             let full = make_config()
                 .locate_start_point_ids_at(at)
                 .unwrap()
-                .build()
+                .build(None)
                 .unwrap();
             let guard = repr::private::Representation::read_guard(&full).unwrap();
             let reader = full.reader(guard);
@@ -1065,6 +1082,7 @@ mod tests {
                 start_points.clone(),
             )
             .unwrap(),
+            Some(IDS),
         )
         .unwrap();
 
@@ -1095,7 +1113,7 @@ mod tests {
         }
 
         for (i, row) in data.rows().enumerate() {
-            let guard = repr::private::Insert::set(&full, row).unwrap();
+            let guard = repr::private::Insert::set(&full, row, i).unwrap();
             let slot = repr::Guard::id(&guard);
             reference.insert(LogicalId(i), SlotId(slot), row);
             repr::Guard::publish(guard);
@@ -1256,7 +1274,7 @@ mod tests {
     fn test_guard_and_reuse() {
         let (full, mut reference) = make_test_repr(Metric::L2);
 
-        let err = repr::private::Insert::set(&full, &[-10.0, -10.0])
+        let err = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize)
             .unwrap_err()
             .to_string();
         assert_contains!(err, "could not allocate a new slot");
@@ -1286,7 +1304,7 @@ mod tests {
 
             assert!(reader.read(slot.value()).is_none());
 
-            let err = repr::private::Insert::set(&full, &[-2.0, 1.0])
+            let err = repr::private::Insert::set(&full, &[-2.0, 1.0], 1000usize)
                 .unwrap_err()
                 .to_string();
             assert_contains!(err, "could not allocate a new slot");
@@ -1298,7 +1316,7 @@ mod tests {
         //
         // Dropping a `guard` does not publish.
         {
-            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0]).unwrap();
+            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize).unwrap();
             assert_eq!(
                 repr::Guard::id(&guard),
                 slot.value(),
@@ -1315,7 +1333,7 @@ mod tests {
         {
             let read_guard = repr::private::Representation::read_guard(&full).unwrap();
             let reader = full.reader(read_guard);
-            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0]).unwrap();
+            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize).unwrap();
             assert_eq!(
                 repr::Guard::id(&guard),
                 slot.value(),
@@ -1335,7 +1353,8 @@ mod tests {
         let (full, _) = make_test_repr(Metric::L2);
 
         for dim in [1, 3] {
-            let err = repr::private::Insert::set(&full, vec![1.0; dim].as_slice()).unwrap_err();
+            let err = repr::private::Insert::set(&full, vec![1.0; dim].as_slice(), 1000usize)
+                .unwrap_err();
             assert_contains!(
                 err.to_string(),
                 format!("expected slice of length 2 - instead got {dim}"),
@@ -1467,13 +1486,14 @@ mod tests {
                 rowmajor::Owned::<T>::row_vector(start_point.clone().into()),
             )
             .unwrap(),
+            Some(IDS),
         )
         .unwrap();
 
         // We know the internal start IDs begin at 0. This is not a stability guarantee.
         let start_id: u32 = 0;
         let internal_query = {
-            let guard = repr::private::Insert::set(&full, &query).unwrap();
+            let guard = repr::private::Insert::set(&full, &query, 1usize).unwrap();
             let id = <_ as repr::Guard>::id(&guard);
             <_ as repr::Guard>::publish(guard);
             id

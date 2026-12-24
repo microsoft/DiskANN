@@ -39,7 +39,7 @@ where
     where
         C: repr::RepresentationConfig<Representation = R>,
     {
-        let representation = <_ as repr::RepresentationConfig>::build(config)?;
+        let representation = <_ as repr::RepresentationConfig>::build(config, None)?;
         Ok(Self {
             representation,
             graph,

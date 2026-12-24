@@ -127,7 +127,6 @@ impl Tag {
     }
 
     /// Return `true` if `self` is in a state where it is legal to access tagged data.
-    #[cfg(any(test, feature = "quantization", feature = "integration-test"))]
     #[must_use = "this function has no side-effects"]
     pub(crate) fn can_read(self) -> bool {
         // Tags are split into `high` (readable) and `low` (non-readable) values so this
@@ -163,6 +162,35 @@ impl std::fmt::Display for Tag {
             f.write_str("Tag(PUBLISHED)")
         } else {
             write!(f, "Tag({})", me.value())
+        }
+    }
+}
+
+/// An exhaustive classification of [`Tag`] states.
+///
+/// This is useful for situations where an exhaustive match of named states is desired to
+/// keep such code up-to-date as new states get added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exhaustive {
+    Frozen,
+    Published,
+    Available,
+    Owned,
+    Retiring,
+    Invalid(u8),
+}
+
+impl Exhaustive {
+    /// Classify `tag`.
+    #[inline]
+    pub(crate) const fn new(tag: Tag) -> Self {
+        match tag {
+            Tag::FROZEN => Self::Frozen,
+            Tag::PUBLISHED => Self::Published,
+            Tag::AVAILABLE => Self::Available,
+            Tag::OWNED => Self::Owned,
+            Tag::RETIRING => Self::Retiring,
+            Tag(unnamed) => Self::Invalid(unnamed),
         }
     }
 }
@@ -266,7 +294,6 @@ impl Authoritative {
     }
 
     /// Return a [`ReadOnly`], which can check the state of the tags but cannot modify it.
-    #[cfg(any(test, feature = "quantization", feature = "integration-test"))]
     pub(crate) fn read_only(&self) -> ReadOnly {
         ReadOnly::new(self.tags.clone())
     }
@@ -280,13 +307,11 @@ impl std::ops::Deref for Authoritative {
 }
 
 /// A read-only handle to [`Authoritative`].
-#[cfg(any(test, feature = "quantization", feature = "integration-test"))]
 #[derive(Debug, Clone)]
 pub(crate) struct ReadOnly {
     tags: Arc<[AtomicTag]>,
 }
 
-#[cfg(any(test, feature = "quantization", feature = "integration-test"))]
 impl ReadOnly {
     fn new(tags: Arc<[AtomicTag]>) -> Self {
         Self { tags }
@@ -295,6 +320,18 @@ impl ReadOnly {
     /// Return the [`IdLimit`] for the tag store.
     pub(crate) fn id_limit(&self) -> IdLimit {
         IdLimit::new(self.tags.len() as u32)
+    }
+
+    /// Return the state of `self`.
+    ///
+    /// If `i` exceeds [`Self::id_limit`], this returns `None`.
+    ///
+    /// # Synchronization
+    ///
+    /// This method synchronizes the check with [`Ordering::Acquire`] semantics.
+    #[must_use]
+    pub(crate) fn get(&self, i: usize) -> Option<Tag> {
+        self.tags.get(i).map(|tag| tag.load(Ordering::Acquire))
     }
 
     /// Return whether or not tag `i` is readable according to [`Tag::can_read`].

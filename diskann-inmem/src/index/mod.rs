@@ -216,7 +216,8 @@ where
         C: repr::RepresentationConfig<Representation = R>,
     {
         // TODO: Reconcile graph and representation configuration, including degree limits.
-        let representation = <_ as repr::RepresentationConfig>::build(config)?;
+        let representation =
+            <_ as repr::RepresentationConfig>::build(config, Some(store::ids::Config::new::<M>()))?;
         let mapping = IdMap::new(representation.id_limit());
         Ok(Self {
             representation,
@@ -644,9 +645,9 @@ where
         //
         // The internal `Guard` is sufficient for local rollback, but not after
         // `set_element` returns.
-        let guard = repr::private::Insert::set(&self.index.representation, vector)?;
+        let guard = repr::private::Insert::set(&self.index.representation, vector, id.clone())?;
         let internal = <_ as repr::Guard>::id(&guard);
-        self.index.mapping().insert(id.clone(), internal)?;
+        self.index.mapping().insert(id, internal)?;
 
         // Now that insert has succeeded - publish the slot. This method cannot fail, so
         // we do not need to worry about potentially unwinding the ID mapping.

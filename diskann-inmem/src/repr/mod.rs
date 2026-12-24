@@ -30,6 +30,7 @@ use crate::{
     counters::LocalCounters,
     epoch,
     num::{Capacity, IdLimit, MaxDegree},
+    store,
 };
 
 // Reexport
@@ -69,7 +70,7 @@ pub trait RepresentationConfig {
     type Representation: Representation;
 
     /// Build the target [`Representation`].
-    fn build(self) -> ANNResult<Self::Representation>;
+    fn build(self, ids: Option<store::ids::Config>) -> ANNResult<Self::Representation>;
 }
 
 /// Configurable data representation for [`crate::Index`].
@@ -183,7 +184,9 @@ pub(crate) mod private {
         /// defer commitment of the write until external code is ready.
         ///
         /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
-        fn set(&'a self, element: T) -> ANNResult<Self::Guard>;
+        fn set<I>(&'a self, element: T, id: I) -> ANNResult<Self::Guard>
+        where
+            I: Send + 'static;
 
         /// Attempt to write the data in `element` into the [`Representation`] at the specified
         /// slot.

@@ -334,16 +334,16 @@ impl Config {
     }
 
     /// Build the [`Quantized`] from `self`.
-    pub fn build(self) -> ANNResult<Quantized> {
-        Quantized::new(self)
+    pub fn build(self, ids: Option<store::ids::Config>) -> ANNResult<Quantized> {
+        Quantized::new(self, ids)
     }
 }
 
 impl repr::RepresentationConfig for Config {
     type Representation = Quantized;
 
-    fn build(self) -> ANNResult<Quantized> {
-        <Config>::build(self)
+    fn build(self, ids: Option<store::ids::Config>) -> ANNResult<Quantized> {
+        <Config>::build(self, ids)
     }
 }
 
@@ -483,10 +483,30 @@ const DEFAULT_LOOKAHEAD: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 // Quantized //
 ///////////////
 
+type Exclusive<'a> = cons::Exclusive<
+            intrusive::Exclusive<'a>,
+            cons::Exclusive<Option<simple::Exclusive<'a>>, Option<store::ids::Exclusive<'a>>>>;
+
+fn set_id<I>(
+    exclusive: Option<&mut store::ids::Exclusive<'_>>,
+    id: I
+) -> ANNResult<()>
+where
+    I: Send + 'static,
+{
+    match exclusive {
+        Some(ids) => {
+            ids.write(id);
+            Ok(())
+        },
+        None => Err(ANNError::message("tried to write an ID when no ID slots were present")),
+    }
+}
+
 /// A generic quantized data store.
 #[derive(Debug)]
 pub struct Quantized {
-    store: Store<Cons<Intrusive, Optional<Simple>>>,
+    store: Store<Cons<Intrusive, Cons<Optional<Simple>, Optional<store::ids::Slots>>>>,
     capacity: Capacity,
     start_point_ids: Range,
     quantizer: inner::Quantizer,
@@ -515,7 +535,7 @@ impl Quantized {
         Config::new(quantizer, capacity, max_degree, start_points, rerank)
     }
 
-    fn new(config: Config) -> ANNResult<Self> {
+    fn new(config: Config, ids: Option<store::ids::Config>) -> ANNResult<Self> {
         use repr::internal::quantization::{Rerank as IRerank, Reranker};
 
         let Config {
@@ -538,7 +558,10 @@ impl Quantized {
             )?,
         };
 
-        let slots = cons::Config::new(Intrusive::config(quantizer.bytes()), rerank_config);
+        let slots = cons::Config::new(
+            Intrusive::config(quantizer.bytes()),
+            cons::Config::new(rerank_config, ids),
+        );
 
         let store = Store::new(layout, store, slots)?;
         let this = Self {
@@ -585,10 +608,13 @@ impl Quantized {
     fn set(
         &self,
         v: &[f32],
-        slot: &mut cons::Exclusive<intrusive::Exclusive<'_>, Option<simple::Exclusive<'_>>>,
+        slot: &mut cons::Exclusive<
+            intrusive::Exclusive<'_>,
+            cons::Exclusive<Option<simple::Exclusive<'_>>, Option<store::ids::Exclusive<'_>>>,
+        >,
     ) -> ANNResult<()> {
         self.quantizer.quantize(slot.first().as_mut_slice(), v)?;
-        self.reranker.store(v, slot.second());
+        self.reranker.store(v, slot.second().first());
         Ok(())
     }
 
@@ -628,7 +654,7 @@ impl Quantized {
         let post_process = rerank_if_enabled
             .then(|| {
                 self.reranker
-                    .post_process(query, &guard, cons.second(), &counters)
+                    .post_process(query, &guard, cons.second().first(), &counters)
             })
             .flatten();
 
@@ -661,7 +687,7 @@ repr::internal::macros::representation!(Quantized);
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Quantized`].
-    Cons<Intrusive, Optional<Simple>>
+    Cons<Intrusive, Cons<Optional<Simple>, Optional<store::ids::Slots>>>
 );
 
 impl<'a> repr::private::Search<'a, &'a [f32]> for Quantized {
@@ -682,7 +708,10 @@ impl repr::Search for Quantized {
 impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
     type Guard = Guard<'a>;
 
-    fn set(&self, v: &[f32]) -> ANNResult<Guard<'_>> {
+    fn set<I>(&'a self, v: &'a [f32], id: I) -> ANNResult<Self::Guard>
+    where
+        I: Send + 'static,
+    {
         // Easy check to reject invalid vectors before acquiring an epoch guard.
         let vlen = v.len();
         let dim = self.dim();
@@ -701,6 +730,8 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, exclusive.data())?;
+        set_id(exclusive.data().second().second().as_mut(), id)?;
+
         Ok(Guard::new(exclusive.stage_publish()))
     }
 
@@ -1158,6 +1189,8 @@ mod tests {
     /// See the description in [`make_test_repr`].
     const TEST_LIMIT: IdLimit = IdLimit::new(11);
 
+    const IDS: store::ids::Config = store::ids::Config::new::<usize>();
+
     #[test]
     fn test_locate_start_point_ids_at() {
         let mut start_points = rowmajor::Owned::from_element(2, 2, -2.0f32);
@@ -1199,7 +1232,7 @@ mod tests {
             let quantized = make_config()
                 .locate_start_point_ids_at(at)
                 .unwrap()
-                .build()
+                .build(None)
                 .unwrap();
             let reader = quantized
                 .store
@@ -1253,7 +1286,7 @@ mod tests {
         )
         .unwrap();
 
-        let quantized = config.build().unwrap();
+        let quantized = config.build(Some(IDS)).unwrap();
 
         assert_eq!(
             repr::private::Representation::id_limit(&quantized),
@@ -1269,7 +1302,7 @@ mod tests {
 
         if fill {
             for (i, row) in data.rows().enumerate() {
-                let guard = repr::private::Insert::set(&quantized, row).unwrap();
+                let guard = repr::private::Insert::set(&quantized, row, i).unwrap();
                 let id = repr::Guard::id(&guard);
 
                 reference.insert(LogicalId(i), SlotId(id), row);
@@ -1605,7 +1638,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = repr::RepresentationConfig::build(config).unwrap_err();
+        let err = repr::RepresentationConfig::build(config, Some(IDS)).unwrap_err();
         let msg = err.to_string();
         assert_contains!(
             msg,
@@ -1624,7 +1657,7 @@ mod tests {
     fn test_set_capacity_exhaustion() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, true);
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0]).unwrap_err();
+        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 1000usize).unwrap_err();
         assert_contains!(err.to_string(), "could not allocate a new slot",);
     }
 
@@ -1632,7 +1665,7 @@ mod tests {
     fn test_set_dim_mismatch() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0, 3.0]).unwrap_err();
+        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0, 3.0], 1000usize).unwrap_err();
         assert_contains!(
             err.to_string(),
             "vector dim 3 does not match quantizer dim 2",
@@ -1679,11 +1712,11 @@ mod tests {
 
         // Insert something that is incompressible.
         let err =
-            repr::private::Insert::set(&quantized, &[f32::INFINITY, f32::INFINITY]).unwrap_err();
+            repr::private::Insert::set(&quantized, &[f32::INFINITY, f32::INFINITY], 1000usize).unwrap_err();
         assert_contains!(err.to_string(), "infinity");
 
         // If we insert again, this should succeed.
-        let guard = repr::private::Insert::set(&quantized, &[1.0, 2.0]).unwrap();
+        let guard = repr::private::Insert::set(&quantized, &[1.0, 2.0], 1000usize).unwrap();
         assert_eq!(repr::Guard::id(&guard), slot);
     }
 }
