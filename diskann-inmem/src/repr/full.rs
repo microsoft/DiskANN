@@ -37,7 +37,7 @@ mod internal_docs {
 
 use std::{fmt::Debug, marker::PhantomData, num::NonZeroUsize};
 
-use diskann::{ANNError, ANNResult, utils::IntoUsize};
+use diskann::{ANNError, ANNResult, error::ErrorContext, utils::IntoUsize};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::{
     UnalignedSlice,
@@ -61,7 +61,7 @@ use crate::{
     prefetch::{self, Prefetch},
     repr::{self, internal::Calf},
     store::{
-        self, Store,
+        self, Store, ids,
         optional::Optional,
         packed::{self, Packed},
     },
@@ -319,7 +319,7 @@ pub struct Full<T>
 where
     T: 'static,
 {
-    store: Store<(Packed, Optional<store::ids::Slots>)>,
+    store: Store<(Packed, Optional<ids::Untyped>)>,
     start_point_ids: Range,
     capacity: Capacity,
     metric: Metric,
@@ -350,7 +350,7 @@ where
     /// Create a new full-precision representation from `config`.
     ///
     /// See: [`Config::build`].
-    fn new(config: Config<T>, ids: Option<store::ids::Config>) -> ANNResult<Self>
+    fn new(config: Config<T>, ids: Option<ids::Config>) -> ANNResult<Self>
     where
         T: FullPrecision,
     {
@@ -458,7 +458,7 @@ repr::internal::macros::representation!(
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Full`].
-    (Packed, Optional<store::ids::Slots>)
+    (Packed, Optional<ids::Untyped>)
 );
 
 impl<'a, T> repr::private::Search<'a, &'a [T]> for Full<T>
@@ -508,7 +508,7 @@ where
 
         // Assign IDs.
         match &mut data.1 {
-            Some(ids) => ids.write(id),
+            Some(ids) => ids.write(id).context("INTERNAL ERROR")?,
             None => return Err(ANNError::message("ID translation is not configured")),
         }
 
@@ -984,7 +984,7 @@ mod tests {
     // Config //
     //--------//
 
-    const IDS: store::ids::Config = store::ids::Config::new::<usize>();
+    const IDS: ids::Config = ids::Config::new::<usize>();
 
     #[test]
     fn test_locate_start_point_ids_at() {

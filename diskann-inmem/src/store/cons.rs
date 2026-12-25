@@ -3,9 +3,12 @@
  * Licensed under the MIT license.
  */
 
-//! A [`slots::Slots`] that combines two other [`slots::Slots`].
+//! [`slots::Slots`] for tuples!
 //!
-//! See: <https://en.wikipedia.org/wiki/Cons>
+//! The outer shell is generated using a macro, but the heavy lifting is done by [`Apply`],
+//! [`TryApply`], and [`Map`].
+//!
+//! See [`ops`] for the individual operations.
 
 use diskann::{ANNError, ANNResult};
 use diskann_utils::lazy_format;
@@ -19,7 +22,17 @@ use crate::{
 };
 
 macro_rules! cons {
-    ($($Ts:ident),+ $(,)?) => {
+    // Base case
+    ($T0:ident, $T1:ident $(,)?) => {
+        cons!(@impl $T0, $T1);
+    };
+    // Recursive case
+    ($T:ident, $($Ts:ident),* $(,)?) => {
+        cons!($($Ts,)*);
+        cons!(@impl $T, $($Ts,)*);
+    };
+    // Impl
+    (@impl $($Ts:ident),+ $(,)?) => {
         /// Tuple slots-config.
         impl<$($Ts,)+> slots::SlotsConfig for ($($Ts,)+)
         where
@@ -33,10 +46,13 @@ macro_rules! cons {
                 handle: epoch::RegistryHandle,
                 tags: &tag::Authoritative,
             ) -> Result<Self::Slots, Self::Error> {
-                let build = ops::Build { handle, tags };
+                // Build all the sub-slots.
+                let cons = Map::new(self).try_apply(
+                    // SAFETY: Inherited from caller.
+                    &unsafe { ops::Build::new(handle, tags) }
+                )?;
 
-                let cons = Map::new(self).try_apply(&build)?;
-
+                // Verify that all slots return the same `IdLimit`.
                 let limits: [IdLimit; _] = cons
                     .by_ref()
                     .apply(&ops::GetIdLimit)
@@ -44,7 +60,6 @@ macro_rules! cons {
                     .into();
 
                 ops::check_limits(&limits)?;
-
                 Ok(cons.into_inner())
             }
         }
@@ -56,18 +71,24 @@ macro_rules! cons {
             type Exclusive<'a> = ($($Ts::Exclusive<'a>,)+);
 
             fn id_limit(&self) -> IdLimit {
+                // We verified that all slots have the same limit.
+                //
+                // Assume that the first one speaks for all.
                 self.0.id_limit()
             }
 
             unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Self::Exclusive<'_> {
+                // SAFETY: Inherited from caller.
                 Map::new(self).apply(&unsafe { ops::Acquire::new(i) }).into_inner()
             }
 
             unsafe fn retire(&self, i: u32, _: Lifecycle) {
+                // SAFETY: Inherited from caller.
                 Map::new(self).apply(&unsafe { ops::Retire::new(i) });
             }
 
             unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
+                // SAFETY: Inherited from caller.
                 Map::new(self).apply(&unsafe { ops::Reclaim::new(i) });
             }
         }
@@ -95,7 +116,7 @@ macro_rules! cons {
                 // 3. Once all members have staged successfully, the entire stack is dismissed
                 //    which is an infallible operation.
                 Map::new(self)
-                    .apply(&ops::WrapTxExclusive)
+                    .apply(&ops::NewTxExclusive)
                     .apply(&ops::Publish)
                     .apply(&ops::Dismiss)
                     .into_inner()
@@ -104,14 +125,15 @@ macro_rules! cons {
             fn freeze(self, _: Lifecycle) -> Self::ToFreeze {
                 // See the description in `publish` for what's happening.
                 Map::new(self)
-                    .apply(&ops::WrapTxExclusive)
+                    .apply(&ops::NewTxExclusive)
                     .apply(&ops::Freeze)
                     .apply(&ops::Dismiss)
                     .into_inner()
             }
 
             fn abort(self, _: Lifecycle) {
-                Map::new(self).apply(&ops::WrapTxExclusive);
+                // Use the `Drop` in `slots::TxExclusive`.
+                Map::new(self).apply(&ops::NewTxExclusive);
             }
         }
 
@@ -126,18 +148,18 @@ macro_rules! cons {
                 // 2. Call `TxStaged::commit` one by one. If a panic occurs, all remaining
                 //    unprocessed members will be aborted.
                 Map::new(self)
-                    .apply(&ops::WrapTxStaged)
+                    .apply(&ops::NewTxStaged)
                     .apply(&ops::Commit);
             }
 
             fn abort(self, _: Lifecycle) {
-                Map::new(self).apply(&ops::WrapTxStaged);
+                // Use the `Drop` in `slots::TxStaged`.
+                Map::new(self).apply(&ops::NewTxStaged);
             }
         }
-    }
+    };
 }
 
-cons!(T0, T1);
 cons!(T0, T1, T2);
 
 //-----------//
@@ -149,8 +171,20 @@ mod ops {
 
     /// Operator for [`slots::SlotsConfig::build`]
     pub(super) struct Build<'a> {
-        pub(super) handle: epoch::RegistryHandle,
-        pub(super) tags: &'a tag::Authoritative,
+        handle: epoch::RegistryHandle,
+        tags: &'a tag::Authoritative,
+    }
+
+    impl<'a> Build<'a> {
+        /// # Safety
+        ///
+        /// This has the same safety conditions as [`slots::SlotsConfig::build`].
+        pub(super) unsafe fn new(
+            handle: epoch::RegistryHandle,
+            tags: &'a tag::Authoritative,
+        ) -> Self {
+            Self { handle, tags }
+        }
     }
 
     impl<T> TryApply<Build<'_>> for T
@@ -161,6 +195,7 @@ mod ops {
         type Error = T::Error;
 
         fn try_apply(self, op: &Build<'_>) -> Result<T::Slots, T::Error> {
+            // SAFETY: Inherited from `Self::new`
             unsafe { self.build(op.handle.clone(), op.tags) }
         }
     }
@@ -183,6 +218,10 @@ mod ops {
     pub(super) struct Acquire(u32);
 
     impl Acquire {
+        /// # Safety
+        ///
+        /// This has the same pre-conditions as [`slots::Slots::acquire`] and may only be
+        /// applied to slots managed by the same [`crate::store::Store`].
         pub(super) unsafe fn new(slot: u32) -> Self {
             Self(slot)
         }
@@ -195,6 +234,7 @@ mod ops {
         type Output = T::Exclusive<'a>;
 
         fn apply(self, op: &Acquire) -> T::Exclusive<'a> {
+            // SAFETY: Inherited from `Self::new`.
             unsafe { self.acquire(op.0, Lifecycle::new()) }
         }
     }
@@ -203,18 +243,23 @@ mod ops {
     pub(super) struct Retire(u32);
 
     impl Retire {
+        /// # Safety
+        ///
+        /// This has the same pre-conditions as [`slots::Slots::retire`] and may only be
+        /// applied to slots managed by the same [`crate::store::Store`].
         pub(super) unsafe fn new(slot: u32) -> Self {
             Self(slot)
         }
     }
 
-    impl<'a, T> Apply<Retire> for &'a T
+    impl<T> Apply<Retire> for &T
     where
         T: slots::Slots,
     {
         type Output = ();
 
         fn apply(self, op: &Retire) {
+            // SAFETY: Inherited from `Self::new`.
             unsafe { self.retire(op.0, Lifecycle::new()) }
         }
     }
@@ -223,32 +268,37 @@ mod ops {
     pub(super) struct Reclaim(u32);
 
     impl Reclaim {
+        /// # Safety
+        ///
+        /// This has the same pre-conditions as [`slots::Slots::reclaim`] and may only be
+        /// applied to slots managed by the same [`crate::store::Store`].
         pub(super) unsafe fn new(slot: u32) -> Self {
             Self(slot)
         }
     }
 
-    impl<'a, T> Apply<Reclaim> for &'a T
+    impl<T> Apply<Reclaim> for &T
     where
         T: slots::Slots,
     {
         type Output = ();
 
         fn apply(self, op: &Reclaim) {
+            // SAFETY: Inherited from `Self::new`.
             unsafe { self.reclaim(op.0, Lifecycle::new()) }
         }
     }
 
     /// Operator for [`slots::TxExclusive::new`].
-    pub(super) struct WrapTxExclusive;
+    pub(super) struct NewTxExclusive;
 
-    impl<T> Apply<WrapTxExclusive> for T
+    impl<T> Apply<NewTxExclusive> for T
     where
         T: slots::Exclusive,
     {
         type Output = slots::TxExclusive<T>;
 
-        fn apply(self, _: &WrapTxExclusive) -> slots::TxExclusive<T> {
+        fn apply(self, _: &NewTxExclusive) -> slots::TxExclusive<T> {
             slots::TxExclusive::new(self)
         }
     }
@@ -282,15 +332,15 @@ mod ops {
     }
 
     /// Operator for [`slots::TxStaged::new`].
-    pub(super) struct WrapTxStaged;
+    pub(super) struct NewTxStaged;
 
-    impl<T> Apply<WrapTxStaged> for T
+    impl<T> Apply<NewTxStaged> for T
     where
         T: slots::Staged,
     {
         type Output = slots::TxStaged<T>;
 
-        fn apply(self, _: &WrapTxStaged) -> slots::TxStaged<T> {
+        fn apply(self, _: &NewTxStaged) -> slots::TxStaged<T> {
             slots::TxStaged::new(self)
         }
     }
@@ -318,7 +368,7 @@ mod ops {
     {
         type Output = ();
 
-        fn apply(self, _: &Commit) -> () {
+        fn apply(self, _: &Commit) {
             self.commit(Lifecycle::new())
         }
     }

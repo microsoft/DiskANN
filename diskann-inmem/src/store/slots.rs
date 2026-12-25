@@ -286,7 +286,10 @@ where
     }
 
     fn dismiss(self) -> T {
+        // Suppress drop.
         let mut me = ManuallyDrop::new(self);
+
+        // SAFETY: This is safe because we've taken ownership of the `TxExclusive`.
         unsafe { ManuallyDrop::take(&mut me.0) }
     }
 }
@@ -316,6 +319,7 @@ where
     T: Exclusive,
 {
     fn drop(&mut self) {
+        // SAFETY: `TxExclusive` is in the process of being dropped.
         <_ as Exclusive>::abort(unsafe { ManuallyDrop::take(&mut self.0) }, Lifecycle::new())
     }
 }
@@ -344,7 +348,10 @@ where
 
     /// Dismiss the guard, returning the [`Slots`].
     pub(super) fn dismiss(self) -> T {
+        // Suppress drop.
         let mut me = ManuallyDrop::new(self);
+
+        // SAFETY: `TxStaged` is in the process of being dropped.
         unsafe { ManuallyDrop::take(&mut me.0) }
     }
 }
@@ -354,6 +361,7 @@ where
     T: Staged,
 {
     fn drop(&mut self) {
+        // SAFETY: `TxExclusive` is in the process of being dropped.
         <_ as Staged>::abort(unsafe { ManuallyDrop::take(&mut self.0) }, Lifecycle::new())
     }
 }

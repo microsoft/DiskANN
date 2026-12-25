@@ -20,7 +20,7 @@ use crate::{
     num::{Bytes, Capacity, IdLimit, MaxDegree, Range},
     repr,
     store::{
-        self, Store,
+        self, Store, ids,
         intrusive::{self, Intrusive},
         optional::Optional,
         simple::{self, Simple},
@@ -486,16 +486,16 @@ const DEFAULT_LOOKAHEAD: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 type Exclusive<'a> = (
     intrusive::Exclusive<'a>,
     Option<simple::Exclusive<'a>>,
-    Option<store::ids::Exclusive<'a>>,
+    Option<ids::Exclusive<'a>>,
 );
 
-fn set_id<I>(exclusive: Option<&mut store::ids::Exclusive<'_>>, id: I) -> ANNResult<()>
+fn set_id<I>(exclusive: Option<&mut ids::Exclusive<'_>>, id: I) -> ANNResult<()>
 where
     I: Send + 'static,
 {
     match exclusive {
         Some(ids) => {
-            ids.write(id);
+            ids.write(id)?;
             Ok(())
         }
         None => Err(ANNError::message(
@@ -507,7 +507,7 @@ where
 /// A generic quantized data store.
 #[derive(Debug)]
 pub struct Quantized {
-    store: Store<(Intrusive, Optional<Simple>, Optional<store::ids::Slots>)>,
+    store: Store<(Intrusive, Optional<Simple>, Optional<ids::Untyped>)>,
     capacity: Capacity,
     start_point_ids: Range,
     quantizer: inner::Quantizer,
@@ -536,7 +536,7 @@ impl Quantized {
         Config::new(quantizer, capacity, max_degree, start_points, rerank)
     }
 
-    fn new(config: Config, ids: Option<store::ids::Config>) -> ANNResult<Self> {
+    fn new(config: Config, ids: Option<ids::Config>) -> ANNResult<Self> {
         use repr::internal::quantization::{Rerank as IRerank, Reranker};
 
         let Config {
@@ -678,7 +678,7 @@ repr::internal::macros::representation!(Quantized { ids = 2 });
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Quantized`].
-    (Intrusive, Optional<Simple>, Optional<store::ids::Slots>)
+    (Intrusive, Optional<Simple>, Optional<ids::Untyped>)
 );
 
 impl<'a> repr::private::Search<'a, &'a [f32]> for Quantized {
@@ -721,7 +721,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, exclusive.data())?;
-        set_id(exclusive.data().2.as_mut(), id)?;
+        set_id(exclusive.data().2.as_mut(), id).context("INTERNAL ERROR")?;
 
         Ok(Guard::new(exclusive.stage_publish()))
     }
@@ -1176,7 +1176,7 @@ mod tests {
     /// See the description in [`make_test_repr`].
     const TEST_LIMIT: IdLimit = IdLimit::new(11);
 
-    const IDS: store::ids::Config = store::ids::Config::new::<usize>();
+    const IDS: ids::Config = ids::Config::new::<usize>();
 
     #[test]
     fn test_locate_start_point_ids_at() {

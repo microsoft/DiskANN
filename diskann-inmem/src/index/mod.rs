@@ -139,10 +139,7 @@
 
 use std::num::NonZeroUsize;
 
-use dashmap::{
-    DashMap,
-    mapref::entry::Entry,
-};
+use dashmap::{DashMap, mapref::entry::Entry};
 use diskann::{
     ANNError, ANNResult,
     graph::{SearchOutputBuffer, glue},
@@ -158,7 +155,8 @@ use crate::{
     counters::{Counters, LocalCounters},
     epoch,
     num::{Capacity, IdLimit, MaxDegree},
-    repr, store::ids,
+    repr,
+    store::ids,
 };
 
 //------------//
@@ -231,8 +229,12 @@ where
         let representation = <_ as repr::RepresentationConfig>::build(config, options)?;
 
         // Get the epoch protected ID map.
-        let to_external =
-            <_ as repr::private::Representation>::try_ids::<M>(&representation).unwrap();
+        let Some(to_external) = <_ as repr::private::Representation>::try_ids::<M>(&representation)
+        else {
+            return Err(ANNError::message(
+                "INTERNAL ERROR: ID translation was configured incorrectly",
+            ));
+        };
 
         Ok(Self {
             representation,
@@ -489,7 +491,7 @@ where
         let mut bitvec = BitVector::new(self.index.id_limit());
         for internal in 0..self.index.id_limit().value() {
             if let Some(external) = ids.read(internal)
-                && predicate(&external)
+                && predicate(external)
             {
                 bitvec.set_true(internal);
             }
@@ -519,7 +521,7 @@ where
         I: Iterator<Item = Neighbor<u32>> + Send,
         B: SearchOutputBuffer<M> + Send + ?Sized,
     {
-        ready(|| accessor.post_process_as(&self, candidates, output))
+        ready(|| accessor.post_process_as(self, candidates, output))
     }
 }
 
@@ -539,9 +541,13 @@ where
         I: Iterator<Item = Neighbor<u32>> + Send,
         B: SearchOutputBuffer<M> + Send + ?Sized,
     {
-        ready(|| accessor.search().post_process_as(&self, candidates, output))
+        ready(|| accessor.search().post_process_as(self, candidates, output))
     }
 }
+
+//----------//
+// Filtered //
+//----------//
 
 /// A scoped view of an [`Index`] with a pre-evaluated query and filter predicate.
 ///

@@ -3,14 +3,21 @@
  * Licensed under the MIT license.
  */
 
-//! A [`slots::Slots`] for internal to external ID translation.
+//! Slots for internal to external ID mapping.
 //!
-//! This uses a concretely typed layer held by [`crate::Index`] and a generic layer exposed
-//! to the various [`crate::repr::Representation`]s.
+//! Currently only externally supplied data has an internal to external ID mapping. This
+//! means that "frozen" points have no such mapping and it is only safe to read a stored
+//! external ID if its tag is [`tag::Tag::PUBLISHED`].
+//!
+//! When tearing down IDs in drop, slots in the [`tag::Tag::PUBLISHED`] or
+//! [`tag::Tag::RETIRING`] state are dropped. The latter is needed because retirement does
+//! not eagerly reclaim memory. If the parent store is dropped while slots are still retiring,
+//! it is both safe and necessary to drop these slots.
 
 use std::{any::Any, cell::UnsafeCell, mem::MaybeUninit, sync::Arc};
 
 use diskann::{error::Infallible, utils::IntoUsize};
+use thiserror::Error;
 
 use crate::{
     epoch,
@@ -20,13 +27,17 @@ use crate::{
 };
 
 /// A mapping from internal slot IDs to external IDs of type `I`.
+///
+/// This is managed by a [`crate::store::Store`] but indirectly through [`Untyped`].
+/// use [`Untyped::typed`] to reify the type parameter.
 #[derive(Debug)]
 pub(crate) struct Ids<I> {
     inner: Arc<Inner<I>>,
 }
 
 impl<I> Ids<I> {
-    /// Return a [`Reader`] over [`Self`].
+    /// Return a [`Reader`] over [`Self`]. The reader is keyed by slot IDs and returns
+    /// the external ID is one is mapped.
     ///
     /// # Panics
     ///
@@ -40,11 +51,11 @@ impl<I> Ids<I> {
     }
 }
 
+/// The shared inner layer of [`Ids`] and [`Untyped`].
 pub(crate) struct Inner<I> {
-    /// THe IDs them-selves.
+    /// The IDs them-selves.
     ///
-    /// Access to the `ids` is gated by [`tag::ReadOnly`] and we rely *heavily* on the
-    /// synchronization of [`tags::ReadOnly`] to ensure access is safe.
+    /// Access to the `ids` is gated by [`tag::ReadOnly`] and are
     ids: Vec<UnsafeCell<MaybeUninit<I>>>,
 
     /// The parent registry.
@@ -73,7 +84,14 @@ impl<I> Inner<I> {
     }
 }
 
-unsafe impl<I> Sync for Inner<I> where I: Sync + Send {}
+// SAFETY: IDs written into [`Inner`] by one thread are read by other threads and potentially
+// dropped by other threads, so `I` must be `Send`.
+//
+// Likewise, multiple threads may read from an [`Inner`], so `I` must be `Sync`.
+//
+// The `Slots` protocol ensures accesses to the `Ids` is properly synchronized, so `Inner`
+// can be `Sync`.
+unsafe impl<I> Sync for Inner<I> where I: Send + Sync {}
 
 impl<I> Drop for Inner<I> {
     fn drop(&mut self) {
@@ -81,10 +99,17 @@ impl<I> Drop for Inner<I> {
 
         if std::mem::needs_drop::<I>() {
             for (i, slot) in self.ids.iter_mut().enumerate() {
-                if let Some(tag) = self.tags.get(i) {
+                if let Some(tag) = self.tags.get_acquire(i) {
                     match Exhaustive::new(tag) {
                         Exhaustive::Published | Exhaustive::Retiring => {
                             let init = slot.get_mut();
+
+                            // SAFETY: Following the `Slots` protocol, any slot tagged as
+                            // `published` has been initialized and is safe to drop.
+                            //
+                            // Slots tagged as `retiring` are likewise valid. Since we are
+                            // in `drop`, these slots will not be drained for full reclamation
+                            // so it's our responsibility drop them.
                             unsafe { init.assume_init_drop() };
                         }
                         Exhaustive::Frozen
@@ -125,32 +150,55 @@ impl<'a, I> Reader<'a, I> {
         // It's very important that we only check `Tag::PUBLISHED` ids.
         //
         // Frozen points do not have IDs and thus it would be invalid to read from them.
-        if let Some(tag) = self.inner.tags.get(i)
+        if let Some(tag) = self.inner.tags.get_acquire(i)
             && tag == tag::Tag::PUBLISHED
             && let Some(slot) = self.inner.ids.get(i)
         {
-            // SAFETY: `i` is in-bounds and is protected by our `epoch::ReadGuard` from
-            // concurrent mutation.
-            Some(unsafe { slot.get().cast_const().as_ref_unchecked().assume_init_ref() })
+            let ptr = slot.get().cast_const();
+
+            // SAFETY: `i` is in-bounds. For a slot to be in the `published` state, it must
+            // have gone through a successful `acquire -> publish` sequence. Since we hold
+            // an `epoch::ReadGuard`, this slot will not be mutated by any other thread.
+            //
+            // Additionally, the `Acquire` read on `ReadOnly` syncronizes with publish, so
+            // we are guaranteed to see the results of that publish.
+            //
+            // So forming a reference is safe.
+            let init = unsafe { ptr.as_ref_unchecked() };
+
+            // SAFETY: Following above, our `Exclusive` guarantees that a successful
+            // `acquire -> publish` sequence initializes this slot.
+            Some(unsafe { init.assume_init_ref() })
         } else {
             None
         }
     }
-
-    /// Return `true` if the index `i` is in-bounds.
-    #[inline]
-    #[must_use = "this function has no side-effects"]
-    pub(crate) fn is_in_bounds(&self, i: usize) -> bool {
-        i < self.inner.ids.len()
-    }
 }
 
+/// Internal trait interface bridging [`Inner`] to [`Untyped`].
 trait Interface: Send + Sync + std::fmt::Debug {
+    /// Return the [`IdLimit`].
+    ///
+    /// See: [`slots::Slots::id_limit`].
     fn id_limit(&self) -> IdLimit;
 
+    /// Acquire slot `i`.
+    ///
+    /// # Safety
+    ///
+    /// This has the same safety requirements as [`slots::Slots::acquire`].
     unsafe fn acquire(&self, i: u32) -> Exclusive<'_>;
+
+    /// Reclaim slot `i`. At this stage, it's safe to drop the ID in this slot.
+    ///
+    /// # Safety
+    ///
+    /// This has the same safety requirements as [`slots::Slots::reclaim`].
     unsafe fn reclaim(&self, i: u32);
 
+    /// Return `self` as an [`Any`] in preparation for reification.
+    ///
+    /// See: [`Untyped::typed`].
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 }
 
@@ -163,16 +211,40 @@ where
     }
 
     unsafe fn acquire(&self, i: u32) -> Exclusive<'_> {
-        let slot = unsafe { UnsafeCell::get(&self.ids[i.into_usize()]).as_mut_unchecked() };
+        let ptr = UnsafeCell::get(&self.ids[i.into_usize()]);
+
+        // SAFETY: The `Slots` protocol requires this only be called when no thread can be
+        // reading this value and guarantees the callee has exclusive ownership over slot.
+        //
+        // Our implementation of `Reader` is consistent with the parent protocol so won't
+        // attempt to read this slot.
+        //
+        // Thus, it's safe to acquire exclusive ownership but not to read (which we don't)
+        // because the value is uninitialized.
+        //
+        // `Exclusive` will ensure that either a safe initialized value gets written, a
+        // graceful rollback happens.
+        let slot = unsafe { ptr.as_mut_unchecked() };
         Exclusive::new(slot)
     }
 
     unsafe fn reclaim(&self, i: u32) {
-        unsafe {
-            UnsafeCell::get(&self.ids[i.into_usize()])
-                .as_mut_unchecked()
-                .assume_init_drop()
-        };
+        let ptr = UnsafeCell::get(&self.ids[i.into_usize()]);
+
+        // SAFETY: The `Slots` protocol requires this only be called when no thread other
+        // thread can be reading from this value and guarantees the callee has exclusive
+        // ownership for drop.
+        //
+        // Our implementation of `Reader` is consistent with the parent protocol so won't
+        // attempt to read this slot.
+        //
+        // As such, it is safe to form a mutable reference.
+        let init = unsafe { ptr.as_mut_unchecked() };
+
+        // SAFETY: The `Slots` protocol requires that `reclaim` is paired with a successful
+        // preceeding `acquire -> publish` transition. Since `Exclusive` guarantees that a
+        // successful `acquire -> publish` writes into the slot, the value is initialized.
+        unsafe { init.assume_init_drop() }
     }
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
@@ -184,39 +256,58 @@ where
 // Config //
 //--------//
 
+/// A [`slots::SlotsConfig`] for [`Untyped`].
 #[derive(Debug)]
 pub(crate) struct Config {
-    create: fn(epoch::RegistryHandle, tag::ReadOnly) -> Slots,
+    create: fn(epoch::RegistryHandle, tag::ReadOnly) -> Untyped,
 }
 
 impl Config {
+    /// Create a new [`Config`].
+    ///
+    /// This will create an [`Untyped`] that reifies to [`Ids<I>`].
+    ///
+    /// See: [`Untyped::typed`].
     pub(crate) const fn new<I>() -> Self
     where
         I: Send + Sync + 'static,
     {
         Self {
-            create: |handle, tags| Slots(Arc::new(Inner::<I>::new(handle, tags))),
+            create: |handle, tags| Untyped(Arc::new(Inner::<I>::new(handle, tags))),
         }
     }
 }
 
 impl slots::SlotsConfig for Config {
-    type Slots = Slots;
+    type Slots = Untyped;
     type Error = Infallible;
 
     unsafe fn build(
         self,
         handle: epoch::RegistryHandle,
         tags: &tag::Authoritative,
-    ) -> Result<Slots, Infallible> {
+    ) -> Result<Untyped, Infallible> {
         Ok((self.create)(handle, tags.read_only()))
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Slots(Arc<dyn Interface>);
+//---------//
+// Untyped //
+//---------//
 
-impl Slots {
+/// An untyped [`slots::Slots`] for internal to external ID translation.
+///
+/// This is untyped in attempt to unnecessary monomorphizations in [`crate::store::Store`]s
+/// driving a series of [`slots::Slots`].
+///
+/// [`Untyped::typed`] can be used to retrieve a concrete [`Ids`].
+#[derive(Debug)]
+pub(crate) struct Untyped(Arc<dyn Interface>);
+
+impl Untyped {
+    /// Return an [`Ids`] if `I` is the correct type parameter for the concrete backing store.
+    ///
+    /// This will succeed if `I` is the same type as was provided to [`Config::new`].
     pub(crate) fn typed<I>(&self) -> Option<Ids<I>>
     where
         I: Send + Sync + 'static,
@@ -230,7 +321,7 @@ impl Slots {
     }
 }
 
-impl slots::Slots for Slots {
+impl slots::Slots for Untyped {
     type Exclusive<'a> = Exclusive<'a>;
 
     fn id_limit(&self) -> IdLimit {
@@ -238,12 +329,16 @@ impl slots::Slots for Slots {
     }
 
     unsafe fn acquire(&self, i: u32, _: Lifecycle) -> Exclusive<'_> {
+        // SAFETY: Inherited from caller.
         unsafe { self.0.acquire(i) }
     }
 
-    unsafe fn retire(&self, _i: u32, _: Lifecycle) {}
+    unsafe fn retire(&self, _i: u32, _: Lifecycle) {
+        // Since we mirror the authoritative tag store, there is nothing to do in `retire`.
+    }
 
     unsafe fn reclaim(&self, i: u32, _: Lifecycle) {
+        // SAFETY: Inherited from caller.
         unsafe { self.0.reclaim(i) }
     }
 }
@@ -252,37 +347,32 @@ impl slots::Slots for Slots {
 // Exclusive //
 //-----------//
 
-trait ErasedId: Send {
-    #[must_use]
-    fn write(&mut self, id: &mut dyn Any) -> bool;
-    unsafe fn drop_written(&mut self);
-}
-
-impl<I> ErasedId for MaybeUninit<I>
-where
-    I: Send + 'static,
-{
-    fn write(&mut self, id: &mut dyn Any) -> bool {
-        match id.downcast_mut::<Option<I>>().and_then(Option::take) {
-            Some(id) => {
-                MaybeUninit::write(self, id);
-                true
-            }
-            None => false,
-        }
-    }
-
-    unsafe fn drop_written(&mut self) {
-        unsafe { self.assume_init_drop() };
-    }
-}
-
+/// The ids implementation of [`slots::Exclusive`].
+///
+/// The goal with this implementation is to avoid allocating despite writing into a
+/// dynamically typed ID slot.
+///
+/// To do this, we eagerly write the ID value provided (if it's the correct type) at most
+/// once to the backing slot even before transitioning to a staged commit to keep from
+/// needing to buffer the ID locally.
+///
+/// On aborts, it's our responsibility to drop the ID in its slot.
+///
+/// Even though this is running potentially untrusted code, it's the same as if we buffered
+/// the ID locally: it would still need to get dropped somehow.
 pub(crate) struct Exclusive<'a> {
+    /// The actual slot where the ID is stored.
     slot: &'a mut dyn ErasedId,
+
+    /// Whether the Id has been written.
+    ///
+    /// This is used to ensure that IDs are written at most once and that during publishing,
+    /// the ID was indeed written.
     written: bool,
 }
 
 impl<'a> Exclusive<'a> {
+    /// Create a new `Exclusive` directly over `slot`.
     fn new<I>(slot: &'a mut MaybeUninit<I>) -> Self
     where
         I: Send + 'static,
@@ -298,15 +388,72 @@ impl<'a> Exclusive<'a> {
     /// # Panics
     ///
     /// Panics if `I` is not the correct id type or if an id has already been written.
-    pub(crate) fn write<I>(&mut self, id: I)
+    pub(crate) fn write<I>(&mut self, id: I) -> Result<(), WriteError>
     where
         I: 'static,
     {
-        if !self.written && self.slot.write(&mut Some(id)) {
+        if self.written {
+            std::hint::cold_path();
+            Err(WriteError::AlreadyWritten)
+        } else if self.slot.write(&mut Some(id)) {
             self.written = true;
+            Ok(())
         } else {
-            panic!("invalid ID write");
+            Err(WriteError::IncorrectType)
         }
+    }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum WriteError {
+    #[error("and ID was already written")]
+    AlreadyWritten,
+    #[error("incorrect type")]
+    IncorrectType,
+}
+
+diskann::convert_error!(WriteError);
+
+/// A dynamically typed ID slot.
+///
+/// # Safety
+///
+/// Implementations must ensure that if [`Self::write`] returns `true` that a single following
+/// call to [`Self::drop_written`] is safe.
+unsafe trait ErasedId: Send {
+    /// Try to write an ID into the slot. Argument `id` is expected to be `Some(I)`.
+    ///
+    /// The callee is under no obligation to drop any existing data in the slot.
+    #[must_use]
+    fn write(&mut self, id: &mut dyn Any) -> bool;
+
+    /// Drop the value in the slot.
+    ///
+    /// # Safety
+    ///
+    /// This must be directly preceded by a call to [`Self::write`] that returned `true`
+    /// with no intervening calls to [`Self::drop_written`].
+    unsafe fn drop_written(&mut self);
+}
+
+// SAFETY: `write` returns `true` only if the slot was initialized.
+unsafe impl<I> ErasedId for MaybeUninit<I>
+where
+    I: Send + 'static,
+{
+    fn write(&mut self, id: &mut dyn Any) -> bool {
+        match id.downcast_mut::<Option<I>>().and_then(Option::take) {
+            Some(id) => {
+                MaybeUninit::write(self, id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    unsafe fn drop_written(&mut self) {
+        // SAFETY: Inherited from caller.
+        unsafe { self.assume_init_drop() };
     }
 }
 
@@ -314,16 +461,28 @@ impl<'a> slots::Exclusive for Exclusive<'a> {
     type ToPublish = Staged<'a>;
     type ToFreeze = Noop;
 
+    #[expect(
+        clippy::panic,
+        reason = "it is an internal bug to forget to write an ID"
+    )]
     fn publish(self, _: Lifecycle) -> Staged<'a> {
         if !self.written {
             panic!("attempting to publish an unwritten ID");
         }
 
-        Staged { slot: self.slot }
+        // SAFETY: It's safe to call `ErasedId::drop_written` on `slot`.
+        unsafe { Staged::new(self.slot) }
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "it is an internal to try to assign an ID to a frozen point"
+    )]
     fn freeze(self, _: Lifecycle) -> Noop {
         if self.written {
+            // SAFETY: We've written to the slot, so it's valid.
+            //
+            // We are aborting the transaction so no one should try to read the dropped slot.
             unsafe { self.slot.drop_written() };
             panic!("external IDs should not be associated with frozen points");
         }
@@ -332,6 +491,9 @@ impl<'a> slots::Exclusive for Exclusive<'a> {
 
     fn abort(self, _: Lifecycle) {
         if self.written {
+            // SAFETY: We've written to the slot, so it's valid.
+            //
+            // The transaction is being aborted so no one should try to read the dropped slot.
             unsafe { self.slot.drop_written() };
         }
     }
@@ -349,8 +511,22 @@ impl std::fmt::Debug for Exclusive<'_> {
 // Staged //
 //--------//
 
+/// A [`slots::Staged`] write.
+///
+/// # Invariants
+///
+/// It must be safe to call [`ErasedId::drop_written`] on the contained slot.
 pub(crate) struct Staged<'a> {
     slot: &'a mut dyn ErasedId,
+}
+
+impl<'a> Staged<'a> {
+    /// # Safety
+    ///
+    /// It must be safe to call [`ErasedId::drop_written`] on `slot`.
+    unsafe fn new(slot: &'a mut dyn ErasedId) -> Self {
+        Self { slot }
+    }
 }
 
 impl slots::Staged for Staged<'_> {
@@ -359,6 +535,7 @@ impl slots::Staged for Staged<'_> {
 
     // Since the slot is already written, we need to drop it when aborting.
     fn abort(self, _: Lifecycle) {
+        // SAFETY:
         unsafe { self.slot.drop_written() }
     }
 }
@@ -389,8 +566,213 @@ impl slots::Staged for Noop {
 mod tests {
     use super::*;
 
+    use std::{
+        assert_matches,
+        num::{NonZeroU32, NonZeroUsize},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use diskann::utils::IntoUsize;
+    use hashbrown::{HashMap, HashSet};
+
+    use crate::{
+        num::{IdLimit, MaxDegree, Range},
+        store::{self, Store},
+    };
+
+    // This test uses a combination of readers, writers, and retirers in a loop with
+    // non-trivial IDs. With a high preemption rate, Miri will catch many concurency issues.
     #[test]
     fn concurrent_miri() {
-        let store =
+        let slots = Config::new::<Box<usize>>();
+        let config = store::Config::__exhaustive(
+            NonZeroUsize::new(16).unwrap(),
+            NonZeroU32::new(4).unwrap(),
+        );
+
+        let id_limit = IdLimit::new(100);
+        let layout = store::Layout::new(id_limit, MaxDegree::new(0));
+        let store = Store::new(layout, config, slots).unwrap();
+
+        let range = Range::new(0, id_limit.value()).unwrap();
+        let ids = store.slots().typed::<Box<usize>>().unwrap();
+
+        // Verify our default state.
+        {
+            let reader = ids.reader(store.read_guard().unwrap());
+            for i in range {
+                assert!(reader.read(i).is_none());
+            }
+
+            assert!(
+                reader.read(id_limit.value() + 1000).is_none(),
+                "out of bounds reads should not panic"
+            );
+
+            // freeze some IDs.
+            let mut frozen = Vec::new();
+            for _ in 0..3 {
+                let exclusive = store.acquire().unwrap();
+                frozen.push(exclusive.slot());
+                exclusive.freeze();
+            }
+
+            for f in frozen {
+                assert!(
+                    reader.read(f).is_none(),
+                    "frozen points do not have an external ID"
+                );
+            }
+        }
+
+        let done = AtomicBool::new(false);
+
+        let reads = AtomicUsize::new(0);
+        let writes = AtomicUsize::new(0);
+
+        struct Bounds {
+            reads: usize,
+            writes: usize,
+            retires: usize,
+        }
+
+        let bounds = if cfg!(miri) {
+            Bounds {
+                reads: 50,
+                writes: 50,
+                retires: 10,
+            }
+        } else {
+            Bounds {
+                reads: 10000,
+                writes: 10000,
+                retires: 100,
+            }
+        };
+
+        // Begin the concurrent loop.
+        let (reads, writes) = std::thread::scope(|s| {
+            // Reader.
+            let reader = s.spawn(|| {
+                let mut seen = HashMap::<u32, HashSet<usize>>::new();
+                while !done.load(Ordering::Relaxed) {
+                    let reader = ids.reader(store.read_guard().unwrap());
+                    for i in range {
+                        if let Some(value) = reader.read(i) {
+                            seen.entry(i).or_insert_with(HashSet::new).insert(**value);
+                        }
+                    }
+
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+
+                seen
+            });
+
+            let writer = s.spawn(|| {
+                let mut count = 0;
+                let mut set = HashMap::<u32, HashSet<usize>>::new();
+
+                enum State {
+                    Succeed,
+                    Fail0,
+                    Fail1,
+                    Fail2,
+                }
+
+                let mut state = State::Succeed;
+
+                while !done.load(Ordering::Relaxed) {
+                    if let Some(mut data) = store.acquire() {
+                        match state {
+                            State::Succeed => {
+                                // Providing the incorrect type should fail non-catastrophically.
+                                assert_matches!(
+                                    data.data().write(()),
+                                    Err(WriteError::IncorrectType)
+                                );
+
+                                data.data().write(Box::new(count)).unwrap();
+                                set.entry(data.slot())
+                                    .or_insert_with(HashSet::new)
+                                    .insert(count);
+
+                                // Try several bad writes to ensure that we don't corrupt
+                                // the state on invalid operations.
+                                assert_matches!(
+                                    data.data().write(()),
+                                    Err(WriteError::AlreadyWritten)
+                                );
+
+                                count += 1;
+                                data.stage_publish().publish();
+                                writes.fetch_add(1, Ordering::Relaxed);
+                                state = State::Fail0;
+                            }
+                            // Fail via drop in `Exclusive` before writing anything
+                            State::Fail0 => {
+                                // Do nothing - dropping the slot and aborting the operation. },
+                                state = State::Fail1;
+                            }
+                            // Fail via drop in `Exclusive` after writing something
+                            State::Fail1 => {
+                                data.data().write(Box::new(count)).unwrap();
+                                state = State::Fail2;
+                            }
+                            State::Fail2 => {
+                                // Stage the publish but don't commit.
+                                data.data().write(Box::new(count)).unwrap();
+                                let _staged = data.stage_publish();
+                                state = State::Succeed;
+                            }
+                        }
+                    }
+                }
+
+                set
+            });
+
+            s.spawn(|| {
+                let mut retires = 0;
+                let mut cursor = 0;
+                loop {
+                    {
+                        let guard = store.write_guard().unwrap();
+
+                        let _ = store.retire(&guard, cursor);
+                        cursor += 1;
+                        if cursor == store.id_limit().value().into_usize() {
+                            cursor = 0;
+                        }
+                    }
+
+                    if let Some(retired) = store.try_drain()
+                        && retired != 0
+                    {
+                        retires += 1;
+                    }
+
+                    let reads = reads.load(Ordering::Relaxed);
+                    let writes = writes.load(Ordering::Relaxed);
+
+                    if reads > bounds.reads && writes > bounds.writes && retires > bounds.retires {
+                        done.store(true, Ordering::Relaxed);
+                        break;
+                    }
+
+                    std::thread::yield_now();
+                }
+            });
+
+            let reads = reader.join().unwrap();
+            let writes = writer.join().unwrap();
+
+            (reads, writes)
+        });
+
+        for (slot, observations) in reads {
+            let written = &writes[&slot];
+            assert!(observations.is_subset(written));
+        }
     }
 }

@@ -330,7 +330,7 @@ impl ReadOnly {
     ///
     /// This method synchronizes the check with [`Ordering::Acquire`] semantics.
     #[must_use]
-    pub(crate) fn get(&self, i: usize) -> Option<Tag> {
+    pub(crate) fn get_acquire(&self, i: usize) -> Option<Tag> {
         self.tags.get(i).map(|tag| tag.load(Ordering::Acquire))
     }
 

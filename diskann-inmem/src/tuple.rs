@@ -101,4 +101,18 @@ macro_rules! map {
 map!({T0, T1} {0, 1});
 map!({T0, T1, T2} {0, 1, 2});
 
-
+// ///////////
+// // Tests //
+// ///////////
+//
+// #[cfg(test)]
+// mod tests {
+//     use super::*;
+//
+//     use std::sync::atomic::AtomicUsize;
+//
+//     struct Double;
+//
+//     struct Record<'a>(&'a AtomicUsize);
+//
+// }
