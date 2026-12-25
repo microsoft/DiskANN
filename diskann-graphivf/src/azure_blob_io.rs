@@ -12,15 +12,22 @@
 //!   multi-threaded Tokio runtime across all `Searcher`s of an index.
 //! * Uses exact 4-byte-aligned HTTP Range GETs (`BlobClient::download_into`)
 //!   with zero OS page cache and zero local disk caching.
-//! * Executes reads through a sliding-window async pipeline (default 128
+//! * Executes reads through a sliding-window async pipeline (default 96
 //!   in-flight Range GETs per query, tunable via `GRAPHIVF_AZURE_CONCURRENCY`)
 //!   spawned across Tokio worker threads (parallel TLS decryption + socket I/O)
 //!   while overlapping CPU SIMD scoring on the calling query thread as each
 //!   response arrives.
+//! * Supports 2-stage independent-pool hedged Range GETs
+//!   (`GRAPHIVF_AZURE_HEDGE_MS`, default `20` ms; `0` disables) bounded by a
+//!   per-query circuit-breaker cap (`GRAPHIVF_AZURE_MAX_HEDGE_PCT`, default
+//!   `2`%) to eliminate TCP RTO stragglers without triggering retry storms.
 
 use std::{
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -46,6 +53,17 @@ const DEFAULT_AZURE_INFLIGHT_BYTES: usize = 12 * 1024 * 1024;
 /// Default Tokio I/O worker threads for parallel TLS decryption & socket I/O.
 const DEFAULT_AZURE_RT_THREADS: usize = 16;
 
+/// Default delay (ms) before issuing a hedged Range GET on an independent
+/// HTTP connection pool (`0` disables hedging). Two-stage hedging fires
+/// pool #1 at `hedge_delay_ms` and pool #2 at `2 * hedge_delay_ms`, cutting
+/// Linux TCP 200 ms RTO head-of-line spikes with ~0.14% extra requests.
+const DEFAULT_AZURE_HEDGE_MS: u64 = 20;
+
+/// Default per-query hedge budget cap as a percentage of planned reads (2%).
+/// Bounds extra requests during account overload so hedging cannot trigger a
+/// retry storm.
+const DEFAULT_AZURE_MAX_HEDGE_PCT: usize = 2;
+
 /// Minimum alignment for HTTP Range GET slices (matches `RECORD_ALIGN = 4` so
 /// `bytemuck::cast_slice::<u8, u32>` is always aligned with zero 4K padding waste).
 pub(crate) const AZURE_READ_ALIGN: u64 = 4;
@@ -62,6 +80,44 @@ fn env_usize(key: &str, default: usize) -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(default)
+}
+
+fn env_u64_allow_zero(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_usize_allow_zero(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+/// Compute the maximum number of hedged Range GETs permitted for a single
+/// query of `total_reads` planned reads. Enforces a floor of 2 hedges on small
+/// non-empty queries when `max_hedge_pct > 0`, and never exceeds `total_reads`.
+fn compute_hedge_budget(total_reads: usize, max_hedge_pct: usize) -> usize {
+    if total_reads == 0 || max_hedge_pct == 0 {
+        return 0;
+    }
+    total_reads
+        .saturating_mul(max_hedge_pct.min(100))
+        .div_ceil(100)
+        .max(2)
+        .min(total_reads)
+}
+
+/// Atomically consume one hedge slot from `remaining`, returning `false` once
+/// the per-query circuit-breaker budget is exhausted.
+fn try_acquire_hedge_slot(remaining: &AtomicUsize) -> bool {
+    remaining
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
+            rem.checked_sub(1)
+        })
+        .is_ok()
 }
 
 /// Compute a deterministic 4-hex-digit partition hash prefix (`0000..ffff`)
@@ -96,10 +152,18 @@ pub(crate) fn parse_azure_spec(spec: &str) -> (String, Option<String>) {
 /// Shared Azure Blob container handle and multi-threaded Tokio runtime.
 pub(crate) struct AzureBlobStore {
     container: BlobContainerClient,
+    /// Two independent client pools used for stage-1 and stage-2 hedged reads
+    /// so a hedged Range GET never multiplexes onto a stalled primary TCP
+    /// connection.
+    hedge_containers: Option<[BlobContainerClient; 2]>,
     blob_names: Vec<String>,
     runtime: Runtime,
     concurrency: usize,
     max_in_flight_bytes: usize,
+    hedge_delay_ms: u64,
+    max_hedge_pct: usize,
+    hedges_fired: AtomicU64,
+    hedges_won: AtomicU64,
 }
 
 impl AzureBlobStore {
@@ -125,16 +189,35 @@ impl AzureBlobStore {
             GraphIvfError::invalid(format!("failed to create ManagedIdentityCredential: {e}"))
         })?;
 
-        let container = BlobContainerClient::new(url, Some(credential), None).map_err(|e| {
-            GraphIvfError::invalid(format!("failed to create BlobContainerClient: {e}"))
-        })?;
-
         let rt_threads = env_usize("GRAPHIVF_AZURE_RT_THREADS", DEFAULT_AZURE_RT_THREADS);
         let concurrency = env_usize("GRAPHIVF_AZURE_CONCURRENCY", DEFAULT_AZURE_CONCURRENCY);
         let max_in_flight_bytes = env_usize(
             "GRAPHIVF_AZURE_INFLIGHT_BYTES",
             DEFAULT_AZURE_INFLIGHT_BYTES,
         );
+        let hedge_delay_ms = env_u64_allow_zero("GRAPHIVF_AZURE_HEDGE_MS", DEFAULT_AZURE_HEDGE_MS);
+        let max_hedge_pct =
+            env_usize_allow_zero("GRAPHIVF_AZURE_MAX_HEDGE_PCT", DEFAULT_AZURE_MAX_HEDGE_PCT);
+
+        let container = BlobContainerClient::new(url.clone(), Some(credential.clone()), None)
+            .map_err(|e| {
+                GraphIvfError::invalid(format!("failed to create BlobContainerClient: {e}"))
+            })?;
+
+        let hedge_containers = if hedge_delay_ms > 0 && max_hedge_pct > 0 {
+            let h1 = BlobContainerClient::new(url.clone(), Some(credential.clone()), None)
+                .map_err(|e| {
+                    GraphIvfError::invalid(format!(
+                        "failed to create hedge-1 BlobContainerClient: {e}"
+                    ))
+                })?;
+            let h2 = BlobContainerClient::new(url, Some(credential), None).map_err(|e| {
+                GraphIvfError::invalid(format!("failed to create hedge-2 BlobContainerClient: {e}"))
+            })?;
+            Some([h1, h2])
+        } else {
+            None
+        };
 
         let runtime = RtBuilder::new_multi_thread()
             .worker_threads(rt_threads)
@@ -158,14 +241,24 @@ impl AzureBlobStore {
                     "Azure Blob does not exist: {container_str}/{first_name}"
                 )));
             }
+            if let Some([h1, h2]) = &hedge_containers {
+                let p1 = h1.blob_client(first_name);
+                let p2 = h2.blob_client(first_name);
+                let _ = runtime.block_on(async { tokio::join!(p1.exists(), p2.exists()) });
+            }
         }
 
         Ok(Arc::new(Self {
             container,
+            hedge_containers,
             blob_names,
             runtime,
             concurrency,
             max_in_flight_bytes,
+            hedge_delay_ms,
+            max_hedge_pct,
+            hedges_fired: AtomicU64::new(0),
+            hedges_won: AtomicU64::new(0),
         }))
     }
 
@@ -245,6 +338,10 @@ impl AzureBlobReader {
         let mut in_flight = 0usize;
         let mut in_flight_bytes = 0usize;
         let mut first_err: Option<GraphIvfError> = None;
+        let hedge_budget = Arc::new(AtomicUsize::new(compute_hedge_budget(
+            total,
+            self.store.max_hedge_pct,
+        )));
 
         let spawn_one = |reader: &mut Self, idx: usize| {
             let req = planned_reads[idx];
@@ -255,30 +352,133 @@ impl AzureBlobReader {
 
             let blob_name = &reader.store.blob_names[req.blob_id as usize];
             let client = reader.store.container.blob_client(blob_name);
+            let hedge_ms = reader.store.hedge_delay_ms;
+            let hedge_clients = reader
+                .store
+                .hedge_containers
+                .as_ref()
+                .map(|[h1, h2]| (h1.blob_client(blob_name), h2.blob_client(blob_name)));
+            let store_arc = Arc::clone(&reader.store);
+            let budget_arc = Arc::clone(&hedge_budget);
             let tx_clone = tx.clone();
 
             handle.spawn(async move {
                 let t_req = Instant::now();
-                let bytes_mut: &mut [u8] =
-                    &mut bytemuck::cast_slice_mut::<u32, u8>(&mut buf)[..byte_len];
                 let range_end = req.aligned_start + byte_len as u64;
-                let opts = BlobClientDownloadOptions {
+                let make_opts = || BlobClientDownloadOptions {
                     range: Some((req.aligned_start..range_end).into()),
                     parallel: NonZeroUsize::new(1),
                     partition_size: NonZeroUsize::new(byte_len.max(1)),
                     ..Default::default()
                 };
-                let res = client
-                    .download_into(bytes_mut, Some(opts))
-                    .await
-                    .map(|r| r.len)
-                    .map_err(|e| format!("{e}"));
-                let _ = tx_clone.send(CompletedFetch {
-                    idx,
-                    buf,
-                    elapsed_us: t_req.elapsed().as_micros() as u64,
-                    result: res,
-                });
+
+                if let Some((hc1, hc2)) = hedge_clients {
+                    enum Outcome {
+                        Primary(std::result::Result<usize, String>),
+                        Hedge1(std::result::Result<usize, String>),
+                        Hedge2(std::result::Result<usize, String>),
+                    }
+                    let mut hbuf1: Option<Vec<u32>> = None;
+                    let mut hbuf2: Option<Vec<u32>> = None;
+                    let outcome = {
+                        let bytes_mut: &mut [u8] =
+                            &mut bytemuck::cast_slice_mut::<u32, u8>(&mut buf)[..byte_len];
+                        let primary = client.download_into(bytes_mut, Some(make_opts()));
+                        tokio::pin!(primary);
+
+                        let first_wait = tokio::select! {
+                            r = &mut primary => Some(r.map(|r| r.len).map_err(|e| format!("{e}"))),
+                            _ = tokio::time::sleep(Duration::from_millis(hedge_ms)) => None,
+                        };
+
+                        if let Some(res) = first_wait {
+                            Outcome::Primary(res)
+                        } else if !try_acquire_hedge_slot(&budget_arc) {
+                            let res = primary
+                                .await
+                                .map(|r| r.len)
+                                .map_err(|e| format!("{e}"));
+                            Outcome::Primary(res)
+                        } else {
+                            store_arc.hedges_fired.fetch_add(1, Ordering::Relaxed);
+                            let hb1 = hbuf1.insert(vec![0u32; byte_len.div_ceil(4)]);
+                            let hbytes1: &mut [u8] =
+                                &mut bytemuck::cast_slice_mut::<u32, u8>(hb1)[..byte_len];
+                            let sec1 = hc1.download_into(hbytes1, Some(make_opts()));
+                            tokio::pin!(sec1);
+
+                            let second_wait = tokio::select! {
+                                r = &mut primary => Some(Outcome::Primary(r.map(|r| r.len).map_err(|e| format!("{e}")))),
+                                r = &mut sec1 => Some(Outcome::Hedge1(r.map(|r| r.len).map_err(|e| format!("{e}")))),
+                                _ = tokio::time::sleep(Duration::from_millis(hedge_ms)) => None,
+                            };
+
+                            if let Some(out) = second_wait {
+                                out
+                            } else if !try_acquire_hedge_slot(&budget_arc) {
+                                tokio::select! {
+                                    r = &mut primary => Outcome::Primary(r.map(|r| r.len).map_err(|e| format!("{e}"))),
+                                    r = &mut sec1 => Outcome::Hedge1(r.map(|r| r.len).map_err(|e| format!("{e}"))),
+                                }
+                            } else {
+                                store_arc.hedges_fired.fetch_add(1, Ordering::Relaxed);
+                                let hb2 = hbuf2.insert(vec![0u32; byte_len.div_ceil(4)]);
+                                let hbytes2: &mut [u8] =
+                                    &mut bytemuck::cast_slice_mut::<u32, u8>(hb2)[..byte_len];
+                                let sec2 = hc2.download_into(hbytes2, Some(make_opts()));
+                                tokio::pin!(sec2);
+
+                                tokio::select! {
+                                    r = &mut primary => Outcome::Primary(r.map(|r| r.len).map_err(|e| format!("{e}"))),
+                                    r = &mut sec1 => Outcome::Hedge1(r.map(|r| r.len).map_err(|e| format!("{e}"))),
+                                    r = &mut sec2 => Outcome::Hedge2(r.map(|r| r.len).map_err(|e| format!("{e}"))),
+                                }
+                            }
+                        }
+                    };
+                    match outcome {
+                        Outcome::Primary(res) => {
+                            let _ = tx_clone.send(CompletedFetch {
+                                idx,
+                                buf,
+                                elapsed_us: t_req.elapsed().as_micros() as u64,
+                                result: res,
+                            });
+                        }
+                        Outcome::Hedge1(res) => {
+                            store_arc.hedges_won.fetch_add(1, Ordering::Relaxed);
+                            let _ = tx_clone.send(CompletedFetch {
+                                idx,
+                                buf: hbuf1.unwrap_or(buf),
+                                elapsed_us: t_req.elapsed().as_micros() as u64,
+                                result: res,
+                            });
+                        }
+                        Outcome::Hedge2(res) => {
+                            store_arc.hedges_won.fetch_add(1, Ordering::Relaxed);
+                            let _ = tx_clone.send(CompletedFetch {
+                                idx,
+                                buf: hbuf2.unwrap_or(buf),
+                                elapsed_us: t_req.elapsed().as_micros() as u64,
+                                result: res,
+                            });
+                        }
+                    }
+                } else {
+                    let bytes_mut: &mut [u8] =
+                        &mut bytemuck::cast_slice_mut::<u32, u8>(&mut buf)[..byte_len];
+                    let res = client
+                        .download_into(bytes_mut, Some(make_opts()))
+                        .await
+                        .map(|r| r.len)
+                        .map_err(|e| format!("{e}"));
+                    let _ = tx_clone.send(CompletedFetch {
+                        idx,
+                        buf,
+                        elapsed_us: t_req.elapsed().as_micros() as u64,
+                        result: res,
+                    });
+                }
             });
             alloc_dt
         };
@@ -427,7 +627,9 @@ impl AzureBlobReader {
             }
             let hottest = per_blob.into_iter().max_by_key(|(_, (_, bytes))| *bytes);
             eprintln!(
-                "[AZ_TRACE] reads={} wall={:.1}ms max_len={}KiB hottest_blob={:?} top5_ms={:?}",
+                "[AZ_TRACE] hedges={}/{} reads={} wall={:.1}ms max_len={}KiB hottest_blob={:?} top5_ms={:?}",
+                self.store.hedges_won.load(Ordering::Relaxed),
+                self.store.hedges_fired.load(Ordering::Relaxed),
                 trace_items.len(),
                 stats.io_wall.as_secs_f64() * 1e3,
                 max_len / 1024,
@@ -443,5 +645,46 @@ impl AzureBlobReader {
             return Err(err);
         }
         Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hedge_budget_respects_floor_percentage_and_zero_disable() {
+        assert_eq!(compute_hedge_budget(0, 2), 0);
+        assert_eq!(compute_hedge_budget(647, 0), 0);
+        assert_eq!(compute_hedge_budget(1, 2), 1);
+        assert_eq!(compute_hedge_budget(10, 2), 2);
+        assert_eq!(compute_hedge_budget(255, 2), 6);
+        assert_eq!(compute_hedge_budget(647, 2), 13);
+        assert_eq!(compute_hedge_budget(50, 200), 50);
+    }
+
+    #[test]
+    fn try_acquire_hedge_slot_stops_at_zero_without_underflow() {
+        let budget = AtomicUsize::new(2);
+        assert!(try_acquire_hedge_slot(&budget));
+        assert!(try_acquire_hedge_slot(&budget));
+        assert!(!try_acquire_hedge_slot(&budget));
+        assert!(!try_acquire_hedge_slot(&budget));
+        assert_eq!(budget.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn parse_azure_spec_splits_optional_hash_prefix() {
+        assert_eq!(
+            parse_azure_spec("https://acct.blob.core.windows.net/data#spann_fbv8/"),
+            (
+                "https://acct.blob.core.windows.net/data".to_string(),
+                Some("spann_fbv8".to_string())
+            )
+        );
+        assert_eq!(
+            parse_azure_spec("https://acct.blob.core.windows.net/data/"),
+            ("https://acct.blob.core.windows.net/data".to_string(), None)
+        );
     }
 }

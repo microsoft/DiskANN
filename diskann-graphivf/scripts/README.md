@@ -32,6 +32,9 @@ The Python entries are run directly and need only `numpy`.
 | --- | --- |
 | [`vecprep.py`](dataprep/vecprep.py) | Everything between a pile of embeddings and a runnable benchmark: format inspection, `.npy` conversion, normalization, aligned subsets, degenerate-row filtering, and exact groundtruth **with a built-in audit**. Dataset-agnostic. |
 | [`compress_minmax`](dataprep/compress_minmax.rs) | 8-bit MinMax-quantized `.bin` from an `fp16`/`f32` `.bin`. Run on **both** the corpus and the queries before any `minmax8` build or search. |
+| [`repack_graphivf`](dataprep/repack_graphivf.rs) | Repacks a flushed index into 4 MiB spatially ordered `merged_blobs` for coalesced reads and cloud storage upload. |
+| [`upload_azure_blobs`](dataprep/upload_azure_blobs.rs) | Uploads a `merged_blobs` index to Azure Blob Storage with 4-hex-digit hash prefixes for uniform partition distribution. |
+| [`tune_azure_files_nfs.sh`](dataprep/tune_azure_files_nfs.sh) | Tunes Linux NFSv4.1 client parameters (`max_session_slots=1024`, `enable_azure_nconnect=Y`, `azure_nconnect_readscaling=Y`) and mounts an Azure Files Premium share with `nconnect=16`. |
 
 ```text
 python dataprep/vecprep.py --help            # subcommands
