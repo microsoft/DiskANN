@@ -4490,6 +4490,35 @@ mod tests {
         { Neon::new_checked() }
     );
 
+    #[test]
+    fn test_ip_i16_u8() {
+        fn check(arch: impl Architecture) {
+            let x: [i16; 129] = std::array::from_fn(|i| [255, -128, 0, 1, 128][i % 5]);
+            let y: [u8; 129] = std::array::from_fn(|i| [255, 128, 0, 127][i % 4]);
+            for dim in [0, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 128, 129] {
+                let expected: i32 = x[..dim]
+                    .iter()
+                    .zip(&y[..dim])
+                    .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                    .sum();
+                assert_eq!(simd_op(&IP, arch, &x[..dim], &y[..dim]), expected as f32);
+            }
+        }
+        check(Scalar);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(arch) = V3::new_checked() {
+            check(arch);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(arch) = V4::new_checked_miri() {
+            check(arch);
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(arch) = Neon::new_checked() {
+            check(arch);
+        }
+    }
+
     int_test!(
         test_ip_u8_current,
         u8,

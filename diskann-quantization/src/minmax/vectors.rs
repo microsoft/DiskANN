@@ -5,11 +5,7 @@
 
 use std::ops::{Add, Mul};
 
-use diskann_vector::{
-    MathematicalValue, PureDistanceFunction,
-    distance::simd::{IP, SIMDSchema, simd_op},
-};
-use diskann_wide::ARCH;
+use diskann_vector::{MathematicalValue, PureDistanceFunction};
 use thiserror::Error;
 
 use crate::{
@@ -17,7 +13,6 @@ use crate::{
     bits::{BitSlice, Dense, Representation, Unsigned},
     distances,
     distances::{InnerProduct, MV},
-    matrix_kernels::maxsim::packed_minmax_x_unpacked_minmax::max_k,
     meta::{self, slice},
 };
 
@@ -234,36 +229,6 @@ pub type FullQueryMut<'a> = slice::SliceMut<'a, f32, FullQueryMeta>;
 ///////////////////////////
 // Compensated Distances //
 ///////////////////////////
-const MAX_IP_DIM_8: usize = max_k(8, 8);
-
-#[inline]
-pub(super) fn expanded_ip_8(x: &[i16], y: &[u8]) -> distances::Result<f32> {
-    let len = distances::check_lengths!(x, y)?;
-    // Keep constant lengths visible to the compiler for these common dimensions.
-    match len {
-        256 => Ok(simd_op(&IP, ARCH, &x[..256], &y[..256])),
-        896 => Ok(simd_op(&IP, ARCH, &x[..896], &y[..896])),
-        ..=MAX_IP_DIM_8 => Ok(simd_op(&IP, ARCH, x, y)),
-        _ => chunked_ip_8(x, y),
-    }
-}
-
-/// Both MinMax8 kernels return f32. Each block stays below 2^24 even with
-/// all codes set to 255, so its integer dot product is represented exactly.
-fn chunked_ip_8<T>(x: &[T], y: &[u8]) -> distances::Result<f32>
-where
-    IP: SIMDSchema<T, u8, Return = f32>,
-{
-    distances::check_lengths!(x, y)?;
-    const BLOCK: usize = 256;
-    let sum: u64 = x
-        .chunks(BLOCK)
-        .zip(y.chunks(BLOCK))
-        .map(|(a, b)| simd_op(&IP, ARCH, a, b) as u64)
-        .sum();
-    Ok(sum as f32)
-}
-
 #[inline(always)]
 fn kernel<const NBITS: usize, const MBITS: usize, F>(
     x: DataRef<'_, NBITS>,
@@ -279,13 +244,13 @@ where
         >,
     F: Fn(f32, &MinMaxCompensation, &MinMaxCompensation) -> f32,
 {
-    let dot = if NBITS == 8 && MBITS == 8 && x.len() > MAX_IP_DIM_8 {
-        chunked_ip_8(x.vector().as_slice(), y.vector().as_slice())?
-    } else {
-        InnerProduct::evaluate(x.vector(), y.vector())?.into_inner() as f32
-    };
+    let raw_product = InnerProduct::evaluate(x.vector(), y.vector())?;
     let (xm, ym) = (x.meta(), y.meta());
-    let v = Coefficients::from(xm).compensate_inner_product(ym.into(), dot, x.len() as f32);
+    let v = Coefficients::from(xm).compensate_inner_product(
+        ym.into(),
+        raw_product.into_inner() as f32,
+        x.len() as f32,
+    );
     Ok(MV::new(f(v, &xm, &ym)))
 }
 
@@ -863,6 +828,36 @@ mod minmax_vector_tests {
             query.inner_product(row.reborrow()).unwrap().to_bits(),
             expected.to_bits()
         );
+    }
+
+    #[test]
+    fn minmax8_inner_products_at_dimension_limit() {
+        use crate::minmax::MinMax8Query;
+
+        // Last full SIMD block and the largest supported logical dimension.
+        for dim in [33_024, 33_025] {
+            let mut row = Data::<8>::new_boxed(dim);
+            row.set_meta(MinMaxCompensation {
+                a: 1.0,
+                dim: dim as u32,
+                ..Default::default()
+            });
+            let mut codes = row.vector_mut();
+            for i in 0..dim {
+                codes.set(i, 255).unwrap();
+            }
+            let query = MinMax8Query::new(row.reborrow());
+            let expected = (dim as u64 * 255 * 255) as f32;
+            let prepared = query.inner_product(row.reborrow()).unwrap();
+            let packed: distances::MathematicalResult<f32> =
+                MinMaxIP::evaluate(row.reborrow(), row.reborrow());
+            assert_eq!(prepared.to_bits(), expected.to_bits(), "prepared dim={dim}");
+            assert_eq!(
+                packed.unwrap().into_inner().to_bits(),
+                expected.to_bits(),
+                "packed dim={dim}"
+            );
+        }
     }
 
     /// Test the heterogeneous MinMax kernel for N-bit queries × M-bit database vectors.
