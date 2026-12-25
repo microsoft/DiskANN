@@ -27,7 +27,7 @@ use diskann_quantization::{
     meta::NotCanonical,
     minmax::{
         Data, DataRef, DecompressError, MetaParseError, MinMaxCompensation, MinMaxCosine,
-        MinMaxCosineNormalized, MinMaxIP, MinMaxL2Squared,
+        MinMaxCosineNormalized, MinMaxIP, MinMaxL2Squared, MinMaxQuery, build_minmax_query,
     },
 };
 use diskann_utils::lazy_format;
@@ -175,17 +175,23 @@ where
 {
     type Error = MMConvertError;
     type Distance = FnPtr<Self>;
-    type QueryDistance = BufferedFnPtr<Self>;
+    type QueryDistance = MinMaxQueryDistance<NBITS>;
 
     fn distance(metric: Metric, _dim: Option<usize>) -> Self::Distance {
         FnPtr::new(Self::distance_comparer(metric))
     }
 
+    /// # Panics
+    /// Panics when the logical query dimension exceeds the MinMax accumulator limit.
+    #[expect(
+        clippy::panic,
+        reason = "VectorRepr cannot return query construction errors"
+    )]
     fn query_distance(query: &[Self], metric: Metric) -> Self::QueryDistance {
-        BufferedFnPtr {
-            query: query.into(),
-            f: Self::distance_comparer(metric),
-        }
+        MinMaxQueryDistance(
+            Self::from_raw(query)
+                .map(|raw| build_minmax_query(raw, metric).unwrap_or_else(|err| panic!("{err}"))),
+        )
     }
 
     /// Extracts the original vector dimension from a MinMax quantized vector slice.
@@ -358,21 +364,29 @@ impl<T> diskann_vector::DistanceFunction<&[T], &[T], f32> for FnPtr<T> {
     }
 }
 
-/// An implementation of [`diskann_vector::PreprocessedDistanceFunction`] for full-precision
-/// distances.
-///
-/// As a [`diskann_vector::PreprocessedDistanceFunction`], this implementation needs to work
-/// in a standalone manner, meaning that we need to keep a copy of the query.
-#[derive(Debug)]
-pub struct BufferedFnPtr<T> {
-    query: Box<[T]>,
-    f: fn(&[T], &[T]) -> f32,
-}
+/// Backwards-compatible name for a MinMax element's query distance.
+pub type BufferedFnPtr<T> = <T as VectorRepr>::QueryDistance;
 
-impl<T> diskann_vector::PreprocessedDistanceFunction<&[T]> for BufferedFnPtr<T> {
+/// Preserve the existing behavior of reporting malformed queries at scoring time.
+#[derive(Debug)]
+pub struct MinMaxQueryDistance<const NBITS: usize>(Result<MinMaxQuery<NBITS>, MMConvertError>)
+where
+    Unsigned: Representation<NBITS>;
+
+impl<const NBITS: usize> diskann_vector::PreprocessedDistanceFunction<&[MinMaxElement<NBITS>]>
+    for MinMaxQueryDistance<NBITS>
+where
+    Unsigned: Representation<NBITS>,
+{
     #[inline(always)]
-    fn evaluate_similarity(&self, x: &[T]) -> f32 {
-        (self.f)(&self.query, x)
+    #[expect(
+        clippy::unwrap_used,
+        reason = "same infallible scoring contract as as_fn_pointer_minmax"
+    )]
+    fn evaluate_similarity(&self, x: &[MinMaxElement<NBITS>]) -> f32 {
+        let query = self.0.as_ref().unwrap();
+        let row = MinMaxElement::from_raw(x).unwrap();
+        query.evaluate_similarity(row).unwrap()
     }
 }
 
@@ -632,6 +646,50 @@ mod tests {
     }
 
     expand_to_bitrates!(test_mm_distance_fns_happy, test_mm_distance_fns_happy_bits);
+
+    #[test]
+    fn malformed_query_fails_at_scoring() {
+        let query = MinMax8::query_distance(&[], Metric::InnerProduct);
+        let row = minmax_compress_vector::<8>(&[1.0, 2.0]);
+        assert!(std::panic::catch_unwind(|| query.evaluate_similarity(&row)).is_err());
+    }
+
+    #[test]
+    fn minmax8_query_preserves_padded_distances() {
+        let mut rng = create_rnd_from_seed_in_tests(0x5a91);
+        for dim in [
+            192, 255, 256, 257, 319, 320, 384, 768, 896, 1024, 33_024, 33_025,
+        ] {
+            let mut query =
+                minmax_compress_vector::<8>(&create_random_vector(dim, &mut rng, -1.0, 1.0));
+            let mut row =
+                minmax_compress_vector::<8>(&create_random_vector(dim, &mut rng, -1.0, 1.0));
+            query.extend([MinMax8::default(); 11]);
+            row.extend([MinMax8::default(); 7]);
+            for metric in [
+                Metric::InnerProduct,
+                Metric::CosineNormalized,
+                Metric::L2,
+                Metric::Cosine,
+            ] {
+                let prepared: BufferedFnPtr<MinMax8> = MinMax8::query_distance(&query, metric);
+                let expected =
+                    MinMax8::distance(metric, Some(dim)).evaluate_similarity(&query, &row);
+                assert_eq!(
+                    prepared.evaluate_similarity(&row).to_bits(),
+                    expected.to_bits(),
+                    "distance dim={dim}, metric={metric}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MinMax dimension 33088 exceeds the maximum of 33025")]
+    fn minmax8_rejects_oversized_queries_before_scoring() {
+        let query = minmax_compress_vector::<8>(&vec![0.0; 33_088]);
+        MinMax8::query_distance(&query, Metric::CosineNormalized);
+    }
 
     fn test_mm_distance_fns_panic_bits<const N: usize>()
     where

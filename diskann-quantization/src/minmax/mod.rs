@@ -126,6 +126,7 @@
 //! ```
 mod multi;
 mod quantizer;
+mod query;
 mod recompress;
 mod vectors;
 
@@ -137,6 +138,7 @@ pub use multi::{
     MinMaxKernel, MinMaxKernelFactory, MinMaxMaxSim, MinMaxMeta, build_minmax_max_sim,
 };
 pub use quantizer::{L2Loss, MinMaxQuantizer};
+pub use query::{DimTooLarge, MinMax8Query, MinMaxQuery, build_minmax_query};
 pub use recompress::{RecompressError, Recompressor};
 pub(crate) use vectors::Coefficients;
 pub use vectors::{

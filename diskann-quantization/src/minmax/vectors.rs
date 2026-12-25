@@ -333,6 +333,13 @@ where
 
 pub struct MinMaxL2Squared;
 
+impl MinMaxL2Squared {
+    #[inline]
+    pub(super) fn from_inner_product(ip: f32, x_norm_squared: f32, y_norm_squared: f32) -> f32 {
+        -2.0 * ip + x_norm_squared + y_norm_squared
+    }
+}
+
 impl<const NBITS: usize, const MBITS: usize>
     PureDistanceFunction<DataRef<'_, NBITS>, DataRef<'_, MBITS>, distances::MathematicalResult<f32>>
     for MinMaxL2Squared
@@ -350,7 +357,7 @@ where
         y: DataRef<'_, MBITS>,
     ) -> distances::MathematicalResult<f32> {
         kernel(x, y, |v, xm, ym| {
-            -2.0 * v + xm.norm_squared + ym.norm_squared
+            Self::from_inner_product(v, xm.norm_squared, ym.norm_squared)
         })
     }
 }
@@ -420,6 +427,13 @@ where
 
 pub struct MinMaxCosine;
 
+impl MinMaxCosine {
+    #[inline]
+    pub(super) fn from_inner_product(ip: f32, x_norm: f32, y_norm: f32) -> f32 {
+        1.0 - ip / (x_norm * y_norm)
+    }
+}
+
 impl<const NBITS: usize, const MBITS: usize>
     PureDistanceFunction<DataRef<'_, NBITS>, DataRef<'_, MBITS>, distances::Result<f32>>
     for MinMaxCosine
@@ -436,7 +450,11 @@ where
     fn evaluate(x: DataRef<'_, NBITS>, y: DataRef<'_, MBITS>) -> distances::Result<f32> {
         let ip: MV<f32> = MinMaxIP::evaluate(x, y)?;
         let (xm, ym) = (x.meta(), y.meta());
-        Ok(1.0 - ip.into_inner() / (xm.norm_squared.sqrt() * ym.norm_squared.sqrt()))
+        Ok(Self::from_inner_product(
+            ip.into_inner(),
+            xm.norm_squared.sqrt(),
+            ym.norm_squared.sqrt(),
+        ))
     }
 }
 
@@ -764,6 +782,83 @@ mod minmax_vector_tests {
     test_minmax_compensated!(unsigned_minmax_compensated_test_u2, 2, 0xaedf3d2a223b7b77);
     test_minmax_compensated!(unsigned_minmax_compensated_test_u4, 4, 0xf60c0c8d1aadc126);
     test_minmax_compensated!(unsigned_minmax_compensated_test_u8, 8, 0x09fa14c42a9d7d98);
+
+    #[test]
+    fn prepared_minmax8_matches_packed_query() {
+        use crate::minmax::MinMax8Query;
+        use diskann_vector::PreprocessedDistanceFunction;
+
+        let mut rng = StdRng::seed_from_u64(0xa18997);
+        for dim in [
+            1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 255, 256, 257, 895, 896, 897,
+        ] {
+            let (q, _) = random_minmax_vector::<8>(dim, &mut rng);
+            let prepared = MinMax8Query::new(q.reborrow());
+            for _ in 0..4 {
+                let (row, _) = random_minmax_vector::<8>(dim, &mut rng);
+                let expected: distances::Result<f32> =
+                    MinMaxIP::evaluate(q.reborrow(), row.reborrow());
+                let actual = prepared.evaluate_similarity(row.reborrow()).unwrap();
+                assert_eq!(actual.to_bits(), expected.unwrap().to_bits(), "dim={dim}");
+            }
+            let (wrong, _) = random_minmax_vector::<8>(dim + 1, &mut rng);
+            assert!(prepared.inner_product(wrong.reborrow()).is_err());
+        }
+    }
+
+    #[test]
+    fn prepared_minmax8_preserves_unsigned_codes_and_rounding() {
+        use crate::minmax::MinMax8Query;
+
+        // Maximal codes exercise both the signed widening and the f32 rounding
+        // above 2^24. Use one different code to make the raw sum odd.
+        let mut row = Data::<8>::new_boxed(896);
+        row.set_meta(MinMaxCompensation {
+            a: 1.0,
+            dim: 896,
+            ..Default::default()
+        });
+        for i in 0..896 {
+            row.vector_mut().set(i, 255).unwrap();
+        }
+        let query = MinMax8Query::new(row.reborrow());
+        row.vector_mut().set(895, 254).unwrap();
+        let expected = (895 * 255 * 255 + 255 * 254) as f32;
+        assert_eq!(
+            query.inner_product(row.reborrow()).unwrap().to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    #[test]
+    fn minmax8_inner_products_at_dimension_limit() {
+        use crate::minmax::MinMax8Query;
+
+        // Last full SIMD block and the largest supported logical dimension.
+        for dim in [33_024, 33_025] {
+            let mut row = Data::<8>::new_boxed(dim);
+            row.set_meta(MinMaxCompensation {
+                a: 1.0,
+                dim: dim as u32,
+                ..Default::default()
+            });
+            let mut codes = row.vector_mut();
+            for i in 0..dim {
+                codes.set(i, 255).unwrap();
+            }
+            let query = MinMax8Query::new(row.reborrow());
+            let expected = (dim as u64 * 255 * 255) as f32;
+            let prepared = query.inner_product(row.reborrow()).unwrap();
+            let packed: distances::MathematicalResult<f32> =
+                MinMaxIP::evaluate(row.reborrow(), row.reborrow());
+            assert_eq!(prepared.to_bits(), expected.to_bits(), "prepared dim={dim}");
+            assert_eq!(
+                packed.unwrap().into_inner().to_bits(),
+                expected.to_bits(),
+                "packed dim={dim}"
+            );
+        }
+    }
 
     /// Test the heterogeneous MinMax kernel for N-bit queries × M-bit database vectors.
     ///
