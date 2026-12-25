@@ -607,6 +607,7 @@ impl GraphIvfStream<'_> {
             let params = SearchParams {
                 nlist,
                 centroid_search_alpha: search.centroid_search_alpha,
+                coalesce_gap_bytes: 0,
             };
             let mut result_ids = vec![0u32; k_max * num_queries];
             let first_error = Mutex::new(None::<String>);
@@ -908,6 +909,7 @@ mod tests {
                     seed: 0,
                     save_path: self.save_path.clone(),
                     telemetry_csv: None,
+                    list_storage: crate::inputs::graph_ivf::ListStorageConfig::SingleFile,
                 },
                 runbook: GraphIvfRunbookConfig {
                     runbook_path,

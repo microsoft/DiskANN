@@ -38,7 +38,7 @@ use rayon::prelude::*;
 use tokio::runtime::Runtime;
 
 use crate::{
-    params::{CentroidRouting, GraphParams},
+    params::{CentroidRouting, ClosureParams, GraphParams},
     GraphIvfError, Result,
 };
 
@@ -126,7 +126,7 @@ const MIN_GUARD_SLOTS: usize = 1024;
 /// centroid `i`, whichever internal slot the provider hands it.
 fn insert_centroids(
     index: &CentroidGraph,
-    centroids: &Matrix<f32>,
+    centroids: MatrixView<'_, f32>,
     pool: &RayonThreadPool,
 ) -> Result<()> {
     const CHUNK: usize = 64;
@@ -168,13 +168,13 @@ pub(crate) fn build(
     metric: VectorMetric,
 ) -> Result<CentroidGraph> {
     let capacity = centroids.nrows();
-    build_with_capacity(centroids, graph, num_threads, capacity, metric)
+    build_with_capacity(centroids.as_view(), graph, num_threads, capacity, metric)
 }
 
 /// Shared body of [`build`] and [`build_mutable`]: fill a graph sized to
 /// `capacity` with every row of `centroids` under its own row index as id.
 fn build_with_capacity(
-    centroids: Matrix<f32>,
+    centroids: MatrixView<'_, f32>,
     graph: &GraphParams,
     num_threads: usize,
     capacity: usize,
@@ -203,7 +203,7 @@ fn build_with_capacity(
     )?;
 
     let pool = create_thread_pool(num_threads)?;
-    insert_centroids(&index, &centroids, &pool)?;
+    insert_centroids(&index, centroids, &pool)?;
 
     Ok(index)
 }
@@ -268,17 +268,23 @@ impl CentroidSource {
     /// representation the metric expects (e.g. L2-normalized for cosine).
     pub(crate) fn new(
         routing: CentroidRouting,
-        centroids: Matrix<f32>,
+        centroids: &Matrix<f32>,
         num_threads: usize,
         metric: VectorMetric,
     ) -> Result<Self> {
         match routing {
             CentroidRouting::Graph { graph, assign_l } => Ok(Self::Graph {
-                index: build(centroids, &graph, num_threads, metric)?,
+                index: build_with_capacity(
+                    centroids.as_view(),
+                    &graph,
+                    num_threads,
+                    centroids.nrows(),
+                    metric,
+                )?,
                 assign_l,
             }),
             CentroidRouting::Exact => Ok(Self::Exact {
-                centroids: Arc::new(DenseCentroids::from_matrix(&centroids)),
+                centroids: Arc::new(DenseCentroids::from_matrix(centroids)),
                 metric: ExactMetric::for_navigation(metric)?,
             }),
         }
@@ -307,7 +313,7 @@ impl CentroidSource {
                 index: restore(centroids, &graph, num_threads, metric, snapshot)?,
                 assign_l,
             }),
-            (routing, _) => Self::new(routing, centroids, num_threads, metric),
+            (routing, _) => Self::new(routing, &centroids, num_threads, metric),
         }
     }
 
@@ -393,6 +399,224 @@ impl CentroidSource {
         }
         Ok(assignments)
     }
+
+    /// Assign every row of `work` using SPANN-style closure assignment with RNG
+    /// direction pruning and optional posting-list length capping, returning
+    /// per-cluster point-id buckets (`buckets.len() == centroids_mat.nrows()`)
+    /// along with the actual maximum number of posting lists any single point
+    /// occupies.
+    pub(crate) fn assign_closure(
+        &self,
+        work: MatrixView<'_, f32>,
+        centroids_mat: MatrixView<'_, f32>,
+        closure: &ClosureParams,
+        pool: &RayonThreadPool,
+    ) -> Result<(Vec<Vec<u32>>, u32)> {
+        let num_points = work.nrows();
+        let num_clusters = centroids_mat.nrows();
+        let k_cand = closure
+            .effective_search_candidates()
+            .min(num_clusters)
+            .max(1);
+
+        let mut per_point: Vec<Vec<(u32, f32)>> = vec![Vec::new(); num_points];
+
+        match self {
+            Self::Exact { centroids, metric } => {
+                const EXACT_BLOCK: usize = 4096;
+                let mut block_ids = Vec::new();
+                let mut block_dists = Vec::new();
+
+                for start in (0..num_points).step_by(EXACT_BLOCK) {
+                    let end = (start + EXACT_BLOCK).min(num_points);
+                    let rows = end - start;
+                    let block = work
+                        .subview(start..end)
+                        .ok_or_else(|| GraphIvfError::invalid("assignment block out of range"))?;
+
+                    block_ids.resize(rows * k_cand, 0);
+                    block_dists.resize(rows * k_cand, 0.0);
+                    let found = centroids.search_batch(
+                        *metric,
+                        block,
+                        k_cand,
+                        &mut block_ids,
+                        &mut block_dists,
+                        pool,
+                    )?;
+                    if found == 0 {
+                        return Err(GraphIvfError::invalid(
+                            "no centroid returned during closure assignment",
+                        ));
+                    }
+
+                    per_point[start..end]
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each_in_pool(pool.as_ref(), |(i, slot)| {
+                            let row_start = i * k_cand;
+                            select_closure_replicas(
+                                &block_ids[row_start..row_start + found],
+                                &block_dists[row_start..row_start + found],
+                                centroids_mat,
+                                closure,
+                                slot,
+                            );
+                        });
+                }
+            }
+            Self::Graph { index, assign_l } => {
+                const CHUNK: usize = 256;
+                let l = (*assign_l).max(k_cand);
+                per_point
+                    .par_chunks_mut(CHUNK)
+                    .enumerate()
+                    .try_for_each_in_pool(pool.as_ref(), |(ci, out)| -> Result<()> {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .map_err(ANNError::from)?;
+                        let mut ids = vec![0u32; k_cand];
+                        let mut dists = vec![0.0f32; k_cand];
+                        for (j, slot) in out.iter_mut().enumerate() {
+                            let point = work.row(ci * CHUNK + j);
+                            let found = search(index, &runtime, point, l, &mut ids, &mut dists)?;
+                            if found == 0 {
+                                return Err(GraphIvfError::invalid(
+                                    "no centroid returned during closure assignment",
+                                ));
+                            }
+                            select_closure_replicas(
+                                &ids[..found],
+                                &dists[..found],
+                                centroids_mat,
+                                closure,
+                                slot,
+                            );
+                        }
+                        Ok(())
+                    })?;
+            }
+        }
+
+        let buckets =
+            build_capped_buckets(&per_point, num_clusters, closure.max_posting_size, pool);
+
+        let mut point_replicas = vec![0u32; num_points];
+        for bucket in &buckets {
+            for &pid in bucket {
+                point_replicas[pid as usize] += 1;
+            }
+        }
+        let max_replicas = point_replicas.into_iter().max().unwrap_or(1).max(1);
+
+        Ok((buckets, max_replicas))
+    }
+}
+
+/// Select up to `closure.replica_count` centroids for one corpus vector from
+/// its nearest candidates `(cand_ids, cand_dists)` sorted ascending by
+/// squared-L2 distance.
+///
+/// Always retains `cand_ids[0]` (the primary nearest centroid), then accepts
+/// secondary candidates that pass both:
+/// 1. the closure distance ratio `d_j <= distance_ratio * d_0`, and
+/// 2. the RNG diversity check `rng_factor * dist(c_j, c_s) >= d_j` against
+///    every already-selected centroid `c_s` (skipped when `rng_factor == 0.0`).
+pub(crate) fn select_closure_replicas(
+    cand_ids: &[u32],
+    cand_dists: &[f32],
+    centroids: MatrixView<'_, f32>,
+    closure: &ClosureParams,
+    out: &mut Vec<(u32, f32)>,
+) {
+    out.clear();
+    if cand_ids.is_empty() || closure.replica_count == 0 {
+        return;
+    }
+
+    let d0 = cand_dists[0].max(0.0);
+    out.push((cand_ids[0], d0));
+    if closure.replica_count == 1 {
+        return;
+    }
+
+    let max_dist = closure.distance_ratio * d0;
+    let use_rng = closure.rng_factor > 0.0;
+
+    for (&cid, &raw_d) in cand_ids[1..].iter().zip(&cand_dists[1..]) {
+        if out.len() >= closure.replica_count {
+            break;
+        }
+        let dj = raw_d.max(0.0);
+        if dj > max_dist {
+            continue;
+        }
+        if out.iter().any(|&(sel_id, _)| sel_id == cid) {
+            continue;
+        }
+        if use_rng {
+            let c_row = centroids.row(cid as usize);
+            let occluded = out.iter().any(|&(sel_id, _)| {
+                let d_cs = crate::cluster::sq_l2(c_row, centroids.row(sel_id as usize));
+                closure.rng_factor * d_cs < dj
+            });
+            if occluded {
+                continue;
+            }
+        }
+        out.push((cid, dj));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PostingEntry {
+    pid: u32,
+    dist: f32,
+    is_primary: bool,
+}
+
+/// Invert per-point replica lists into per-cluster buckets and apply the
+/// optional `max_posting_size` cap.
+///
+/// When a cluster exceeds `max_posting_size`, its farthest secondary replicas
+/// are dropped while every point's primary assignment (`is_primary == true`) is
+/// strictly retained so no corpus vector is ever lost from the index.
+fn build_capped_buckets(
+    per_point: &[Vec<(u32, f32)>],
+    num_clusters: usize,
+    max_posting_size: Option<usize>,
+    pool: &RayonThreadPool,
+) -> Vec<Vec<u32>> {
+    let mut raw: Vec<Vec<PostingEntry>> = vec![Vec::new(); num_clusters];
+    for (pid, reps) in per_point.iter().enumerate() {
+        for (rank, &(cid, dist)) in reps.iter().enumerate() {
+            raw[cid as usize].push(PostingEntry {
+                pid: pid as u32,
+                dist,
+                is_primary: rank == 0,
+            });
+        }
+    }
+
+    if let Some(cap) = max_posting_size {
+        raw.par_iter_mut().for_each_in_pool(pool.as_ref(), |list| {
+            if list.len() > cap {
+                list.sort_unstable_by(|a, b| {
+                    b.is_primary
+                        .cmp(&a.is_primary)
+                        .then_with(|| a.dist.total_cmp(&b.dist))
+                        .then_with(|| a.pid.cmp(&b.pid))
+                });
+                let num_primary = list.iter().take_while(|e| e.is_primary).count();
+                list.truncate(cap.max(num_primary));
+                list.sort_unstable_by_key(|e| e.pid);
+            }
+        });
+    }
+
+    raw.into_iter()
+        .map(|list| list.into_iter().map(|e| e.pid).collect())
+        .collect()
 }
 
 /// Build a [`CentroidGraph`] over `centroids` with room for `capacity` live
@@ -419,7 +643,7 @@ pub(crate) fn build_mutable(
     capacity: usize,
     metric: VectorMetric,
 ) -> Result<CentroidGraph> {
-    build_with_capacity(centroids, graph, num_threads, capacity, metric)
+    build_with_capacity(centroids.as_view(), graph, num_threads, capacity, metric)
 }
 
 /// Insert a new centroid `vec` under external id `id` into a
@@ -796,5 +1020,57 @@ mod tests {
                 "centroid {id} survived the repair"
             );
         }
+    }
+
+    #[test]
+    fn closure_rng_accepts_opposite_direction_and_prunes_occluded_centroid() {
+        // Point x = (0, 0).
+        // c0 = (1.0, 0.0)   -> d0 = 1.00 (primary)
+        // c1 = (1.1, 0.0)   -> d1 = 1.21, d(c1, c0) = 0.01 < 1.21 -> occluded by c0!
+        // c2 = (-1.1, 0.0)  -> d2 = 1.21, d(c2, c0) = 4.41 >= 1.21 -> opposite side, accepted!
+        // c3 = (0.0, 2.0)   -> d3 = 4.00 > 1.5 * 1.00 -> rejected by distance_ratio!
+        let cents = mat(vec![1.0, 0.0, 1.1, 0.0, -1.1, 0.0, 0.0, 2.0], 4, 2);
+        let cand_ids = [0u32, 1, 2, 3];
+        let cand_dists = [1.0f32, 1.21, 1.21, 4.0];
+
+        let closure = ClosureParams::new(4, 1.5);
+        let mut out = Vec::new();
+        select_closure_replicas(&cand_ids, &cand_dists, cents.as_view(), &closure, &mut out);
+        let selected: Vec<u32> = out.iter().map(|&(id, _)| id).collect();
+        assert_eq!(selected, vec![0, 2]);
+
+        // Disabling RNG (`rng_factor = 0.0`) accepts c1 as well.
+        let mut no_rng = closure;
+        no_rng.rng_factor = 0.0;
+        select_closure_replicas(&cand_ids, &cand_dists, cents.as_view(), &no_rng, &mut out);
+        let selected_no_rng: Vec<u32> = out.iter().map(|&(id, _)| id).collect();
+        assert_eq!(selected_no_rng, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn capped_buckets_shed_farthest_secondary_replicas_and_keep_all_primaries() {
+        let pool = create_thread_pool(2).unwrap();
+        // Cluster 0 receives:
+        //   point 0 (primary, dist 0.5)
+        //   point 1 (primary, dist 0.6)
+        //   point 2 (secondary, dist 0.2) -> closest secondary, kept under cap=3
+        //   point 3 (secondary, dist 0.9) -> farthest secondary, dropped under cap=3
+        // Cluster 1 receives primary points 2 and 3.
+        let per_point = vec![
+            vec![(0, 0.5)],
+            vec![(0, 0.6)],
+            vec![(1, 0.1), (0, 0.2)],
+            vec![(1, 0.1), (0, 0.9)],
+        ];
+
+        let buckets = build_capped_buckets(&per_point, 2, Some(3), &pool);
+        assert_eq!(buckets[0], vec![0, 1, 2]);
+        assert_eq!(buckets[1], vec![2, 3]);
+
+        // Even if cap < num_primary (cap = 1 on cluster 0 which has 2 primaries),
+        // primary assignments are never dropped.
+        let strict = build_capped_buckets(&per_point, 2, Some(1), &pool);
+        assert_eq!(strict[0], vec![0, 1]);
+        assert_eq!(strict[1], vec![2, 3]);
     }
 }

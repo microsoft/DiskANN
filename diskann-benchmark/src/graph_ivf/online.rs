@@ -15,7 +15,7 @@ use std::{fmt, path::Path, time::Instant};
 
 use diskann_benchmark_runner::utils::MicroSeconds;
 use diskann_graphivf::{
-    GraphParams, OnlineCentroidRouting, OnlineClusterer, OnlineParams, SeedStrategy,
+    GraphParams, ListStorage, OnlineCentroidRouting, OnlineClusterer, OnlineParams, SeedStrategy,
 };
 use diskann_utils::views::Matrix;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use crate::{
         build::{decompress_to_f32, load_stored_corpus, to_graphivf_metric},
         element::GraphIvfElement,
     },
-    inputs::graph_ivf::{GraphIvfOnlineBuild, OnlineRoutingConfig},
+    inputs::graph_ivf::{GraphIvfOnlineBuild, ListStorageConfig, OnlineRoutingConfig},
 };
 
 /// Statistics for an online build.
@@ -244,7 +244,18 @@ where
     let insert: MicroSeconds = insert_start.elapsed().into();
 
     let flush_start = Instant::now();
-    clusterer.flush::<T>(Path::new(&params.save_path), corpus.as_view())?;
+    let list_storage = match params.list_storage {
+        ListStorageConfig::SingleFile => ListStorage::SingleFile,
+        ListStorageConfig::PerCluster => ListStorage::PerCluster,
+        ListStorageConfig::MergedBlobs { max_blob_bytes } => {
+            ListStorage::MergedBlobs { max_blob_bytes }
+        }
+    };
+    clusterer.flush_with_storage::<T>(
+        Path::new(&params.save_path),
+        corpus.as_view(),
+        list_storage,
+    )?;
     let flush: MicroSeconds = flush_start.elapsed().into();
 
     let telemetry = clusterer.telemetry();
@@ -407,6 +418,7 @@ mod tests {
             seed: 0,
             save_path: fixture.save_path.clone(),
             telemetry_csv: None,
+            list_storage: ListStorageConfig::SingleFile,
         }
     }
 
@@ -554,6 +566,7 @@ mod tests {
                 ClusterFraction::new(1.0),
             ],
             centroid_search_alpha: 1.5,
+            coalesce_gap_bytes: 0,
             // Two depths from one sweep: the shallower must be scored from the
             // prefix of the deeper search's results, not from a second search.
             recall_at: RecallAt::new(vec![5, RECALL_AT as u32]),

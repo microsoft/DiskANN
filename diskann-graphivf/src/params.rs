@@ -341,38 +341,162 @@ pub enum EmptyClusterPolicy {
     ReseedFarthest,
 }
 
+/// Default branching factor for [`HbcParams::branching_factor`].
+pub const DEFAULT_HBC_BRANCHING_FACTOR: usize = 2;
+
+/// Default balanced Lloyd iterations per level for [`HbcParams::iters_per_level`].
+pub const DEFAULT_HBC_ITERS: usize = 10;
+
+/// Default RNG pruning factor for [`ClosureParams::rng_factor`].
+pub const DEFAULT_RNG_FACTOR: f32 = 1.0;
+
+fn default_hbc_branching_factor() -> usize {
+    DEFAULT_HBC_BRANCHING_FACTOR
+}
+
+fn default_hbc_iters() -> usize {
+    DEFAULT_HBC_ITERS
+}
+
+fn default_rng_factor() -> f32 {
+    DEFAULT_RNG_FACTOR
+}
+
+/// Parameters for SPANN-style Hierarchical Balanced Clustering (HBC).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HbcParams {
+    pub max_cluster_size: usize,
+    #[serde(default = "default_hbc_branching_factor")]
+    pub branching_factor: usize,
+    #[serde(default)]
+    pub balance_lambda: Option<f32>,
+    #[serde(default = "default_hbc_iters")]
+    pub iters_per_level: usize,
+    #[serde(default)]
+    pub select_nearest_point: bool,
+}
+
+impl HbcParams {
+    pub const fn new(max_cluster_size: usize) -> Self {
+        Self {
+            max_cluster_size,
+            branching_factor: DEFAULT_HBC_BRANCHING_FACTOR,
+            balance_lambda: None,
+            iters_per_level: DEFAULT_HBC_ITERS,
+            select_nearest_point: false,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        use crate::GraphIvfError as E;
+        if self.max_cluster_size == 0 {
+            return Err(E::invalid("hbc max_cluster_size must be non-zero"));
+        }
+        if self.branching_factor < 2 {
+            return Err(E::invalid("hbc branching_factor must be at least 2"));
+        }
+        if self.iters_per_level == 0 {
+            return Err(E::invalid("hbc iters_per_level must be non-zero"));
+        }
+        if let Some(lambda) = self.balance_lambda {
+            if !lambda.is_finite() || lambda < 0.0 {
+                return Err(E::invalid(
+                    "hbc balance_lambda must be finite and non-negative",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parameters for SPANN-style boundary multi-replica (closure) assignment with
+/// RNG direction pruning and optional posting-list length capping.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClosureParams {
+    pub replica_count: usize,
+    pub distance_ratio: f32,
+    #[serde(default)]
+    pub search_candidates: Option<usize>,
+    #[serde(default = "default_rng_factor")]
+    pub rng_factor: f32,
+    #[serde(default)]
+    pub max_posting_size: Option<usize>,
+}
+
+impl ClosureParams {
+    pub const fn new(replica_count: usize, distance_ratio: f32) -> Self {
+        Self {
+            replica_count,
+            distance_ratio,
+            search_candidates: None,
+            rng_factor: DEFAULT_RNG_FACTOR,
+            max_posting_size: None,
+        }
+    }
+
+    pub(crate) fn effective_search_candidates(&self) -> usize {
+        self.search_candidates
+            .unwrap_or_else(|| self.replica_count.saturating_mul(8).max(64))
+            .max(self.replica_count)
+    }
+
+    pub(crate) fn is_multi_replica(&self) -> bool {
+        self.replica_count > 1
+    }
+
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        use crate::GraphIvfError as E;
+        if self.replica_count == 0 {
+            return Err(E::invalid("closure replica_count must be non-zero"));
+        }
+        if !self.distance_ratio.is_finite() || self.distance_ratio < 1.0 {
+            return Err(E::invalid(
+                "closure distance_ratio must be finite and >= 1.0",
+            ));
+        }
+        if let Some(cands) = self.search_candidates {
+            if cands < self.replica_count {
+                return Err(E::invalid(
+                    "closure search_candidates must be >= replica_count",
+                ));
+            }
+        }
+        if !self.rng_factor.is_finite() || self.rng_factor < 0.0 {
+            return Err(E::invalid(
+                "closure rng_factor must be finite and non-negative",
+            ));
+        }
+        if let Some(cap) = self.max_posting_size {
+            if cap == 0 {
+                return Err(E::invalid("closure max_posting_size must be non-zero"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parameters controlling an index build.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct BuildParams {
-    /// Number of clusters / centroids (`k`).
     pub num_clusters: usize,
-    /// Distance metric.
     pub metric: Metric,
-    /// Number of corpus points to sample for k-means training.
     pub sample_size: usize,
-    /// Number of Lloyd's iterations for k-means.
     pub kmeans_iters: usize,
-    /// How the built index finds nearest centroids when assigning the corpus,
-    /// and the knobs that mode needs.
     #[serde(default)]
     pub routing: CentroidRouting,
-    /// Number of worker threads to use during the build.
     pub num_threads: usize,
-    /// RNG seed for sampling and k-means (for reproducibility).
     pub seed: u64,
-    /// Nearest-centroid assignment strategy used during the k-means refinement.
     pub assign_method: AssignMethod,
-    /// Policy for clusters that become empty during k-means refinement.
     pub empty_clusters: EmptyClusterPolicy,
-    /// L2-normalize every centroid onto the unit sphere after each Lloyd's
-    /// update. Useful for unit-normalized corpora where the raw cluster mean
-    /// (which shrinks inward) is a worse angular representative than its
-    /// projection back onto the sphere.
     pub normalize_centroids: bool,
+    #[serde(default)]
+    pub closure: Option<ClosureParams>,
+    #[serde(default)]
+    pub list_storage: ListStorage,
 }
 
 impl BuildParams {
-    pub(crate) fn validate(&self, num_points: usize, dim: usize) -> crate::Result<()> {
+    pub(crate) fn validate_common(&self, num_points: usize, dim: usize) -> crate::Result<()> {
         use crate::GraphIvfError as E;
         if dim == 0 {
             return Err(E::invalid("dim must be non-zero"));
@@ -380,6 +504,20 @@ impl BuildParams {
         if num_points == 0 {
             return Err(E::invalid("corpus is empty"));
         }
+        if self.num_threads == 0 {
+            return Err(E::invalid("num_threads must be non-zero"));
+        }
+        self.routing.validate()?;
+        self.list_storage.validate()?;
+        if let Some(closure) = &self.closure {
+            closure.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, num_points: usize, dim: usize) -> crate::Result<()> {
+        use crate::GraphIvfError as E;
+        self.validate_common(num_points, dim)?;
         if self.num_clusters == 0 {
             return Err(E::invalid("num_clusters must be non-zero"));
         }
@@ -395,10 +533,6 @@ impl BuildParams {
                 self.sample_size, self.num_clusters
             )));
         }
-        if self.num_threads == 0 {
-            return Err(E::invalid("num_threads must be non-zero"));
-        }
-        self.routing.validate()?;
         Ok(())
     }
 
@@ -534,6 +668,43 @@ pub const MIN_CENTROID_SEARCH_L: usize = 128;
 /// end-to-end recall@50 to save well under a factor of two in latency.
 pub const DEFAULT_CENTROID_SEARCH_ALPHA: f32 = 4.0;
 
+/// Default maximum size of a merged blob file (4 MiB).
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Default maximum byte gap between two probed lists in the same blob file
+/// that will be coalesced into a single read (64 KiB).
+pub const DEFAULT_COALESCE_GAP_BYTES: u64 = 64 * 1024;
+
+/// On-disk physical layout of inverted lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ListStorage {
+    /// All clusters packed sequentially in a single `<prefix>.graphivf_lists` file.
+    #[default]
+    SingleFile,
+    /// One blob file per non-empty cluster under `<prefix>.graphivf_blobs/`.
+    PerCluster,
+    /// Clusters packed sequentially by cluster id into blob files of at most
+    /// `max_blob_bytes` under `<prefix>.graphivf_blobs/`. A single cluster
+    /// larger than `max_blob_bytes` is placed in its own blob file.
+    MergedBlobs {
+        /// Maximum target size per blob file in bytes.
+        max_blob_bytes: u64,
+    },
+}
+
+impl ListStorage {
+    pub(crate) fn validate(self) -> crate::Result<()> {
+        if let Self::MergedBlobs { max_blob_bytes } = self {
+            if max_blob_bytes == 0 {
+                return Err(crate::GraphIvfError::invalid(
+                    "max_blob_bytes must be non-zero",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parameters controlling a single search.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct SearchParams {
@@ -558,14 +729,20 @@ pub struct SearchParams {
     /// Must be at least 1.0 — a search list shorter than `nlist` cannot return
     /// `nlist` clusters.
     pub centroid_search_alpha: f32,
+    /// Maximum byte gap between two probed clusters in the same blob file to
+    /// merge into a single disk read (discarding skipped clusters in between).
+    /// `0` disables gap coalescing.
+    #[serde(default)]
+    pub coalesce_gap_bytes: u64,
 }
 
 impl SearchParams {
-    /// Probe `nlist` clusters with the default oversampling.
+    /// Probe `nlist` clusters with the default oversampling and no gap coalescing.
     pub const fn new(nlist: usize) -> Self {
         Self {
             nlist,
             centroid_search_alpha: DEFAULT_CENTROID_SEARCH_ALPHA,
+            coalesce_gap_bytes: 0,
         }
     }
 
@@ -627,6 +804,8 @@ mod tests {
             assign_method: AssignMethod::Exact,
             empty_clusters: EmptyClusterPolicy::PreserveOld,
             normalize_centroids: false,
+            closure: None,
+            list_storage: ListStorage::SingleFile,
         }
     }
     #[test]
@@ -697,11 +876,13 @@ mod tests {
         let p2 = SearchParams {
             nlist: 1_000,
             centroid_search_alpha: 1.5,
+            coalesce_gap_bytes: 0,
         };
         assert_eq!(p2.effective_l(), 1_500);
         let p3 = SearchParams {
             nlist: 999,
             centroid_search_alpha: 1.5,
+            coalesce_gap_bytes: 0,
         };
         assert_eq!(p3.effective_l(), 1_499);
 
@@ -714,6 +895,7 @@ mod tests {
             let p = SearchParams {
                 nlist: 4,
                 centroid_search_alpha: bad,
+                coalesce_gap_bytes: 0,
             };
             assert!(p.validate(8).is_err(), "alpha {bad} should be rejected");
         }

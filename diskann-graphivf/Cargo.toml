@@ -21,20 +21,30 @@ diskann-providers.workspace = true
 diskann-quantization.workspace = true
 diskann-utils.workspace = true
 diskann-vector.workspace = true
+azure_core = "1.1"
+azure_identity = "1.0"
+azure_storage_blob = "1.1"
 bytemuck.workspace = true
 byteorder.workspace = true
+futures-util = { workspace = true, features = ["std"] }
 half = { workspace = true, features = ["bytemuck", "num-traits"] }
 rand.workspace = true
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["fs", "rt", "rt-multi-thread", "sync"] }
 
 [dev-dependencies]
 diskann = { workspace = true, features = ["testing"] }
 diskann-utils = { workspace = true, features = ["testing"] }
 rstest.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.6.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.148"
 
 [lints]
 workspace = true
@@ -51,7 +61,19 @@ workspace = true
 name = "centroid_graph_ablation"
 path = "scripts/analysis/centroid_graph_ablation.rs"
 
+[[example]]
+name = "open_loop_qps"
+path = "scripts/analysis/open_loop_qps.rs"
+
 # --- dataprep/ : corpus/query compression utilities ---
 [[example]]
 name = "compress_minmax"
 path = "scripts/dataprep/compress_minmax.rs"
+
+[[example]]
+name = "repack_graphivf"
+path = "scripts/dataprep/repack_graphivf.rs"
+
+[[example]]
+name = "upload_azure_blobs"
+path = "scripts/dataprep/upload_azure_blobs.rs"

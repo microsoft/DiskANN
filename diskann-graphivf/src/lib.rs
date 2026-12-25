@@ -47,15 +47,19 @@
 //! its corpus copy; pre-encoded static rows and online rows are stored verbatim
 //! and must be normalized beforehand. Callers supply normalized queries.
 
+mod azure_blob_io;
+mod blob_io;
 mod centroids;
 mod cluster;
 mod error;
+mod hbc;
 mod index;
 mod online;
 mod params;
 mod profile;
 mod storage;
 
+pub use azure_blob_io::azure_hashed_blob_name;
 pub use centroids::AdjacencyCensus;
 pub use diskann::utils::VectorRepr;
 pub use diskann_vector::Half;
@@ -66,8 +70,10 @@ pub use online::{
     SeedStrategy, SplitEvent,
 };
 pub use params::{
-    AssignMethod, BuildParams, CentroidRouting, CentroidSearch, EmptyClusterPolicy, GraphParams,
-    Metric, OnlineCentroidRouting, OnlineParams, SearchParams, DEFAULT_CENTROID_SEARCH_ALPHA,
-    MIN_CENTROID_SEARCH_L,
+    AssignMethod, BuildParams, CentroidRouting, CentroidSearch, ClosureParams, EmptyClusterPolicy,
+    GraphParams, HbcParams, ListStorage, Metric, OnlineCentroidRouting, OnlineParams, SearchParams,
+    DEFAULT_CENTROID_SEARCH_ALPHA, DEFAULT_COALESCE_GAP_BYTES, DEFAULT_HBC_BRANCHING_FACTOR,
+    DEFAULT_HBC_ITERS, DEFAULT_MAX_BLOB_BYTES, DEFAULT_RNG_FACTOR, MIN_CENTROID_SEARCH_L,
 };
 pub use profile::{BuildProfile, SearchProfile};
+pub use storage::{repack_index, repack_index_spatial};

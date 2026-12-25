@@ -196,8 +196,6 @@ pub(crate) struct GraphIvfLoad {
     pub(crate) centroid_search: CentroidSearchConfig,
 }
 
-/// A static (batch) build: `k` centroids are fit by k-means over a sample of the
-/// corpus, then every point is assigned to one of them.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GraphIvfStaticBuild {
@@ -205,28 +203,68 @@ pub(crate) struct GraphIvfStaticBuild {
     pub(crate) data: InputFile,
     pub(crate) distance: SimilarityMeasure,
     pub(crate) dim: usize,
-    /// Number of clusters / centroids (`k`).
+    #[serde(default)]
     pub(crate) num_clusters: usize,
-    /// Number of corpus points to sample for k-means training.
+    #[serde(default)]
     pub(crate) sample_size: usize,
-    /// Number of Lloyd's iterations for k-means.
+    #[serde(default)]
     pub(crate) kmeans_iters: usize,
-    /// How the index locates clusters, when assigning the corpus and when
-    /// serving queries, plus the knobs that mode needs.
     #[serde(default)]
     pub(crate) routing: StaticRoutingConfig,
     pub(crate) num_threads: usize,
-    /// RNG seed for sampling and k-means (for reproducibility).
     pub(crate) seed: u64,
-    /// Nearest-centroid assignment strategy used during k-means refinement.
-    /// Defaults to exact brute-force assignment when omitted.
     #[serde(default)]
     pub(crate) assign_method: AssignMethodConfig,
-    /// Policy for clusters that become empty during k-means refinement.
     #[serde(default)]
     pub(crate) empty_clusters: EmptyClusterConfig,
-    /// Path prefix to save the index under (without the `.graphivf_*` suffix).
+    #[serde(default)]
+    pub(crate) normalize_centroids: bool,
+    #[serde(default)]
+    pub(crate) precomputed_centroids: Option<String>,
+    #[serde(default)]
+    pub(crate) hbc: Option<HbcConfig>,
+    #[serde(default)]
+    pub(crate) closure: Option<ClosureConfig>,
+    #[serde(default)]
+    pub(crate) list_storage: ListStorageConfig,
     pub(crate) save_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HbcConfig {
+    pub(crate) max_cluster_size: usize,
+    #[serde(default = "default_hbc_branching_factor")]
+    pub(crate) branching_factor: usize,
+    #[serde(default)]
+    pub(crate) balance_lambda: Option<f32>,
+    #[serde(default = "default_hbc_iters")]
+    pub(crate) iters_per_level: usize,
+    #[serde(default)]
+    pub(crate) select_nearest_point: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClosureConfig {
+    pub(crate) replica_count: usize,
+    pub(crate) distance_ratio: f32,
+    #[serde(default)]
+    pub(crate) search_candidates: Option<usize>,
+    #[serde(default = "default_rng_factor")]
+    pub(crate) rng_factor: f32,
+    #[serde(default)]
+    pub(crate) max_posting_size: Option<usize>,
+}
+
+const fn default_hbc_branching_factor() -> usize {
+    2
+}
+const fn default_hbc_iters() -> usize {
+    10
+}
+const fn default_rng_factor() -> f32 {
+    1.0
 }
 
 /// An online (incremental) build: points are streamed in corpus order and clusters
@@ -304,6 +342,43 @@ pub(crate) struct GraphIvfOnlineBuild {
     /// Optional path for the per-split telemetry CSV. Omit to skip writing it.
     #[serde(default)]
     pub(crate) telemetry_csv: Option<String>,
+    /// On-disk physical layout for inverted lists (`single_file`, `per_cluster`,
+    /// or `{"merged_blobs": {"max_blob_bytes": 4194304}}`).
+    #[serde(default)]
+    pub(crate) list_storage: ListStorageConfig,
+}
+
+/// Serializable mirror of `diskann_graphivf::ListStorage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ListStorageConfig {
+    /// All clusters packed sequentially in `<prefix>.graphivf_lists`.
+    #[default]
+    SingleFile,
+    /// One blob file per non-empty cluster under `<prefix>.graphivf_blobs/`.
+    PerCluster,
+    /// Clusters packed sequentially by cluster id into blobs of at most
+    /// `max_blob_bytes` (default 4 MiB).
+    MergedBlobs {
+        #[serde(default = "default_max_blob_bytes")]
+        max_blob_bytes: u64,
+    },
+}
+
+const fn default_max_blob_bytes() -> u64 {
+    4 * 1024 * 1024
+}
+
+impl fmt::Display for ListStorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SingleFile => write!(f, "single_file"),
+            Self::PerCluster => write!(f, "per_cluster"),
+            Self::MergedBlobs { max_blob_bytes } => {
+                write!(f, "merged_blobs(max={}B)", max_blob_bytes)
+            }
+        }
+    }
 }
 
 const fn default_warmup_centroids() -> usize {
@@ -634,6 +709,10 @@ pub(crate) struct GraphIvfSearchPhase {
     /// Centroid-graph search list as a multiple of each sweep's `nlist`.
     #[serde(default = "default_centroid_search_alpha")]
     pub(crate) centroid_search_alpha: f32,
+    /// Maximum byte gap between two probed clusters in the same blob file to
+    /// coalesce into one disk read (`0` disables gap coalescing).
+    #[serde(default)]
+    pub(crate) coalesce_gap_bytes: u64,
     pub(crate) recall_at: RecallAt,
     pub(crate) distance: SimilarityMeasure,
 }
@@ -703,11 +782,41 @@ impl GraphIvfStaticBuild {
         if self.dim == 0 {
             anyhow::bail!("dim must be positive");
         }
-        if self.num_clusters == 0 {
-            anyhow::bail!("num_clusters must be positive");
+        if let Some(path) = &self.precomputed_centroids {
+            if !Path::new(path).is_file() {
+                anyhow::bail!("precomputed_centroids file {path} does not exist");
+            }
+            if self.num_clusters == 0 {
+                anyhow::bail!("num_clusters must be positive when using precomputed_centroids");
+            }
+            if self.sample_size < self.num_clusters {
+                self.sample_size = self.num_clusters;
+            }
+        } else if let Some(hbc) = self.hbc {
+            if hbc.max_cluster_size == 0 {
+                anyhow::bail!("hbc.max_cluster_size must be positive");
+            }
+            if hbc.branching_factor < 2 {
+                anyhow::bail!("hbc.branching_factor must be >= 2");
+            }
+            if hbc.iters_per_level == 0 {
+                anyhow::bail!("hbc.iters_per_level must be positive");
+            }
+        } else {
+            if self.num_clusters == 0 {
+                anyhow::bail!("num_clusters must be positive");
+            }
+            if self.sample_size < self.num_clusters {
+                anyhow::bail!("sample_size must be >= num_clusters");
+            }
         }
-        if self.sample_size < self.num_clusters {
-            anyhow::bail!("sample_size must be >= num_clusters");
+        if let Some(closure) = self.closure {
+            if closure.replica_count == 0 {
+                anyhow::bail!("closure.replica_count must be positive");
+            }
+            if !closure.distance_ratio.is_finite() || closure.distance_ratio < 1.0 {
+                anyhow::bail!("closure.distance_ratio must be finite and >= 1.0");
+            }
         }
         if let StaticRoutingConfig::Graph {
             assign_l,
@@ -969,6 +1078,11 @@ impl Example for GraphIvfOperation {
             seed: 0,
             assign_method: AssignMethodConfig::Exact,
             empty_clusters: EmptyClusterConfig::PreserveOld,
+            normalize_centroids: false,
+            precomputed_centroids: None,
+            hbc: None,
+            closure: None,
+            list_storage: ListStorageConfig::SingleFile,
             save_path: "sample_graphivf_index".to_string(),
         };
 
@@ -982,6 +1096,7 @@ impl Example for GraphIvfOperation {
                 ClusterFraction::new(0.1),
             ],
             centroid_search_alpha: default_centroid_search_alpha(),
+            coalesce_gap_bytes: 0,
             recall_at: RecallAt::new(vec![10]),
             distance: SimilarityMeasure::SquaredL2,
         };
@@ -1054,6 +1169,19 @@ impl fmt::Display for GraphIvfStaticBuild {
         }
         write_field!(f, "Build Threads", self.num_threads)?;
         write_field!(f, "Seed", self.seed)?;
+        if self.normalize_centroids {
+            write_field!(f, "Normalize", self.normalize_centroids)?;
+        }
+        if let Some(hbc) = self.hbc {
+            write_field!(f, "HBC Max Size", hbc.max_cluster_size)?;
+            write_field!(f, "HBC Branching", hbc.branching_factor)?;
+        }
+        if let Some(c) = self.closure {
+            write_field!(f, "Replica Count", c.replica_count)?;
+            write_field!(f, "Distance Ratio", c.distance_ratio)?;
+            write_field!(f, "RNG Factor", c.rng_factor)?;
+        }
+        write_field!(f, "List Storage", self.list_storage)?;
         write_field!(f, "Save Path", self.save_path)?;
         Ok(())
     }
@@ -1106,6 +1234,7 @@ impl fmt::Display for GraphIvfOnlineBuild {
         write_field!(f, "Build Threads", self.num_threads)?;
         write_field!(f, "Seed", self.seed)?;
         write_field!(f, "Save Path", self.save_path)?;
+        write_field!(f, "List Storage", self.list_storage)?;
         if let Some(csv) = &self.telemetry_csv {
             write_field!(f, "Telemetry CSV", csv)?;
         }
@@ -1166,6 +1295,7 @@ impl fmt::Display for GraphIvfSearchPhase {
         write_field!(f, "Groundtruth", self.groundtruth.display())?;
         write_field!(f, "Cluster Fractions", CommaList(&self.cluster_fractions))?;
         write_field!(f, "Centroid Alpha", self.centroid_search_alpha)?;
+        write_field!(f, "Coalesce Gap", format!("{} B", self.coalesce_gap_bytes))?;
         write_field!(f, "Recall@", self.recall_at)?;
         write_field!(f, "Threads", self.num_threads)?;
         write_field!(f, "Distance", self.distance)?;

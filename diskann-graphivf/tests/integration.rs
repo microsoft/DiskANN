@@ -95,6 +95,8 @@ fn build_params(metric: Metric) -> BuildParams {
         assign_method: AssignMethod::Exact,
         empty_clusters: EmptyClusterPolicy::PreserveOld,
         normalize_centroids: false,
+        closure: None,
+        list_storage: diskann_graphivf::ListStorage::SingleFile,
     }
 }
 
@@ -379,8 +381,91 @@ fn rejects_bad_params() {
     let bad_alpha = SearchParams {
         nlist: 4,
         centroid_search_alpha: 0.5,
+        coalesce_gap_bytes: 0,
     };
     assert!(searcher.search(&data_query(), 10, &bad_alpha).is_err());
+}
+
+#[test]
+fn per_cluster_and_merged_blobs_with_coalescing_match_single_file_results() {
+    use diskann_graphivf::{repack_index, ListStorage, DEFAULT_COALESCE_GAP_BYTES};
+
+    let mut rng = StdRng::seed_from_u64(42);
+    let data = make_corpus(&mut rng);
+    let matrix =
+        Matrix::try_from(data.clone().into_boxed_slice(), NUM_POINTS, DIM).expect("matrix shape");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p_single = dir.path().join("idx_single");
+    let p_per = dir.path().join("idx_per");
+    let p_merged = dir.path().join("idx_merged");
+
+    let params = build_params(Metric::L2);
+    let single =
+        GraphIvfIndex::<f32>::build(matrix.as_view(), &params, &p_single).expect("build single");
+    drop(single);
+
+    repack_index(&p_single, &p_per, ListStorage::PerCluster).expect("repack per_cluster");
+    // Use a 64 KiB cap so the 48 clusters span multiple merged blob files while
+    // keeping several clusters per blob to exercise intra-blob coalescing.
+    repack_index(
+        &p_single,
+        &p_merged,
+        ListStorage::MergedBlobs {
+            max_blob_bytes: 64 * 1024,
+        },
+    )
+    .expect("repack merged");
+
+    let idx_single = GraphIvfIndex::<f32>::load(&p_single, 2, CentroidSearch::Exact).expect("load");
+    let idx_per = GraphIvfIndex::<f32>::load(&p_per, 2, CentroidSearch::Exact).expect("load per");
+    let idx_merged =
+        GraphIvfIndex::<f32>::load(&p_merged, 2, CentroidSearch::Exact).expect("load merged");
+
+    assert_eq!(idx_single.num_blobs(), 1);
+    assert!(idx_per.num_blobs() >= 20);
+    assert!(idx_merged.num_blobs() >= 2 && idx_merged.num_blobs() < idx_per.num_blobs());
+
+    let mut s_single = idx_single.searcher().expect("searcher single");
+    let mut s_per = idx_per.searcher().expect("searcher per");
+    let mut s_merged = idx_merged.searcher().expect("searcher merged");
+
+    let sp_plain = SearchParams {
+        nlist: 24,
+        centroid_search_alpha: 4.0,
+        coalesce_gap_bytes: 0,
+    };
+    let sp_coalesced = SearchParams {
+        nlist: 24,
+        centroid_search_alpha: 4.0,
+        coalesce_gap_bytes: DEFAULT_COALESCE_GAP_BYTES,
+    };
+
+    for q in 0..5 {
+        let query = &data[q * DIM..(q + 1) * DIM];
+        let (res_single, _) = s_single.search_profiled(query, 20, &sp_plain).expect("s");
+        let (res_per, prof_per) = s_per.search_profiled(query, 20, &sp_coalesced).expect("p");
+        let (res_m_plain, prof_m_plain) =
+            s_merged.search_profiled(query, 20, &sp_plain).expect("mp");
+        let (res_m_coal, prof_m_coal) = s_merged
+            .search_profiled(query, 20, &sp_coalesced)
+            .expect("mc");
+
+        assert_eq!(res_per, res_single);
+        assert_eq!(res_m_plain, res_single);
+        assert_eq!(res_m_coal, res_single);
+
+        // Per-cluster never coalesces across files.
+        assert_eq!(prof_per.io_count, prof_per.lists_read);
+        assert_eq!(prof_per.gap_bytes, 0);
+        // Merged blobs with 64 KiB coalescing must reduce IO count vs non-coalesced.
+        assert!(prof_m_coal.io_count < prof_m_plain.io_count);
+        assert_eq!(prof_m_coal.useful_bytes, prof_m_plain.useful_bytes);
+        assert_eq!(
+            prof_m_coal.candidates_scored,
+            prof_m_plain.candidates_scored
+        );
+    }
 }
 
 fn data_query() -> Vec<f32> {

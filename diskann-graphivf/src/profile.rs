@@ -86,10 +86,25 @@ pub struct SearchProfile {
     pub preprocess: Duration,
     /// Finding the nearest `nlist` centroids via graph search.
     pub centroid_search: Duration,
-    /// Computing per-cluster read windows and allocating aligned buffers.
+    /// Total I/O planning phase (`plan_coalesce + alloc_buf`).
     pub plan_io: Duration,
-    /// The batched disk read of the selected inverted lists.
+    /// Sorting probed clusters by `(blob_id, offset)` and coalescing nearby
+    /// windows within the same blob.
+    pub plan_coalesce: Duration,
+    /// Growing/slicing the 4096-aligned read buffer and building read requests.
+    pub alloc_buf: Duration,
+    /// Total batched disk read time spent by this thread (`io_submit + io_wait + io_complete`).
     pub disk_read: Duration,
+    /// Time pushing SQEs into the `io_uring` submission ring.
+    pub io_submit: Duration,
+    /// Time spent blocked inside `submit_and_wait` waiting on SSD completions
+    /// (excludes SSD wait time hidden behind overlapped CPU scoring).
+    pub io_wait: Duration,
+    /// Time draining CQEs and checking read completions.
+    pub io_complete: Duration,
+    /// Wall-clock span from the first SQE submission to the last CQE completion
+    /// (reflects full posting-list I/O span, including time overlapped with scoring).
+    pub io_wall: Duration,
     /// Scoring the query against every fetched corpus vector.
     pub score: Duration,
     /// Selecting and sorting the top-k candidates.
@@ -100,9 +115,20 @@ pub struct SearchProfile {
     /// Total bytes fetched from disk for this query (sum of the sector-aligned
     /// read windows actually issued to the reader).
     pub bytes_read: u64,
-    /// Number of disk read requests issued for this query (one per probed,
-    /// non-empty cluster).
+    /// Pure payload bytes belonging to the probed clusters (excluding 4096-byte
+    /// sector padding and skipped gap clusters from coalesced reads).
+    pub useful_bytes: u64,
+    /// Bytes of skipped gap data pulled in solely to coalesce two reads in the
+    /// same blob file.
+    pub gap_bytes: u64,
+    /// Number of non-empty probed clusters before coalescing.
+    pub lists_read: u64,
+    /// Number of disk read requests actually issued after coalescing.
     pub io_count: u64,
+    /// Number of `io_uring` `submit_and_wait` syscalls issued for this query.
+    pub io_batches: u64,
+    /// Total corpus vectors scored for this query.
+    pub candidates_scored: u64,
 }
 
 impl SearchProfile {

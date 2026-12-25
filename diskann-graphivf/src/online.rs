@@ -61,8 +61,8 @@ use tokio::runtime::Runtime;
 use crate::{
     centroids::{self, AdjacencyCensus},
     cluster::{self, sq_l2},
-    index::{with_suffix, CENTROIDS_SUFFIX, GRAPH_SUFFIX, LISTS_SUFFIX, META_SUFFIX},
-    params::{EmptyClusterPolicy, OnlineCentroidRouting, OnlineParams},
+    index::{with_suffix, CENTROIDS_SUFFIX, GRAPH_SUFFIX, META_SUFFIX},
+    params::{EmptyClusterPolicy, ListStorage, OnlineCentroidRouting, OnlineParams},
     storage::{self, Layout},
     GraphIvfError, Result,
 };
@@ -1251,7 +1251,20 @@ impl OnlineClusterer {
     /// does not match the corpus. Points that were never inserted or have been
     /// deleted are omitted from the serialized index.
     pub fn flush<T: VectorRepr>(&self, prefix: &Path, stored: MatrixView<'_, T>) -> Result<()> {
+        self.flush_with_storage(prefix, stored, ListStorage::SingleFile)
+    }
+
+    /// Like [`flush`](Self::flush), but writes the inverted lists using the
+    /// specified on-disk [`ListStorage`] layout (`SingleFile`, `PerCluster`, or
+    /// `MergedBlobs`).
+    pub fn flush_with_storage<T: VectorRepr>(
+        &self,
+        prefix: &Path,
+        stored: MatrixView<'_, T>,
+        list_storage: ListStorage,
+    ) -> Result<()> {
         self.ensure_healthy()?;
+        list_storage.validate()?;
         let num_points = self.points.nrows();
         if stored.nrows() != num_points {
             return Err(GraphIvfError::invalid(format!(
@@ -1297,9 +1310,23 @@ impl OnlineClusterer {
         }
 
         // Write inverted lists from the stored representation and the metadata.
+        // For `MergedBlobs`, pack clusters in centroid-graph spatial locality
+        // order so co-probed clusters land physically adjacent inside 4 MiB blobs.
         let stored_dim = stored.ncols();
-        let lists_path = with_suffix(prefix, LISTS_SUFFIX);
-        let (counts, offsets) = storage::write_lists_stored::<T>(&lists_path, stored, &dense, k)?;
+        let spatial_order = match (list_storage, &snapshot) {
+            (ListStorage::MergedBlobs { .. }, Some(snap)) => Some(
+                storage::spatial_order_from_graph(centroids_mat.as_view(), snap),
+            ),
+            _ => None,
+        };
+        let written = storage::write_lists_stored_with_storage::<T>(
+            prefix,
+            stored,
+            &dense,
+            k,
+            list_storage,
+            spatial_order.as_deref(),
+        )?;
         let layout = Layout {
             dim: stored_dim,
             metric: self.params.metric,
@@ -1307,8 +1334,11 @@ impl OnlineClusterer {
             num_points: live_points,
             graph: self.params.routing.stored_graph_params(),
             has_graph: snapshot.is_some(),
-            counts,
-            offsets,
+            storage: list_storage,
+            num_blobs: written.num_blobs,
+            counts: written.counts,
+            blob_ids: written.blob_ids,
+            offsets: written.offsets,
         };
         storage::write_metadata(&with_suffix(prefix, META_SUFFIX), &layout)?;
         Ok(())

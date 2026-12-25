@@ -214,17 +214,25 @@ Point a later `Load` job at the same prefix to re-sweep without rebuilding.
 
 ## 4. Static index
 
-Centroids are chosen once and fixed; the target cluster count `num_clusters` is explicit.
-Use it as a fixed-`k` baseline against the online build, via a
-`"graph-ivf-source": "Static"` job.
+Centroids are chosen once and fixed — either via Forgy sampled k-means (explicit
+`num_clusters`) or via SPANN-style **Hierarchical Balanced Clustering** (`hbc`,
+where cluster count emerges from `max_cluster_size`). Point assignment supports
+both standard 1-to-1 assignment and SPANN-style **Closure Assignment** (`closure`:
+boundary multi-replica assignment with RNG direction pruning and optional
+posting-list length capping; query-time ID deduplication is automatic when
+replicas are present). The in-memory centroid graph remains a DiskANN Vamana
+graph in all modes.
 
 ### Build parameters
 
 | Field | Meaning |
 | --- | --- |
-| `num_clusters` | number of centroids `k` |
-| `sample_size` | corpus rows sampled for the Forgy k-means seeding (`>= num_clusters`) |
-| `kmeans_iters` | Lloyd iterations (`0` = use initial centers unrefined) |
+| `num_clusters` | number of centroids `k` (required when `hbc` is omitted; ignored when `hbc` is set) |
+| `sample_size` | corpus rows sampled for Forgy k-means seeding (`>= num_clusters`; ignored when `hbc` is set) |
+| `kmeans_iters` | Lloyd iterations (`0` = use initial/HBC centers unrefined) |
+| `hbc` | optional SPANN Hierarchical Balanced Clustering object: `max_cluster_size` (required), `branching_factor` (default `2`), `balance_lambda` (default `null` = auto-scaled), `iters_per_level` (default `10`), `select_nearest_point` (default `false`) |
+| `closure` | optional SPANN boundary multi-replica assignment object: `replica_count` (required), `distance_ratio` (required, squared-L2 ratio `>= 1.0`), `search_candidates` (default `max(replica_count * 8, 64)`), `rng_factor` (default `1.0`; `0.0` disables RNG pruning), `max_posting_size` (optional cap; trims farthest secondary replicas while keeping every point's primary assignment) |
+| `normalize_centroids` | L2-normalize centroids onto the unit sphere after clustering updates (default `false`) |
 | `num_threads` | build worker threads |
 | `routing` | `{"graph": {...}}` (default) or `"exact"`; graph mode carries `assign_l` (point→centroid assignment beam) and the centroid-graph recipe (`graph_degree` etc.), exact scans every centroid (see [§2](#2-shared-parameters)) |
 | `assign_method` | `"Exact"` (default) or `{ "Graph": { "rebuild_every": n, "rerank": n } }` |
@@ -232,9 +240,9 @@ Use it as a fixed-`k` baseline against the online build, via a
 | `distance` | search-time metric (clustering/assignment are always squared-L2) |
 | `seed` | RNG seed for sampling and k-means |
 
-It writes `<save_path>.graphivf_{lists,meta,centroids.fbin}`.
+It writes `<save_path>.graphivf_{lists,meta,centroids.fbin}` (plus `.graphivf_graph` under graph routing).
 
-Example — sampled build, 16384 clusters:
+Example — SPANN-style HBC + Closure Assignment with Vamana centroid graph:
 
 ```json
 {
@@ -243,13 +251,12 @@ Example — sampled build, 16384 clusters:
   "data": "corpus_minmax8.bin",
   "distance": "squared_l2",
   "dim": 384,
-  "num_clusters": 16384,
-  "sample_size": 200000,
-  "kmeans_iters": 10,
-  "routing": { "graph": { "assign_l": 32, "graph_degree": 32, "graph_slack": 1.2, "graph_l_build": 64, "graph_alpha": 1.2 } },
+  "hbc": { "max_cluster_size": 128, "branching_factor": 16 },
+  "closure": { "replica_count": 4, "distance_ratio": 1.6, "rng_factor": 1.0, "max_posting_size": 256 },
+  "routing": { "graph": { "assign_l": 64, "graph_degree": 32, "graph_slack": 1.2, "graph_l_build": 64, "graph_alpha": 1.2 } },
   "num_threads": 16,
   "seed": 0,
-  "save_path": "/abs/path/out_prefix_16384_minmax8"
+  "save_path": "/abs/path/out_prefix_hbc128_rep4_minmax8"
 }
 ```
 

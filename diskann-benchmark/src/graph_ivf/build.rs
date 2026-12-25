@@ -9,7 +9,8 @@ use diskann::utils::VectorRepr;
 use diskann_benchmark_runner::utils::MicroSeconds;
 use diskann_graphivf::{
     AssignMethod, BuildParams, BuildProfile, CentroidInit, CentroidRouting, CentroidSearch,
-    EmptyClusterPolicy, GraphIvfIndex, GraphParams, Metric as GraphIvfMetric,
+    ClosureParams, EmptyClusterPolicy, GraphIvfIndex, GraphParams, HbcParams, ListStorage,
+    Metric as GraphIvfMetric,
 };
 use diskann_utils::views::Matrix;
 use serde::{Deserialize, Serialize};
@@ -17,33 +18,33 @@ use serde::{Deserialize, Serialize};
 use crate::{
     graph_ivf::element::GraphIvfElement,
     inputs::graph_ivf::{
-        AssignMethodConfig, CentroidSearchConfig, EmptyClusterConfig, GraphIvfStaticBuild,
-        StaticRoutingConfig,
+        AssignMethodConfig, CentroidSearchConfig, ClosureConfig, EmptyClusterConfig,
+        GraphIvfStaticBuild, HbcConfig, ListStorageConfig, StaticRoutingConfig,
     },
     utils::{datafiles, SimilarityMeasure},
 };
 
 #[derive(Serialize, Deserialize, Debug)]
 pub(super) struct GraphIvfBuildStats {
-    /// Time to load the on-disk `T` corpus and widen it to `f32` (the
-    /// benchmark's own I/O, not part of the index build itself).
     corpus_load: MicroSeconds,
-    /// End-to-end index build wall-clock.
     build_time: MicroSeconds,
-    /// Per-stage build latency breakdown.
     profile: BuildProfile,
     num_points: usize,
     dim: usize,
+    num_clusters: usize,
+    total_entries: u64,
 }
 
 impl fmt::Display for GraphIvfBuildStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "Build time: {:.3}s ({} points, dim {})",
+            "Build time: {:.3}s ({} points, dim {}, {} clusters, {:.2}x avg replicas)",
             self.build_time.as_seconds(),
             self.num_points,
-            self.dim
+            self.dim,
+            self.num_clusters,
+            self.total_entries as f64 / self.num_points.max(1) as f64,
         )?;
         writeln!(f, "  corpus_load: {:.3}s", self.corpus_load.as_seconds())?;
         write!(f, "{}", self.profile)
@@ -164,21 +165,61 @@ impl<T: GraphIvfElement> LoadedCorpus<T> {
         }
     }
 
-    fn build(&self, params: &BuildParams, prefix: &Path) -> anyhow::Result<BuildProfile> {
-        let (_index, profile) = match self {
+    fn build(
+        &self,
+        precomputed: Option<&Path>,
+        hbc: Option<HbcParams>,
+        params: &BuildParams,
+        prefix: &Path,
+    ) -> anyhow::Result<(BuildProfile, usize, u64)> {
+        let (index, profile) = match self {
             Self::Plain(corpus) => {
-                GraphIvfIndex::<T>::build_profiled(corpus.as_view(), params, prefix)?
+                let seed = match (precomputed, hbc) {
+                    (Some(p), _) => CentroidInit::Precomputed { path: p },
+                    (None, Some(h)) => CentroidInit::Hbc(h),
+                    (None, None) => CentroidInit::Forgy {
+                        samples: params.effective_sample_size(corpus.nrows()),
+                    },
+                };
+                GraphIvfIndex::<T>::build_seeded_profiled(corpus.as_view(), seed, params, prefix)?
             }
-            Self::Stored { corpus, .. } => GraphIvfIndex::<T>::build_compressed_profiled(
-                corpus.as_view(),
-                CentroidInit::Forgy {
-                    samples: params.effective_sample_size(corpus.nrows()),
-                },
-                params,
-                prefix,
-            )?,
+            Self::Stored { corpus, .. } => {
+                let seed = match (precomputed, hbc) {
+                    (Some(p), _) => CentroidInit::Precomputed { path: p },
+                    (None, Some(h)) => CentroidInit::Hbc(h),
+                    (None, None) => CentroidInit::Forgy {
+                        samples: params.effective_sample_size(corpus.nrows()),
+                    },
+                };
+                GraphIvfIndex::<T>::build_compressed_profiled(
+                    corpus.as_view(),
+                    seed,
+                    params,
+                    prefix,
+                )?
+            }
         };
-        Ok(profile)
+        Ok((profile, index.num_clusters(), index.total_entries()))
+    }
+}
+
+fn to_hbc(cfg: HbcConfig) -> HbcParams {
+    HbcParams {
+        max_cluster_size: cfg.max_cluster_size,
+        branching_factor: cfg.branching_factor,
+        balance_lambda: cfg.balance_lambda,
+        iters_per_level: cfg.iters_per_level,
+        select_nearest_point: cfg.select_nearest_point,
+    }
+}
+
+fn to_closure(cfg: ClosureConfig) -> ClosureParams {
+    ClosureParams {
+        replica_count: cfg.replica_count,
+        distance_ratio: cfg.distance_ratio,
+        search_candidates: cfg.search_candidates,
+        rng_factor: cfg.rng_factor,
+        max_posting_size: cfg.max_posting_size,
     }
 }
 
@@ -192,6 +233,14 @@ where
     let corpus_load: MicroSeconds = corpus_load_start.elapsed().into();
     let num_points = corpus.num_points();
     let dim = corpus.dim();
+
+    let list_storage = match params.list_storage {
+        ListStorageConfig::SingleFile => ListStorage::SingleFile,
+        ListStorageConfig::PerCluster => ListStorage::PerCluster,
+        ListStorageConfig::MergedBlobs { max_blob_bytes } => {
+            ListStorage::MergedBlobs { max_blob_bytes }
+        }
+    };
 
     let build_params = BuildParams {
         num_clusters: params.num_clusters,
@@ -228,13 +277,18 @@ where
             EmptyClusterConfig::PreserveOld => EmptyClusterPolicy::PreserveOld,
             EmptyClusterConfig::ReseedFarthest => EmptyClusterPolicy::ReseedFarthest,
         },
-        normalize_centroids: false,
+        normalize_centroids: params.normalize_centroids,
+        closure: params.closure.map(to_closure),
+        list_storage,
     };
 
+    let precomputed = params.precomputed_centroids.as_deref().map(Path::new);
+    let hbc = params.hbc.map(to_hbc);
     let save_prefix = Path::new(&params.save_path);
 
     let start = Instant::now();
-    let profile = corpus.build(&build_params, save_prefix)?;
+    let (profile, num_clusters, total_entries) =
+        corpus.build(precomputed, hbc, &build_params, save_prefix)?;
     let build_time: MicroSeconds = start.elapsed().into();
 
     Ok(GraphIvfBuildStats {
@@ -243,5 +297,7 @@ where
         profile,
         num_points,
         dim,
+        num_clusters,
+        total_entries,
     })
 }

@@ -155,12 +155,12 @@ Written next to a path prefix by `flush` (see [`storage`](src/storage.rs)):
 | File | Contents |
 | --- | --- |
 | `<prefix>.graphivf_centroids.fbin` | The `k × logical_dim` centroid matrix, always `f32`. |
-| `<prefix>.graphivf_lists` | Per cluster, in ascending id order: `[ids: u32 × count][vectors: T × stored_width × count]`, packed back-to-back. Each record start is 4-byte aligned; the file is zero-padded to a 512-byte multiple. |
+| `<prefix>.graphivf_lists` | Per cluster, in ascending id order: `[ids: u32 × count][vectors: T × stored_width × count]`, packed back-to-back. Each record start is 4-byte aligned; the file is zero-padded to a 4096-byte multiple. |
 | `<prefix>.graphivf_meta` | Fixed header — `magic`, `version`, `metric`, `element_size`, `dim` (the stored row width; `u32` each), `num_points`, `num_clusters` (`u64`), graph params (`degree`, `l_build`, `slack`, `alpha`), and whether a centroid graph was persisted (`u32` flag) — followed by per-cluster counts. List offsets are recomputed from the counts on load. |
 | `<prefix>.graphivf_graph` | The centroid graph's adjacency in centroid-id space: node count, then the frozen start point's out-edges followed by each centroid's, every list a `u32` length and that many `u32` ids. Written under the same dense renumbering as the centroid matrix, so a load replays the graph rather than rebuilding it. Absent when routing exactly. |
 
 Lists are variable length with no per-list disk padding. A read for cluster `c`
-fetches the smallest 512-aligned window that fully contains its list and indexes
+fetches the smallest 4096-aligned window that fully contains its list and indexes
 into it. For plain `f16`/`f32`, `stored_width == logical_dim`; MinMax8 rows also
 contain per-row quantization metadata, so their stored width is larger.
 
@@ -168,9 +168,9 @@ contain per-row quantization metadata, so their stored width is larger.
 flowchart TB
     subgraph FILE["&lt;prefix&gt;.graphivf_lists — ascending cluster id"]
         direction LR
-        R0["c0<br/>ids · vectors"] --> R1["c1<br/>ids · vectors"] --> R2["c2<br/>ids · vectors"] --> PAD["zero-pad to<br/>512 multiple"]
+        R0["c0<br/>ids · vectors"] --> R1["c1<br/>ids · vectors"] --> R2["c2<br/>ids · vectors"] --> PAD["zero-pad to<br/>4096 multiple"]
     end
-    R1 -.probe c1.-> W["read window:<br/>smallest 512-aligned span<br/>containing c1"]
+    R1 -.probe c1.-> W["read window:<br/>smallest 4096-aligned span<br/>containing c1"]
 ```
 
 The plain online build can additionally emit a per-split telemetry CSV at the
@@ -483,7 +483,7 @@ flowchart TD
     Q(["query in type T"])
     P["preprocess:<br/>build T-space scorer,<br/>decode query to f32"]
     K["centroid KNN:<br/>nearest nlist centroids"]
-    IO["plan I/O: one 512-aligned window<br/>per probed list, into one buffer"]
+    IO["plan I/O: one 4096-aligned window<br/>per probed list, into one buffer"]
     R["one batched direct read"]
     SC["score query vs fetched vectors, in T"]
     TK["top-k: select_nth + sort ascending"]
@@ -503,8 +503,8 @@ flowchart TD
    by inner product, `L2` and `Cosine` by squared-L2. These
    are the lists to probe.
 3. **Plan I/O.** For each non-empty probed cluster, compute the smallest
-   512-aligned byte window that fully contains its list, and carve each a
-   disjoint slice of **one reusable 512-aligned buffer** (grown only when a query
+   4096-aligned byte window that fully contains its list, and carve each a
+   disjoint slice of **one reusable 4096-aligned buffer** (grown only when a query
    needs more space than any prior one — steady state does no allocation).
 4. **Batched read.** Issue all probed-list reads as a **single batch** through
    the platform aligned reader (io_uring on Linux, IOCP on Windows, buffered

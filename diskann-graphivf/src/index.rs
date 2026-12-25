@@ -15,12 +15,7 @@ use std::{
 };
 
 use diskann::{utils::VectorRepr, ANNError};
-use diskann_disk::search::provider::aligned_file_reader::{
-    traits::{AlignedFileReader, AlignedReaderFactory},
-    AlignedFileReaderFactory, AlignedRead,
-};
 use diskann_providers::utils::{create_thread_pool, RayonThreadPool};
-use diskann_quantization::alloc::{AlignedAllocator, Poly};
 use diskann_utils::{
     io::read_bin,
     views::{Matrix, MatrixView},
@@ -30,11 +25,15 @@ use rand::{rngs::StdRng, SeedableRng};
 use tokio::runtime::Runtime;
 
 use crate::{
+    blob_io::{BlobReader, BlobStore},
     centroids::CentroidSource,
-    cluster,
-    params::{AssignMethod, BuildParams, CentroidRouting, CentroidSearch, Metric, SearchParams},
+    cluster, hbc,
+    params::{
+        AssignMethod, BuildParams, CentroidRouting, CentroidSearch, HbcParams, ListStorage, Metric,
+        SearchParams,
+    },
     profile::{BuildProfile, SearchProfile},
-    storage::{self, Layout},
+    storage::{self, ClusterSlice, Layout, PlannedRead, ProbeEntry},
     GraphIvfError, Result,
 };
 
@@ -43,18 +42,12 @@ pub(crate) const META_SUFFIX: &str = ".graphivf_meta";
 pub(crate) const CENTROIDS_SUFFIX: &str = ".graphivf_centroids.fbin";
 pub(crate) const GRAPH_SUFFIX: &str = ".graphivf_graph";
 
-/// The platform-specific aligned reader produced by [`AlignedFileReaderFactory`]
-/// (io_uring on Linux, IOCP on Windows, buffered elsewhere).
-type ListReader = <AlignedFileReaderFactory as AlignedReaderFactory>::AlignedReaderType;
-/// The alignment required by [`ListReader`] (512 bytes for direct I/O, 1 byte
-/// for the buffered fallback).
-type ListAlign = <ListReader as AlignedFileReader>::Alignment;
-
 /// A hybrid graph + clustered-IVF index.
 ///
-/// Holds the in-memory centroid lookup structure and the path to the on-disk
-/// inverted lists. Use [`GraphIvfIndex::searcher`] to obtain a [`Searcher`] for
-/// querying; create one searcher per thread for parallel search.
+/// Holds the in-memory centroid lookup structure and open direct-I/O handles
+/// to the on-disk inverted-list blob(s). Use [`GraphIvfIndex::searcher`] to
+/// obtain a [`Searcher`] for querying; create one searcher per thread for
+/// parallel search.
 ///
 /// The type parameter `T` is the element type of the stored inverted-list
 /// vectors (e.g. `f32` or [`diskann_vector::Half`]); any [`VectorRepr`] type is
@@ -63,6 +56,7 @@ type ListAlign = <ListReader as AlignedFileReader>::Alignment;
 pub struct GraphIvfIndex<T: VectorRepr = f32> {
     centroids: CentroidSource,
     layout: Arc<Layout>,
+    blobs: Arc<BlobStore>,
     lists_path: PathBuf,
     metric: Metric,
     dim: usize,
@@ -115,6 +109,8 @@ pub enum CentroidInit<'a> {
         /// Path to the centroid `fbin` to load.
         path: &'a Path,
     },
+    /// SPANN-style Hierarchical Balanced Clustering (HBC) in DFS leaf order.
+    Hbc(HbcParams),
 }
 
 impl CentroidInit<'_> {
@@ -151,11 +147,8 @@ impl CentroidInit<'_> {
                 // The prefix of a uniform random sample is itself a uniform
                 // random subset (validation guarantees `samples >= num_clusters`).
                 let init = &sample.as_slice()[..num_clusters * dim];
-                refine_centroids(sample.as_view(), init, params, pool, profile)
+                refine_centroids(sample.as_view(), init, num_clusters, params, pool, profile)
             }
-            // Draw exactly `num_clusters` rows uniformly at random as the
-            // initial centers and refine over the full corpus. With
-            // `kmeans_iters == 0` the random centers are used unrefined.
             CentroidInit::RandomUniform => {
                 let sample_start = Instant::now();
                 let mut rng = StdRng::seed_from_u64(params.seed);
@@ -165,9 +158,8 @@ impl CentroidInit<'_> {
                     dst.copy_from_slice(work.row(p));
                 }
                 profile.sample = sample_start.elapsed();
-                refine_centroids(work, &buf, params, pool, profile)
+                refine_centroids(work, &buf, num_clusters, params, pool, profile)
             }
-            // Refine precomputed centroids over the full corpus.
             CentroidInit::Precomputed { path } => {
                 let mut file = File::open(path)?;
                 let centroids: Matrix<f32> =
@@ -179,7 +171,35 @@ impl CentroidInit<'_> {
                         centroids.ncols(),
                     )));
                 }
-                refine_centroids(work, centroids.as_slice(), params, pool, profile)
+                refine_centroids(
+                    work,
+                    centroids.as_slice(),
+                    num_clusters,
+                    params,
+                    pool,
+                    profile,
+                )
+            }
+            CentroidInit::Hbc(hbc_params) => {
+                let hbc_start = Instant::now();
+                let centroids = hbc::hierarchical_balanced_clustering(
+                    work,
+                    &hbc_params,
+                    params.normalize_centroids,
+                    params.seed,
+                    pool,
+                )?;
+                let hbc_elapsed = hbc_start.elapsed();
+                if params.kmeans_iters == 0 {
+                    profile.kmeans = hbc_elapsed;
+                    Ok(centroids)
+                } else {
+                    let k = centroids.nrows();
+                    let refined =
+                        refine_centroids(work, centroids.as_slice(), k, params, pool, profile)?;
+                    profile.kmeans += hbc_elapsed;
+                    Ok(refined)
+                }
             }
         }
     }
@@ -272,7 +292,13 @@ impl<T: VectorRepr> GraphIvfIndex<T> {
         let work = prepared.work();
         let num_points = work.nrows();
         let dim = work.ncols();
-        params.validate(num_points, dim)?;
+        match seed {
+            CentroidInit::Hbc(hbc_params) => {
+                params.validate_common(num_points, dim)?;
+                hbc_params.validate()?;
+            }
+            _ => params.validate(num_points, dim)?,
+        }
 
         let pool = create_thread_pool(params.num_threads)?;
 
@@ -330,13 +356,10 @@ impl<T: VectorRepr> GraphIvfIndex<T> {
         //    `InnerProduct`). The search-time structure is rebuilt with the
         //    search metric on load.
         let build_graph_start = Instant::now();
-        let num_centroids = centroids_mat.nrows();
-        // Snapshotting the graph below needs a vector of the centroid dimension
-        // to open an accessor with, and the matrix is about to be moved.
-        let probe: Vec<f32> = centroids_mat.row(0).to_vec();
+        let num_clusters = centroids_mat.nrows();
         let centroids = CentroidSource::new(
             params.routing,
-            centroids_mat,
+            &centroids_mat,
             params.num_threads,
             VMetric::L2,
         )?;
@@ -344,30 +367,54 @@ impl<T: VectorRepr> GraphIvfIndex<T> {
 
         // Persist the graph so a load can replay it rather than rebuild it.
         let write_graph_start = Instant::now();
-        let snapshot = centroids.snapshot_graph(num_centroids, &probe)?;
+        let snapshot = centroids.snapshot_graph(num_clusters, centroids_mat.row(0))?;
         if let Some(snapshot) = &snapshot {
             storage::write_graph(&with_suffix(prefix, GRAPH_SUFFIX), snapshot)?;
         }
         profile.write_graph = write_graph_start.elapsed();
 
-        // 3. Assign every corpus point to its nearest centroid.
+        // 3. Assign points (single or SPANN closure + RNG + cap) into buckets.
         let assign_start = Instant::now();
-        let assignments = centroids.assign(work, pool)?;
+        let buckets: Vec<Vec<u32>> =
+            if let Some(closure) = params.closure.filter(|c| c.is_multi_replica()) {
+                let (b, _max_rep) =
+                    centroids.assign_closure(work, centroids_mat.as_view(), &closure, pool)?;
+                b
+            } else {
+                let assignments = centroids.assign(work, pool)?;
+                let mut b: Vec<Vec<u32>> = vec![Vec::new(); num_clusters];
+                for (pid, &c) in assignments.iter().enumerate() {
+                    b[c as usize].push(pid as u32);
+                }
+                b
+            };
         profile.assign = assign_start.elapsed();
 
-        // 4. Write the inverted lists and the metadata.
+        // 4. Write the inverted lists under `params.list_storage` (with
+        //    centroid-graph spatial ordering for `MergedBlobs`, matching online).
+        let spatial_order = match (params.list_storage, &snapshot) {
+            (ListStorage::MergedBlobs { .. }, Some(snap)) => Some(
+                storage::spatial_order_from_graph(centroids_mat.as_view(), snap),
+            ),
+            _ => None,
+        };
         let write_lists_start = Instant::now();
         let lists_path = with_suffix(prefix, LISTS_SUFFIX);
-        let (counts, offsets) = match stored {
-            Some(stored_rows) => storage::write_lists_stored::<T>(
-                &lists_path,
+        let written = match stored {
+            Some(stored_rows) => storage::write_lists_stored_from_buckets_with_storage::<T>(
+                prefix,
                 stored_rows,
-                &assignments,
-                params.num_clusters,
+                &buckets,
+                params.list_storage,
+                spatial_order.as_deref(),
             )?,
-            None => {
-                storage::write_lists::<T>(&lists_path, work, &assignments, params.num_clusters)?
-            }
+            None => storage::write_lists_from_buckets_with_storage::<T>(
+                prefix,
+                work,
+                &buckets,
+                params.list_storage,
+                spatial_order.as_deref(),
+            )?,
         };
         profile.write_lists = write_lists_start.elapsed();
 
@@ -378,16 +425,22 @@ impl<T: VectorRepr> GraphIvfIndex<T> {
             num_points: num_points as u64,
             graph: params.routing.stored_graph_params(),
             has_graph: snapshot.is_some(),
-            counts,
-            offsets,
+            storage: params.list_storage,
+            num_blobs: written.num_blobs,
+            counts: written.counts,
+            blob_ids: written.blob_ids,
+            offsets: written.offsets,
         };
         let write_metadata_start = Instant::now();
         storage::write_metadata(&with_suffix(prefix, META_SUFFIX), &layout)?;
         profile.write_metadata = write_metadata_start.elapsed();
 
+        let blobs = BlobStore::open(&storage::blob_paths(prefix, &layout))?;
+
         Ok(Self {
             centroids,
             layout: Arc::new(layout),
+            blobs,
             lists_path,
             metric: params.metric,
             dim: stored_dim,
@@ -421,6 +474,35 @@ impl<T: VectorRepr> GraphIvfIndex<T> {
     /// index is damaged, and rebuilding the graph instead would hide that.
     pub fn load(
         prefix: &Path,
+        num_threads: usize,
+        centroid_search: CentroidSearch,
+    ) -> Result<Self> {
+        let azure_url = std::env::var("GRAPHIVF_AZURE_BLOB_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Self::load_internal(prefix, azure_url.as_deref(), num_threads, centroid_search)
+    }
+
+    /// Load an index whose metadata, centroids, and centroid graph live at
+    /// `local_prefix` while all posting-list blobs are served directly from
+    /// Azure Blob Storage at `azure_blob_url` via uncached HTTP Range GETs.
+    pub fn load_with_azure_blobs(
+        local_prefix: &Path,
+        azure_blob_url: &str,
+        num_threads: usize,
+        centroid_search: CentroidSearch,
+    ) -> Result<Self> {
+        Self::load_internal(
+            local_prefix,
+            Some(azure_blob_url),
+            num_threads,
+            centroid_search,
+        )
+    }
+
+    fn load_internal(
+        prefix: &Path,
+        azure_blob_url: Option<&str>,
         num_threads: usize,
         centroid_search: CentroidSearch,
     ) -> Result<Self> {
@@ -467,10 +549,15 @@ impl<T: VectorRepr> GraphIvfIndex<T> {
         )?;
 
         let lists_path = with_suffix(prefix, LISTS_SUFFIX);
+        let blobs = match azure_blob_url {
+            Some(url) => BlobStore::open_azure(url, storage::blob_file_names(prefix, &layout))?,
+            None => BlobStore::open(&storage::blob_paths(prefix, &layout))?,
+        };
 
         Ok(Self {
             centroids,
             layout: Arc::new(layout),
+            blobs,
             lists_path,
             metric,
             dim,
@@ -483,16 +570,31 @@ impl<T: VectorRepr> GraphIvfIndex<T> {
         self.layout.num_clusters()
     }
 
+    /// Number of backing blob files on disk.
+    pub fn num_blobs(&self) -> u32 {
+        self.layout.num_blobs
+    }
+
+    /// On-disk list storage layout.
+    pub fn list_storage(&self) -> crate::ListStorage {
+        self.layout.storage
+    }
+
     /// Vector dimensionality.
     pub fn dim(&self) -> usize {
         self.dim
     }
 
-    /// Create a [`Searcher`]. Each searcher owns its own disk reader and small
-    /// runtime, so allocate one per thread when searching in parallel.
+    /// Total number of `(id, vector)` entries stored across all inverted lists.
+    pub fn total_entries(&self) -> u64 {
+        self.layout.total_entries()
+    }
+
+    /// Create a [`Searcher`]. Each searcher owns its own `io_uring` direct I/O
+    /// reader, fixed DMA buffer, and small runtime, so allocate one per thread
+    /// when searching in parallel.
     pub fn searcher(&self) -> Result<Searcher<T>> {
-        let factory = AlignedFileReaderFactory::new(self.lists_path.to_string_lossy().into_owned());
-        let reader = factory.build()?;
+        let reader = self.blobs.reader()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .map_err(ANNError::from)?;
@@ -505,9 +607,11 @@ impl<T: VectorRepr> GraphIvfIndex<T> {
             dim: self.dim,
             cids: Vec::new(),
             cdist: Vec::new(),
-            windows: Vec::new(),
-            scratch: Poly::<[u8], AlignedAllocator>::broadcast(0u8, 0, AlignedAllocator::A512)
-                .map_err(|e| GraphIvfError::invalid(format!("aligned allocation failed: {e:?}")))?,
+            planned_reads: Vec::new(),
+            planned_slices: Vec::new(),
+            probe_entries: Vec::new(),
+            candidates: Vec::new(),
+            seen: SeenIds::default(),
             _marker: PhantomData,
         })
     }
@@ -630,15 +734,15 @@ impl<T: VectorRepr> PreparedCorpus<'_, T> {
 fn refine_centroids(
     data: MatrixView<'_, f32>,
     seed: &[f32],
+    num_clusters: usize,
     params: &BuildParams,
     pool: &RayonThreadPool,
     profile: &mut BuildProfile,
 ) -> Result<Matrix<f32>> {
     let dim = data.ncols();
     let kmeans_start = Instant::now();
-    let mut centroids =
-        Matrix::try_from(seed.to_vec().into_boxed_slice(), params.num_clusters, dim)
-            .map_err(|_| GraphIvfError::invalid("centroid matrix shape mismatch"))?;
+    let mut centroids = Matrix::try_from(seed.to_vec().into_boxed_slice(), num_clusters, dim)
+        .map_err(|_| GraphIvfError::invalid("centroid matrix shape mismatch"))?;
 
     let mut assigner: Box<dyn cluster::Assigner> = match params.assign_method {
         AssignMethod::Exact => Box::new(cluster::ExactAssigner::default()),
@@ -672,6 +776,45 @@ fn refine_centroids(
     Ok(centroids)
 }
 
+/// Reusable open-addressed `u32` set with O(1) epoch reset for deduplicating
+/// vector IDs across replicated posting lists during a single query.
+#[derive(Default)]
+struct SeenIds {
+    slots: Vec<(u32, u32)>,
+    epoch: u32,
+}
+
+impl SeenIds {
+    fn reset(&mut self, expected: usize) {
+        let needed = expected.saturating_mul(2).next_power_of_two().max(64);
+        if self.slots.len() < needed {
+            self.slots.resize(needed, (0, 0));
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.fill((0, 0));
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let mask = self.slots.len() - 1;
+        let mut idx = (id.wrapping_mul(0x9E37_79B9) as usize) & mask;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.1 != self.epoch {
+                *slot = (id, self.epoch);
+                return true;
+            }
+            if slot.0 == id {
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
 /// A single-threaded query handle into a [`GraphIvfIndex`].
 ///
 /// Holds a disk reader, a current-thread runtime to drive the (in-memory) graph
@@ -679,7 +822,7 @@ fn refine_centroids(
 /// more searchers from the index for parallelism. `T` is the stored
 /// inverted-list element type.
 pub struct Searcher<T: VectorRepr = f32> {
-    reader: ListReader,
+    reader: BlobReader,
     runtime: Runtime,
     centroids: CentroidSource,
     layout: Arc<Layout>,
@@ -687,12 +830,16 @@ pub struct Searcher<T: VectorRepr = f32> {
     dim: usize,
     cids: Vec<u32>,
     cdist: Vec<f32>,
-    /// Per-query read windows for the probed clusters, reused across queries to
-    /// avoid reallocation.
-    windows: Vec<storage::ClusterWindow>,
-    /// One reusable 512-aligned buffer holding every probed cluster's read
-    /// window back-to-back. Grown on demand; never shrunk.
-    scratch: Poly<[u8], AlignedAllocator>,
+    /// Reusable planned coalesced disk reads for the current query.
+    planned_reads: Vec<PlannedRead>,
+    /// Reusable flat list of probed cluster slices referenced by `planned_reads`.
+    planned_slices: Vec<ClusterSlice>,
+    /// Reusable scratch buffer for sorting probed clusters by `(blob_id, offset)`.
+    probe_entries: Vec<ProbeEntry>,
+    /// Reusable candidate `(id, score)` buffer — avoids per-query heap reallocation.
+    candidates: Vec<(u32, f32)>,
+    /// Per-query ID deduplication table used when closure replication is present.
+    seen: SeenIds,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -733,6 +880,21 @@ impl<T: VectorRepr> Searcher<T> {
         k: usize,
         params: &SearchParams,
     ) -> Result<(Vec<(u32, f32)>, SearchProfile)> {
+        let mut out = Vec::with_capacity(k);
+        let profile = self.search_profiled_into(query, k, params, &mut out)?;
+        Ok((out, profile))
+    }
+
+    /// Zero-allocation steady-state variant of [`search_profiled`](Self::search_profiled):
+    /// writes the sorted top-`k` `(id, score)` pairs into `out` (reusing its
+    /// capacity across calls) and returns the detailed [`SearchProfile`].
+    pub fn search_profiled_into(
+        &mut self,
+        query: &[T],
+        k: usize,
+        params: &SearchParams,
+        out: &mut Vec<(u32, f32)>,
+    ) -> Result<SearchProfile> {
         params.validate(self.layout.num_clusters())?;
         if k == 0 {
             return Err(GraphIvfError::invalid("k must be non-zero"));
@@ -779,91 +941,94 @@ impl<T: VectorRepr> Searcher<T> {
             .search(&self.runtime, &q_f32, l, &mut self.cids, &mut self.cdist)?;
         profile.centroid_search = centroid_search_start.elapsed();
 
-        // 2. Build a sector-aligned read window per non-empty probed cluster
-        //    and carve each a disjoint slice of one reusable aligned buffer.
-        let plan_io_start = Instant::now();
+        // 2. Plan direct reads across the probed clusters (4096-byte aligned
+        //    for local/NFS O_DIRECT, 4-byte aligned for Azure Blob Range GET),
+        //    coalescing adjacent lists within the same blob when their gap is
+        //    at most `params.coalesce_gap_bytes`.
+        let coalesce_start = Instant::now();
         let dim = self.dim;
-        self.windows.clear();
-        let mut total_len: usize = 0;
-        for &c in &self.cids[..n] {
-            let c = c as usize;
-            let window = storage::cluster_window(&self.layout, c);
-            if window.count == 0 {
-                continue;
+        let read_align = self.reader.read_align();
+        let max_coalesced_bytes = self.reader.max_coalesced_bytes();
+        let summary = storage::plan_reads_aligned(
+            &self.layout,
+            &self.cids[..n],
+            params.coalesce_gap_bytes,
+            read_align,
+            max_coalesced_bytes,
+            &mut self.planned_reads,
+            &mut self.planned_slices,
+            &mut self.probe_entries,
+        );
+        let plan_coalesce = coalesce_start.elapsed();
+
+        let total_candidates: usize = self.planned_slices.iter().map(|s| s.count).sum();
+        self.candidates.clear();
+        if self.candidates.capacity() < total_candidates {
+            self.candidates
+                .reserve(total_candidates - self.candidates.len());
+        }
+
+        // 3 & 4. Stream direct I/O reads through the sliding-window `io_uring`
+        //        pipeline and score each completed read immediately on CPU so
+        //        scoring overlaps with remaining SSD reads.
+        let planned_reads = &self.planned_reads;
+        let planned_slices = &self.planned_slices;
+        let candidates = &mut self.candidates;
+        let dedup = self.layout.has_duplicates();
+        let seen = &mut self.seen;
+        if dedup {
+            seen.reset(total_candidates);
+        }
+        let io_stats = self.reader.read_streaming(planned_reads, |read_idx, buf| {
+            let req = &planned_reads[read_idx];
+            let slices = &planned_slices[req.slice_start..req.slice_start + req.slice_count];
+            for slice in slices {
+                let (ids, vectors) = storage::parse_cluster_slice::<T>(buf, slice, dim);
+                for (vec, &id) in vectors.chunks_exact(dim).zip(ids.iter()) {
+                    if dedup && !seen.insert(id) {
+                        continue;
+                    }
+                    candidates.push((id, scorer.evaluate_similarity(vec)));
+                }
             }
-            total_len += window.aligned_len;
-            self.windows.push(window);
-        }
+        })?;
 
-        // Grow the reusable scratch buffer only when this query needs more space
-        // than any previous one; the steady state performs no allocation and no
-        // zeroing (the disk read overwrites every byte that is later parsed).
-        if self.scratch.len() < total_len {
-            self.scratch = Poly::<[u8], AlignedAllocator>::broadcast(
-                0u8,
-                total_len,
-                AlignedAllocator::A512,
-            )
-            .map_err(|e| GraphIvfError::invalid(format!("aligned allocation failed: {e:?}")))?;
-        }
+        profile.plan_coalesce = plan_coalesce;
+        profile.alloc_buf = io_stats.alloc_buf;
+        profile.plan_io = plan_coalesce + io_stats.alloc_buf;
 
-        // Carve one disjoint, 512-aligned sub-slice per window. The allocator
-        // aligns the base to 512 and every `aligned_len` is a multiple of 512,
-        // so each successive sub-slice start stays sector-aligned.
-        let mut reads = Vec::with_capacity(self.windows.len());
-        let mut rest: &mut [u8] = &mut self.scratch[..total_len];
-        for window in &self.windows {
-            let (head, tail) = rest.split_at_mut(window.aligned_len);
-            reads.push(AlignedRead::<u8, ListAlign>::new(
-                window.aligned_start,
-                head,
-            )?);
-            rest = tail;
-        }
-        profile.plan_io = plan_io_start.elapsed();
+        profile.io_submit = io_stats.io_submit;
+        profile.io_wait = io_stats.io_wait;
+        profile.io_complete = io_stats.io_complete;
+        profile.disk_read = io_stats.io_submit + io_stats.io_wait + io_stats.io_complete;
+        profile.io_wall = io_stats.io_wall;
+        profile.io_batches = io_stats.io_batches;
 
-        profile.bytes_read = total_len as u64;
-        profile.io_count = reads.len() as u64;
+        profile.bytes_read = io_stats.bytes_read;
+        profile.useful_bytes = summary.useful_bytes;
+        profile.gap_bytes = summary.gap_bytes;
+        profile.lists_read = summary.lists_read;
+        profile.io_count = self.planned_reads.len() as u64;
 
-        // 3. Issue all reads for this query as a single batch.
-        //    TODO(perf): dedupe overlapping 512-byte windows of adjacent
-        //    clusters that share a sector.
-        let disk_read_start = Instant::now();
-        self.reader.read(&mut reads)?;
-        profile.disk_read = disk_read_start.elapsed();
-        // Release the mutable borrows of `scratch` before scoring reads it.
-        drop(reads);
-
-        // 4. Exhaustively score the query against the fetched vectors. Both the
-        //    query and the stored corpus vectors are `T`; scoring runs directly
-        //    over `T` via the preprocessed `T::QueryDistance` with no decode.
-        //    TODO(perf): this scan is embarrassingly parallel across clusters.
-        let score_start = Instant::now();
-        let mut candidates: Vec<(u32, f32)> = Vec::new();
-        let mut offset = 0usize;
-        for window in &self.windows {
-            let buf = &self.scratch[offset..offset + window.aligned_len];
-            let (ids, vectors) = storage::parse_cluster::<T>(buf, window, dim);
-            for (vec, &id) in vectors.chunks_exact(dim).zip(ids.iter()) {
-                candidates.push((id, scorer.evaluate_similarity(vec)));
-            }
-            offset += window.aligned_len;
-        }
-        profile.score = score_start.elapsed();
+        profile.score = io_stats.score;
+        profile.candidates_scored = self.candidates.len() as u64;
 
         let topk_start = Instant::now();
         // All supported metrics use the "smaller is better" convention: L2 and
         // cosine are squared-L2, and the inner-product distance is negated. So
         // the best candidates are the ones with the smallest score.
-        if candidates.len() > k {
-            candidates.select_nth_unstable_by(k - 1, |a, b| a.1.total_cmp(&b.1));
-            candidates.truncate(k);
+        if self.candidates.len() > k {
+            self.candidates
+                .select_nth_unstable_by(k - 1, |a, b| a.1.total_cmp(&b.1));
+            self.candidates.truncate(k);
         }
-        candidates.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        self.candidates.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        out.clear();
+        out.extend_from_slice(&self.candidates);
         profile.topk = topk_start.elapsed();
 
         profile.total = total_start.elapsed();
-        Ok((candidates, profile))
+        Ok(profile)
     }
 }
 
