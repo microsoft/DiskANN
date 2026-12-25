@@ -127,6 +127,7 @@
 mod multi;
 mod quantizer;
 mod recompress;
+mod split;
 mod vectors;
 
 /////////////
@@ -138,6 +139,7 @@ pub use multi::{
 };
 pub use quantizer::{L2Loss, MinMaxQuantizer};
 pub use recompress::{RecompressError, Recompressor};
+pub use split::MinMax8Codec;
 pub(crate) use vectors::Coefficients;
 pub use vectors::{
     Data, DataMutRef, DataRef, DecompressError, FullQuery, FullQueryMeta, FullQueryMut,
