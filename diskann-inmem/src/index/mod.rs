@@ -627,6 +627,44 @@ where
 
         poll(fut)
     }
+
+    /// Run [`diskann::graph::search::filtered::PathSeer1`] and store the results in `output`.
+    pub fn pathseer1_filtered<O>(
+        &mut self,
+        params: diskann::graph::search::filtered::PathSeer1,
+        output: &mut O,
+    ) -> ANNResult<diskann::graph::algorithms::SearchStats>
+    where
+        O: diskann::graph::SearchOutputBuffer<M> + Send,
+    {
+        let fut = <_ as diskann::graph::search::FilteredSearch<u32>>::filtered_search(
+            params,
+            &mut self.accessor,
+            self.translate,
+            output,
+        );
+
+        poll(fut)
+    }
+
+    /// Run [`diskann::graph::search::filtered::PathSeer2`] and store the results in `output`.
+    pub fn pathseer2_filtered<O>(
+        &mut self,
+        params: diskann::graph::search::filtered::PathSeer2,
+        output: &mut O,
+    ) -> ANNResult<diskann::graph::algorithms::SearchStats>
+    where
+        O: diskann::graph::SearchOutputBuffer<M> + Send,
+    {
+        let fut = <_ as diskann::graph::search::FilteredSearch<u32>>::filtered_search(
+            params,
+            &mut self.accessor,
+            self.translate,
+            output,
+        );
+
+        poll(fut)
+    }
 }
 
 ///////////
