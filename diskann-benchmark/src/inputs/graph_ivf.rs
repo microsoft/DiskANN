@@ -224,6 +224,8 @@ pub(crate) struct GraphIvfStaticBuild {
     #[serde(default)]
     pub(crate) hbc: Option<HbcConfig>,
     #[serde(default)]
+    pub(crate) balanced_emeans: Option<BalancedEmeansConfig>,
+    #[serde(default)]
     pub(crate) closure: Option<ClosureConfig>,
     #[serde(default)]
     pub(crate) list_storage: ListStorageConfig,
@@ -242,6 +244,34 @@ pub(crate) struct HbcConfig {
     pub(crate) iters_per_level: usize,
     #[serde(default)]
     pub(crate) select_nearest_point: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct BalancedEmeansConfig {
+    pub(crate) epochs: usize,
+    pub(crate) batch_size: Option<usize>,
+    pub(crate) peak_step: Option<f64>,
+    pub(crate) bias_rate: f64,
+    pub(crate) min_size_ratio: f64,
+    pub(crate) max_size_ratio: f64,
+    pub(crate) ivf_clusters: Option<usize>,
+    pub(crate) ivf_probe: Option<usize>,
+}
+
+impl Default for BalancedEmeansConfig {
+    fn default() -> Self {
+        Self {
+            epochs: 15,
+            batch_size: None,
+            peak_step: None,
+            bias_rate: 0.02,
+            min_size_ratio: 1.0,
+            max_size_ratio: 1.0,
+            ivf_clusters: None,
+            ivf_probe: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -782,6 +812,43 @@ impl GraphIvfStaticBuild {
         if self.dim == 0 {
             anyhow::bail!("dim must be positive");
         }
+        if usize::from(self.precomputed_centroids.is_some())
+            + usize::from(self.hbc.is_some())
+            + usize::from(self.balanced_emeans.is_some())
+            > 1
+        {
+            anyhow::bail!("precomputed_centroids, hbc and balanced_emeans are mutually exclusive");
+        }
+        if let Some(cfg) = self.balanced_emeans {
+            if self.num_clusters == 0 || cfg.epochs == 0 || cfg.batch_size == Some(0) {
+                anyhow::bail!(
+                    "balanced_emeans requires positive num_clusters, epochs and batch_size"
+                );
+            }
+            if self.kmeans_iters != 0 {
+                anyhow::bail!("balanced_emeans requires kmeans_iters = 0");
+            }
+            if !cfg.bias_rate.is_finite() || cfg.bias_rate < 0.0 {
+                anyhow::bail!("balanced_emeans.bias_rate must be finite and non-negative");
+            }
+            if let Some(step) = cfg.peak_step {
+                if !step.is_finite() || step <= 0.0 || step > 1.0 {
+                    anyhow::bail!("balanced_emeans.peak_step must be in (0, 1]");
+                }
+            }
+            if !cfg.min_size_ratio.is_finite()
+                || cfg.min_size_ratio <= 0.0
+                || cfg.min_size_ratio > 1.0
+            {
+                anyhow::bail!("balanced_emeans.min_size_ratio must be in (0, 1]");
+            }
+            if !cfg.max_size_ratio.is_finite() || cfg.max_size_ratio < 1.0 {
+                anyhow::bail!("balanced_emeans.max_size_ratio must be finite and >= 1.0");
+            }
+            if cfg.ivf_clusters == Some(0) || cfg.ivf_probe == Some(0) {
+                anyhow::bail!("balanced_emeans ivf_clusters and ivf_probe must be positive");
+            }
+        }
         if let Some(path) = &self.precomputed_centroids {
             if !Path::new(path).is_file() {
                 anyhow::bail!("precomputed_centroids file {path} does not exist");
@@ -802,7 +869,7 @@ impl GraphIvfStaticBuild {
             if hbc.iters_per_level == 0 {
                 anyhow::bail!("hbc.iters_per_level must be positive");
             }
-        } else {
+        } else if self.balanced_emeans.is_none() {
             if self.num_clusters == 0 {
                 anyhow::bail!("num_clusters must be positive");
             }
@@ -1081,6 +1148,7 @@ impl Example for GraphIvfOperation {
             normalize_centroids: false,
             precomputed_centroids: None,
             hbc: None,
+            balanced_emeans: None,
             closure: None,
             list_storage: ListStorageConfig::SingleFile,
             save_path: "sample_graphivf_index".to_string(),
@@ -1175,6 +1243,25 @@ impl fmt::Display for GraphIvfStaticBuild {
         if let Some(hbc) = self.hbc {
             write_field!(f, "HBC Max Size", hbc.max_cluster_size)?;
             write_field!(f, "HBC Branching", hbc.branching_factor)?;
+        }
+        if let Some(cfg) = self.balanced_emeans {
+            write_field!(f, "Clustering", "e-means-balanced (ANN)")?;
+            write_field!(f, "E-means Epochs", cfg.epochs)?;
+            write_field!(f, "E-means Bias Rate", cfg.bias_rate)?;
+            if cfg.min_size_ratio < 1.0 || cfg.max_size_ratio > 1.0 {
+                write_field!(
+                    f,
+                    "E-means Band",
+                    format!("[{}, {}]", cfg.min_size_ratio, cfg.max_size_ratio)
+                )?;
+            }
+            if let Some(k_ivf) = cfg.ivf_clusters {
+                write_field!(
+                    f,
+                    "E-means IVF",
+                    format!("K={}, L={}", k_ivf, cfg.ivf_probe.unwrap_or(16))
+                )?;
+            }
         }
         if let Some(c) = self.closure {
             write_field!(f, "Replica Count", c.replica_count)?;
@@ -1346,6 +1433,42 @@ mod tests {
 
     fn parse_online(value: serde_json::Value) -> Result<GraphIvfSource, serde_json::Error> {
         serde_json::from_value(value)
+    }
+
+    #[test]
+    fn balanced_emeans_config_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        touch_corpus(dir.path());
+        let base = serde_json::json!({
+            "data_type": "float32", "data": "corpus.bin", "distance": "squared_l2",
+            "dim": 16, "num_clusters": 4, "num_threads": 1, "seed": 0,
+            "balanced_emeans": {}, "save_path": dir.path().join("idx")
+        });
+        let mut cfg: GraphIvfStaticBuild = serde_json::from_value(base.clone()).unwrap();
+        cfg.validate(&mut checker(dir.path())).unwrap();
+        for (key, value) in [
+            ("kmeans_iters", serde_json::json!(1)),
+            ("hbc", serde_json::json!({"max_cluster_size": 16})),
+            ("balanced_emeans", serde_json::json!({"batch_size": 0})),
+            ("balanced_emeans", serde_json::json!({"peak_step": 2.0})),
+            ("balanced_emeans", serde_json::json!({"bias_rate": -1.0})),
+            ("balanced_emeans", serde_json::json!({"epochs": 0})),
+            (
+                "balanced_emeans",
+                serde_json::json!({"min_size_ratio": 0.0}),
+            ),
+            (
+                "balanced_emeans",
+                serde_json::json!({"max_size_ratio": 0.5}),
+            ),
+            ("balanced_emeans", serde_json::json!({"ivf_clusters": 0})),
+            ("balanced_emeans", serde_json::json!({"ivf_probe": 0})),
+        ] {
+            let mut value_base = base.clone();
+            value_base[key] = value;
+            let mut cfg: GraphIvfStaticBuild = serde_json::from_value(value_base).unwrap();
+            assert!(cfg.validate(&mut checker(dir.path())).is_err(), "{key}");
+        }
     }
 
     /// Parse and validate, returning the online build on success.

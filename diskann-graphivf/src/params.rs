@@ -344,6 +344,116 @@ pub enum EmptyClusterPolicy {
 /// Default branching factor for [`HbcParams::branching_factor`].
 pub const DEFAULT_HBC_BRANCHING_FACTOR: usize = 2;
 
+/// ANN training recipe from e-means-balanced, Appendix B of arXiv:2611.09501.
+///
+/// Biases and the annealed capacity cap guide training, then are discarded for
+/// ordinary nearest-centroid assignment (Appendix B.5). Supports the size-band
+/// extension `[min_size_ratio, max_size_ratio]` (Appendix B.3) and two-level
+/// `e-means-ivf` training acceleration (`ivf_clusters` / `ivf_probe`, Appendix A
+/// & B.4).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BalancedEmeansParams {
+    /// Number of training epochs (Phase 1 main loop).
+    pub epochs: usize,
+    /// Override the paper's knee/8 batch law.
+    pub batch_size: Option<usize>,
+    /// Override the paper's peak centroid step law, in `(0, 1]`.
+    pub peak_step: Option<f64>,
+    /// Dual bias ascent rate `u` (scaled by running mean squared distance).
+    pub bias_rate: f64,
+    /// Lower cluster size band ratio `l` in `(0, 1]` (Appendix B.3).
+    pub min_size_ratio: f64,
+    /// Upper cluster size band ratio `h` in `[1, +inf)` (Appendix B.3).
+    pub max_size_ratio: f64,
+    /// Optional `e-means-ivf` meta-centroid count `K_IVF` (Appendix A & B.4).
+    /// `None` uses exact biased SGEMM.
+    pub ivf_clusters: Option<usize>,
+    /// Optional `e-means-ivf` lists probed per training point `L_IVF`.
+    /// Ignored when `ivf_clusters` is `None`; defaults to `16` when `Some`.
+    pub ivf_probe: Option<usize>,
+}
+
+impl Default for BalancedEmeansParams {
+    fn default() -> Self {
+        Self {
+            epochs: 15,
+            batch_size: None,
+            peak_step: None,
+            bias_rate: 0.02,
+            min_size_ratio: 1.0,
+            max_size_ratio: 1.0,
+            ivf_clusters: None,
+            ivf_probe: None,
+        }
+    }
+}
+
+impl BalancedEmeansParams {
+    /// Check the training recipe independently of corpus shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for zero epochs/batch size, an invalid peak step, a
+    /// negative/non-finite bias rate, an invalid size band, or zero IVF knobs.
+    pub fn validate(&self) -> crate::Result<()> {
+        use crate::GraphIvfError as E;
+        if self.epochs == 0 || self.batch_size == Some(0) {
+            return Err(E::invalid("e-means epochs and batch_size must be positive"));
+        }
+        if let Some(step) = self.peak_step {
+            if !step.is_finite() || step <= 0.0 || step > 1.0 {
+                return Err(E::invalid("e-means peak_step must be in (0, 1]"));
+            }
+        }
+        if !self.bias_rate.is_finite() || self.bias_rate < 0.0 {
+            return Err(E::invalid(
+                "e-means bias_rate must be finite and non-negative",
+            ));
+        }
+        if !self.min_size_ratio.is_finite()
+            || self.min_size_ratio <= 0.0
+            || self.min_size_ratio > 1.0
+        {
+            return Err(E::invalid("e-means min_size_ratio must be in (0, 1]"));
+        }
+        if !self.max_size_ratio.is_finite() || self.max_size_ratio < 1.0 {
+            return Err(E::invalid(
+                "e-means max_size_ratio must be finite and >= 1.0",
+            ));
+        }
+        if self.ivf_clusters == Some(0) || self.ivf_probe == Some(0) {
+            return Err(E::invalid(
+                "e-means ivf_clusters and ivf_probe must be positive",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn effective_batch_size(&self, n: usize, k: usize) -> usize {
+        self.batch_size
+            .unwrap_or_else(|| {
+                let law = 0.0044
+                    * (k as f64).powf(0.13)
+                    * (n as f64).powf(0.88)
+                    * (self.epochs as f64).powf(0.81);
+                2.0f64.powf(law.log2().round()) as usize
+            })
+            .clamp(1, n)
+    }
+
+    pub(crate) fn effective_step(&self, n: usize, k: usize, batch: usize) -> f64 {
+        self.peak_step.unwrap_or_else(|| {
+            (0.824
+                * (k as f64).powf(-0.46)
+                * (batch as f64).powf(0.90)
+                * (n as f64).powf(-0.45)
+                * (self.epochs as f64).powf(-0.11))
+            .min(1.0)
+        })
+    }
+}
+
 /// Default balanced Lloyd iterations per level for [`HbcParams::iters_per_level`].
 pub const DEFAULT_HBC_ITERS: usize = 10;
 

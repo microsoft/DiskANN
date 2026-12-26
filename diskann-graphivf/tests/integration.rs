@@ -7,8 +7,8 @@
 //! recall against brute-force ground truth for both supported metrics.
 
 use diskann_graphivf::{
-    AssignMethod, BuildParams, CentroidRouting, CentroidSearch, EmptyClusterPolicy, GraphIvfIndex,
-    GraphParams, Half, Metric, SearchParams, VectorRepr,
+    AssignMethod, BalancedEmeansParams, BuildParams, CentroidInit, CentroidRouting, CentroidSearch,
+    EmptyClusterPolicy, GraphIvfIndex, GraphParams, Half, Metric, SearchParams, VectorRepr,
 };
 use diskann_utils::views::Matrix;
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -98,6 +98,64 @@ fn build_params(metric: Metric) -> BuildParams {
         closure: None,
         list_storage: diskann_graphivf::ListStorage::SingleFile,
     }
+}
+
+#[test]
+fn balanced_emeans_build_reload_and_search() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let data = make_corpus(&mut rng);
+    let matrix = Matrix::try_from(data.clone().into_boxed_slice(), NUM_POINTS, DIM).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = build_params(Metric::L2);
+    params.kmeans_iters = 0;
+    for (tag, cfg) in [
+        (
+            "exact",
+            BalancedEmeansParams {
+                epochs: 5,
+                batch_size: Some(256),
+                ..Default::default()
+            },
+        ),
+        (
+            "ivf",
+            BalancedEmeansParams {
+                epochs: 5,
+                batch_size: Some(256),
+                ivf_clusters: Some(8),
+                ivf_probe: Some(4),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let prefix = dir.path().join(tag);
+        let (index, profile) = GraphIvfIndex::<f32>::build_seeded_profiled(
+            matrix.as_view(),
+            CentroidInit::BalancedEmeans(cfg),
+            &params,
+            &prefix,
+        )
+        .unwrap();
+        assert_eq!(index.total_entries(), NUM_POINTS as u64);
+        assert_eq!(index.num_clusters(), params.num_clusters);
+        assert!(!profile.kmeans.is_zero());
+        drop(index);
+        let index = GraphIvfIndex::<f32>::load(&prefix, 2, CentroidSearch::Exact).unwrap();
+        let mut searcher = index.searcher().unwrap();
+        let query = matrix.row(0);
+        let found = searcher
+            .search(query, 10, &SearchParams::new(params.num_clusters))
+            .unwrap();
+        assert_eq!(recall(&found, &brute_force(&data, query, 10, false)), 1.0);
+    }
+    params.kmeans_iters = 1;
+    assert!(GraphIvfIndex::<f32>::build_seeded_profiled(
+        matrix.as_view(),
+        CentroidInit::BalancedEmeans(BalancedEmeansParams::default()),
+        &params,
+        &dir.path().join("invalid"),
+    )
+    .is_err());
 }
 
 /// Encode an `f32` query into the stored element type `T`.

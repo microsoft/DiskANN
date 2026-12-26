@@ -51,6 +51,7 @@ mod azure_blob_io;
 mod blob_io;
 mod centroids;
 mod cluster;
+mod emeans;
 mod error;
 mod hbc;
 mod index;
@@ -70,10 +71,11 @@ pub use online::{
     SeedStrategy, SplitEvent,
 };
 pub use params::{
-    AssignMethod, BuildParams, CentroidRouting, CentroidSearch, ClosureParams, EmptyClusterPolicy,
-    GraphParams, HbcParams, ListStorage, Metric, OnlineCentroidRouting, OnlineParams, SearchParams,
-    DEFAULT_CENTROID_SEARCH_ALPHA, DEFAULT_COALESCE_GAP_BYTES, DEFAULT_HBC_BRANCHING_FACTOR,
-    DEFAULT_HBC_ITERS, DEFAULT_MAX_BLOB_BYTES, DEFAULT_RNG_FACTOR, MIN_CENTROID_SEARCH_L,
+    AssignMethod, BalancedEmeansParams, BuildParams, CentroidRouting, CentroidSearch,
+    ClosureParams, EmptyClusterPolicy, GraphParams, HbcParams, ListStorage, Metric,
+    OnlineCentroidRouting, OnlineParams, SearchParams, DEFAULT_CENTROID_SEARCH_ALPHA,
+    DEFAULT_COALESCE_GAP_BYTES, DEFAULT_HBC_BRANCHING_FACTOR, DEFAULT_HBC_ITERS,
+    DEFAULT_MAX_BLOB_BYTES, DEFAULT_RNG_FACTOR, MIN_CENTROID_SEARCH_L,
 };
 pub use profile::{BuildProfile, SearchProfile};
 pub use storage::{repack_index, repack_index_spatial};

@@ -8,9 +8,9 @@ use std::{fmt, path::Path, time::Instant};
 use diskann::utils::VectorRepr;
 use diskann_benchmark_runner::utils::MicroSeconds;
 use diskann_graphivf::{
-    AssignMethod, BuildParams, BuildProfile, CentroidInit, CentroidRouting, CentroidSearch,
-    ClosureParams, EmptyClusterPolicy, GraphIvfIndex, GraphParams, HbcParams, ListStorage,
-    Metric as GraphIvfMetric,
+    AssignMethod, BalancedEmeansParams, BuildParams, BuildProfile, CentroidInit, CentroidRouting,
+    CentroidSearch, ClosureParams, EmptyClusterPolicy, GraphIvfIndex, GraphParams, HbcParams,
+    ListStorage, Metric as GraphIvfMetric,
 };
 use diskann_utils::views::Matrix;
 use serde::{Deserialize, Serialize};
@@ -169,25 +169,28 @@ impl<T: GraphIvfElement> LoadedCorpus<T> {
         &self,
         precomputed: Option<&Path>,
         hbc: Option<HbcParams>,
+        balanced_emeans: Option<BalancedEmeansParams>,
         params: &BuildParams,
         prefix: &Path,
     ) -> anyhow::Result<(BuildProfile, usize, u64)> {
         let (index, profile) = match self {
             Self::Plain(corpus) => {
-                let seed = match (precomputed, hbc) {
-                    (Some(p), _) => CentroidInit::Precomputed { path: p },
-                    (None, Some(h)) => CentroidInit::Hbc(h),
-                    (None, None) => CentroidInit::Forgy {
+                let seed = match (precomputed, hbc, balanced_emeans) {
+                    (Some(p), _, _) => CentroidInit::Precomputed { path: p },
+                    (None, Some(h), _) => CentroidInit::Hbc(h),
+                    (None, None, Some(cfg)) => CentroidInit::BalancedEmeans(cfg),
+                    (None, None, None) => CentroidInit::Forgy {
                         samples: params.effective_sample_size(corpus.nrows()),
                     },
                 };
                 GraphIvfIndex::<T>::build_seeded_profiled(corpus.as_view(), seed, params, prefix)?
             }
             Self::Stored { corpus, .. } => {
-                let seed = match (precomputed, hbc) {
-                    (Some(p), _) => CentroidInit::Precomputed { path: p },
-                    (None, Some(h)) => CentroidInit::Hbc(h),
-                    (None, None) => CentroidInit::Forgy {
+                let seed = match (precomputed, hbc, balanced_emeans) {
+                    (Some(p), _, _) => CentroidInit::Precomputed { path: p },
+                    (None, Some(h), _) => CentroidInit::Hbc(h),
+                    (None, None, Some(cfg)) => CentroidInit::BalancedEmeans(cfg),
+                    (None, None, None) => CentroidInit::Forgy {
                         samples: params.effective_sample_size(corpus.nrows()),
                     },
                 };
@@ -284,11 +287,26 @@ where
 
     let precomputed = params.precomputed_centroids.as_deref().map(Path::new);
     let hbc = params.hbc.map(to_hbc);
+    let balanced_emeans = params.balanced_emeans.map(|cfg| BalancedEmeansParams {
+        epochs: cfg.epochs,
+        batch_size: cfg.batch_size,
+        peak_step: cfg.peak_step,
+        bias_rate: cfg.bias_rate,
+        min_size_ratio: cfg.min_size_ratio,
+        max_size_ratio: cfg.max_size_ratio,
+        ivf_clusters: cfg.ivf_clusters,
+        ivf_probe: cfg.ivf_probe,
+    });
     let save_prefix = Path::new(&params.save_path);
 
     let start = Instant::now();
-    let (profile, num_clusters, total_entries) =
-        corpus.build(precomputed, hbc, &build_params, save_prefix)?;
+    let (profile, num_clusters, total_entries) = corpus.build(
+        precomputed,
+        hbc,
+        balanced_emeans,
+        &build_params,
+        save_prefix,
+    )?;
     let build_time: MicroSeconds = start.elapsed().into();
 
     Ok(GraphIvfBuildStats {

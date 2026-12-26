@@ -27,10 +27,10 @@ use tokio::runtime::Runtime;
 use crate::{
     blob_io::{BlobReader, BlobStore},
     centroids::CentroidSource,
-    cluster, hbc,
+    cluster, emeans, hbc,
     params::{
-        AssignMethod, BuildParams, CentroidRouting, CentroidSearch, HbcParams, ListStorage, Metric,
-        SearchParams,
+        AssignMethod, BalancedEmeansParams, BuildParams, CentroidRouting, CentroidSearch,
+        HbcParams, ListStorage, Metric, SearchParams,
     },
     profile::{BuildProfile, SearchProfile},
     storage::{self, ClusterSlice, Layout, PlannedRead, ProbeEntry},
@@ -111,15 +111,17 @@ pub enum CentroidInit<'a> {
     },
     /// SPANN-style Hierarchical Balanced Clustering (HBC) in DFS leaf order.
     Hbc(HbcParams),
+    /// e-means-balanced ANN training over the full corpus. Biases are discarded
+    /// before indexing, and `kmeans_iters` must be zero to avoid undoing training.
+    BalancedEmeans(BalancedEmeansParams),
 }
 
 impl CentroidInit<'_> {
     /// Produce the centroids for `work` (the f32 corpus used for clustering),
     /// recording the sample/k-means timings into `profile`.
     ///
-    /// Every strategy finishes with [`refine_centroids`] (Lloyd iterations);
-    /// they differ only in how the initial centers and clustering data are
-    /// obtained.
+    /// e-means trains directly; the other strategies optionally finish with
+    /// [`refine_centroids`] (Lloyd iterations).
     fn centroids(
         self,
         work: MatrixView<'_, f32>,
@@ -130,6 +132,12 @@ impl CentroidInit<'_> {
         let dim = work.ncols();
         let num_clusters = params.num_clusters;
         match self {
+            CentroidInit::BalancedEmeans(cfg) => {
+                let start = Instant::now();
+                let centers = emeans::train(work, cfg, params, pool)?;
+                profile.kmeans = start.elapsed();
+                Ok(centers)
+            }
             // Cluster a corpus sample: draw `samples` rows (RNG seeded by
             // `params.seed`), take the first `num_clusters` as the initial
             // centers (Forgy initialization), and refine over the sample.
@@ -293,6 +301,18 @@ impl<T: VectorRepr> GraphIvfIndex<T> {
         let num_points = work.nrows();
         let dim = work.ncols();
         match seed {
+            CentroidInit::BalancedEmeans(cfg) => {
+                params.validate_common(num_points, dim)?;
+                cfg.validate()?;
+                if params.num_clusters == 0 || params.num_clusters > num_points {
+                    return Err(GraphIvfError::invalid(
+                        "e-means num_clusters must be in 1..=num_points",
+                    ));
+                }
+                if params.kmeans_iters != 0 {
+                    return Err(GraphIvfError::invalid("e-means requires kmeans_iters = 0"));
+                }
+            }
             CentroidInit::Hbc(hbc_params) => {
                 params.validate_common(num_points, dim)?;
                 hbc_params.validate()?;

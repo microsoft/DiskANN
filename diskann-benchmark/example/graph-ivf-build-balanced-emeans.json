@@ -1,0 +1,28 @@
+{
+    "search_directories": ["test_data/disk_index_search"],
+    "jobs": [{
+        "type": "graph-ivf",
+        "content": {
+            "source": {
+                "graph-ivf-source": "Static",
+                "data_type": "float32",
+                "data": "disk_index_siftsmall_learn_256pts_data.fbin",
+                "distance": "squared_l2",
+                "dim": 128,
+                "num_clusters": 16,
+                "balanced_emeans": {},
+                "num_threads": 1,
+                "seed": 0,
+                "save_path": "graphivf_siftsmall_balanced_emeans"
+            },
+            "search_phase": {
+                "queries": "disk_index_sample_query_10pts.fbin",
+                "groundtruth": "disk_index_10pts_idx_uint32_truth_search_res.bin",
+                "num_threads": 1,
+                "cluster_fractions": [0.0625, 0.125, 0.25, 0.5, 1.0],
+                "recall_at": 10,
+                "distance": "squared_l2"
+            }
+        }
+    }]
+}
