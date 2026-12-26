@@ -455,18 +455,18 @@ where
             self.index.local_counters(),
         )?;
 
-        let filter = self.evaluate(predicate);
+        let (filter, match_count) = self.evaluate(predicate);
         Ok(Filtered {
-            accessor: accessors::Filtered::new(search, filter),
+            accessor: accessors::Filtered::new(search, filter, match_count),
             translate: Translate(self.index.mapping()),
         })
     }
 
     /// Evaluate the `predicate` on all current external-ids.
     ///
-    /// Return a [`BitVector`] of length [`Index::id_limit`] with entries set to 1 if and
-    /// only if the associated external-id satisfies `predicate`.
-    fn evaluate<F>(&self, mut predicate: F) -> BitVector
+    /// Return a [`BitVector`] and matching count for all current external-ids satisfying
+    /// `predicate`.
+    fn evaluate<F>(&self, mut predicate: F) -> (BitVector, usize)
     where
         R: repr::Representation,
         F: FnMut(&M) -> bool,
@@ -474,6 +474,7 @@ where
         let mut bitvec = BitVector::new(repr::private::Representation::id_limit(
             &self.index.representation,
         ));
+        let mut match_count = 0;
 
         // We need to protect against the case where a predicate also tries to insert and
         // delete items, which would acquire the ID translation locks.
@@ -489,10 +490,11 @@ where
                 && predicate(&external)
             {
                 bitvec.set_true(internal);
+                match_count += 1;
             }
         }
 
-        bitvec
+        (bitvec, match_count)
     }
 }
 
@@ -605,6 +607,63 @@ where
         );
 
         poll_synchronous(fut)
+    }
+
+    /// Run [`diskann::graph::search::filtered::PathSeer`] and store the results in `output`.
+    pub fn pathseer_filtered<O>(
+        &mut self,
+        params: diskann::graph::search::filtered::PathSeer,
+        output: &mut O,
+    ) -> ANNResult<diskann::graph::algorithms::SearchStats>
+    where
+        O: diskann::graph::SearchOutputBuffer<M> + Send,
+    {
+        let fut = <_ as diskann::graph::search::FilteredSearch<u32>>::filtered_search(
+            params,
+            &mut self.accessor,
+            self.translate,
+            output,
+        );
+
+        poll(fut)
+    }
+
+    /// Run [`diskann::graph::search::filtered::PathSeer1`] and store the results in `output`.
+    pub fn pathseer1_filtered<O>(
+        &mut self,
+        params: diskann::graph::search::filtered::PathSeer1,
+        output: &mut O,
+    ) -> ANNResult<diskann::graph::algorithms::SearchStats>
+    where
+        O: diskann::graph::SearchOutputBuffer<M> + Send,
+    {
+        let fut = <_ as diskann::graph::search::FilteredSearch<u32>>::filtered_search(
+            params,
+            &mut self.accessor,
+            self.translate,
+            output,
+        );
+
+        poll(fut)
+    }
+
+    /// Run [`diskann::graph::search::filtered::PathSeer2`] and store the results in `output`.
+    pub fn pathseer2_filtered<O>(
+        &mut self,
+        params: diskann::graph::search::filtered::PathSeer2,
+        output: &mut O,
+    ) -> ANNResult<diskann::graph::algorithms::SearchStats>
+    where
+        O: diskann::graph::SearchOutputBuffer<M> + Send,
+    {
+        let fut = <_ as diskann::graph::search::FilteredSearch<u32>>::filtered_search(
+            params,
+            &mut self.accessor,
+            self.translate,
+            output,
+        );
+
+        poll(fut)
     }
 }
 
@@ -761,9 +820,10 @@ mod tests {
 
     use diskann::{
         graph::{
+            glue::FilteredAccessor as _,
             search::{
                 Knn,
-                filtered::{InlineFilterSearch, MultihopFilterSearch},
+                filtered::{InlineFilterSearch, MultihopFilterSearch, PathSeer},
             },
             test::synthetic::Grid,
         },
@@ -857,6 +917,10 @@ mod tests {
         let mut filtered = read
             .filtered(&[0.0, 0.0], |i| (*i / 10).is_multiple_of(2))
             .unwrap();
+        let expected_matches = (0..grid.num_points(size))
+            .filter(|i| ((10 * i + 1) / 10).is_multiple_of(2))
+            .count();
+        assert_eq!(filtered.accessor.match_count(), Some(expected_matches));
 
         {
             let mut neighbors = Vec::<Neighbor<u64>>::new();
@@ -870,6 +934,13 @@ mod tests {
             assert_eq!(neighbors[1].as_tuple(), (61, 2.0));
             assert_eq!(neighbors[2].as_tuple(), (21, 4.0)); // This can be swapped with 3
             assert_eq!(neighbors[3].as_tuple(), (101, 4.0));
+
+            neighbors.clear();
+            filtered
+                .pathseer_filtered(PathSeer::new(knn), &mut neighbors)
+                .unwrap();
+            assert!(!neighbors.is_empty());
+            assert!(neighbors.iter().all(|n| (*n.id() / 10).is_multiple_of(2)));
 
             // This is a bit sneaky.
             //
