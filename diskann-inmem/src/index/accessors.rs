@@ -266,11 +266,16 @@ impl glue::SearchAccessor for Search<'_> {
 pub(super) struct Filtered<'a> {
     search: Search<'a>,
     filter: BitVector,
+    match_count: usize,
 }
 
 impl<'a> Filtered<'a> {
-    pub(super) fn new(search: Search<'a>, filter: BitVector) -> Self {
-        Self { search, filter }
+    pub(super) fn new(search: Search<'a>, filter: BitVector, match_count: usize) -> Self {
+        Self {
+            search,
+            filter,
+            match_count,
+        }
     }
 
     pub(super) fn search(&mut self) -> &mut Search<'a> {
@@ -283,6 +288,10 @@ impl diskann::HasId for Filtered<'_> {
 }
 
 impl glue::FilteredAccessor for Filtered<'_> {
+    fn match_count(&self) -> Option<usize> {
+        Some(self.match_count)
+    }
+
     fn num_starting_points(
         &mut self,
     ) -> impl std::future::Future<Output = ANNResult<usize>> + Send {
