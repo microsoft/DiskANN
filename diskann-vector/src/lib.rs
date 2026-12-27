@@ -38,10 +38,7 @@ pub mod distance;
 pub mod norm;
 pub mod sparse;
 
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64",
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const CACHE_LINE_SIZE: usize = 64;
 
 /// Prefetch the cache line containing `ptr`.
@@ -49,7 +46,7 @@ const CACHE_LINE_SIZE: usize = 64;
 /// # Safety
 ///
 /// `ptr` must point to a byte within a live allocation.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub unsafe fn prefetch_cache_line(_ptr: *const i8) {
     #[cfg(not(miri))]
@@ -86,17 +83,11 @@ pub unsafe fn prefetch_cache_line(_ptr: *const i8) {
 /// # Safety
 ///
 /// `ptr` must point to a byte within a live allocation.
-#[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64",
-)))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 pub unsafe fn prefetch_cache_line(_ptr: *const i8) {}
 
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64",
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn prefetch_exactly<const N: usize>(ptr: *const i8) {
     for i in 0..N {
@@ -105,10 +96,7 @@ unsafe fn prefetch_exactly<const N: usize>(ptr: *const i8) {
     }
 }
 
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64",
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn prefetch_at_most<const N: usize>(ptr: *const i8, bytes: usize) {
     for i in 0..N {
@@ -123,10 +111,7 @@ unsafe fn prefetch_at_most<const N: usize>(ptr: *const i8, bytes: usize) {
 
 /// Prefetch the given vector in chunks of 64 bytes, which is a cache line size.
 /// Only the first `MAX_CACHE_LINES` chunks will be prefetched.
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64",
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 pub fn prefetch_hint_max<const MAX_CACHE_LINES: usize, T>(vec: &[T]) {
     let vecsize = std::mem::size_of_val(vec);
@@ -141,10 +126,7 @@ pub fn prefetch_hint_max<const MAX_CACHE_LINES: usize, T>(vec: &[T]) {
 
 /// Prefetch the given vector in chunks of 64 bytes, which is a cache line size.
 /// The entire vector will be prefetched.
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64",
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 pub fn prefetch_hint_all<T>(vec: &[T]) {
     let vecsize = std::mem::size_of_val(vec);
@@ -156,16 +138,10 @@ pub fn prefetch_hint_all<T>(vec: &[T]) {
     }
 }
 
-#[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64",
-)))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn prefetch_hint_max<const MAX_CACHE_LINES: usize, T>(_vec: &[T]) {}
 
-#[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64",
-)))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn prefetch_hint_all<T>(_vec: &[T]) {}
 
 #[cfg(test)]
