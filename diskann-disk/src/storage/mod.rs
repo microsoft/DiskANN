@@ -8,8 +8,6 @@
 //! This module contains storage utilities and types
 //! specific to disk index operations.
 
-pub mod disk_index_reader;
-
 mod disk_index_writer;
 pub use disk_index_writer::DiskIndexWriter;
 
