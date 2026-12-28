@@ -46,7 +46,7 @@ const CACHE_LINE_SIZE: usize = 64;
 /// # Safety
 ///
 /// `ptr` must point to a byte within a live allocation.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
 #[inline(always)]
 pub unsafe fn prefetch_cache_line(_ptr: *const i8) {
     #[cfg(not(miri))]
