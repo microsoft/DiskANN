@@ -96,7 +96,7 @@ pub trait RepresentationConfig {
     fn build(self, options: Options) -> ANNResult<Self::Representation>;
 }
 
-/// A hidden payload provided to [`RepresentationConfig`].
+/// Opaque options for [`RepresentationConfig`].
 #[derive(Debug)]
 pub struct Options {
     /// Request internal to external ID translation.
@@ -162,6 +162,19 @@ pub(crate) enum IdError {
 }
 
 diskann::convert_error!(IdError);
+
+// common errors for ID state.
+#[track_caller]
+#[cold]
+fn cannot_use_set_at_with_ids() -> diskann::ANNError {
+    diskann::ANNError::message("INTERNAL ERROR: cannot use `set_at` when ID translation is enabled")
+}
+
+#[track_caller]
+#[cold]
+fn cannot_use_set_without_ids() -> diskann::ANNError {
+    diskann::ANNError::message("INTERNAL ERROR: ID translation is not configured")
+}
 
 pub(crate) mod private {
     use super::*;

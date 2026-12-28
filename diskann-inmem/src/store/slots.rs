@@ -209,6 +209,13 @@ pub(crate) trait Slots: Debug + 'static {
     ///
     /// 2. All [`crate::epoch::ReadGuard`]s for this [`Slots`] that could have obtained a
     ///    reference while this slot was in the "published" state have been dropped.
+    ///
+    /// # Panics
+    ///
+    /// The authoritative tag for slot `i` is [`tag::Tag::OWNED`] for the duration of this
+    /// call. If this method panics, the slot is permanently leaked and its tag remains
+    /// `OWNED`. Implementations must remain memory safe in this case and must not treat
+    /// `OWNED` slots as initialized when cleaning up.
     unsafe fn reclaim(&self, i: u32, _: Lifecycle);
 }
 
@@ -351,7 +358,7 @@ where
         // Suppress drop.
         let mut me = ManuallyDrop::new(self);
 
-        // SAFETY: `TxStaged` is in the process of being dropped.
+        // SAFETY: `me` is never dropped, so the inner value is taken exactly once.
         unsafe { ManuallyDrop::take(&mut me.0) }
     }
 }
@@ -361,7 +368,7 @@ where
     T: Staged,
 {
     fn drop(&mut self) {
-        // SAFETY: `TxExclusive` is in the process of being dropped.
+        // SAFETY: `TxStaged` is in the process of being dropped.
         <_ as Staged>::abort(unsafe { ManuallyDrop::take(&mut self.0) }, Lifecycle::new())
     }
 }

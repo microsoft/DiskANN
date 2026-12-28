@@ -495,12 +495,10 @@ where
 {
     match exclusive {
         Some(ids) => {
-            ids.write(id)?;
+            ids.write(id).context("INTERNAL ERROR")?;
             Ok(())
         }
-        None => Err(ANNError::message(
-            "tried to write an ID when no ID slots were present",
-        )),
+        None => Err(repr::cannot_use_set_without_ids()),
     }
 }
 
@@ -726,16 +724,14 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, exclusive.data())?;
-        set_id(exclusive.data().2.as_mut(), id).context("INTERNAL ERROR")?;
+        set_id(exclusive.data().2.as_mut(), id)?;
 
         Ok(Guard::new(exclusive.stage_publish()))
     }
 
     fn set_at(&self, v: &[f32], id: u32) -> ANNResult<Guard<'_>> {
         if self.has_ids() {
-            return Err(ANNError::message(
-                "INTERNAL ERROR: cannot use `set_at` when ID translation is enabled",
-            ));
+            return Err(repr::cannot_use_set_at_with_ids());
         }
 
         // Easy check to reject invalid vectors before acquiring an epoch guard.
@@ -1670,6 +1666,67 @@ mod tests {
         assert_contains!(
             err.to_string(),
             "vector dim 3 does not match quantizer dim 2",
+        );
+    }
+
+    #[test]
+    fn test_set_without_ids() {
+        let start_points = rowmajor::Owned::from_element(1, 2, 0.0f32);
+        let quantized = Quantized::config(
+            Round::new(2, Metric::SquaredL2),
+            Capacity::new(1),
+            MaxDegree::new(0),
+            start_points,
+            Rerank::None,
+        )
+        .unwrap()
+        .build(repr::Options { ids: None })
+        .unwrap();
+
+        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 0usize).unwrap_err();
+        assert_contains!(err.to_string(), "ID translation is not configured");
+
+        // The only slot must have been released - otherwise this fails to allocate.
+        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 0usize).unwrap_err();
+        assert_contains!(err.to_string(), "ID translation is not configured");
+    }
+
+    #[test]
+    fn test_set_at_with_ids() {
+        let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
+
+        let err = repr::private::Insert::set_at(&quantized, &[1.0, 2.0], 0).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "cannot use `set_at` when ID translation is enabled"
+        );
+    }
+
+    #[test]
+    fn test_try_ids() {
+        use repr::private::Representation;
+
+        let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
+        assert!(quantized.try_ids::<usize>().is_ok());
+        assert_matches!(
+            quantized.try_ids::<u32>().err(),
+            Some(repr::IdError::WrongType)
+        );
+
+        let start_points = rowmajor::Owned::from_element(1, 2, 0.0f32);
+        let quantized = Quantized::config(
+            Round::new(2, Metric::SquaredL2),
+            Capacity::new(1),
+            MaxDegree::new(0),
+            start_points,
+            Rerank::None,
+        )
+        .unwrap()
+        .build(repr::Options { ids: None })
+        .unwrap();
+        assert_matches!(
+            quantized.try_ids::<usize>().err(),
+            Some(repr::IdError::NotConfigured)
         );
     }
 

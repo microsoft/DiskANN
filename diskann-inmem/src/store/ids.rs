@@ -401,9 +401,10 @@ impl<'a> Exclusive<'a> {
 
     /// Write `id` into the backing store.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `I` is not the correct id type or if an id has already been written.
+    /// Returns [`WriteError::IncorrectType`] if `I` is not the configured ID type, or
+    /// [`WriteError::AlreadyWritten`] if an ID has already been written.
     pub(crate) fn write<I>(&mut self, id: I) -> Result<(), WriteError>
     where
         I: 'static,
@@ -722,7 +723,6 @@ mod tests {
         let store = create_store::<PanicOnDrop>(IdLimit::new(10));
 
         for i in 0..4 {
-            println!("i = {}", i);
             let mut slot = store.slot(i).unwrap();
             slot.data()
                 .write(PanicOnDrop::new(armed.clone(), i))
@@ -758,10 +758,11 @@ mod tests {
         assert_eq!(
             store.tag_for(1),
             tag::Tag::RETIRING,
-            "remaining slots get leaked as well, but left as `RETIRING`"
+            "remaining slots stay queued in the drain and are left as `RETIRING`"
         );
 
-        // Dropping the rest shouldn't explode.
+        // Slot 1 is not leaked: it will either be reclaimed by a later drain or dropped by
+        // `Inner::drop`. Dropping the store here exercises the latter.
     }
 
     // Test that debug prints don't dump the entire container.
@@ -976,6 +977,48 @@ mod tests {
         for (slot, observations) in reads {
             let written = &writes[&slot];
             assert!(observations.is_subset(written));
+        }
+
+        let mut retired = 0;
+
+        // Now we retire everything that is still published, reclaim everything, and ensure
+        // that all slots are still reuseable.
+        {
+            let guard = store.write_guard().unwrap();
+            for id in 0..id_limit.value() {
+                match tag::Exhaustive::new(store.tag_for(id)) {
+                    tag::Exhaustive::Frozen | tag::Exhaustive::Available => { /* nothing to do */ }
+                    tag::Exhaustive::Retiring => {
+                        retired += 1;
+                    }
+                    tag::Exhaustive::Published => {
+                        store.retire(&guard, id.into_usize()).unwrap();
+                        retired += 1;
+                    }
+                    tag::Exhaustive::Owned => panic!("no tag should be left in the Owned state"),
+                    tag::Exhaustive::Invalid(code) => panic!("invalid tag: {}", code),
+                }
+            }
+        }
+
+        let mut reclaimed = 0;
+        for _ in 0..epoch::Registry::RECLAIM_DEPTH {
+            reclaimed += store.try_drain().expect("epoch advancement should succeed");
+        }
+
+        assert_eq!(reclaimed, retired);
+
+        // Make sure that all slots can be reused.
+        for id in 0..id_limit.value() {
+            match tag::Exhaustive::new(store.tag_for(id)) {
+                tag::Exhaustive::Frozen => {}
+                tag::Exhaustive::Available => {
+                    let mut exclusive = store.slot(id).unwrap();
+                    exclusive.data().write(Box::new(id as usize)).unwrap();
+                    exclusive.stage_publish().publish();
+                }
+                other => panic!("invalid state: {:?}", other),
+            }
         }
     }
 }

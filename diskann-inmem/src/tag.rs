@@ -75,9 +75,15 @@ use crate::num::IdLimit;
 ///   [`Registry::enqueue_retired`](super::epoch::Registry::enqueue_retired) for final
 ///   reclamation.
 ///
-/// * [`Tag::RETIRING`] -> [`Tag::AVAILABLE`]: May only be done if the corresponding slot is
-///   retrieved from a [`Drain`](super::epoch::Drain). Writes may occur to associated data
-///   and if so, this transition must be made with [`Ordering::Release`].
+/// * [`Tag::RETIRING`] -> [`Tag::OWNED`] -> [`Tag::AVAILABLE`]: May only be done if the
+///   corresponding slot is retrieved from a [`Drain`](super::epoch::Drain). The slot is
+///   marked `OWNED` while its associated data is reclaimed. Writes may occur to associated
+///   data and if so, the final transition to `AVAILABLE` must be made with
+///   [`Ordering::Release`].
+///
+///   If reclamation panics, the slot is permanently leaked in the `OWNED` state. Code that
+///   cleans up associated data based on tags (e.g., in `Drop`) must therefore never treat
+///   `OWNED` slots as initialized.
 ///
 /// # Reading
 ///

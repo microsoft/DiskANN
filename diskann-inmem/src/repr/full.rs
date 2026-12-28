@@ -515,7 +515,7 @@ where
         // Assign IDs.
         match &mut data.1 {
             Some(ids) => ids.write(id).context("INTERNAL ERROR")?,
-            None => return Err(ANNError::message("ID translation is not configured")),
+            None => return Err(repr::cannot_use_set_without_ids()),
         }
 
         let stage_publish = exclusive.stage_publish();
@@ -524,9 +524,7 @@ where
 
     fn set_at(&self, v: &[T], id: u32) -> ANNResult<Guard<'_>> {
         if self.has_ids() {
-            return Err(ANNError::message(
-                "INTERNAL ERROR: cannot use `set_at` when ID translation is enabled",
-            ));
+            return Err(repr::cannot_use_set_at_with_ids());
         }
 
         self.check_dim(v.len())?;
@@ -978,7 +976,7 @@ impl FullPrecision for i8 {}
 mod tests {
     use super::*;
 
-    use std::fmt::Display;
+    use std::{assert_matches, fmt::Display};
 
     use diskann::graph::test::synthetic::Grid;
     use diskann_utils::{assert_contains, lazy_format, views::rowmajor::MatrixMut};
@@ -1374,6 +1372,62 @@ mod tests {
                 format!("expected slice of length 2 - instead got {dim}"),
             );
         }
+    }
+
+    #[test]
+    fn test_set_without_ids() {
+        let start_points = rowmajor::Owned::from_element(1, 2, 0.0f32);
+        let full = Full::<f32>::config(
+            Capacity::new(1),
+            MaxDegree::new(0),
+            Metric::L2,
+            start_points,
+        )
+        .unwrap()
+        .build(repr::Options { ids: None })
+        .unwrap();
+
+        let err = repr::private::Insert::set(&full, &[1.0, 2.0], 0usize).unwrap_err();
+        assert_contains!(err.to_string(), "ID translation is not configured");
+
+        // The only slot must have been released - otherwise this fails to allocate.
+        let err = repr::private::Insert::set(&full, &[1.0, 2.0], 0usize).unwrap_err();
+        assert_contains!(err.to_string(), "ID translation is not configured");
+    }
+
+    #[test]
+    fn test_set_at_with_ids() {
+        let (full, _) = make_test_repr(Metric::L2);
+
+        let err = repr::private::Insert::set_at(&full, &[1.0, 2.0], 0).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "cannot use `set_at` when ID translation is enabled"
+        );
+    }
+
+    #[test]
+    fn test_try_ids() {
+        use repr::private::Representation;
+
+        let (full, _) = make_test_repr(Metric::L2);
+        assert!(full.try_ids::<usize>().is_ok());
+        assert_matches!(full.try_ids::<u32>().err(), Some(repr::IdError::WrongType));
+
+        let start_points = rowmajor::Owned::from_element(1, 2, 0.0f32);
+        let full = Full::<f32>::config(
+            Capacity::new(1),
+            MaxDegree::new(0),
+            Metric::L2,
+            start_points,
+        )
+        .unwrap()
+        .build(repr::Options { ids: None })
+        .unwrap();
+        assert_matches!(
+            full.try_ids::<usize>().err(),
+            Some(repr::IdError::NotConfigured)
+        );
     }
 
     #[test]

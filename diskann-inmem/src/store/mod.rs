@@ -745,6 +745,12 @@ where
     T: slots::Slots,
 {
     /// View the raw inner slot.
+    ///
+    /// FIXME: The returned [`slots::Exclusive`] (including any sub-handles for composite
+    /// slots) must not be moved out of, swapped, or replaced with the handle of another
+    /// slot, whether from this store or another one. Doing so can publish uninitialized
+    /// IDs, which is undefined behavior. No code in this crate does this today; it will be
+    /// enforced by the type system in the near future.
     pub(crate) fn data(&mut self) -> &mut T::Exclusive<'a> {
         &mut self.data
     }
