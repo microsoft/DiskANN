@@ -118,7 +118,8 @@ mod tests {
                 .data()
                 .as_mut_slice()
                 .copy_from_slice(bytemuck::bytes_of(&v));
-            exclusive.publish();
+
+            exclusive.stage_publish().publish();
         }
 
         // If we rerank - IDs should come out in reverse order.

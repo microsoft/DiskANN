@@ -497,7 +497,7 @@ where
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
-        Ok(Guard::new(slot))
+        Ok(Guard::new(slot.stage_publish()))
     }
 
     fn set_at(&self, v: &[T], id: u32) -> ANNResult<Guard<'_>> {
@@ -512,7 +512,7 @@ where
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
-        Ok(Guard::new(slot))
+        Ok(Guard::new(slot.stage_publish()))
     }
 
     fn prune_accessor(

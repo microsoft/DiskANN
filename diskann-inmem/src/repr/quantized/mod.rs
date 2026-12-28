@@ -21,7 +21,6 @@ use crate::{
     repr,
     store::{
         self, Store,
-        cons::{self, Cons},
         intrusive::{self, Intrusive},
         optional::Optional,
         simple::{self, Simple},
@@ -483,10 +482,12 @@ const DEFAULT_LOOKAHEAD: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 // Quantized //
 ///////////////
 
+type Exclusive<'a> = (intrusive::Exclusive<'a>, Option<simple::Exclusive<'a>>);
+
 /// A generic quantized data store.
 #[derive(Debug)]
 pub struct Quantized {
-    store: Store<Cons<Intrusive, Optional<Simple>>>,
+    store: Store<(Intrusive, Optional<Simple>)>,
     capacity: Capacity,
     start_point_ids: Range,
     quantizer: inner::Quantizer,
@@ -538,7 +539,7 @@ impl Quantized {
             )?,
         };
 
-        let slots = cons::Config::new(Intrusive::config(quantizer.bytes()), rerank_config);
+        let slots = (Intrusive::config(quantizer.bytes()), rerank_config);
 
         let store = Store::new(layout, store, slots)?;
         let this = Self {
@@ -579,16 +580,11 @@ impl Quantized {
         self.quantizer.dim()
     }
 
-    /// * Attempt to compress `v` into the [`cons::Exclusive::first`] position.
-    /// * If [`cons::Exclusive::second`] is occupied, use `self.reranker` to store data
-    ///   into that slot.
-    fn set(
-        &self,
-        v: &[f32],
-        slot: &mut cons::Exclusive<intrusive::Exclusive<'_>, Option<simple::Exclusive<'_>>>,
-    ) -> ANNResult<()> {
-        self.quantizer.quantize(slot.first().as_mut_slice(), v)?;
-        self.reranker.store(v, slot.second());
+    /// * Compress `v` into the intrusive slot (`slot.0`).
+    /// * If the rerank slot (`slot.1`) is present, use `self.reranker` to store `v` there.
+    fn set(&self, v: &[f32], slot: &mut Exclusive<'_>) -> ANNResult<()> {
+        self.quantizer.quantize(slot.0.as_mut_slice(), v)?;
+        self.reranker.store(v, &mut slot.1);
         Ok(())
     }
 
@@ -628,7 +624,7 @@ impl Quantized {
         let post_process = rerank_if_enabled
             .then(|| {
                 self.reranker
-                    .post_process(query, &guard, cons.second(), &counters)
+                    .post_process(query, &guard, &cons.1, &counters)
             })
             .flatten();
 
@@ -640,7 +636,7 @@ impl Quantized {
 
         let expand_beam =
             self.quantizer
-                .expand_beam(query, cons.first().reader(guard), self.lookahead, kind)?;
+                .expand_beam(query, cons.0.reader(guard), self.lookahead, kind)?;
 
         Ok(crate::index::accessors::Search::new(
             self.store.neighbors(),
@@ -661,7 +657,7 @@ repr::internal::macros::representation!(Quantized);
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Quantized`].
-    Cons<Intrusive, Optional<Simple>>
+    (Intrusive, Optional<Simple>)
 );
 
 impl<'a> repr::private::Search<'a, &'a [f32]> for Quantized {
@@ -701,7 +697,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, slot.data())?;
-        Ok(Guard::new(slot))
+        Ok(Guard::new(slot.stage_publish()))
     }
 
     fn set_at(&self, v: &[f32], id: u32) -> ANNResult<Guard<'_>> {
@@ -723,7 +719,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, slot.data())?;
-        Ok(Guard::new(slot))
+        Ok(Guard::new(slot.stage_publish()))
     }
 
     fn insert_search_accessor(
@@ -745,11 +741,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> crate::index::accessors::Prune<'a> {
-        let reader = self
-            .store
-            .slots()
-            .first()
-            .reader(guard.read_guard().share());
+        let reader = self.store.slots().0.reader(guard.read_guard().share());
 
         let prune = self.quantizer.prune(reader);
 
@@ -1203,7 +1195,7 @@ mod tests {
                 .unwrap();
             let reader = quantized
                 .store
-                .with_read_guard(|slots, guard| slots.first().reader(guard))
+                .with_read_guard(|slots, guard| slots.0.reader(guard))
                 .unwrap();
             for (id, point) in std::iter::zip(at, start_points.rows()) {
                 let mut expected = [0u8; 2];

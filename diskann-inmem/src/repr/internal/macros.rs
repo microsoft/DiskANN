@@ -63,11 +63,11 @@ macro_rules! set_guard {
         $(#[$doc])*
         #[derive(Debug)]
         pub(crate) struct Guard<'a> {
-            slot: $crate::store::Exclusive<'a, $slots>,
+            slot: $crate::store::StagedPublish<'a, $slots>,
         }
 
         impl<'a> Guard<'a> {
-            fn new(slot: $crate::store::Exclusive<'a, $slots>) -> Self {
+            fn new(slot: $crate::store::StagedPublish<'a, $slots>) -> Self {
                 Self { slot }
             }
         }

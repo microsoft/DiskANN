@@ -140,7 +140,9 @@ jobs:
         run: |
           cargo +"$MIRI_TOOLCHAIN" miri nextest run --locked --config "$RUST_CONFIG" \
               --package diskann-quantization \
-              --package diskann-utils
+              --package diskann-utils \
+              --package diskann-inmem \
+              --features quantization
 
       - name: PiPNN top-k group loads
         env:

@@ -585,6 +585,7 @@ mod tests {
     }
 
     // This spot-checks that YFCC loads correctly and checks a few hard-coded queries.
+    #[cfg(not(miri))]
     #[test]
     fn loads_yfcc_masks() {
         let root = diskann_utils::test_data_root().join("yfcc");

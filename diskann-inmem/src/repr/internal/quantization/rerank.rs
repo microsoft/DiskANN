@@ -327,7 +327,7 @@ mod tests {
 
                 reranker.store(std::slice::from_ref(&v), exclusive.data());
 
-                exclusive.publish();
+                exclusive.stage_publish().publish();
             }
 
             // Delete
