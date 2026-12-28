@@ -9,7 +9,11 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    collections::TryReserveError,
+    fmt::Debug,
 };
+
+use diskann::ANNResult;
 
 /// Allocations of at least this many bytes can be made to fail. A test uses rows at least this
 /// large, so that its smaller bookkeeping can't fail instead.
@@ -50,4 +54,15 @@ pub(crate) fn failing<T>(n: usize, f: impl FnOnce() -> T) -> (T, bool) {
     UNTIL_FAILURE.set(Some(n));
     let result = f();
     (result, UNTIL_FAILURE.take().is_none())
+}
+
+/// Check that `f` reports running out of memory if its large allocation number `n` fails.
+pub(crate) fn runs_out<T: Debug>(n: usize, f: impl FnOnce() -> ANNResult<T>) {
+    let (result, failed) = failing(n, f);
+    assert!(failed, "large allocation {n} was never made");
+    let err = result.unwrap_err();
+    assert!(
+        err.downcast_ref::<TryReserveError>().is_some(),
+        "{n}: {err}"
+    );
 }

@@ -148,23 +148,17 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
+    use crate::test::{kmeans, rows};
 
-    fn kmeans(k: usize, iterations: usize) -> KMeans {
-        KMeans::new(NonZeroUsize::new(k).unwrap(), iterations)
-    }
-
-    fn values(centers: &Centers) -> Vec<f32> {
-        centers.rows().flatten().copied().collect()
+    fn fit(k: usize, iterations: usize, data: &[f32], dim: usize) -> Result<Vec<f32>, KMeansError> {
+        let centers = kmeans(k, iterations).fit(rows(data, dim))?;
+        Ok(centers.rows().flatten().copied().collect())
     }
 
     #[test]
     fn zero_iterations_keep_the_first_rows() {
-        let data = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let rows = rowmajor::Ref::try_from_data(data.as_slice(), 3, 2).unwrap();
-        assert_eq!(
-            values(&kmeans(2, 0).fit(rows).unwrap()),
-            [1.0, 2.0, 3.0, 4.0]
-        );
+        let data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(fit(2, 0, &data, 2).unwrap(), data[..4]);
 
         let rows = rowmajor::Ref::<f32>::try_from_data(&[], 3, 0).unwrap();
         let centers = kmeans(2, 0).fit(rows).unwrap();
@@ -181,10 +175,8 @@ mod tests {
             .iter()
             .flat_map(|o| means.iter().flat_map(move |m| [m[0] + o[0], m[1] + o[1]]))
             .collect();
-        let rows = rowmajor::Ref::try_from_data(data.as_slice(), 12, 2).unwrap();
         for iterations in [1, 5] {
-            let centers = kmeans(3, iterations).fit(rows).unwrap();
-            assert_eq!(values(&centers), means.concat(), "iterations {iterations}");
+            assert_eq!(fit(3, iterations, &data, 2).unwrap(), means.concat());
         }
     }
 
@@ -198,34 +190,27 @@ mod tests {
             ([1e20, 1e20, 0.0], 0),
             ([limit, -limit, 0.0], 0),
         ] {
-            let rows = rowmajor::Ref::column_vector(&data);
             assert_matches!(
-                kmeans(2, 1).fit(rows),
+                fit(2, 1, &data, 1),
                 Err(KMeansError::NonFiniteDistance { row }) if row == bad,
                 "{data:?}"
             );
-            assert!(kmeans(2, 0).fit(rows).is_ok(), "{data:?}");
+            assert!(fit(2, 0, &data, 1).is_ok(), "{data:?}");
         }
 
         // Rows as large as the check allows.
         let data = [1.0, -1.0, 0.5].map(|x| x * (f32::MAX / 8.5).sqrt());
-        assert!(kmeans(2, 3)
-            .fit(rowmajor::Ref::column_vector(&data))
-            .is_ok());
+        assert!(fit(2, 3, &data, 1).is_ok());
     }
 
     #[test]
     fn too_few_rows_and_no_centers_are_rejected() {
-        let rows = rowmajor::Ref::try_from_data([0.0f32, 1.0, 2.0].as_slice(), 3, 1).unwrap();
-        assert_matches!(
-            kmeans(4, 1).fit(rows),
-            Err(KMeansError::TooFewRows { rows: 3, k: 4 })
-        );
-        let empty = rowmajor::Ref::<f32>::try_from_data(&[], 0, 1).unwrap();
-        assert_matches!(
-            kmeans(1, 1).fit(empty),
-            Err(KMeansError::TooFewRows { rows: 0, k: 1 })
-        );
+        for (data, k) in [(&[0.0, 1.0, 2.0][..], 4), (&[], 1)] {
+            assert_matches!(
+                fit(k, 1, data, 1),
+                Err(KMeansError::TooFewRows { rows, k: got }) if (rows, got) == (data.len(), k)
+            );
+        }
         assert!(Centers::new(rowmajor::Owned::from_element(0, 2, 0.0)).is_none());
     }
 }

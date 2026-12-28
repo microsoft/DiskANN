@@ -239,96 +239,103 @@ mod tests {
     use diskann_utils::views::rowmajor::Matrix;
 
     use super::*;
+    use crate::test::size;
 
     const LIST: ListId = ListId::new(1);
 
-    /// One empty list, `LIST`, of rows that hold two units.
-    fn one_list() -> Lists<u32, u32> {
+    /// The row that these tests store for `id`.
+    fn row(id: u32) -> [u32; 2] {
+        [10 * id, 10 * id + 1]
+    }
+
+    /// One list, `LIST`, that holds points `0..len`.
+    fn one_list(len: u32) -> Lists<u32, u32> {
         let mut lists = Lists::default();
-        lists.insert(LIST, NonZeroUsize::new(2).unwrap()).unwrap();
+        lists.insert(LIST, size(2)).unwrap();
+        push(&mut lists, len);
         lists
     }
 
-    #[test]
-    fn rows_stay_with_their_members() -> ANNResult<()> {
-        let mut lists = one_list();
+    fn push(lists: &mut Lists<u32, u32>, count: u32) {
         let list = lists.live_mut(LIST);
-        assert_eq!(list.push(1, &[10, 11]), 0);
-        assert_eq!(list.push(2, &[20, 21]), 1);
-        assert_eq!(list.push(3, &[30, 31]), 2);
+        for _ in 0..count {
+            let id = list.ids.len() as u32;
+            assert_eq!(list.push(id, &row(id)), id as usize);
+        }
+    }
 
-        // The last member and its row take the place of a removed member.
-        assert_eq!(list.swap_remove(1, 0), Some(3));
-        assert_eq!(list.ids(), [3, 2]);
-        let rows = list.as_matrix()?;
-        assert_eq!(rows.as_slice().as_ptr(), list.units.as_ptr());
-        assert_eq!(rows.rows().collect::<Vec<_>>(), [[30, 31], [20, 21]]);
-        assert_eq!(list.row(1), [20, 21]);
-
-        // Removing the last member moves nothing.
-        assert_eq!(list.swap_remove(2, 1), None);
-        assert_eq!(list.swap_remove(3, 0), None);
-        assert!(list.ids().is_empty() && list.as_matrix()?.nrows() == 0);
-        Ok(())
+    /// The room in `LIST`, in members, which its IDs and its units must agree on.
+    fn room(lists: &Lists<u32, u32>) -> usize {
+        let list = lists.live(LIST);
+        assert_eq!(list.units.capacity(), 2 * list.ids.capacity());
+        list.ids.capacity()
     }
 
     #[test]
-    fn a_full_list_grows_by_a_quarter_or_to_what_it_needs() -> Result<(), TryReserveError> {
-        let mut lists = one_list();
-        let capacity = |lists: &Lists<u32, u32>| {
-            let list = lists.live(LIST);
-            (list.ids.capacity(), list.units.capacity())
-        };
-
-        // An empty list takes exactly what it needs.
-        lists.reserve([(LIST, 8)])?;
-        assert_eq!(capacity(&lists), (8, 16));
+    fn rows_stay_with_their_members() {
+        let mut lists = one_list(3);
         let list = lists.live_mut(LIST);
-        for i in 0..8 {
-            list.push(i, &[i, i]);
+        for (id, offset, moved, left) in [
+            // The last member and its row take the place of a removed member.
+            (0, 0, Some(2), &[2, 1][..]),
+            // Removing the last member moves nothing.
+            (1, 1, None, &[2]),
+            (2, 0, None, &[]),
+        ] {
+            assert_eq!(list.swap_remove(id, offset), moved);
+            assert_eq!(list.ids(), left);
+            let rows = list.as_matrix().unwrap();
+            assert_eq!(rows.as_slice().as_ptr(), list.units.as_ptr());
+            assert_eq!(rows.nrows(), left.len());
+            for (offset, &id) in left.iter().enumerate() {
+                assert_eq!(rows.row(offset), row(id));
+                assert_eq!(list.row(offset), row(id));
+            }
         }
+    }
 
-        // A full list grows by a quarter, and room it already has needs no growth.
-        lists.reserve([(LIST, 1)])?;
-        assert_eq!(capacity(&lists), (10, 20));
-        lists.reserve([(LIST, 2)])?;
-        assert_eq!(capacity(&lists), (10, 20));
-
-        // A list that needs more than a quarter grows to exactly what it needs.
-        lists.reserve([(LIST, 5)])?;
-        assert_eq!(capacity(&lists), (13, 26));
-        Ok(())
+    #[test]
+    fn a_full_list_grows_by_a_quarter_or_to_what_it_needs() {
+        let mut lists = one_list(0);
+        for (arrivals, expected, pushed) in [
+            // An empty list takes exactly what it needs.
+            (8, 8, 8),
+            // A full list grows by a quarter, and room it already has needs no growth.
+            (1, 10, 0),
+            (2, 10, 0),
+            // A list that needs more than a quarter grows to exactly what it needs.
+            (5, 13, 0),
+        ] {
+            lists.reserve([(LIST, arrivals)]).unwrap();
+            assert_eq!(room(&lists), expected, "{arrivals} arrivals");
+            push(&mut lists, pushed);
+        }
     }
 
     #[test]
     fn a_list_at_most_half_full_is_trimmed_to_a_quarter_more_than_it_holds() {
-        let mut lists = one_list();
+        let mut lists = one_list(0);
         lists.reserve([(LIST, 16)]).unwrap();
-        let list = lists.live_mut(LIST);
-        for i in 0..9 {
-            list.push(i, &[i, i]);
-        }
+        push(&mut lists, 9);
 
-        for (len, ids, units) in [(9, 16, 32), (8, 10, 20), (5, 6, 12), (0, 0, 0)] {
+        for (len, expected) in [(9, 16), (8, 10), (5, 6), (0, 0)] {
             let list = lists.live_mut(LIST);
             while list.ids().len() > len {
                 let last = list.ids().len() - 1;
-                list.swap_remove(list.ids()[last], last);
+                list.swap_remove(last as u32, last);
             }
             lists.trim([LIST]);
 
-            let list = lists.live(LIST);
-            assert_eq!(list.ids.capacity(), ids, "{len} members");
-            assert_eq!(list.units.capacity(), units, "{len} members");
-            for (offset, &id) in list.ids().iter().enumerate() {
-                assert_eq!(list.row(offset), [id, id], "{len} members");
+            assert_eq!(room(&lists), expected, "{len} members");
+            for id in 0..len {
+                assert_eq!(lists.live(LIST).row(id), row(id as u32), "{len} members");
             }
         }
     }
 
     #[test]
     fn an_impossible_reservation_is_an_error() {
-        let mut lists = one_list();
+        let mut lists = one_list(0);
         assert!(lists.reserve([(LIST, usize::MAX / 2)]).is_err());
         assert!(lists.reserve([(LIST, 4)]).is_ok());
     }

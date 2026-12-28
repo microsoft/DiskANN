@@ -6,56 +6,50 @@
 //! Drives an index alongside the points it should hold, and checks its invariants after every
 //! step.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroUsize,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use diskann::ANNError;
 use diskann_utils::views::rowmajor::{self, Matrix};
-use rand::{rngs::StdRng, SeedableRng};
 
 use crate::{
     centroids::{Assign, Flat, Router},
     lists::{AssignList, Fit, Postings},
-    test::{self, point_ids, Element, Steps, TestId},
-    BatchError, Config, IVFIndex, InvalidBatch, KMeans, ListId, Parallelism,
+    test::{point_ids, stored_rows, widen, Element, Steps, TestId},
+    BatchError, Config, IVFIndex, InvalidBatch, ListId, Parallelism,
 };
 
 /// Every live list's centroid and members, comparable between runs.
 pub(crate) type Snapshot<I> = BTreeMap<ListId, (Vec<f32>, BTreeSet<I>)>;
 
-/// The cause of `result`, which must have left maintenance unfinished.
-fn unfinished(result: Result<(), BatchError>, ctx: &str) -> ANNError {
-    match result {
-        Err(BatchError::Unfinished(cause)) => cause,
-        other => panic!("{ctx}: expected unfinished maintenance, found {other:?}"),
-    }
+/// A batch for the index.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Batch<'a, E> {
+    /// Insert each row as the ID beside it.
+    Insert(&'a [u32], rowmajor::Ref<'a, E>),
+    /// Delete each ID.
+    Delete(&'a [u32]),
 }
 
 /// An index and the points it should hold, changed together and checked after every step.
 ///
 /// The checks hold for any configuration: a list is routable if and only if its posting list
 /// exists, a list's centroid never changes, every live point is in exactly one list and keeps
-/// its inserted row, and every deleted point is in none. Each insert and delete also checks the
-/// lists that it should have split or merged.
+/// its inserted row, and every deleted point is in none.
 pub(crate) struct Harness<L: Postings> {
     /// The index under test.
-    index: IVFIndex<L>,
+    pub(crate) index: IVFIndex<L>,
     /// Where every batch plans its maintenance.
     parallelism: Parallelism,
     /// The inserted row of each live point.
-    points: BTreeMap<L::Id, Vec<L::Element>>,
+    points: BTreeMap<L::Id, Vec<f32>>,
     /// Every point that is currently deleted.
     deleted: BTreeSet<L::Id>,
     /// The centroid of every list that has been live.
     centroids: BTreeMap<ListId, Vec<f32>>,
     /// The number of lists that inserts split.
-    splits: usize,
+    pub(crate) splits: usize,
     /// The number of lists that deletes merged away.
-    merges: usize,
-    /// The source of rows and choices.
-    rng: StdRng,
+    pub(crate) merges: usize,
     /// Numbers the steps in assertion messages.
     steps: Steps,
 }
@@ -68,317 +62,167 @@ where
     Flat: Assign<L::Element>,
 {
     /// An index over `lists` with one list per row of `seeds`, whose batches plan their
-    /// maintenance with `parallelism`. `ctx` names the configuration in every assertion message.
+    /// maintenance with `parallelism`. `ctx` names the run in every assertion message.
     pub(crate) fn new(
         config: Config,
         parallelism: Parallelism,
         lists: L,
         seeds: rowmajor::Ref<'_, f32>,
-        seed: u64,
-        ctx: &str,
+        ctx: String,
     ) -> Self {
         let centroids = Flat::new(lists.dim());
-        let index = IVFIndex::with_seeds(config, lists, centroids, seeds)
-            .unwrap_or_else(|err| panic!("{ctx}: {err}"));
         let mut harness = Self {
-            index,
+            index: IVFIndex::with_seeds(config, lists, centroids, seeds).expect(&ctx),
             parallelism,
             points: BTreeMap::new(),
             deleted: BTreeSet::new(),
             centroids: BTreeMap::new(),
             splits: 0,
             merges: 0,
-            rng: StdRng::seed_from_u64(seed),
-            steps: Steps::new(format!("{ctx} ({parallelism:?}, seed {seed:#x})")),
+            steps: Steps::new(ctx),
         };
         let ctx = harness.steps.begin(format_args!("seed"));
         harness.verify(&ctx);
         harness
     }
 
-    pub(crate) fn rng(&mut self) -> &mut StdRng {
-        &mut self.rng
-    }
-
-    /// How many lists inserts have split and deletes have merged away.
-    pub(crate) fn maintenance(&self) -> (usize, usize) {
-        (self.splits, self.merges)
-    }
-
     pub(crate) fn live_points(&self) -> Vec<u32> {
         self.points.keys().map(|id| id.number()).collect()
     }
 
-    /// The members of `list`, or `None` if it is not live.
-    pub(crate) fn members(&self, list: ListId) -> Option<BTreeSet<u32>> {
-        let members = self.index.lists.members(list)?;
-        Some(members.iter().map(|id| id.number()).collect())
-    }
+    /// Apply `batch`. Then check that each list it filled to the split threshold has split, that
+    /// each list it left below the merge threshold has merged, unless no list outside those could
+    /// take its points, and that no other list it touched is gone.
+    pub(crate) fn apply(&mut self, batch: Batch<'_, L::Element>) {
+        let ctx = self.steps.begin(format_args!("{batch:?}"));
 
-    pub(crate) fn centroid(&self, list: ListId) -> Option<&[f32]> {
-        self.index.centroids.get(list)
-    }
-
-    pub(crate) fn sample_rows(&mut self, count: usize) -> Vec<L::Element> {
-        let dim = self.dim();
-        test::sample_rows(&mut self.rng, count, dim)
-    }
-
-    /// Insert row `i` of `data` as `ids[i]`. Then check that each list the batch filled to the
-    /// split threshold has split.
-    pub(crate) fn insert(&mut self, ids: &[u32], data: &[L::Element]) {
-        let ctx = self.steps.begin(format_args!("insert {ids:?}"));
-        let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
-
-        // Routing the same batch again gives the same lists, so it predicts where the index puts
-        // each row.
+        // How many points each touched list holds once the batch is in.
         let mut sizes = BTreeMap::<ListId, usize>::new();
-        let routed = self
-            .index
-            .centroids
-            .assign(rows, Parallelism::Sequential)
-            .unwrap();
-        for list in routed {
-            *sizes.entry(list).or_insert_with(|| self.len(list)) += 1;
-        }
-        let threshold = self.index.config().split().threshold.get();
-
-        let ids: Vec<L::Id> = point_ids(ids);
-        self.index
-            .insert_batch(&ids, rows, self.parallelism)
-            .unwrap_or_else(|err| panic!("{ctx}: {}", ANNError::from(err)));
-        self.record_inserts(&ids, rows);
-        self.verify(&ctx);
-
-        for (list, len) in sizes {
-            if len >= threshold {
-                assert_eq!(
-                    self.centroid(list),
-                    None,
-                    "{ctx}: {list:?} reached {len} points but did not split"
-                );
-                self.splits += 1;
-            } else {
-                assert!(
-                    self.centroid(list).is_some(),
-                    "{ctx}: {list:?} split with only {len} points"
-                );
+        let size = |list| self.index.lists.members(list).map_or(0, <[_]>::len);
+        let (splits, merges) = match batch {
+            Batch::Insert(_, rows) => {
+                // Routing the rows again predicts where the index puts them.
+                let routed = self.index.centroids.assign(rows, Parallelism::Sequential);
+                for list in routed.expect(&ctx) {
+                    *sizes.entry(list).or_insert_with(|| size(list)) += 1;
+                }
+                let threshold = self.index.config().split().threshold.get();
+                sizes.retain(|_, len| *len >= threshold);
+                (sizes.len(), 0)
             }
-        }
-    }
-
-    /// Insert row `i` of `data` as `ids[i]`, and expect maintenance to fail. The batch stays
-    /// inserted and the invariants still hold.
-    pub(crate) fn insert_failing(&mut self, ids: &[u32], data: &[L::Element]) -> ANNError {
-        let ctx = self.steps.begin(format_args!("failing insert of {ids:?}"));
-        let rows = rowmajor::Ref::try_from_data(data, ids.len(), self.dim()).unwrap();
-        let ids: Vec<L::Id> = point_ids(ids);
-        let err = unfinished(self.index.insert_batch(&ids, rows, self.parallelism), &ctx);
-        self.record_inserts(&ids, rows);
-        self.verify(&ctx);
-        err
-    }
-
-    /// Attempt an insert that the index must reject. Check that it changed nothing, and return why
-    /// it was rejected.
-    pub(crate) fn insert_rejected(
-        &mut self,
-        ids: &[u32],
-        rows: rowmajor::Ref<'_, L::Element>,
-    ) -> InvalidBatch<L::Id> {
-        self.rejected(&format!("insert of {ids:?}"), |index, parallelism| {
-            index.insert_batch(&point_ids(ids), rows, parallelism)
-        })
-    }
-
-    /// Delete `ids`. Then check that each list the batch left below the merge threshold has
-    /// merged, unless no list outside those could take its points.
-    pub(crate) fn delete(&mut self, ids: &[u32]) {
-        let ctx = self.steps.begin(format_args!("delete {ids:?}"));
-        let ids: Vec<L::Id> = point_ids(ids);
-
-        let mut sizes = BTreeMap::<ListId, usize>::new();
-        for &id in ids.iter().collect::<BTreeSet<_>>() {
-            let list = self.index.lists.list_of(id).unwrap();
-            *sizes.entry(list).or_insert_with(|| self.len(list)) -= 1;
-        }
-        let merge = *self.index.config().merge();
-        let (underfull, full): (Vec<_>, Vec<_>) = sizes
-            .into_iter()
-            .partition(|&(_, len)| len < merge.threshold.get());
-        let live = self.index.centroids.iter_live().len();
-        let merges = live > underfull.len();
-
-        self.index
-            .delete_batch(&ids, self.parallelism)
-            .unwrap_or_else(|err| panic!("{ctx}: {}", ANNError::from(err)));
-        self.record_deletes(ids);
-        self.verify(&ctx);
-
-        for (list, len) in underfull {
-            assert_eq!(
-                self.centroid(list).is_none(),
-                merges,
-                "{ctx}: {list:?} has {len} points, so it merges if any other list can take them"
-            );
-            self.merges += usize::from(merges);
-        }
-        for (list, len) in full {
-            assert!(
-                self.centroid(list).is_some(),
-                "{ctx}: {list:?} merged with {len} points"
-            );
-        }
-    }
-
-    /// Delete `ids`, and expect maintenance to fail. The points stay deleted and the invariants
-    /// still hold.
-    pub(crate) fn delete_failing(&mut self, ids: &[u32]) -> ANNError {
-        let ctx = self.steps.begin(format_args!("failing delete of {ids:?}"));
-        let ids: Vec<L::Id> = point_ids(ids);
-        let err = unfinished(self.index.delete_batch(&ids, self.parallelism), &ctx);
-        self.record_deletes(ids);
-        self.verify(&ctx);
-        err
-    }
-
-    /// Attempt a delete that the index must reject. Check that it changed nothing, and return why
-    /// it was rejected.
-    pub(crate) fn delete_rejected(&mut self, ids: &[u32]) -> InvalidBatch<L::Id> {
-        self.rejected(&format!("delete of {ids:?}"), |index, parallelism| {
-            index.delete_batch(&point_ids(ids), parallelism)
-        })
-    }
-
-    /// Attempt a batch that the index must reject. Check that it changed nothing, and return why it
-    /// was rejected.
-    fn rejected(
-        &mut self,
-        call: &str,
-        attempt: impl FnOnce(&mut IVFIndex<L>, Parallelism) -> Result<(), BatchError>,
-    ) -> InvalidBatch<L::Id> {
-        let ctx = self.steps.begin(format_args!("rejected {call}"));
-        let before = self.snapshot();
-        let cause = match attempt(&mut self.index, self.parallelism) {
-            Err(BatchError::Rejected(cause)) => cause,
-            other => panic!("{ctx}: expected a rejected batch, found {other:?}"),
+            Batch::Delete(ids) => {
+                for id in point_ids(ids).into_iter().collect::<BTreeSet<_>>() {
+                    let list = self.index.lists.list_of(id).expect(&ctx);
+                    *sizes.entry(list).or_insert_with(|| size(list)) -= 1;
+                }
+                let threshold = self.index.config().merge().threshold.get();
+                sizes.retain(|_, len| *len < threshold);
+                if sizes.len() == self.index.centroids.iter_live().len() {
+                    sizes.clear();
+                }
+                (0, sizes.len())
+            }
         };
-        assert_eq!(
-            self.snapshot(),
-            before,
-            "{ctx}: the rejected batch changed the index"
-        );
-        self.verify(&ctx);
-        cause
-            .downcast()
-            .unwrap_or_else(|cause| panic!("{ctx}: rejected by {cause}"))
+        self.splits += splits;
+        self.merges += merges;
+
+        let before = self.snapshot();
+        self.submit(batch, &ctx).expect(&ctx);
+        let after = self.snapshot();
+        let gone: BTreeSet<_> = before.keys().filter(|&l| !after.contains_key(l)).collect();
+        assert_eq!(gone, sizes.keys().collect(), "{ctx}: split or merged");
+    }
+
+    /// Apply `batch`, and return why its maintenance failed, as it must. The points still change
+    /// and the invariants still hold.
+    pub(crate) fn fail(&mut self, batch: Batch<'_, L::Element>) -> ANNError {
+        let ctx = self.steps.begin(format_args!("failing {batch:?}"));
+        match self.submit(batch, &ctx) {
+            Err(BatchError::Unfinished(cause)) => cause,
+            other => panic!("{ctx}: expected unfinished maintenance, found {other:?}"),
+        }
+    }
+
+    /// Attempt `batch`, and return why it was rejected, as it must be. Nothing changes.
+    pub(crate) fn reject(&mut self, batch: Batch<'_, L::Element>) -> InvalidBatch<L::Id> {
+        let ctx = self.steps.begin(format_args!("rejected {batch:?}"));
+        let before = self.snapshot();
+        let result = self.submit(batch, &ctx);
+        assert_eq!(self.snapshot(), before, "{ctx}: the index changed");
+        match result {
+            Err(BatchError::Rejected(cause)) => cause.downcast().expect(&ctx),
+            other => panic!("{ctx}: expected a rejected batch, found {other:?}"),
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot<L::Id> {
-        self.index
-            .centroids
-            .iter_live()
-            .map(|(list, centroid)| {
-                let members = self.index.lists.members(list).unwrap_or_default();
-                (list, (centroid.to_vec(), members.iter().copied().collect()))
-            })
-            .collect()
+        let live = self.index.centroids.iter_live();
+        live.map(|(list, centroid)| {
+            let members = self.index.lists.members(list).unwrap_or_default();
+            (list, (centroid.to_vec(), members.iter().copied().collect()))
+        })
+        .collect()
     }
 
-    fn record_inserts(&mut self, ids: &[L::Id], rows: rowmajor::Ref<'_, L::Element>) {
-        for (&id, row) in ids.iter().zip(rows.rows()) {
-            self.points.insert(id, row.to_vec());
-            self.deleted.remove(&id);
+    /// Submit `batch`, record its points unless it was rejected, and check the invariants.
+    fn submit(&mut self, batch: Batch<'_, L::Element>, ctx: &str) -> Result<(), BatchError> {
+        let result = match batch {
+            Batch::Insert(ids, rows) => {
+                self.index
+                    .insert_batch(&point_ids(ids), rows, self.parallelism)
+            }
+            Batch::Delete(ids) => self.index.delete_batch(&point_ids(ids), self.parallelism),
+        };
+        if !matches!(result, Err(BatchError::Rejected(_))) {
+            match batch {
+                Batch::Insert(ids, rows) => {
+                    for (id, row) in point_ids(ids).into_iter().zip(rows.rows()) {
+                        self.points.insert(id, widen(row));
+                        self.deleted.remove(&id);
+                    }
+                }
+                Batch::Delete(ids) => {
+                    for id in point_ids(ids) {
+                        self.points.remove(&id);
+                        self.deleted.insert(id);
+                    }
+                }
+            }
         }
-    }
-
-    fn record_deletes(&mut self, ids: Vec<L::Id>) {
-        for id in ids {
-            self.points.remove(&id);
-            self.deleted.insert(id);
-        }
-    }
-
-    fn dim(&self) -> usize {
-        self.index.lists.dim().get()
-    }
-
-    fn len(&self, list: ListId) -> usize {
-        self.index.lists.members(list).map_or(0, <[_]>::len)
+        self.verify(ctx);
+        result
     }
 
     /// Check the invariants listed on [`Harness`].
     fn verify(&mut self, ctx: &str) {
         let lists = &self.index.lists;
-        let live: BTreeMap<ListId, Vec<f32>> = self
-            .index
-            .centroids
-            .iter_live()
-            .map(|(list, centroid)| (list, centroid.to_vec()))
-            .collect();
-
-        for (&list, centroid) in &live {
-            assert!(
-                lists.members(list).is_some(),
-                "{ctx}: {list:?} is routable but has no posting list"
-            );
+        let live = self.snapshot();
+        for (&list, (centroid, _)) in &live {
+            assert!(lists.members(list).is_some(), "{ctx}: {list:?} has no list");
             let first = self
                 .centroids
                 .entry(list)
                 .or_insert_with(|| centroid.clone());
             assert_eq!(first, centroid, "{ctx}: the centroid of {list:?} changed");
         }
-        for &list in self
-            .centroids
-            .keys()
-            .filter(|list| !live.contains_key(list))
-        {
-            assert_eq!(
-                lists.members(list),
-                None,
-                "{ctx}: retired {list:?} still has a posting list"
-            );
+        for &list in self.centroids.keys() {
+            let kept = live.contains_key(&list) || lists.members(list).is_none();
+            assert!(kept, "{ctx}: retired {list:?} still has a posting list");
         }
 
-        let mut found = BTreeSet::new();
+        let mut found = Vec::new();
         for &list in live.keys() {
             let members = lists.members(list).unwrap_or_default();
-            for &id in members {
-                assert!(found.insert(id), "{ctx}: {list:?} repeats member {id:?}");
+            for (&id, row) in members.iter().zip(stored_rows(lists, list)) {
                 assert_eq!(lists.list_of(id), Some(list), "{ctx}: list of {id:?}");
+                found.push((id, row));
             }
-            self.verify_rows(list, members, ctx);
         }
-        let expected: BTreeSet<L::Id> = self.points.keys().copied().collect();
-        assert_eq!(found, expected, "{ctx}: live points in lists");
+        found.sort_by_key(|&(id, _)| id);
+        let expected: Vec<_> = self.points.clone().into_iter().collect();
+        assert_eq!(found, expected, "{ctx}: live points and their rows");
         for &id in &self.deleted {
             assert_eq!(lists.list_of(id), None, "{ctx}: {id:?} should be deleted");
         }
-    }
-
-    /// Check that `list` holds its members' inserted rows. Fitting one center per member with no
-    /// iterations returns the members' rows, in member order.
-    fn verify_rows(&self, list: ListId, members: &[L::Id], ctx: &str) {
-        let Some(k) = NonZeroUsize::new(members.len()) else {
-            return;
-        };
-        let expected: Vec<Vec<f32>> = members
-            .iter()
-            .map(|id| {
-                let row = self
-                    .points
-                    .get(id)
-                    .unwrap_or_else(|| panic!("{ctx}: {id:?} in {list:?} is not live"));
-                row.iter().map(|&x| x.widen()).collect()
-            })
-            .collect();
-
-        let centers = self
-            .index
-            .lists
-            .fit(list, &KMeans::new(k, 0))
-            .unwrap_or_else(|err| panic!("{ctx}: reading {list:?} failed: {err}"));
-        let rows: Vec<Vec<f32>> = centers.rows().map(<[f32]>::to_vec).collect();
-        assert_eq!(rows, expected, "{ctx}: rows of {list:?}");
     }
 }

@@ -280,36 +280,31 @@ impl<L: Postings, C: Router> IVFIndex<L, C> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     use super::*;
     use crate::{
-        clustering::KMeans,
         lists::{Packed, Plain},
+        test::{kmeans, size, with_lists},
         Parallelism,
     };
+
+    fn packed() -> Packed<Plain<f32>> {
+        Packed::new(Plain::new(size(1)))
+    }
 
     /// Points nearest their own list stay without a move, so no planned group targets it.
     #[test]
     fn planned_moves_leave_out_the_list_itself() -> ANNResult<()> {
-        let one = NonZeroUsize::MIN;
-        let kmeans = KMeans::new(NonZeroUsize::new(2).unwrap(), 1);
-        let mut index = IVFIndex::with_seeds(
-            config::Builder::new(8, kmeans, None, 1, 1).build()?,
-            Packed::new(Plain::<f32>::new(one)),
-            Flat::new(one),
-            rowmajor::Ref::column_vector(&[0.0, 10.0]),
-        )?;
-        let ids = [1u32, 2];
+        let config = config::Builder::new(8, kmeans(2, 1), None, 1, 1).build()?;
+        let seeds = rowmajor::Ref::column_vector(&[0.0, 10.0]);
+        let mut index = IVFIndex::with_seeds(config, packed(), Flat::new(size(1)), seeds)?;
         let rows = rowmajor::Ref::column_vector(&[1.0, 2.0]);
-        index.insert_batch(&ids, rows, Parallelism::Sequential)?;
+        index.insert_batch(&[1, 2], rows, Parallelism::Sequential)?;
 
         let [own, other] = [0, 1].map(ListId::new);
-        let candidates = Candidates {
+        let groups = index.plan_moves(&Candidates {
             list: own,
             destinations: vec![own, other],
-        };
-        let groups = index.plan_moves(&candidates)?;
+        })?;
         let planned: Vec<_> = groups.iter().map(|g| (g.to, g.points.len())).collect();
         assert_eq!(planned, [(other, 0)]);
         Ok(())
@@ -317,49 +312,34 @@ mod tests {
 
     #[test]
     fn seeds_must_fit_empty_lists_and_an_empty_router() {
-        type Index = IVFIndex<Packed<Plain<f32>>>;
+        let flat = |dim| Flat::new(size(dim));
+        let mut busy_router = flat(1);
+        busy_router.add(&[0.0]).unwrap().publish();
+        let busy_lists = with_lists(packed(), &[ListId::new(0)]);
 
-        let one = NonZeroUsize::MIN;
-        let two = NonZeroUsize::new(2).unwrap();
-        let packed = || Packed::new(Plain::new(one));
-        let config = config::Builder::new(4, KMeans::new(two, 1), Some(1), 1, 1)
-            .build()
-            .unwrap();
-        let error = |result: ANNResult<Index>| result.unwrap_err().downcast::<SeedError>().unwrap();
-        let seeds = rowmajor::Ref::column_vector(&[1.0]);
+        let one = rowmajor::Ref::column_vector(&[1.0]);
+        let none = rowmajor::Ref::try_from_data(&[], 0, 1).unwrap();
+        let wide = rowmajor::Ref::row_vector(&[0.0, 0.0]);
+        let mismatch = DimensionMismatch {
+            expected: 1,
+            actual: 2,
+        };
 
-        let mut busy = Flat::new(one);
-        busy.add(&[0.0]).unwrap().publish();
-        let result = Index::with_seeds(config, packed(), busy, seeds);
-        assert_eq!(error(result), SeedError::RouterNotEmpty);
-
-        let mut busy = packed();
-        busy.create_list(ListId::new(0)).unwrap();
-        let result = Index::with_seeds(config, busy, Flat::new(one), seeds);
-        assert_eq!(error(result), SeedError::ListsNotEmpty);
-
-        let none = rowmajor::Ref::<f32>::try_from_data(&[], 0, 1).unwrap();
-        let result = Index::with_seeds(config, packed(), Flat::new(one), none);
-        assert_eq!(error(result), SeedError::NoSeeds);
-
-        let wide = rowmajor::Ref::row_vector(&[0.0f32, 0.0]);
-        let result = Index::with_seeds(config, packed(), Flat::new(two), wide);
-        assert_eq!(
-            error(result),
-            SeedError::DimensionMismatch(DimensionMismatch {
-                expected: 1,
-                actual: 2
-            })
-        );
-
-        let wide = Flat::new(two);
-        let result = Index::with_seeds(config, packed(), wide, seeds);
-        assert_eq!(
-            error(result),
-            SeedError::RouterDimensionMismatch(DimensionMismatch {
-                expected: 1,
-                actual: 2
-            })
-        );
+        for (lists, router, seeds, expected) in [
+            (packed(), busy_router, one, SeedError::RouterNotEmpty),
+            (busy_lists, flat(1), one, SeedError::ListsNotEmpty),
+            (packed(), flat(1), none, SeedError::NoSeeds),
+            (packed(), flat(2), wide, mismatch.into()),
+            (
+                packed(),
+                flat(2),
+                one,
+                SeedError::RouterDimensionMismatch(mismatch),
+            ),
+        ] {
+            let config = config::Builder::new(4, kmeans(2, 1), Some(1), 1, 1);
+            let result = IVFIndex::with_seeds(config.build().unwrap(), lists, router, seeds);
+            assert_eq!(result.unwrap_err().downcast_ref(), Some(&expected));
+        }
     }
 }

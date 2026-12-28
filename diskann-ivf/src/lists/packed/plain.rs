@@ -87,78 +87,60 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     use half::f16;
-    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use rand::{rngs::StdRng, SeedableRng};
 
     use super::*;
-    use crate::lists::{Postings, RoutedBatch};
+    use crate::{
+        lists::{Postings, RoutedBatch},
+        test::{centers, nearest, rows, size, small_integers, with_lists},
+    };
 
     const LIST: ListId = ListId::new(0);
+
+    /// `LIST`, holding row `i` of `data` as `ids[i]`.
+    fn one_list<T: AsF32 + Default>(ids: &[u32], data: &[T], dim: usize) -> Packed<Plain<T>> {
+        let mut lists = with_lists(Packed::new(Plain::new(size(dim))), &[LIST]);
+        let to = vec![LIST; ids.len()];
+        let batch = RoutedBatch::new(ids, rows(data, dim), &to);
+        lists.insert(&batch).unwrap();
+        lists
+    }
 
     /// Small-integer coordinates make every score exact and ties common, so assignment must
     /// agree with direct squared distances, and the first of equally near centers must win.
     #[test]
-    fn members_join_the_first_of_their_nearest_centers() -> ANNResult<()> {
-        let seed = 0x6a09_e667_f3bc_c908;
-        let mut rng = StdRng::seed_from_u64(seed);
-        let mut sample = |len: usize| -> Vec<f32> {
-            (0..len)
-                .map(|_| f32::from(rng.random_range(-3i8..=3)))
-                .collect()
-        };
+    fn members_join_the_first_of_their_nearest_centers() {
+        const SEED: u64 = 0x6a09_e667_f3bc_c908;
+        let mut rng = StdRng::seed_from_u64(SEED);
         let ids: Vec<u32> = (0..20).collect();
-        let destinations = [LIST; 20];
         for dim in [1, 4] {
-            let mut lists = Packed::new(Plain::<f32>::new(NonZeroUsize::new(dim).unwrap()));
-            lists.create_list(LIST)?;
-            let rows = sample(ids.len() * dim);
-            let view = rowmajor::Ref::try_from_data(rows.as_slice(), ids.len(), dim).unwrap();
-            lists.insert(&RoutedBatch::new(&ids, view, &destinations))?;
+            let data: Vec<f32> = small_integers(&mut rng, ids.len() * dim);
+            let lists = one_list(&ids, &data, dim);
 
             for count in [1, 2, 5] {
-                let ctx = format!("seed {seed:#x}, dim {dim}, {count} centers");
-                let values = rowmajor::Owned::try_from_data(sample(count * dim).into(), count, dim);
-                let centers = Centers::new(values.unwrap()).unwrap();
+                let centers = centers(small_integers(&mut rng, count * dim), dim);
                 let mut expected = vec![Vec::new(); count];
-                for (&id, row) in ids.iter().zip(rows.chunks_exact(dim)) {
-                    let distances: Vec<f32> = centers
-                        .rows()
-                        .map(|center| {
-                            std::iter::zip(center, row)
-                                .map(|(c, x)| (c - x).powi(2))
-                                .sum()
-                        })
-                        .collect();
-                    let min = distances.iter().copied().fold(f32::INFINITY, f32::min);
-                    expected[distances.iter().position(|&d| d == min).unwrap()].push(id);
+                for (&id, row) in ids.iter().zip(data.chunks_exact(dim)) {
+                    expected[nearest(centers.rows(), row)].push(id);
                 }
-                assert_eq!(lists.assign_list(LIST, &centers)?, expected, "{ctx}");
+                let groups = lists.assign_list(LIST, &centers).unwrap();
+                assert_eq!(
+                    groups, expected,
+                    "seed {SEED:#x}, dim {dim}, {count} centers"
+                );
             }
         }
-        Ok(())
     }
 
     #[test]
-    fn assigning_f16_rows_preserves_center_precision() -> ANNResult<()> {
-        let mut lists = Packed::new(Plain::<f16>::new(NonZeroUsize::MIN));
-        lists.create_list(LIST)?;
-        let ids = [9u32, 2, 4];
-        let rows = [2048.0, 2050.0, 2048.0].map(f16::from_f32);
-        let destinations = [LIST; 3];
-        let batch = RoutedBatch::new(&ids, rowmajor::Ref::column_vector(&rows), &destinations);
-        lists.insert(&batch)?;
+    fn assigning_f16_rows_preserves_center_precision() {
+        let data = [2048.0, 2050.0, 2048.0].map(f16::from_f32);
+        let lists = one_list(&[9, 2, 4], &data, 1);
 
         // All three centers would round to 2048 in f16.
-        let centers = Centers::new(rowmajor::Owned::column_vector(Box::new([
-            2048.75, 2048.25, 2048.25,
-        ])))
-        .unwrap();
-        assert_eq!(
-            lists.assign_list(LIST, &centers)?,
-            [vec![ids[1]], vec![ids[0], ids[2]], vec![]]
-        );
-        Ok(())
+        let centers = centers(vec![2048.75, 2048.25, 2048.25], 1);
+        let groups = lists.assign_list(LIST, &centers).unwrap();
+        assert_eq!(groups, [vec![2], vec![9, 4], vec![]]);
     }
 }

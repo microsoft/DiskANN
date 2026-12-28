@@ -291,10 +291,7 @@ impl Change for RetireChange<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{BTreeMap, TryReserveError},
-        fmt::Debug,
-    };
+    use std::collections::BTreeMap;
 
     use half::f16;
     use rand::{
@@ -306,269 +303,151 @@ mod tests {
     use super::*;
     use crate::{
         parallel::tests::EVERY,
-        test::alloc::{failing, LARGE},
+        test::{
+            alloc::{runs_out, LARGE},
+            distance, nearest, rows, size, small_integers, widen, Element, Steps,
+        },
     };
 
-    /// A row element. Samples are small integers, so every distance is exact: the table's kernels
-    /// and the reference agree bit for bit, including on the ties that small integers make common.
-    trait Element: Copy + Debug + AsF32 + Sync {
-        fn sample(rng: &mut StdRng) -> Self;
-
-        /// The coordinate, computed without the kernels' conversion code.
-        fn widen(self) -> f32;
-    }
-
-    impl Element for f32 {
-        fn sample(rng: &mut StdRng) -> Self {
-            f32::from(rng.random_range(-3i8..=3))
-        }
-
-        fn widen(self) -> f32 {
-            self
-        }
-    }
-
-    impl Element for f16 {
-        fn sample(rng: &mut StdRng) -> Self {
-            f16::from_f32(f32::sample(rng))
-        }
-
-        fn widen(self) -> f32 {
-            self.to_f32()
-        }
-    }
-
-    fn sample<E: Element>(len: usize, rng: &mut StdRng) -> Vec<E> {
-        (0..len).map(|_| E::sample(rng)).collect()
-    }
-
-    /// The live centroids that the table should hold, kept independently of it.
-    #[derive(Debug, Default)]
-    struct Reference {
+    /// A table and what it should hold, changed together and checked after every step.
+    struct Harness {
+        /// The table under test.
+        table: Flat,
         /// The centroid of each live list.
         live: BTreeMap<ListId, Vec<f32>>,
         /// Every list retired so far.
         retired: Vec<ListId>,
         /// The ID that the table should issue next.
         next_id: u32,
-    }
-
-    impl Reference {
-        fn distance<E: Element>(&self, id: ListId, row: &[E]) -> f32 {
-            std::iter::zip(&self.live[&id], row)
-                .map(|(&c, &x)| (c - x.widen()).powi(2))
-                .sum()
-        }
-
-        /// The first of the candidates nearest to `row`.
-        fn nearest<E: Element>(&self, candidates: &[ListId], row: &[E]) -> ListId {
-            let mut best: Option<(f32, ListId)> = None;
-            for &id in candidates {
-                let distance = self.distance(id, row);
-                if best.is_none_or(|(nearest, _)| distance < nearest) {
-                    best = Some((distance, id));
-                }
-            }
-            best.map(|(_, id)| id).unwrap()
-        }
-
-        /// Up to `count` eligible lists nearest to `anchor`. A stable sort keeps ties in the
-        /// `ListId` order of `live`.
-        fn nearest_lists(
-            &self,
-            anchor: ListId,
-            count: usize,
-            eligible: impl Fn(ListId) -> bool,
-        ) -> Vec<ListId> {
-            let mut ranked: Vec<(f32, ListId)> = self
-                .live
-                .keys()
-                .filter(|&&id| id != anchor && eligible(id))
-                .map(|&id| (self.distance(id, &self.live[&anchor]), id))
-                .collect();
-            ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-            ranked.into_iter().take(count).map(|(_, id)| id).collect()
-        }
-    }
-
-    /// A table and its reference, changed together and checked after every step.
-    struct Harness {
-        /// The table under test.
-        table: Flat,
-        /// What the table should hold.
-        reference: Reference,
         /// The source of centers, rows, and choices.
         rng: StdRng,
-        /// Names the run in assertion messages.
-        ctx: String,
-        /// The number of steps so far.
-        step: usize,
+        /// Numbers the steps in assertion messages.
+        steps: Steps,
     }
 
     impl Harness {
-        fn new(dim: NonZeroUsize, seed: u64, ctx: &str) -> Self {
+        fn new(dim: usize, seed: u64, ctx: &str) -> Self {
             Self {
-                table: Flat::new(dim),
-                reference: Reference::default(),
+                table: Flat::new(size(dim)),
+                live: BTreeMap::new(),
+                retired: Vec::new(),
+                next_id: 0,
                 rng: StdRng::seed_from_u64(seed),
-                ctx: format!("{ctx} (seed {seed:#x})"),
-                step: 0,
+                steps: Steps::new(format!("{ctx} (seed {seed:#x})")),
             }
         }
 
-        fn dim(&self) -> usize {
-            self.table.values.ncols()
-        }
-
-        /// Start a numbered step and return its context for assertion messages.
-        fn begin(&mut self, step: std::fmt::Arguments<'_>) -> String {
-            self.step += 1;
-            format!("{}, step {}: {step}", self.ctx, self.step)
+        fn live_lists(&self) -> Vec<ListId> {
+            self.live.keys().copied().collect()
         }
 
         /// Prepare a list with a random center, and publish it only if `publish`.
         fn add(&mut self, publish: bool) {
-            let ctx = self.begin(format_args!("add, publish = {publish}"));
-            let center: Vec<f32> = sample(self.dim(), &mut self.rng);
-            let rows = self.table.values.nrows();
-            let live = self.table.row_to_id.len();
-            {
-                let change = self
-                    .table
-                    .add(&center)
-                    .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-                let id = change.id();
-                assert_eq!(id, ListId::new(self.reference.next_id), "{ctx}: issued ID");
-                if publish {
-                    change.publish();
-                    self.reference.live.insert(id, center);
-                    self.reference.next_id += 1;
-                }
-                // Otherwise, leaving this block abandons the change.
+            let ctx = self.steps.begin(format_args!("add, publish = {publish}"));
+            let center: Vec<f32> = small_integers(&mut self.rng, self.table.dim());
+            // The table grows only when no spare row is left.
+            let rows = self.table.values.nrows().max(self.live.len() + 1);
+
+            let change = self.table.add(&center).expect(&ctx);
+            let id = change.id();
+            assert_eq!(id, ListId::new(self.next_id), "{ctx}: issued ID");
+            if publish {
+                change.publish();
+                self.live.insert(id, center);
+                self.next_id += 1;
             }
-            assert_eq!(
-                self.table.values.nrows(),
-                rows.max(live + 1),
-                "{ctx}: the table grows only when no spare row is left"
-            );
-            self.verify(&ctx);
+            self.verify(rows, &ctx);
         }
 
         /// Prepare to retire `id`, and publish it only if `publish`.
         fn retire(&mut self, id: ListId, publish: bool) {
-            let ctx = self.begin(format_args!("retire {id:?}, publish = {publish}"));
+            let ctx = self
+                .steps
+                .begin(format_args!("retire {id:?}, publish = {publish}"));
             let rows = self.table.values.nrows();
-            {
-                let change = self
-                    .table
-                    .retire(id)
-                    .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-                assert_eq!(change.id(), id, "{ctx}: prepared ID");
-                if publish {
-                    change.publish();
-                    self.reference.live.remove(&id);
-                    self.reference.retired.push(id);
-                }
+
+            let change = self.table.retire(id).expect(&ctx);
+            assert_eq!(change.id(), id, "{ctx}: prepared ID");
+            if publish {
+                change.publish();
+                self.live.remove(&id);
+                self.retired.push(id);
             }
-            assert_eq!(
-                self.table.values.nrows(),
-                rows,
-                "{ctx}: the table never shrinks"
-            );
-            self.verify(&ctx);
+            self.verify(rows, &ctx);
         }
 
-        /// Check every live and retired list against the reference.
-        fn verify(&self, ctx: &str) {
-            let mut live: Vec<(ListId, Vec<f32>)> = self
-                .table
+        /// Check every live and retired list, and that the table has room for `rows` centroids.
+        fn verify(&self, rows: usize, ctx: &str) {
+            let table = &self.table;
+            assert_eq!(table.values.nrows(), rows, "{ctx}: rows");
+            assert_eq!(table.iter_live().len(), self.live.len(), "{ctx}: count");
+            let live = table.iter_live().map(|(id, c)| (id, c.to_vec())).collect();
+            assert_eq!(self.live, live, "{ctx}: live centroids");
+            let norms = table
                 .iter_live()
-                .map(|(id, centroid)| (id, centroid.to_vec()))
-                .collect();
-            live.sort_unstable_by_key(|&(id, _)| id);
-            let expected: Vec<(ListId, Vec<f32>)> = self
-                .reference
-                .live
-                .iter()
-                .map(|(&id, centroid)| (id, centroid.clone()))
-                .collect();
-            assert_eq!(live, expected, "{ctx}: live centroids");
-            assert_eq!(self.table.iter_live().len(), expected.len(), "{ctx}: count");
-            let norms: Vec<f32> = self
-                .table
-                .iter_live()
-                .map(|(_, centroid)| centroid.iter().map(|c| c * c).sum())
-                .collect();
-            assert_eq!(self.table.norms, norms, "{ctx}: squared norms in row order");
+                .map(|(_, c)| c.iter().map(|c| c * c).sum());
+            assert_eq!(table.norms, norms.collect::<Vec<f32>>(), "{ctx}: norms");
 
-            for (&id, centroid) in &self.reference.live {
-                let got = self.table.get(id);
+            for (&id, centroid) in &self.live {
+                let got = table.get(id);
                 assert_eq!(got, Some(centroid.as_slice()), "{ctx}: centroid of {id:?}");
             }
-            for &id in &self.reference.retired {
-                assert_eq!(self.table.get(id), None, "{ctx}: {id:?} should be retired");
+            for &id in &self.retired {
+                assert_eq!(table.get(id), None, "{ctx}: {id:?} should be retired");
             }
         }
 
-        /// Check `assign` on `count` random rows, wherever they are routed. The reference takes the
-        /// live lists in `ListId` order, the order in which `assign` breaks ties.
-        fn check_assign<E: Element>(&mut self, count: usize) {
-            let ctx = self.begin(format_args!("assign {count} rows"));
-            let dim = self.dim();
-            let data: Vec<E> = sample(count * dim, &mut self.rng);
-            let rows = rowmajor::Ref::try_from_data(data.as_slice(), count, dim).unwrap();
+        /// Check `assign` on `count` random rows, wherever they are routed. Distances are exact, so
+        /// the kernels and the reference agree on every tie. Ties go to the lowest `ListId`, the
+        /// first in `live`.
+        fn check_assign<E: Element + AsF32 + Sync>(&mut self, count: usize) {
+            let ctx = self.steps.begin(format_args!("assign {count} rows"));
+            let dim = self.table.dim();
+            let data: Vec<E> = small_integers(&mut self.rng, count * dim);
+            let rows = rows(&data, dim);
 
-            let live: Vec<ListId> = self.reference.live.keys().copied().collect();
-            let expected: Vec<ListId> = rows
-                .rows()
-                .map(|row| self.reference.nearest(&live, row))
-                .collect();
+            let ids = self.live_lists();
+            let nearest = |row| nearest(self.live.values().map(Vec::as_slice), &widen(row));
+            let expected: Vec<_> = rows.rows().map(|row| ids[nearest(row)]).collect();
             for &parallelism in EVERY {
-                let got = self
-                    .table
-                    .assign(rows, parallelism)
-                    .unwrap_or_else(|err| panic!("{ctx}, {parallelism:?}: {err}"));
+                let got = self.table.assign(rows, parallelism).expect(&ctx);
                 assert_eq!(got, expected, "{ctx}, {parallelism:?}");
             }
         }
 
         /// Check `gather` on a few shuffled live lists, one of them repeated.
         fn check_gather(&mut self) {
-            let ctx = self.begin(format_args!("gather"));
-            let live: Vec<ListId> = self.reference.live.keys().copied().collect();
-            let mut lists: Vec<ListId> = live.choose_multiple(&mut self.rng, 3).copied().collect();
+            let ctx = self.steps.begin(format_args!("gather"));
+            let live = self.live_lists();
+            let mut lists: Vec<_> = live.choose_multiple(&mut self.rng, 3).copied().collect();
             lists.extend(lists.first().copied());
             lists.shuffle(&mut self.rng);
 
             let centers = self.table.gather(&lists);
-            let expected: Vec<&[f32]> = lists
-                .iter()
-                .map(|id| self.reference.live[id].as_slice())
-                .collect();
-            assert_eq!(centers.dim(), self.dim(), "{ctx}: width");
-            assert_eq!(
-                centers.rows().collect::<Vec<_>>(),
-                expected,
-                "{ctx}: lists {lists:?}"
-            );
+            assert_eq!(centers.dim(), self.table.dim(), "{ctx}: width");
+            let expected = lists.iter().map(|id| self.live[id].as_slice());
+            assert!(centers.rows().eq(expected), "{ctx}: lists {lists:?}");
         }
 
         /// Check `nearest_lists` from a random anchor, with a random pair of lists ineligible.
         fn check_nearest_lists(&mut self) {
-            let ctx = self.begin(format_args!("nearest_lists"));
-            let live: Vec<ListId> = self.reference.live.keys().copied().collect();
+            let ctx = self.steps.begin(format_args!("nearest_lists"));
+            let live = self.live_lists();
             let anchor = *live.choose(&mut self.rng).unwrap();
-            let ineligible: Vec<ListId> = live.choose_multiple(&mut self.rng, 2).copied().collect();
+            let ineligible: Vec<_> = live.choose_multiple(&mut self.rng, 2).copied().collect();
             let eligible = |id: ListId| !ineligible.contains(&id);
 
+            // A stable sort keeps ties in `ListId` order.
+            let from_anchor = |id: &ListId| distance(&self.live[id], &self.live[&anchor]);
+            let mut ranked = live.clone();
+            ranked.retain(|&id| id != anchor && eligible(id));
+            ranked.sort_by(|a, b| from_anchor(a).total_cmp(&from_anchor(b)));
+
             for count in [0, 2, live.len()] {
-                let got = self
-                    .table
-                    .nearest_lists(anchor, count, eligible)
-                    .unwrap_or_else(|err| panic!("{ctx}: {err}"));
-                let expected = self.reference.nearest_lists(anchor, count, eligible);
+                let got = self.table.nearest_lists(anchor, count, eligible);
                 assert_eq!(
-                    got, expected,
+                    got.expect(&ctx),
+                    ranked[..count.min(ranked.len())],
                     "{ctx}: anchor {anchor:?}, count {count}, ineligible {ineligible:?}"
                 );
             }
@@ -576,9 +455,9 @@ mod tests {
     }
 
     /// Random rounds of additions and retirements, some of them abandoned, with every read
-    /// checked against the reference after each round.
-    fn matches_reference<E: Element>(dim: NonZeroUsize, ctx: &str) {
-        let mut h = Harness::new(dim, 0x2f6b_c1d8_9e04_a735, ctx);
+    /// checked after each round.
+    fn matches_reference<E: Element + AsF32 + Sync>(ctx: &str) {
+        let mut h = Harness::new(5, 0x2f6b_c1d8_9e04_a735, ctx);
         for _ in 0..4 {
             h.add(true);
         }
@@ -590,7 +469,7 @@ mod tests {
 
             // Retire the oldest list, so that rows stop following `ListId` order, and one more at
             // random, keeping at least two live for the reads below.
-            let live: Vec<ListId> = h.reference.live.keys().copied().collect();
+            let live = h.live_lists();
             let (&oldest, rest) = live.split_first().unwrap();
             let mut victims = vec![oldest];
             victims.extend(rest.choose(&mut h.rng).copied());
@@ -608,19 +487,19 @@ mod tests {
 
     #[test]
     fn f32_rows_match_the_reference() {
-        matches_reference::<f32>(NonZeroUsize::new(5).unwrap(), "f32");
+        matches_reference::<f32>("f32");
     }
 
     #[test]
     fn f16_rows_match_the_reference() {
-        matches_reference::<f16>(NonZeroUsize::new(5).unwrap(), "f16");
+        matches_reference::<f16>("f16");
     }
 
     /// Rows and centroids that fill several batches, with and without a partial batch of each.
     /// Rows are wide enough that centroids rarely repeat, so every batch holds some row's nearest
     /// centroid, and distances are small enough integers that ties across batches are common.
-    fn agrees_across_batches<E: Element>(ctx: &str) {
-        let mut h = Harness::new(NonZeroUsize::new(5).unwrap(), 0x7be1_50d3_c846_9f2a, ctx);
+    fn agrees_across_batches<E: Element + AsF32 + Sync>(ctx: &str) {
+        let mut h = Harness::new(5, 0x7be1_50d3_c846_9f2a, ctx);
         let (rows, centroids) = (ROW_BATCH.get(), CENTROID_BATCH.get());
         let partial = centroids / 2;
         for _ in 0..2 * centroids + partial {
@@ -660,31 +539,27 @@ mod tests {
     /// live one.
     #[test]
     fn rows_without_finite_distances_get_a_live_list() {
-        let mut table = Flat::new(NonZeroUsize::new(2).unwrap());
+        let mut table = Flat::new(size(2));
         let live = [[1.0, 2.0], [-3.0, 0.5]].map(|center| add(&mut table, &center));
         for value in [f32::MAX, f32::INFINITY, f32::NAN] {
-            let row = [value; 2];
-            let got = table
-                .assign(rowmajor::Ref::row_vector(&row), Parallelism::Sequential)
-                .unwrap();
-            assert!(live.contains(&got[0]), "{value}: {got:?}");
+            let got = table.assign(rows(&[value; 2], 2), Parallelism::Sequential);
+            assert!(live.contains(&got.unwrap()[0]), "{value}");
         }
     }
 
     #[test]
     fn only_an_empty_batch_routes_without_live_lists() {
-        let table = Flat::new(NonZeroUsize::new(2).unwrap());
-        let rows = rowmajor::Ref::row_vector(&[1.0f32, 2.0]);
-        let empty = rowmajor::Ref::<f32>::try_from_data(&[], 0, 2).unwrap();
+        let table = Flat::new(size(2));
         for &parallelism in EVERY {
-            assert!(table.assign(rows, parallelism).is_err());
-            assert_eq!(table.assign(empty, parallelism).unwrap(), []);
+            assert!(table.assign(rows(&[1.0, 2.0], 2), parallelism).is_err());
+            let empty = table.assign(rows::<f32>(&[], 2), parallelism);
+            assert_eq!(empty.unwrap(), []);
         }
     }
 
     #[test]
     fn the_last_list_id_is_issued_once() {
-        let mut table = Flat::new(NonZeroUsize::new(2).unwrap());
+        let mut table = Flat::new(size(2));
         table.next_id = Some(ListId::new(u32::MAX));
         assert_eq!(add(&mut table, &[1.0, 1.0]), ListId::new(u32::MAX));
 
@@ -695,13 +570,9 @@ mod tests {
 
     #[test]
     fn a_centroid_that_does_not_fit_is_not_added() {
-        let mut table = Flat::new(NonZeroUsize::new(LARGE).unwrap());
+        let mut table = Flat::new(size(LARGE));
         let center = vec![1.0; LARGE];
-
-        let (result, failed) = failing(0, || table.add(&center).map(Change::publish));
-        assert!(failed);
-        let err = result.unwrap_err();
-        assert!(err.downcast_ref::<TryReserveError>().is_some(), "{err}");
+        runs_out(0, || table.add(&center).map(Change::publish));
         assert_eq!(table.iter_live().len(), 0);
 
         let id = add(&mut table, &center);

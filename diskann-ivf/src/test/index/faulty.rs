@@ -6,10 +6,7 @@
 //! Posting lists that fail on request, to check what the index guarantees when maintenance
 //! fails.
 
-use std::{
-    num::NonZeroUsize,
-    sync::{Arc, Mutex},
-};
+use std::{num::NonZeroUsize, sync::Mutex};
 
 use diskann::{ANNResult, HasId};
 
@@ -27,44 +24,39 @@ pub(crate) enum Call {
     Reassign,
 }
 
-/// The calls that fail next. Shared with the test because the index lends out its lists only
-/// immutably.
-#[derive(Debug, Default)]
-pub(crate) struct Fault(Mutex<Vec<Call>>);
-
-impl Fault {
-    /// Fail the next `call`, once.
-    pub(crate) fn arm(&self, call: Call) {
-        self.0.lock().unwrap().push(call);
-    }
-
-    fn check(&self, call: Call) -> Result<(), Injected> {
-        let mut armed = self.0.lock().unwrap();
-        match armed.iter().position(|&next| next == call) {
-            Some(next) => Err(Injected(armed.remove(next))),
-            None => Ok(()),
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("injected failure of {0:?}")]
 pub(crate) struct Injected(pub(crate) Call);
 
 diskann::convert_error!(Injected);
 
-/// `inner`, except that each call armed in `fault` fails once.
+/// `inner`, except that a call fails once after [`Self::arm`].
 #[derive(Debug)]
 pub(crate) struct Faulty<L> {
     /// The lists that handle every call that doesn't fail.
     inner: L,
-    /// The calls that fail next.
-    fault: Arc<Fault>,
+    /// The call that fails next.
+    armed: Mutex<Option<Call>>,
 }
 
 impl<L> Faulty<L> {
-    pub(crate) fn new(inner: L, fault: Arc<Fault>) -> Self {
-        Self { inner, fault }
+    pub(crate) fn new(inner: L) -> Self {
+        Self {
+            inner,
+            armed: Mutex::new(None),
+        }
+    }
+
+    /// Fail the next `call`, once.
+    pub(crate) fn arm(&self, call: Call) {
+        *self.armed.lock().unwrap() = Some(call);
+    }
+
+    fn check(&self, call: Call) -> Result<(), Injected> {
+        match self.armed.lock().unwrap().take_if(|armed| *armed == call) {
+            Some(call) => Err(Injected(call)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -104,7 +96,7 @@ impl<L: Postings> Postings for Faulty<L> {
     }
 
     fn reassign(&mut self, moves: &Moves<L::Id>) -> ANNResult<()> {
-        self.fault.check(Call::Reassign)?;
+        self.check(Call::Reassign)?;
         self.inner.reassign(moves)
     }
 
@@ -115,14 +107,14 @@ impl<L: Postings> Postings for Faulty<L> {
 
 impl<L: Fit> Fit for Faulty<L> {
     fn fit(&self, list: ListId, kmeans: &KMeans) -> ANNResult<Centers> {
-        self.fault.check(Call::Fit)?;
+        self.check(Call::Fit)?;
         self.inner.fit(list, kmeans)
     }
 }
 
 impl<L: AssignList> AssignList for Faulty<L> {
     fn assign_list(&self, list: ListId, centers: &Centers) -> ANNResult<Vec<Vec<L::Id>>> {
-        self.fault.check(Call::AssignList)?;
+        self.check(Call::AssignList)?;
         self.inner.assign_list(list, centers)
     }
 }

@@ -191,14 +191,15 @@ impl<F: Format, I: Id> Postings for Packed<F, I> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::TryReserveError;
-
     use diskann_utils::views::rowmajor;
 
     use super::*;
     use crate::{
-        lists::{MovesTo, Plain},
-        test::alloc::{failing, LARGE},
+        lists::Plain,
+        test::{
+            alloc::{failing, runs_out, LARGE},
+            moves, rows, size, with_lists,
+        },
     };
 
     const LIST: ListId = ListId::new(5);
@@ -218,17 +219,16 @@ mod tests {
         type Error = NanRow;
 
         fn logical_dim(&self) -> NonZeroUsize {
-            NonZeroUsize::MIN
+            size(1)
         }
 
         fn width(&self) -> NonZeroUsize {
-            NonZeroUsize::new(size_of::<f32>()).unwrap()
+            size(size_of::<f32>())
         }
 
         fn write_row(&self, row: &[f32], encoded: &mut [u8]) -> Result<(), NanRow> {
-            let value = row[0];
-            encoded.copy_from_slice(&value.to_le_bytes());
-            if value.is_nan() {
+            encoded.copy_from_slice(&row[0].to_le_bytes());
+            if row[0].is_nan() {
                 Err(NanRow)
             } else {
                 Ok(())
@@ -236,97 +236,79 @@ mod tests {
         }
     }
 
-    fn insert_column(
-        lists: &mut Packed<RejectNan>,
-        points: &[u32],
-        values: &[f32],
-        destinations: &[ListId],
-    ) -> ANNResult<()> {
-        let rows = rowmajor::Ref::column_vector(values);
-        lists.insert(&RoutedBatch::new(points, rows, destinations))
+    /// Insert each ID with its scalar into the list `to`.
+    fn insert(lists: &mut Packed<RejectNan>, to: ListId, points: &[(u32, f32)]) -> ANNResult<()> {
+        let (ids, values): (Vec<_>, Vec<_>) = points.iter().copied().unzip();
+        let rows = rowmajor::Ref::column_vector(&values);
+        lists.insert(&RoutedBatch::new(&ids, rows, &vec![to; ids.len()]))
+    }
+
+    /// The members of `list` and their scalars, in ID order.
+    fn stored(lists: &Packed<RejectNan>, list: ListId) -> Vec<(u32, f32)> {
+        let list = lists.lists.live(list);
+        let scalar = |offset| f32::from_le_bytes(list.row(offset).try_into().unwrap());
+        let ids = list.ids().iter().enumerate();
+        let mut points: Vec<_> = ids.map(|(offset, &id)| (id, scalar(offset))).collect();
+        points.sort_unstable_by_key(|&(id, _)| id);
+        points
+    }
+
+    /// `LIST`, holding points `ids`, and `OTHER`, with rows of `LARGE` coordinates.
+    fn large(ids: &[u32]) -> Packed<Plain<f32>> {
+        let mut lists = with_lists(Packed::new(Plain::new(size(LARGE))), &[LIST, OTHER]);
+        let data = vec![1.0; ids.len() * LARGE];
+        let to = vec![LIST; ids.len()];
+        let batch = RoutedBatch::new(ids, rows(&data, LARGE), &to);
+        lists.insert(&batch).unwrap();
+        lists
     }
 
     #[test]
-    fn a_rejected_row_changes_nothing_and_keeps_its_cause() -> ANNResult<()> {
-        let mut lists = Packed::new(RejectNan);
-        lists.create_list(LIST)?;
-        insert_column(&mut lists, &[1], &[1.0], &[LIST])?;
+    fn a_rejected_row_changes_nothing_and_keeps_its_cause() {
+        let mut lists = with_lists(Packed::new(RejectNan), &[LIST]);
+        insert(&mut lists, LIST, &[(1, 1.0)]).unwrap();
         let before = lists.clone();
 
         // The last row is rejected after the first was encoded.
-        let err = insert_column(&mut lists, &[2, 3], &[2.0, f32::NAN], &[LIST; 2]).unwrap_err();
+        let err = insert(&mut lists, LIST, &[(2, 2.0), (3, f32::NAN)]).unwrap_err();
         assert_eq!(lists, before);
         assert_eq!(err.downcast_ref(), Some(&NanRow));
 
         // A retry without the rejected row succeeds.
-        insert_column(&mut lists, &[2], &[2.0], &[LIST])?;
-        assert_eq!(lists.members(LIST), Some([1, 2].as_slice()));
-        Ok(())
+        insert(&mut lists, LIST, &[(2, 2.0)]).unwrap();
+        assert_eq!(stored(&lists, LIST), [(1, 1.0), (2, 2.0)]);
     }
 
     #[test]
-    fn rows_follow_points_that_earlier_moves_displaced() -> ANNResult<()> {
-        let mut lists = Packed::new(RejectNan);
-        lists.create_list(LIST)?;
-        lists.create_list(OTHER)?;
-        insert_column(
+    fn rows_follow_points_that_earlier_moves_displaced() {
+        let mut lists = with_lists(Packed::new(RejectNan), &[LIST, OTHER]);
+        insert(
             &mut lists,
-            &[10, 11, 12, 13],
-            &[1.0, 2.0, 3.0, 4.0],
-            &[LIST; 4],
-        )?;
-        insert_column(&mut lists, &[20, 21], &[5.0, 6.0], &[OTHER; 2])?;
-        lists.reassign(&Moves::new(vec![
-            MovesTo {
-                to: OTHER,
-                points: vec![10, 13],
-            },
-            MovesTo {
-                to: LIST,
-                points: vec![20],
-            },
-            MovesTo {
-                to: OTHER,
-                points: vec![11],
-            },
-        ]))?;
+            LIST,
+            &[(10, 1.0), (11, 2.0), (12, 3.0), (13, 4.0)],
+        )
+        .unwrap();
+        insert(&mut lists, OTHER, &[(20, 5.0), (21, 6.0)]).unwrap();
+
         // Moving 10 first displaces 13, the last member, which then moves too.
-        for (list, expected) in [
-            (LIST, vec![(12, 3.0_f32), (20, 5.0)]),
-            (OTHER, vec![(10, 1.0), (11, 2.0), (13, 4.0), (21, 6.0)]),
-        ] {
-            let stored = lists.lists.live(list);
-            let mut rows: Vec<_> = std::iter::zip(stored.ids(), stored.as_matrix()?.rows())
-                .map(|(&id, row)| (id, row.to_vec()))
-                .collect();
-            rows.sort_unstable();
-            let expected: Vec<_> = expected
-                .into_iter()
-                .map(|(id, value)| (id, value.to_le_bytes().to_vec()))
-                .collect();
-            assert_eq!(rows, expected, "{list:?}");
-        }
-        Ok(())
+        let moves = moves(&[(OTHER, &[10, 13]), (LIST, &[20]), (OTHER, &[11])]);
+        lists.reassign(&moves).unwrap();
+        assert_eq!(stored(&lists, LIST), [(12, 3.0), (20, 5.0)]);
+        assert_eq!(
+            stored(&lists, OTHER),
+            [(10, 1.0), (11, 2.0), (13, 4.0), (21, 6.0)]
+        );
     }
 
     #[test]
     fn a_batch_that_does_not_fit_is_not_inserted() {
-        let row = vec![1.0f32; LARGE];
-        let rows = rowmajor::Ref::row_vector(&row);
-        let batch = RoutedBatch::new(&[7u32], rows, &[LIST]);
+        let row = [1.0; LARGE];
+        let batch = RoutedBatch::new(&[7], rowmajor::Ref::row_vector(&row), &[LIST]);
 
         // One large allocation holds the list's rows, and another the encoded batch.
         for n in 0..2 {
-            let mut lists = Packed::new(Plain::<f32>::new(NonZeroUsize::new(LARGE).unwrap()));
-            lists.create_list(LIST).unwrap();
-
-            let (result, failed) = failing(n, || lists.insert(&batch));
-            assert!(failed, "large allocation {n}");
-            let err = result.unwrap_err();
-            assert!(
-                err.downcast_ref::<TryReserveError>().is_some(),
-                "large allocation {n}: {err}"
-            );
+            let mut lists = large(&[]);
+            runs_out(n, || lists.insert(&batch));
             assert_eq!(lists.members(LIST), Some([].as_slice()));
 
             lists.insert(&batch).unwrap();
@@ -336,20 +318,10 @@ mod tests {
 
     #[test]
     fn a_list_that_cannot_be_trimmed_keeps_its_room() {
-        let rows = vec![1.0f32; 4 * LARGE];
-        let rows = rowmajor::Ref::try_from_data(&rows, 4, LARGE).unwrap();
-        let mut lists = Packed::new(Plain::<f32>::new(NonZeroUsize::new(LARGE).unwrap()));
-        lists.create_list(LIST).unwrap();
-        lists.create_list(OTHER).unwrap();
-        lists
-            .insert(&RoutedBatch::new(&[1u32, 2, 3, 4], rows, &[LIST; 4]))
-            .unwrap();
+        let mut lists = large(&[1, 2, 3, 4]);
 
         // The first large allocations make room in the destination and buffer a row.
-        let moves = Moves::new(vec![MovesTo {
-            to: OTHER,
-            points: vec![1, 2],
-        }]);
+        let moves = moves(&[(OTHER, &[1, 2])]);
         let (result, failed) = failing(2, || lists.reassign(&moves));
         assert!(failed, "the move should trim the list that the points left");
         result.unwrap();
@@ -363,12 +335,11 @@ mod tests {
 
     #[test]
     fn deletes_shrink_the_location_table() {
-        let ids: Vec<u32> = (0..1000).collect();
-        let mut lists = Packed::new(RejectNan);
-        lists.create_list(LIST).unwrap();
-        insert_column(&mut lists, &ids, &[1.0; 1000], &[LIST; 1000]).unwrap();
+        let points: Vec<_> = (0..1000).map(|id| (id, 1.0)).collect();
+        let mut lists = with_lists(Packed::new(RejectNan), &[LIST]);
+        insert(&mut lists, LIST, &points).unwrap();
 
-        lists.delete(&ids[100..]).unwrap();
+        lists.delete(&(100..1000).collect::<Vec<_>>()).unwrap();
         let small = HashMap::<u32, Location>::with_capacity(200).capacity();
         assert!(lists.locations.capacity() <= small);
     }

@@ -129,38 +129,28 @@ impl<I: Id> Moves<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test::moves;
+
+    const LOW: ListId = ListId::new(2);
+    const HIGH: ListId = ListId::new(7);
+    const EMPTY: ListId = ListId::new(9);
 
     #[test]
     fn an_insert_counts_its_arrivals() {
-        let [low, high] = [2, 7].map(ListId::new);
         let rows = rowmajor::Ref::column_vector(&[1.0, 2.0, 3.0]);
-        let destinations = [high, low, high];
-        let batch = RoutedBatch::new(&[4u32, 9, 6], rows, &destinations);
-        assert_eq!(
-            batch.arrivals_by_list().collect::<Vec<_>>(),
-            [(low, 1), (high, 2)]
-        );
+        let batch = RoutedBatch::new(&[4u32, 9, 6], rows, &[HIGH, LOW, HIGH]);
+        let arrivals: Vec<_> = batch.arrivals_by_list().collect();
+        assert_eq!(arrivals, [(LOW, 1), (HIGH, 2)]);
     }
 
     #[test]
     fn moves_count_their_arrivals() {
-        let [low, high, gone] = [2, 7, 9].map(ListId::new);
-        let group = |to, ids: &[u32]| MovesTo {
-            to,
-            points: ids.to_vec(),
-        };
-        let moves = Moves::new(vec![
-            group(high, &[4]),
-            group(gone, &[]),
-            group(low, &[9]),
-            group(high, &[6]),
-        ]);
-        assert_eq!(
-            moves.arrivals_by_list().collect::<Vec<_>>(),
-            [(low, 1), (high, 2)]
-        );
+        let moves = moves(&[(HIGH, &[4]), (EMPTY, &[]), (LOW, &[9]), (HIGH, &[6])]);
+        let arrivals: Vec<_> = moves.arrivals_by_list().collect();
+        assert_eq!(arrivals, [(LOW, 1), (HIGH, 2)]);
+
         let mut routes: Vec<_> = moves.routes().collect();
         routes.sort_unstable();
-        assert_eq!(routes, [(4u32, high), (6, high), (9, low)]);
+        assert_eq!(routes, [(4u32, HIGH), (6, HIGH), (9, LOW)]);
     }
 }

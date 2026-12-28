@@ -156,42 +156,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test::{kmeans, size};
 
     #[test]
     fn a_split_needs_two_children_and_a_row_for_each() {
-        let split = |threshold, k| SplitConfig {
-            threshold: NonZeroUsize::new(threshold).unwrap(),
-            kmeans: KMeans::new(NonZeroUsize::new(k).unwrap(), 1),
-            reassign_neighbors: Some(NonZeroUsize::MIN),
-        };
-        let merge = MergeConfig {
-            threshold: NonZeroUsize::MIN,
-            neighbors: NonZeroUsize::MIN,
-        };
-        let new = |split| Config::new(split, merge);
-
-        assert_eq!(new(split(8, 1)), Err(ConfigError::TooFewChildren(1)));
-        assert_eq!(
-            new(split(2, 3)),
-            Err(ConfigError::ThresholdBelowChildren { threshold: 2, k: 3 })
-        );
-        assert!(new(split(3, 3)).is_ok());
+        use ConfigError::*;
+        for (threshold, k, expected) in [
+            (8, 1, Some(TooFewChildren(1))),
+            (2, 3, Some(ThresholdBelowChildren { threshold: 2, k: 3 })),
+            (3, 3, None),
+        ] {
+            let built = Builder::new(threshold, kmeans(k, 1), Some(1), 1, 1).build();
+            assert_eq!(built.err(), expected);
+        }
     }
 
     #[test]
     fn a_builder_names_a_zero_count_and_fills_every_field() {
-        let kmeans = KMeans::new(NonZeroUsize::new(2).unwrap(), 1);
-        let build = |split, reassign, merge, neighbors| {
-            Builder::new(split, kmeans, reassign, merge, neighbors).build()
-        };
+        let kmeans = kmeans(2, 1);
+        for (split, reassign, merge, neighbors, name) in [
+            (0, None, 1, 1, "split_threshold"),
+            (4, Some(0), 1, 1, "reassign_neighbors"),
+            (4, None, 0, 1, "merge_threshold"),
+            (4, None, 1, 0, "merge_neighbors"),
+        ] {
+            let built = Builder::new(split, kmeans, reassign, merge, neighbors).build();
+            assert_eq!(built, Err(ConfigError::Zero(name)));
+        }
 
-        let zero = |name| Err(ConfigError::Zero(name));
-        assert_eq!(build(0, None, 1, 1), zero("split_threshold"));
-        assert_eq!(build(4, Some(0), 1, 1), zero("reassign_neighbors"));
-        assert_eq!(build(4, None, 0, 1), zero("merge_threshold"));
-        assert_eq!(build(4, None, 1, 0), zero("merge_neighbors"));
-
-        let size = |n| NonZeroUsize::new(n).unwrap();
         let split = SplitConfig {
             threshold: size(4),
             kmeans,
@@ -201,6 +193,7 @@ mod tests {
             threshold: size(3),
             neighbors: size(5),
         };
-        assert_eq!(build(4, Some(2), 3, 5), Config::new(split, merge));
+        let built = Builder::new(4, kmeans, Some(2), 3, 5).build();
+        assert_eq!(built, Config::new(split, merge));
     }
 }
