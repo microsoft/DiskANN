@@ -87,6 +87,14 @@ use crate::{
 
 // Unconditional
 pub(crate) mod cons;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used once ID translation is routed through the store"
+    )
+)]
+pub(crate) mod ids;
 pub(crate) mod optional;
 pub(crate) mod packed;
 pub(crate) mod slots;
