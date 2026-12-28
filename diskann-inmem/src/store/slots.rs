@@ -353,7 +353,7 @@ where
         <_ as Staged>::commit(self.dismiss(), lifecycle)
     }
 
-    /// Dismiss the guard, returning the [`Slots`].
+    /// Dismiss the guard, returning the inner [`Staged`].
     pub(super) fn dismiss(self) -> T {
         // Suppress drop.
         let mut me = ManuallyDrop::new(self);

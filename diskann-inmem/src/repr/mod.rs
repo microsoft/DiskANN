@@ -29,7 +29,7 @@ mod internal_docs {
     //! that dynamically assigns and reuses slots and a static build where users assign
     //! data to slots directly.
     //!
-    //! Whether or not ID translation is disabled in the backend is controlled by [`Options`].
+    //! Whether or not ID translation is enabled in the backend is controlled by [`Options`].
     //!
     //! This configuration has implications for [`private::Insert`] data assignment functions.
     //!
@@ -39,7 +39,7 @@ mod internal_docs {
     //!
     //! * [`private::Insert::set_at`]: The static assignment function. Here, there is no
     //!   ID translation. [`Representation`]s should fail if this method is called when
-    //!   translation is enabled. [`store::slots::Exclusive`] will panic anyways if an ID
+    //!   translation is enabled. [`store::ids::Exclusive`] will panic anyway if an ID
     //!   is not assigned for publishing, so this is largely forced.
 
     #[expect(unused_imports)]

@@ -590,7 +590,7 @@ where
                 // The `Exclusive` data structure ensures that exactly one of the terminal methods
                 // for `slot::Exclusive` is called.
                 //
-                // Additionally, when staged, the terminal methods of `slots::Stage` are called
+                // Additionally, when staged, the terminal methods of `slots::Staged` are called
                 // or we leak the slot.
                 let data = unsafe { slots::Slots::acquire(self.slots(), slot, Lifecycle::new()) };
 
@@ -785,7 +785,7 @@ where
         // Disarm the `tag` guard for the next stage. If this stage fails, the transaction
         // could be partially completed and we don't know where it failed.
         //
-        // The best we do is leak the slot.
+        // The best we can do is leak the slot.
         let tag = tag.dismiss();
 
         // Finish the commit.

@@ -7,7 +7,7 @@ use std::any::Any;
 
 /// Attempt to retrieve the contents of `err` as a `&str` or `String` and return the payload.
 ///
-/// This is used when inspecting the payload of internal panic message.
+/// This is used when inspecting the payload of internal panic messages.
 ///
 /// # Panics
 ///

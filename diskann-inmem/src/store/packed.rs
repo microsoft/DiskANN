@@ -505,7 +505,7 @@ impl<'a> slots::Exclusive for Exclusive<'a> {
     fn abort(self, _: Lifecycle) {}
 }
 
-/// A [`slots::Staged`] for commiting or aborting a transation.
+/// A [`slots::Staged`] for committing or aborting a transaction.
 #[derive(Debug)]
 pub(crate) struct Staged<'a> {
     tag: BitRef<'a>,

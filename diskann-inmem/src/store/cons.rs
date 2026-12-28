@@ -615,7 +615,7 @@ mod tests {
         //
         // * Is visible on the first `Checked`.
         // * Is invisible on the second `Checked`.
-        // * Leave the tag in the `OWNED` state.
+        // * Leaves the tag in the `OWNED` state.
         assert_eq!(first.read(0).unwrap().get(), 10);
         assert!(second.read(0).is_none());
         assert!(third.read(0).is_none());
@@ -665,7 +665,7 @@ mod tests {
 
         // We also check that this leaked state persists across epoch reclamations.
         //
-        // TO do this, we need to drop all active guards.
+        // To do this, we need to drop all active guards.
         drop(first);
         drop(second);
         drop(third);

@@ -45,7 +45,7 @@ use crate::{
 /// A mapping from internal slot IDs to external IDs of type `I`.
 ///
 /// This is managed by a [`crate::store::Store`] but indirectly through [`Untyped`].
-/// use [`Untyped::typed`] to reify the type parameter.
+/// Use [`Untyped::typed`] to reify the type parameter.
 #[derive(Debug)]
 pub(crate) struct Ids<I> {
     inner: Arc<Inner<I>>,
@@ -53,7 +53,7 @@ pub(crate) struct Ids<I> {
 
 impl<I> Ids<I> {
     /// Return a [`Reader`] over [`Self`]. The reader is keyed by slot IDs and returns
-    /// the external ID is one is mapped.
+    /// the external ID if one is mapped.
     ///
     /// # Panics
     ///
@@ -69,9 +69,10 @@ impl<I> Ids<I> {
 
 /// The shared inner layer of [`Ids`] and [`Untyped`].
 pub(crate) struct Inner<I> {
-    /// The IDs them-selves.
+    /// The IDs themselves.
     ///
-    /// Access to the `ids` is gated by [`tag::ReadOnly`] and are
+    /// Access to `ids` is gated by [`tag::ReadOnly`]: a slot may only be read while its
+    /// tag is [`tag::Tag::PUBLISHED`].
     ids: Vec<UnsafeCell<MaybeUninit<I>>>,
 
     /// The parent registry.
@@ -125,7 +126,7 @@ impl<I> Drop for Inner<I> {
                             //
                             // Slots tagged as `retiring` are likewise valid. Since we are
                             // in `drop`, these slots will not be drained for full reclamation
-                            // so it's our responsibility drop them.
+                            // so it's our responsibility to drop them.
                             unsafe { init.assume_init_drop() };
                         }
                         Exhaustive::Frozen
@@ -176,7 +177,7 @@ impl<'a, I> Reader<'a, I> {
             // have gone through a successful `acquire -> publish` sequence. Since we hold
             // an `epoch::ReadGuard`, this slot will not be mutated by any other thread.
             //
-            // Additionally, the `Acquire` read on `ReadOnly` syncronizes with publish, so
+            // Additionally, the `Acquire` read on `ReadOnly` synchronizes with publish, so
             // we are guaranteed to see the results of that publish.
             //
             // So forming a reference is safe.
@@ -230,7 +231,7 @@ where
         let ptr = UnsafeCell::get(&self.ids[i.into_usize()]);
 
         // SAFETY: The `Slots` protocol requires this only be called when no thread can be
-        // reading this value and guarantees the callee has exclusive ownership over slot.
+        // reading this value and guarantees the callee has exclusive ownership over the slot.
         //
         // Our implementation of `Reader` is consistent with the parent protocol so won't
         // attempt to read this slot.
@@ -238,7 +239,7 @@ where
         // Thus, it's safe to acquire exclusive ownership but not to read (which we don't)
         // because the value is uninitialized.
         //
-        // `Exclusive` will ensure that either a safe initialized value gets written, a
+        // `Exclusive` will ensure that either a safe initialized value gets written, or a
         // graceful rollback happens.
         let slot = unsafe { ptr.as_mut_unchecked() };
         Exclusive::new(slot)
@@ -247,7 +248,7 @@ where
     unsafe fn reclaim(&self, i: u32) {
         let ptr = UnsafeCell::get(&self.ids[i.into_usize()]);
 
-        // SAFETY: The `Slots` protocol requires this only be called when no thread other
+        // SAFETY: The `Slots` protocol requires this only be called when no other
         // thread can be reading from this value and guarantees the callee has exclusive
         // ownership for drop.
         //
@@ -313,8 +314,8 @@ impl slots::SlotsConfig for Config {
 
 /// An untyped [`slots::Slots`] for internal to external ID translation.
 ///
-/// This is untyped in attempt to unnecessary monomorphizations in [`crate::store::Store`]s
-/// driving a series of [`slots::Slots`].
+/// This is untyped in an attempt to avoid unnecessary monomorphizations in
+/// [`crate::store::Store`]s driving a series of [`slots::Slots`].
 ///
 /// [`Untyped::typed`] can be used to retrieve a concrete [`Ids`].
 #[derive(Debug)]
@@ -487,7 +488,8 @@ impl<'a> slots::Exclusive for Exclusive<'a> {
             panic!("attempting to publish an unwritten ID");
         }
 
-        // SAFETY: It's safe to call `ErasedId::drop_written` on `slot`.
+        // SAFETY: `self.written` is true, so the slot holds an initialized ID and it is safe
+        // to call `ErasedId::drop_written` on `slot`.
         unsafe { Staged::new(self.slot) }
     }
 
@@ -685,7 +687,7 @@ mod tests {
 
     // A pathological struct that panics on drop.
     //
-    // This tests our handling
+    // This tests our handling of IDs whose `Drop` panics during reclamation.
     struct PanicOnDrop {
         armed: Arc<AtomicBool>,
         _payload: Box<u32>,
@@ -915,7 +917,7 @@ mod tests {
                             }
                             // Fail via drop in `Exclusive` before writing anything
                             State::Fail0 => {
-                                // Do nothing - dropping the slot and aborting the operation. },
+                                // Do nothing - dropping the slot and aborting the operation.
                                 state = State::Fail1;
                             }
                             // Fail via drop in `Exclusive` after writing something
@@ -982,7 +984,7 @@ mod tests {
         let mut retired = 0;
 
         // Now we retire everything that is still published, reclaim everything, and ensure
-        // that all slots are still reuseable.
+        // that all slots are still reusable.
         {
             let guard = store.write_guard().unwrap();
             for id in 0..id_limit.value() {

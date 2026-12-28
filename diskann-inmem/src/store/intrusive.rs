@@ -495,7 +495,7 @@ impl<'a> slots::Exclusive for Exclusive<'a> {
 // ToPublish //
 //-----------//
 
-/// A [`slots::Staged`] for commiting or aborting a publish
+/// A [`slots::Staged`] for committing or aborting a publish.
 #[derive(Debug)]
 pub(crate) struct ToPublish<'a> {
     tag: &'a AtomicTag,
@@ -515,7 +515,7 @@ impl slots::Staged for ToPublish<'_> {
 // ToFreeze //
 //----------//
 
-/// A [`slots::Staged`] for commiting or aborting a publish
+/// A [`slots::Staged`] for committing or aborting a freeze.
 #[derive(Debug)]
 pub(crate) struct ToFreeze<'a> {
     tag: &'a AtomicTag,

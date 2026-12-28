@@ -336,7 +336,7 @@ impl ReadOnly {
         IdLimit::new(self.tags.len() as u32)
     }
 
-    /// Return the state of `self`.
+    /// Return the state of tag `i`.
     ///
     /// If `i` exceeds [`Self::id_limit`], this returns `None`.
     ///
