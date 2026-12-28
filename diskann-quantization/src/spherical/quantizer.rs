@@ -1056,6 +1056,69 @@ impl Ord for Pair {
     }
 }
 
+/// 4-pass 8-bit LSD radix sort on packed `(value_bits: u32, payload: u32)` entries
+/// stored as `((value_bits as u64) << 32) | (payload as u64)`, sorted ascending by
+/// `value_bits`.
+#[inline]
+fn radix_sort_critical_values(src: &mut [u64], tmp: &mut [u64]) {
+    let n = src.len();
+    debug_assert_eq!(n, tmp.len());
+    if n <= 1 {
+        return;
+    }
+
+    // Compute all 4 byte histograms in a single pass over `src`.
+    let mut h0 = [0u32; 256];
+    let mut h1 = [0u32; 256];
+    let mut h2 = [0u32; 256];
+    let mut h3 = [0u32; 256];
+    for &entry in src.iter() {
+        let bits = (entry >> 32) as u32;
+        h0[(bits & 0xff) as usize] += 1;
+        h1[((bits >> 8) & 0xff) as usize] += 1;
+        h2[((bits >> 16) & 0xff) as usize] += 1;
+        h3[((bits >> 24) & 0xff) as usize] += 1;
+    }
+
+    let mut cur_in_src = true;
+    for (shift, hist) in [(0u32, &mut h0), (8, &mut h1), (16, &mut h2), (24, &mut h3)] {
+        let mut prefix = 0u32;
+        let mut all_same = false;
+        for count in hist.iter_mut() {
+            let c = *count;
+            if c == n as u32 {
+                all_same = true;
+                break;
+            }
+            *count = prefix;
+            prefix += c;
+        }
+        if all_same {
+            continue;
+        }
+
+        let (from, to) = if cur_in_src {
+            (&*src, &mut *tmp)
+        } else {
+            (&*tmp, &mut *src)
+        };
+        for &entry in from.iter() {
+            let b = (((entry >> 32) as u32) >> shift) & 0xff;
+            let dst = &mut hist[b as usize];
+            let idx = *dst as usize;
+            *dst += 1;
+            if let Some(slot) = to.get_mut(idx) {
+                *slot = entry;
+            }
+        }
+        cur_in_src = !cur_in_src;
+    }
+
+    if !cur_in_src {
+        src.copy_from_slice(tmp);
+    }
+}
+
 /// This is a tricky function - please read carefully.
 ///
 /// Given a vector `v` compute the scaling factor `s` such that the cosine similarity
@@ -1092,6 +1155,73 @@ impl Ord for Pair {
 /// This does not affect the final result as the scaling works the same in both the
 /// positive and negative directions but simplifies the book keeping.
 fn maximize_cosine_similarity(
+    v: &[f32],
+    num_bits: NonZeroUsize,
+    allocator: ScopedAllocator<'_>,
+) -> Result<f32, CompressionError> {
+    let stop = (2usize).pow(num_bits.get() as u32 - 1) as u16;
+    let total_steps = usize::from(stop - 1).saturating_mul(v.len());
+
+    // Fast path: materialize all `(stop - 1) * dim` critical values, sort them once and
+    // scan them in order. This visits the same scaling factors as the heap, without a
+    // sift-down per step. Payloads pack the current rounded value in the top 8 bits and
+    // the position in the low 24, so this is limited to small `num_bits` and `v.len()`.
+    // Short vectors stay on the heap: there the fixed cost of the radix sort histograms
+    // outweighs the savings.
+    if v.len() >= 32
+        && total_steps >= 64
+        && num_bits.get() <= 4
+        && v.len() < (1 << 24)
+        && let (Ok(mut entries), Ok(mut scratch)) = (
+            Poly::broadcast(0u64, total_steps, allocator),
+            Poly::broadcast(0u64, total_steps, allocator),
+        )
+    {
+        let mut current_ip = 0.5 * v.iter().map(|i| i.abs() as f64).sum::<f64>();
+        if current_ip.is_nan() {
+            return Err(CompressionError::InputContainsNaN);
+        }
+        let mut current_square_norm = 0.25 * (v.len() as f64);
+        let eps = 0.0001f32;
+
+        let mut dst = entries.iter_mut();
+        for (position, &value) in v.iter().enumerate() {
+            for r in 1..stop {
+                let critical = (r as f32 + eps) / value.abs();
+                if let Some(slot) = dst.next() {
+                    *slot =
+                        ((critical.to_bits() as u64) << 32) | ((r as u64) << 24) | position as u64;
+                }
+            }
+        }
+
+        radix_sort_critical_values(&mut entries, &mut scratch);
+
+        let mut max_similarity = f64::NEG_INFINITY;
+        let mut optimal_scale = f32::default();
+        for &entry in entries.iter() {
+            let payload = entry as u32;
+            let old_r = (payload >> 24) as u16;
+            let position = (payload & 0x00ff_ffff) as usize;
+
+            current_ip += v[position].abs() as f64;
+            current_square_norm += (2 * old_r) as f64;
+
+            let similarity = current_ip / current_square_norm.sqrt();
+            if similarity > max_similarity {
+                max_similarity = similarity;
+                optimal_scale = f32::from_bits((entry >> 32) as u32);
+            }
+        }
+        return Ok(optimal_scale);
+    }
+
+    maximize_cosine_similarity_heap(v, num_bits, allocator)
+}
+
+/// Heap based version of [`maximize_cosine_similarity`], used when the critical values
+/// cannot be materialized.
+fn maximize_cosine_similarity_heap(
     v: &[f32],
     num_bits: NonZeroUsize,
     allocator: ScopedAllocator<'_>,
@@ -1377,6 +1507,33 @@ mod tests {
                 );
             } else {
                 assert!(result.is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn sorted_and_heap_maximizers_agree() {
+        let mut rng = StdRng::seed_from_u64(0x5eed_cafe_1234);
+        let dist = Uniform::new(-3.0f32, 3.0f32).unwrap();
+
+        for dim in [1usize, 16, 32, 64, 128, 384] {
+            let mut vectors: Vec<Vec<f32>> = (0..64)
+                .map(|_| (0..dim).map(|_| dist.sample(&mut rng)).collect())
+                .collect();
+            // Repeated and zero entries exercise tied critical values.
+            vectors.push(vec![0.0; dim]);
+            vectors.push(vec![1.25; dim]);
+            vectors.push((0..dim).map(|i| (i % 3) as f32 * 0.5).collect());
+
+            for bits in [2usize, 3, 4] {
+                let bits = NonZeroUsize::new(bits).unwrap();
+                for v in &vectors {
+                    let sorted =
+                        maximize_cosine_similarity(v, bits, ScopedAllocator::global()).unwrap();
+                    let heap = maximize_cosine_similarity_heap(v, bits, ScopedAllocator::global())
+                        .unwrap();
+                    assert_eq!(sorted.to_bits(), heap.to_bits(), "dim={dim} bits={bits}");
+                }
             }
         }
     }
