@@ -27,17 +27,20 @@ pub(crate) trait TryApply<T> {
 pub(crate) struct Map<T>(T);
 
 impl<T> Map<T> {
+    /// Construct a new [`Map`] around `v` (where `v` is usually a tuple).
     #[inline]
-    pub(crate) fn new(inner: T) -> Self {
-        Self(inner)
+    pub(crate) fn new(v: T) -> Self {
+        Self(v)
     }
 
+    /// Consume `self`, returning the inner `T` directly.
     #[inline]
     pub(crate) fn into_inner(self) -> T {
         self.0
     }
 
-    pub(crate) fn by_ref(&self) -> Map<&T> {
+    /// Return a [`Map`] referencing `self`'s contents.
+    pub(crate) fn as_ref(&self) -> Map<&T> {
         Map(&self.0)
     }
 }
@@ -90,7 +93,14 @@ macro_rules! map {
             fn try_apply(self, op: &T) -> ANNResult<Self::Output> {
                 Ok(Map::new((
                     $(
-                        self.0.$vars.try_apply(op).map_err(ANNError::new)?,
+                        <_ as diskann::error::ErrorContext<_>>::context(
+                            self
+                                .0
+                                .$vars
+                                .try_apply(op)
+                                .map_err(ANNError::new),
+                            concat!("on item ", stringify!($vars)),
+                        )?,
                     )+
                 )))
             }
@@ -98,21 +108,175 @@ macro_rules! map {
     }
 }
 
+map!({T0} {0});
 map!({T0, T1} {0, 1});
 map!({T0, T1, T2} {0, 1, 2});
 
-// ///////////
-// // Tests //
-// ///////////
-//
-// #[cfg(test)]
-// mod tests {
-//     use super::*;
-//
-//     use std::sync::atomic::AtomicUsize;
-//
-//     struct Double;
-//
-//     struct Record<'a>(&'a AtomicUsize);
-//
-// }
+///////////
+// Tests //
+///////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use diskann_utils::assert_contains;
+    use thiserror::Error;
+
+    //-------//
+    // Apply //
+    //-------//
+
+    struct Double;
+
+    impl Apply<Double> for usize {
+        type Output = usize;
+
+        fn apply(self, _: &Double) -> Self {
+            2 * self
+        }
+    }
+
+    impl Apply<Double> for f32 {
+        type Output = f32;
+
+        fn apply(self, _: &Double) -> Self {
+            2.0 * self
+        }
+    }
+
+    #[test]
+    fn test_apply() {
+        assert_eq!(Map::new((1,)).apply(&Double).into_inner(), (2,));
+        assert_eq!(Map::new((1.0,)).apply(&Double).into_inner(), (2.0,));
+
+        assert_eq!(Map::new((1, 2.0)).apply(&Double).into_inner(), (2, 4.0));
+        assert_eq!(Map::new((2.0, 4)).apply(&Double).into_inner(), (4.0, 8));
+
+        assert_eq!(
+            Map::new((1, 2.0, 4)).apply(&Double).into_inner(),
+            (2, 4.0, 8)
+        );
+    }
+
+    //-----------------//
+    // Apply Reference //
+    //-----------------//
+
+    struct Increment(AtomicUsize);
+
+    impl Increment {
+        fn new() -> Self {
+            Self(AtomicUsize::new(0))
+        }
+
+        fn increment(&self, by: usize) {
+            self.0.fetch_add(by, Ordering::Relaxed);
+        }
+
+        fn get(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Apply<Increment> for &usize {
+        type Output = usize;
+
+        fn apply(self, inc: &Increment) -> usize {
+            inc.increment(*self);
+            *self
+        }
+    }
+
+    #[test]
+    fn test_apply_ref() {
+        let increment = Increment::new();
+        assert_eq!(Map::new((1,)).as_ref().apply(&increment).into_inner(), (1,));
+        assert_eq!(increment.get(), 1);
+
+        let increment = Increment::new();
+        assert_eq!(
+            Map::new((2, 1)).as_ref().apply(&increment).into_inner(),
+            (2, 1)
+        );
+        assert_eq!(increment.get(), 3);
+
+        let increment = Increment::new();
+        assert_eq!(
+            Map::new((2, 1, 3)).as_ref().apply(&increment).into_inner(),
+            (2, 1, 3)
+        );
+        assert_eq!(increment.get(), 6);
+    }
+
+    //----------//
+    // TryApply //
+    //----------//
+
+    #[derive(Debug, Error)]
+    #[error("boom!")]
+    struct Boom;
+
+    impl TryApply<Boom> for usize {
+        type Output = usize;
+        type Error = Boom;
+
+        fn try_apply(self, _: &Boom) -> Result<usize, Boom> {
+            if self.is_multiple_of(2) {
+                Err(Boom)
+            } else {
+                Ok(self)
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_apply() {
+        // One item
+        assert_eq!(Map::new((1,)).try_apply(&Boom).unwrap().into_inner(), (1,));
+
+        let err = Map::new((2,)).try_apply(&Boom).unwrap_err();
+        assert!(err.is::<Boom>());
+        let msg = err.to_string();
+        assert_contains!(msg, "boom!");
+        assert_contains!(msg, "on item 0");
+
+        // Two items
+        assert_eq!(
+            Map::new((1, 3)).try_apply(&Boom).unwrap().into_inner(),
+            (1, 3)
+        );
+
+        let cases = [((2, 3), "on item 0"), ((3, 2), "on item 1")];
+
+        for (input, expected) in cases {
+            let err = Map::new(input).try_apply(&Boom).unwrap_err();
+            assert!(err.is::<Boom>());
+            let msg = err.to_string();
+            assert_contains!(msg, "boom!");
+            assert_contains!(msg, expected);
+        }
+
+        // Three items
+        assert_eq!(
+            Map::new((1, 3, 5)).try_apply(&Boom).unwrap().into_inner(),
+            (1, 3, 5)
+        );
+
+        let cases = [
+            ((2, 3, 5), "on item 0"),
+            ((1, 2, 5), "on item 1"),
+            ((1, 3, 4), "on item 2"),
+        ];
+
+        for (input, expected) in cases {
+            let err = Map::new(input).try_apply(&Boom).unwrap_err();
+            assert!(err.is::<Boom>());
+            let msg = err.to_string();
+            assert_contains!(msg, "boom!");
+            assert_contains!(msg, expected);
+        }
+    }
+}

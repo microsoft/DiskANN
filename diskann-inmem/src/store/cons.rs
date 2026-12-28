@@ -54,7 +54,7 @@ macro_rules! cons {
 
                 // Verify that all slots return the same `IdLimit`.
                 let limits: [IdLimit; _] = cons
-                    .by_ref()
+                    .as_ref()
                     .apply(&ops::GetIdLimit)
                     .into_inner()
                     .into();
@@ -383,7 +383,7 @@ mod ops {
 
                     return Err(ANNError::message(lazy_format!(
                         move,
-                        "first slots has {first} but entry {index} as {item}"
+                        "first slots have {first} but entry {index} has {item}"
                     )));
                 }
             }
@@ -416,8 +416,14 @@ mod tests {
         tag::Tag,
     };
 
-    fn cons_store() -> Store<(Checked, Checked)> {
-        let slots = (checked::Config::new(), checked::Config::new());
+    // For these tests, we use a three-layer store since it provides better coverage of the
+    // transactional portion of staging and committing.
+    fn cons_store() -> Store<(Checked, Checked, Checked)> {
+        let slots = (
+            checked::Config::new(),
+            checked::Config::new(),
+            checked::Config::new(),
+        );
         let config =
             store::Config::__exhaustive(NonZeroUsize::new(4).unwrap(), NonZeroU32::new(8).unwrap());
 
@@ -440,16 +446,18 @@ mod tests {
         let ids = Range::new(0, store.id_limit().value()).unwrap();
         let guard = store.write_guard().unwrap();
 
-        // Get the two `Checked` slots.
+        // Get the three `Checked` slots.
         //
         // Initially, all slots should not be readable.
         let first = store.slots().0.reader(guard.read_guard().share());
         let second = store.slots().1.reader(guard.read_guard().share());
+        let third = store.slots().2.reader(guard.read_guard().share());
 
         let assert_all_unreadable = || {
             for id in ids {
                 assert!(first.read(id).is_none());
                 assert!(second.read(id).is_none());
+                assert!(third.read(id).is_none());
                 assert_eq!(store.can_read_approximate(id.into_usize()), Some(false));
             }
         };
@@ -470,6 +478,7 @@ mod tests {
         let mut exclusive = store.slot(0).unwrap();
         exclusive.data().0.set(10);
         exclusive.data().1.set(20);
+        exclusive.data().2.set(30);
         drop(exclusive.stage_publish());
 
         assert_all_unreadable();
@@ -488,10 +497,35 @@ mod tests {
         checked::assert_value_not_set(result);
         assert_all_unreadable();
 
-        // Now freeze the second slot but not the first.
+        // Later stages should be cleared if an earlier one panics.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(0).unwrap();
-            exclusive.data().1.set(10);
+            exclusive.data().0.set(10);
+            exclusive.data().2.set(30);
+
+            exclusive.freeze();
+        }))
+        .unwrap_err();
+
+        checked::assert_value_not_set(result);
+        assert_all_unreadable();
+
+        // Now - set data into the second slot.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut exclusive = store.slot(0).unwrap();
+            exclusive.data().1.set(20);
+
+            exclusive.freeze();
+        }))
+        .unwrap_err();
+
+        checked::assert_value_not_set(result);
+        assert_all_unreadable();
+
+        // Finally, write to the last slot.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut exclusive = store.slot(0).unwrap();
+            exclusive.data().2.set(30);
 
             exclusive.freeze();
         }))
@@ -504,6 +538,7 @@ mod tests {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(0).unwrap();
             exclusive.data().0.set(10);
+            exclusive.data().2.set(30);
             let _ = exclusive.stage_publish();
         }))
         .unwrap_err();
@@ -511,10 +546,21 @@ mod tests {
         checked::assert_value_not_set(result);
         assert_all_unreadable();
 
-        // Finally, skip `first`.
+        // Skip `first`.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(0).unwrap();
-            exclusive.data().1.set(10);
+            exclusive.data().1.set(20);
+            let _ = exclusive.stage_publish();
+        }))
+        .unwrap_err();
+
+        checked::assert_value_not_set(result);
+        assert_all_unreadable();
+
+        // Skip the `third`.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut exclusive = store.slot(0).unwrap();
+            exclusive.data().2.set(30);
             let _ = exclusive.stage_publish();
         }))
         .unwrap_err();
@@ -526,10 +572,12 @@ mod tests {
         let mut exclusive = store.slot(0).unwrap();
         exclusive.data().0.set(10);
         exclusive.data().1.set(20);
+        exclusive.data().2.set(30);
         exclusive.stage_publish().publish();
 
         assert_eq!(first.read(0).unwrap().get(), 10);
         assert_eq!(second.read(0).unwrap().get(), 20);
+        assert_eq!(third.read(0).unwrap().get(), 30);
         assert!(store.can_read_approximate(0).unwrap());
     }
 
@@ -541,11 +589,12 @@ mod tests {
     #[test]
     fn test_store_fails_safish() {
         let store = cons_store();
-        assert!(store.id_limit().value() > 2);
+        assert!(store.id_limit().value() > 4);
 
         let guard = store.write_guard().unwrap();
         let first = store.slots().0.reader(guard.read_guard().share());
         let second = store.slots().1.reader(guard.read_guard().share());
+        let third = store.slots().2.reader(guard.read_guard().share());
 
         // Panic during `freeze` //
 
@@ -554,6 +603,7 @@ mod tests {
             let data = exclusive.data();
             data.0.set(10);
             data.1.set(20);
+            data.2.set(30);
             data.1.panic_on_commit();
             exclusive.freeze();
         }))
@@ -568,6 +618,15 @@ mod tests {
         // * Leave the tag in the `OWNED` state.
         assert_eq!(first.read(0).unwrap().get(), 10);
         assert!(second.read(0).is_none());
+        assert!(third.read(0).is_none());
+
+        assert!(!store.slots().0.is_available(0), "first slot was committed",);
+        assert!(
+            !store.slots().1.is_available(0),
+            "second slot was left mid-commit",
+        );
+        assert!(store.slots().2.is_available(0), "third slot was aborted",);
+
         assert_eq!(store.tag_for(0), Tag::OWNED);
 
         // We cannot reacquire this slot.
@@ -582,6 +641,7 @@ mod tests {
             let data = exclusive.data();
             data.0.set(10);
             data.1.set(20);
+            data.2.set(30);
             data.1.panic_on_commit();
             let _ = exclusive.stage_publish().publish();
         }))
@@ -591,6 +651,15 @@ mod tests {
 
         assert_eq!(first.read(1).unwrap().get(), 10);
         assert!(second.read(1).is_none());
+        assert!(third.read(1).is_none());
+
+        assert!(!store.slots().0.is_available(1), "first slot was committed",);
+        assert!(
+            !store.slots().1.is_available(1),
+            "second slot was left mid-commit",
+        );
+        assert!(store.slots().2.is_available(1), "third slot was aborted",);
+
         assert_eq!(store.tag_for(1), Tag::OWNED);
         assert!(store.slot(1).is_none(), "slot should be effectively leaked");
 
@@ -599,6 +668,7 @@ mod tests {
         // TO do this, we need to drop all active guards.
         drop(first);
         drop(second);
+        drop(third);
         drop(guard);
 
         for _ in 0..epoch::Registry::RECLAIM_DEPTH {
@@ -607,72 +677,17 @@ mod tests {
 
         let guard = store.read_guard().unwrap();
         let first = store.slots().0.reader(guard.share());
-        let second = store.slots().1.reader(guard);
+        let second = store.slots().1.reader(guard.share());
+        let third = store.slots().2.reader(guard);
 
         assert_eq!(first.read(0).unwrap().get(), 10);
         assert_eq!(first.read(1).unwrap().get(), 10);
         assert!(second.read(0).is_none());
         assert!(second.read(1).is_none());
+        assert!(third.read(0).is_none());
+        assert!(third.read(1).is_none());
         assert_eq!(store.tag_for(0), Tag::OWNED);
         assert_eq!(store.tag_for(1), Tag::OWNED);
         assert_eq!(store.tag_for(2), Tag::AVAILABLE);
-    }
-
-    // If `first` panics during commit, nothing becomes readable and `second` is aborted
-    // rather than committed. The slot is still leaked.
-    #[test]
-    fn commit_panic_in_first_aborts_second() {
-        let store = cons_store();
-
-        let guard = store.write_guard().unwrap();
-        let first = store.slots().0.reader(guard.read_guard().share());
-        let second = store.slots().1.reader(guard.read_guard().share());
-
-        // Panic during `freeze` //
-
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
-            let data = exclusive.data();
-            data.0.set(10);
-            data.1.set(20);
-            data.0.panic_on_commit();
-            exclusive.freeze();
-        }))
-        .unwrap_err();
-
-        checked::assert_panic_on_commit(result);
-
-        assert!(first.read(0).is_none());
-        assert!(second.read(0).is_none());
-
-        // `first` was left mid-commit while `second` was aborted.
-        assert!(!store.slots().0.is_available(0));
-        assert!(store.slots().1.is_available(0));
-
-        assert_eq!(store.tag_for(0), Tag::OWNED);
-        assert!(store.slot(0).is_none(), "slot should be effectively leaked");
-
-        // Panic during `publish` //
-
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(1).unwrap();
-            let data = exclusive.data();
-            data.0.set(10);
-            data.1.set(20);
-            data.0.panic_on_commit();
-            exclusive.stage_publish().publish();
-        }))
-        .unwrap_err();
-
-        checked::assert_panic_on_commit(result);
-
-        assert!(first.read(1).is_none());
-        assert!(second.read(1).is_none());
-
-        assert!(!store.slots().0.is_available(1));
-        assert!(store.slots().1.is_available(1));
-
-        assert_eq!(store.tag_for(1), Tag::OWNED);
-        assert!(store.slot(1).is_none(), "slot should be effectively leaked");
     }
 }

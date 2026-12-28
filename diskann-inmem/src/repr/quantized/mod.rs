@@ -600,9 +600,14 @@ impl Quantized {
         self.quantizer.dim()
     }
 
-    /// * Attempt to compress `v` into the [`cons::Exclusive::first`] position.
-    /// * If [`cons::Exclusive::second`] is occupied, use `self.reranker` to store data
-    ///   into that slot.
+    #[must_use]
+    fn has_ids(&self) -> bool {
+        let ids: Option<&ids::Untyped> = self.store.slots().2.slots();
+        ids.is_some()
+    }
+
+    /// * Compress `v` into the intrusive slot (`slot.0`).
+    /// * If the rerank slot (`slot.1`) is present, use `self.reranker` to store `v` there.
     fn set(&self, v: &[f32], slot: &mut Exclusive<'_>) -> ANNResult<()> {
         self.quantizer.quantize(slot.0.as_mut_slice(), v)?;
         self.reranker.store(v, &mut slot.1);
@@ -727,6 +732,12 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
     }
 
     fn set_at(&self, v: &[f32], id: u32) -> ANNResult<Guard<'_>> {
+        if self.has_ids() {
+            return Err(ANNError::message(
+                "INTERNAL ERROR: cannot use `set_at` when ID translation is enabled",
+            ));
+        }
+
         // Easy check to reject invalid vectors before acquiring an epoch guard.
         let vlen = v.len();
         let dim = self.dim();

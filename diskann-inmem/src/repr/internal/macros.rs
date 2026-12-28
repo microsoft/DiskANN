@@ -55,10 +55,16 @@ macro_rules! representation {
                 self.store.neighbors_mut().snapshot()
             }
 
-            fn try_ids<I>(&self) -> Option<crate::store::ids::Ids<I>>
+            fn try_ids<I>(&self) -> Result<$crate::store::ids::Ids<I>, $crate::repr::IdError>
             where
                 I: Send + Sync + 'static {
-                self.store.slots().$ids.slots().and_then(|ids| ids.typed::<I>())
+                match self.store.slots().$ids.slots() {
+                    Some(untyped) => match untyped.typed::<I>() {
+                        Some(ids) => Ok(ids),
+                        None => Err($crate::repr::IdError::WrongType),
+                    },
+                    None => Err($crate::repr::IdError::NotConfigured),
+                }
             }
         }
     };

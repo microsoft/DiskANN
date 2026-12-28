@@ -128,6 +128,7 @@ impl Tag {
 
     /// Return `true` if `self` is in a state where it is legal to access tagged data.
     #[must_use = "this function has no side-effects"]
+    #[cfg(any(test, feature = "integration-test", feature = "quantization"))]
     pub(crate) fn can_read(self) -> bool {
         // Tags are split into `high` (readable) and `low` (non-readable) values so this
         // check reduces to a single comparison.
@@ -263,6 +264,13 @@ impl AtomicTag {
     pub(crate) fn store(&self, val: Tag, ordering: Ordering) {
         self.0.store(val.value(), ordering)
     }
+
+    /// Perform an atomic swap with the provided ordering.
+    ///
+    /// See: [`AtomicU8::swap`].
+    pub(crate) fn swap(&self, val: Tag, ordering: Ordering) -> Tag {
+        Tag::new(self.0.swap(val.value(), ordering))
+    }
 }
 
 //-------------//
@@ -342,6 +350,7 @@ impl ReadOnly {
     ///
     /// This method synchronizes the check with [`Ordering::Acquire`] semantics.
     #[must_use]
+    #[cfg(any(test, feature = "integration-test", feature = "quantization"))]
     pub(crate) fn can_read(&self, i: usize) -> bool {
         self.tags
             .get(i)

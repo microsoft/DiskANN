@@ -142,6 +142,7 @@ use std::num::NonZeroUsize;
 use dashmap::{DashMap, mapref::entry::Entry};
 use diskann::{
     ANNError, ANNResult,
+    error::ErrorContext,
     graph::{SearchOutputBuffer, glue},
     neighbor::Neighbor,
 };
@@ -229,12 +230,8 @@ where
         let representation = <_ as repr::RepresentationConfig>::build(config, options)?;
 
         // Get the epoch protected ID map.
-        let Some(to_external) = <_ as repr::private::Representation>::try_ids::<M>(&representation)
-        else {
-            return Err(ANNError::message(
-                "INTERNAL ERROR: ID translation was configured incorrectly",
-            ));
-        };
+        let to_external = <_ as repr::private::Representation>::try_ids::<M>(&representation)
+            .context("INTERNAL ERROR: misconfigured representation")?;
 
         Ok(Self {
             representation,

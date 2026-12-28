@@ -433,28 +433,14 @@ const PANIC_ON_COMMIT: &str = "panicking on commit";
 #[cfg(test)]
 #[track_caller]
 pub(crate) fn assert_value_not_set(payload: Box<dyn std::any::Any + Send>) {
-    assert_panic_message(payload, VALUE_NOT_SET);
+    assert_eq!(crate::test::panic_message(&payload), VALUE_NOT_SET,);
 }
 
 /// Assert that `payload` came from an armed [`Exclusive::panic_on_commit`].
 #[cfg(test)]
 #[track_caller]
 pub(crate) fn assert_panic_on_commit(payload: Box<dyn std::any::Any + Send>) {
-    assert_panic_message(payload, PANIC_ON_COMMIT);
-}
-
-#[cfg(test)]
-#[track_caller]
-fn assert_panic_message(payload: Box<dyn std::any::Any + Send>, expected: &str) {
-    let message = if let Some(message) = payload.downcast_ref::<&str>() {
-        message
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.as_str()
-    } else {
-        panic!("panic payload is not a string");
-    };
-
-    assert_eq!(message, expected);
+    assert_eq!(crate::test::panic_message(&payload), PANIC_ON_COMMIT);
 }
 
 //-----------//

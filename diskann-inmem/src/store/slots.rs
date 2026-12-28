@@ -58,7 +58,7 @@
 //!
 //! ## Writable States
 //!
-//! * [`Exclusive`]: The exclusive stats is a little spooky. Slots can assume that an
+//! * [`Exclusive`]: The exclusive state is a little spooky. Slots can assume that an
 //!   [`Exclusive`] for an index `i` is exclusive for its duration. This means that
 //!   [`Exclusive`] implementations can lend out mutable references to its contents (for
 //!   example, [`super::intrusive::Exclusive::as_mut_slice`]).
@@ -160,7 +160,7 @@ pub(crate) trait Slots: Debug + 'static {
     /// Callers should ensure that indices are in the range `[0..self.id_limit())`.
     fn id_limit(&self) -> IdLimit;
 
-    /// Immediately transition slot `i` from the "available" state to the "slot" state.
+    /// Immediately transition slot `i` from the "available" state to the "exclusive" state.
     ///
     /// Implementations may panic when `i` is out-of-bounds, but must not rely on
     /// `i < Self::id_limit` for memory safety.
@@ -241,8 +241,8 @@ pub(crate) trait Exclusive: Debug {
 
 /// The first stage in a two-stage commit.
 ///
-/// When in this state, the terminal method [`Self::commit`] cannot panic without leaking
-/// memory. Panicking in [`Self::abort`] will likely abort the program.
+/// See the [Staging States](self#staging-states) section of the module docs for the panic
+/// requirements on [`Self::commit`] and [`Self::abort`].
 pub(crate) trait Staged: Debug {
     /// Commit the stage, marking the slot as readable.
     fn commit(self, _: Lifecycle);
@@ -255,12 +255,12 @@ pub(crate) trait Staged: Debug {
 // Transaction Support //
 //---------------------//
 
-/// The [`Exclusive`] trait requires on of the terminal methods to be called and does not
-/// require that implementation to take action on `Drop`, makind it tricky to use for
+/// The [`Exclusive`] trait requires one of the terminal methods to be called and does not
+/// require that implementation to take action on `Drop`, making it tricky to use for
 /// multi-stage operations.
 ///
 /// This struct comes to the rescue: it works as both a drop-guard for an [`Exclusive`]
-/// and a safe way to transition to [`Staged`] with it's friend [`TxStaged`].
+/// and a safe way to transition to [`Staged`] with its friend [`TxStaged`].
 #[derive(Debug)]
 pub(super) struct TxExclusive<T: Exclusive>(ManuallyDrop<T>);
 

@@ -13,6 +13,22 @@
 //! [`tag::Tag::RETIRING`] state are dropped. The latter is needed because retirement does
 //! not eagerly reclaim memory. If the parent store is dropped while slots are still retiring,
 //! it is both safe and necessary to drop these slots.
+//!
+//! As a handy map:
+//!
+//! * [`Ids`]: Concretely typed ID translation protected by EBR. Use [`Ids::reader`] to
+//!   access the stored IDs.
+//!
+//! * [`Untyped`]: The implementation of [`slots::Slots`] for use in data stores. Use
+//!   [`Untyped::typed`] to get a typed [`Ids`] handle.
+//!
+//! * [`Inner`]: The backend type shared by [`Ids`] and [`Untyped`] where the IDs actually
+//!   live.
+//!
+//! * [`Config`]: A [`slots::SlotsConfig`] for making [`Untyped`].
+//!
+//! * [`Exclusive`]: A [`slots::Exclusive`] that enforces that IDs are correctly provided
+//!   when publishing and IDs are *not* provided when freezing.
 
 use std::{any::Any, cell::UnsafeCell, mem::MaybeUninit, sync::Arc};
 
@@ -126,7 +142,7 @@ impl<I> Drop for Inner<I> {
 /// We need to be careful to not touch the internal data at all.
 impl<I> std::fmt::Debug for Inner<I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Inner").finish_non_exhaustive()
+        f.debug_struct("ids::Inner").finish_non_exhaustive()
     }
 }
 
@@ -242,7 +258,7 @@ where
         let init = unsafe { ptr.as_mut_unchecked() };
 
         // SAFETY: The `Slots` protocol requires that `reclaim` is paired with a successful
-        // preceeding `acquire -> publish` transition. Since `Exclusive` guarantees that a
+        // preceding `acquire -> publish` transition. Since `Exclusive` guarantees that a
         // successful `acquire -> publish` writes into the slot, the value is initialized.
         unsafe { init.assume_init_drop() }
     }
@@ -535,7 +551,7 @@ impl slots::Staged for Staged<'_> {
 
     // Since the slot is already written, we need to drop it when aborting.
     fn abort(self, _: Lifecycle) {
-        // SAFETY:
+        // SAFETY: Inherited from `Self::new`.
         unsafe { self.slot.drop_written() }
     }
 }
@@ -569,30 +585,217 @@ mod tests {
     use std::{
         assert_matches,
         num::{NonZeroU32, NonZeroUsize},
+        panic::AssertUnwindSafe,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use diskann::utils::IntoUsize;
+    use diskann_utils::assert_contains;
     use hashbrown::{HashMap, HashSet};
 
     use crate::{
         num::{IdLimit, MaxDegree, Range},
         store::{self, Store},
+        test::panic_message,
     };
 
-    // This test uses a combination of readers, writers, and retirers in a loop with
-    // non-trivial IDs. With a high preemption rate, Miri will catch many concurency issues.
-    #[test]
-    fn concurrent_miri() {
-        let slots = Config::new::<Box<usize>>();
+    fn create_store<T>(id_limit: IdLimit) -> Store<Untyped>
+    where
+        T: Send + Sync + 'static,
+    {
+        let slots = Config::new::<T>();
         let config = store::Config::__exhaustive(
             NonZeroUsize::new(16).unwrap(),
             NonZeroU32::new(4).unwrap(),
         );
 
-        let id_limit = IdLimit::new(100);
         let layout = store::Layout::new(id_limit, MaxDegree::new(0));
-        let store = Store::new(layout, config, slots).unwrap();
+        Store::new(layout, config, slots).unwrap()
+    }
+
+    #[test]
+    fn test_invariants() {
+        let store = create_store::<Box<usize>>(IdLimit::new(6));
+
+        let guard = store.write_guard().unwrap();
+
+        // Trying to publish without writing an ID should panic but leave everything in
+        // a valid state.
+        let err = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let exclusive = store.slot(0).unwrap();
+
+            // Panics!
+            let _ = exclusive.stage_publish();
+        }))
+        .unwrap_err();
+
+        assert_eq!(panic_message(&err), "attempting to publish an unwritten ID",);
+
+        // Try to reuse the slot. In this case, trying to freeze a point with a written ID
+        // should panic and still leave us in a valid state.
+        let err = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut exclusive = store.slot(0).unwrap();
+            exclusive.data().write(Box::new(42usize)).unwrap();
+
+            // Panics!
+            exclusive.freeze();
+        }))
+        .unwrap_err();
+
+        assert_eq!(
+            panic_message(&err),
+            "external IDs should not be associated with frozen points",
+        );
+
+        // Now we set the store with a frozen point, a published point, a retired point,
+        // and an owned point. Make sure the `Reader` agrees and importantly, `Drop` will
+        // clean up retired points.
+        store.slot(0).unwrap().freeze();
+
+        let mut e = store.slot(1).unwrap();
+        e.data().write(Box::new(1usize)).unwrap();
+        e.stage_publish().publish();
+
+        let mut e = store.slot(2).unwrap();
+        e.data().write(Box::new(2usize)).unwrap();
+        e.stage_publish().publish();
+
+        store.retire(&guard, 2).unwrap();
+
+        let _held = store.slot(3);
+
+        assert!(store.slots().typed::<String>().is_none());
+
+        let ids = store.slots().typed::<Box<usize>>().unwrap();
+        let reader = ids.reader(guard.read_guard().share());
+
+        assert!(reader.read(0).is_none());
+        assert_eq!(**reader.read(1).unwrap(), 1);
+        assert!(reader.read(2).is_none());
+        assert!(reader.read(3).is_none());
+
+        // drop `ids` last so that `Ids` outlives the store.
+        drop(_held);
+        drop(guard);
+        drop(reader);
+        drop(store);
+        drop(ids);
+    }
+
+    // A pathological struct that panics on drop.
+    //
+    // This tests our handling
+    struct PanicOnDrop {
+        armed: Arc<AtomicBool>,
+        _payload: Box<u32>,
+    }
+
+    impl PanicOnDrop {
+        fn new(armed: Arc<AtomicBool>, payload: u32) -> Self {
+            Self {
+                armed,
+                _payload: Box::new(payload),
+            }
+        }
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            if self.armed.load(Ordering::Relaxed) {
+                panic!("panicking on drop");
+            }
+        }
+    }
+
+    // Here - we test a nasty situation where an ID panics when dropped, particularly when
+    // being reclaimed.
+    //
+    // If a panic happens during drop in reclamation, we need to:
+    //
+    // 1. Leak the slot. For multi-stage drops, we don't know what has completed and what
+    //    has not. To be conservative, we have to treat the entire slot as dead.
+    //
+    // 2. Leave the leaked slot in such a state that we don't double-drop in `Inner`.
+    #[test]
+    fn no_double_drop() {
+        let armed = Arc::new(AtomicBool::new(true));
+        let store = create_store::<PanicOnDrop>(IdLimit::new(10));
+
+        for i in 0..4 {
+            println!("i = {}", i);
+            let mut slot = store.slot(i).unwrap();
+            slot.data()
+                .write(PanicOnDrop::new(armed.clone(), i))
+                .unwrap();
+            slot.stage_publish().publish();
+        }
+
+        {
+            let guard = store.write_guard().unwrap();
+            store.retire(&guard, 0).unwrap();
+            store.retire(&guard, 1).unwrap();
+        }
+
+        // Attempt to reclaim IDs, panicking when reclaiming.
+        assert_eq!(store.try_drain(), Some(0));
+        assert_eq!(store.try_drain(), Some(0));
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = store.try_drain();
+        }))
+        .unwrap_err();
+
+        armed.store(false, Ordering::Relaxed);
+
+        assert_eq!(panic_message(&result), "panicking on drop");
+
+        // We expect slot 0 to have panicked and thus be left in the `OWNED` state.
+        assert_eq!(
+            store.tag_for(0),
+            tag::Tag::OWNED,
+            "slots that panic during reclamation should be leaked"
+        );
+
+        assert_eq!(
+            store.tag_for(1),
+            tag::Tag::RETIRING,
+            "remaining slots get leaked as well, but left as `RETIRING`"
+        );
+
+        // Dropping the rest shouldn't explode.
+    }
+
+    // Test that debug prints don't dump the entire container.
+    //
+    // The only safe way to do so would be to acquire an epoch guard, which a raw
+    // container cannot do.
+    #[test]
+    fn test_debug() {
+        let store = create_store::<Box<usize>>(IdLimit::new(10));
+        let Untyped(inner) = store.slots();
+
+        let dbg = format!("{:?}", inner);
+        assert_eq!(dbg, "ids::Inner { .. }",);
+
+        let mut exclusive = store.slot(0).unwrap();
+        let dbg = format!("{:?}", exclusive.data());
+        assert_eq!(dbg, "Exclusive { written: false, .. }");
+
+        exclusive.data().write(Box::new(10usize)).unwrap();
+        let staged = exclusive.stage_publish();
+        let dbg = format!("{:?}", staged);
+        assert_contains!(dbg, "Staged { .. }");
+    }
+
+    // This test uses a combination of readers, writers, and retirers in a loop with
+    // non-trivial IDs. With a high preemption rate, Miri will catch many concurrency issues.
+    #[test]
+    fn concurrent_miri() {
+        let id_limit = if cfg!(miri) {
+            IdLimit::new(10)
+        } else {
+            IdLimit::new(100)
+        };
+        let store = create_store::<Box<usize>>(id_limit);
 
         let range = Range::new(0, id_limit.value()).unwrap();
         let ids = store.slots().typed::<Box<usize>>().unwrap();

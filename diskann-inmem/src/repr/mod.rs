@@ -22,9 +22,32 @@ mod internal_docs {
     //! With the start points located at the beginning, a serialized graph can be reloaded
     //! at any size and the internal edges to not need any processing to handle start point
     //! relocation.
+    //!
+    //! # ID Translation
+    //!
+    //! The indexes in this crate operate in one of two modes: a standard concurrent mode
+    //! that dynamically assigns and reuses slots and a static build where users assign
+    //! data to slots directly.
+    //!
+    //! Whether or not ID translation is disabled in the backend is controlled by [`Options`].
+    //!
+    //! This configuration has implications for [`private::Insert`] data assignment functions.
+    //!
+    //! * [`private::Insert::set`]: The dynamic assignment function. Here, it is expected
+    //!   that ID translation is used and an ID is provided. [`Representation`]s must honor
+    //!   the ID translation or fail if this function is called when ID translation is disabled.
+    //!
+    //! * [`private::Insert::set_at`]: The static assignment function. Here, there is no
+    //!   ID translation. [`Representation`]s should fail if this method is called when
+    //!   translation is enabled. [`store::slots::Exclusive`] will panic anyways if an ID
+    //!   is not assigned for publishing, so this is largely forced.
+
+    #[expect(unused_imports)]
+    use super::*;
 }
 
 use diskann::{ANNResult, neighbor::Neighbor};
+use thiserror::Error;
 
 use crate::{
     counters::LocalCounters,
@@ -76,6 +99,7 @@ pub trait RepresentationConfig {
 /// A hidden payload provided to [`RepresentationConfig`].
 #[derive(Debug)]
 pub struct Options {
+    /// Request internal to external ID translation.
     pub(crate) ids: Option<store::ids::Config>,
 }
 
@@ -126,6 +150,19 @@ pub(crate) trait Guard {
     fn publish(self);
 }
 
+/// Errors when trying to retrieve internal to external ID translation.
+///
+/// Returned by [`private::Representation::try_ids`].
+#[derive(Debug, Error)]
+pub(crate) enum IdError {
+    #[error("id translation is unavailable")]
+    NotConfigured,
+    #[error("id translation is available but the wrong type was requested")]
+    WrongType,
+}
+
+diskann::convert_error!(IdError);
+
 pub(crate) mod private {
     use super::*;
 
@@ -167,7 +204,7 @@ pub(crate) mod private {
         fn inspect_neighbors(&mut self) -> NeighborSnapshot<'_>;
 
         /// Return the stored IDs if they exist and have the requested type.
-        fn try_ids<I>(&self) -> Option<store::ids::Ids<I>>
+        fn try_ids<I>(&self) -> Result<store::ids::Ids<I>, IdError>
         where
             I: Send + Sync + 'static;
     }
@@ -189,7 +226,11 @@ pub(crate) mod private {
     pub(crate) trait Insert<'a, T>: Search<'a, T> {
         type Guard: Guard;
 
-        /// Attempt to write the data in `element` into the [`Representation`].
+        /// Attempt to write the data in `element` and `id` into the [`Representation`].
+        ///
+        /// The `id` is an external ID to associate with the slot for `element`. If ID
+        /// translation is disabled in `self`, this function must fail since there will be
+        /// no way to retrieve the stored data.
         ///
         /// Returns [`Self::Guard`] to retrieve the allocated internal ID for `element` and to
         /// defer commitment of the write until external code is ready.
@@ -201,6 +242,8 @@ pub(crate) mod private {
 
         /// Attempt to write the data in `element` into the [`Representation`] at the specified
         /// slot.
+        ///
+        /// This function may only be used when ID translation is disabled.
         ///
         /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
         fn set_at(&'a self, element: T, slot: u32) -> ANNResult<Self::Guard>;

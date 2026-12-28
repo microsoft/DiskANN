@@ -421,6 +421,12 @@ where
         }
     }
 
+    #[must_use]
+    fn has_ids(&self) -> bool {
+        let ids: Option<&ids::Untyped> = self.store.slots().1.slots();
+        ids.is_some()
+    }
+
     /// Construct a reader into `self`'s data.
     ///
     /// # Panics
@@ -517,6 +523,12 @@ where
     }
 
     fn set_at(&self, v: &[T], id: u32) -> ANNResult<Guard<'_>> {
+        if self.has_ids() {
+            return Err(ANNError::message(
+                "INTERNAL ERROR: cannot use `set_at` when ID translation is enabled",
+            ));
+        }
+
         self.check_dim(v.len())?;
 
         let mut exclusive = self

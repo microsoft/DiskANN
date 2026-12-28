@@ -338,6 +338,14 @@ where
                 );
             };
 
+            // Transition this slot to `Owned`.
+            //
+            // If reclamation fails with a panic, code that uses `ReadOnly` needs to know
+            // to not drop the associated slot since we don't know if reclamation succeeded
+            // or not.
+            let previous = tag.swap(Tag::OWNED, Ordering::AcqRel);
+            assert_eq!(previous, Tag::RETIRING, "CONCURRENCY VIOLATION");
+
             // We release the slot before the main tag. The other direction would
             // prematurely advertise availability.
             //
@@ -350,20 +358,8 @@ where
 
             // Use `Release` ordering to ensure that the store to the mirror cannot get moved
             // after the store to the authoritative list.
-            //
-            // The `load + check` is just runtime validation. The calling thread is expected
-            // to have exclusive ownership of this tag.
-            //
-            // Using a load followed by a store avoids a CAS loop, which may be cheaper for
-            // bulk reclamation at the cost of detecting concurrent modification only through
-            // the assertion.
-            assert_eq!(
-                tag.load(Ordering::Relaxed),
-                Tag::RETIRING,
-                "CONCURRENCY VIOLATION",
-            );
-
             tag.store(Tag::AVAILABLE, Ordering::Release);
+
             self.freelist.push(i);
         }
         Some(items)
@@ -755,7 +751,7 @@ where
 
     /// Prepare to publish this slot without publishing.
     ///
-    /// This runs validation step on the pending changes in a two-phased commit style.
+    /// This runs the validation step on the pending changes in a two-phased commit style.
     /// If the preparation step fails via panic, the parent [`Store`] will be left in a valid
     /// state.
     pub(crate) fn stage_publish(self) -> StagedPublish<'a, T> {
@@ -811,9 +807,9 @@ where
 /// Dropping a [`StagedPublish`] without calling [`StagedPublish::publish`] aborts the
 /// write and invokes [`slots::Staged::abort`].
 ///
-/// # SAFETY
+/// # Safety
 ///
-/// The `tag` field **must** be located after `data` to ensure that `data` gets dropped
+/// The `tag` field **must** be located after `staged` to ensure that `staged` gets dropped
 /// first. This will effectively abort any pending operations *before* the tag gets reset.
 #[derive(Debug)]
 #[must_use]
