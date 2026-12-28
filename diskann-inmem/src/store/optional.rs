@@ -51,7 +51,6 @@ impl<T> Optional<T> {
     /// Return the inner slots.
     ///
     /// Returns `None` if disabled.
-    #[cfg(feature = "quantization")]
     pub(crate) fn slots(&self) -> Option<&T> {
         self.slots.as_ref()
     }

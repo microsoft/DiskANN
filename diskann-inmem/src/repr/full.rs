@@ -37,7 +37,7 @@ mod internal_docs {
 
 use std::{fmt::Debug, marker::PhantomData, num::NonZeroUsize};
 
-use diskann::{ANNError, ANNResult, utils::IntoUsize};
+use diskann::{ANNError, ANNResult, error::ErrorContext, utils::IntoUsize};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::{
     UnalignedSlice,
@@ -61,7 +61,8 @@ use crate::{
     prefetch::{self, Prefetch},
     repr::{self, internal::Calf},
     store::{
-        self, Store,
+        self, Store, ids,
+        optional::Optional,
         packed::{self, Packed},
     },
 };
@@ -209,11 +210,12 @@ impl<T> Config<T> {
     }
 
     /// Construct a [`Full`] from the [`Config`].
-    pub fn build(self) -> ANNResult<Full<T>>
+    pub fn build(self, options: repr::Options) -> ANNResult<Full<T>>
     where
         T: FullPrecision,
     {
-        Full::new(self)
+        let repr::Options { ids } = options;
+        Full::new(self, ids)
     }
 }
 
@@ -290,8 +292,8 @@ where
 {
     type Representation = Full<T>;
 
-    fn build(self) -> ANNResult<Full<T>> {
-        <Config<T>>::build(self)
+    fn build(self, options: repr::Options) -> ANNResult<Full<T>> {
+        <Config<T>>::build(self, options)
     }
 }
 
@@ -317,7 +319,7 @@ pub struct Full<T>
 where
     T: 'static,
 {
-    store: Store<Packed>,
+    store: Store<(Packed, Optional<ids::Untyped>)>,
     start_point_ids: Range,
     capacity: Capacity,
     metric: Metric,
@@ -348,7 +350,7 @@ where
     /// Create a new full-precision representation from `config`.
     ///
     /// See: [`Config::build`].
-    fn new(config: Config<T>) -> ANNResult<Self>
+    fn new(config: Config<T>, ids: Option<ids::Config>) -> ANNResult<Self>
     where
         T: FullPrecision,
     {
@@ -364,7 +366,7 @@ where
 
         let bytes = Bytes::new(start_points.ncols() * std::mem::size_of::<T>());
         let packed = Packed::config(bytes);
-        let store = Store::new(layout, store, packed)?;
+        let store = Store::new(layout, store, (packed, ids))?;
 
         // Initialize start points.
         for (i, row) in std::iter::zip(start_point_ids, start_points.rows()) {
@@ -376,6 +378,7 @@ where
                 .slot(i)
                 .expect("internal store should leave frozen-points available for writing");
             slot.data()
+                .0
                 .as_mut_slice()
                 .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(row));
 
@@ -399,7 +402,7 @@ where
 
     /// Return the number of payload bytes in each stored vector.
     pub fn bytes(&self) -> Bytes {
-        self.store.slots().bytes()
+        self.store.slots().0.bytes()
     }
 
     /// Return the [`Metric`] for this representation.
@@ -418,13 +421,19 @@ where
         }
     }
 
+    #[must_use]
+    fn has_ids(&self) -> bool {
+        let ids: Option<&ids::Untyped> = self.store.slots().1.slots();
+        ids.is_some()
+    }
+
     /// Construct a reader into `self`'s data.
     ///
     /// # Panics
     ///
     /// Panics if `guard` is provided and was not obtained from `self.store`.
     fn reader<'a>(&'a self, guard: epoch::ReadGuard<'a>) -> packed::Reader<'a> {
-        self.store.slots().reader(guard)
+        self.store.slots().0.reader(guard)
     }
 }
 
@@ -450,12 +459,12 @@ where
 // }
 
 repr::internal::macros::representation!(
-    { T } Full<T> where T: FullPrecision
+    { T } Full<T> { ids = 1 } where T: FullPrecision
 );
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Full`].
-    Packed
+    (Packed, Optional<ids::Untyped>)
 );
 
 impl<'a, T> repr::private::Search<'a, &'a [T]> for Full<T>
@@ -485,34 +494,54 @@ where
 {
     type Guard = Guard<'a>;
 
-    fn set(&'a self, v: &'a [T]) -> ANNResult<Guard<'a>> {
+    fn set<I>(&'a self, v: &'a [T], id: I) -> ANNResult<Guard<'a>>
+    where
+        I: Send + 'static,
+    {
         self.check_dim(v.len())?;
 
-        let mut slot = self
+        let mut exclusive = self
             .store
             .acquire()
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
-        slot.data()
+        let data = exclusive.data();
+
+        // Assign data
+        data.0
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
-        Ok(Guard::new(slot.stage_publish()))
+        // Assign IDs.
+        match &mut data.1 {
+            Some(ids) => ids.write(id).context("INTERNAL ERROR")?,
+            None => return Err(repr::cannot_use_set_without_ids()),
+        }
+
+        let stage_publish = exclusive.stage_publish();
+        Ok(Guard::new(stage_publish))
     }
 
     fn set_at(&self, v: &[T], id: u32) -> ANNResult<Guard<'_>> {
+        if self.has_ids() {
+            return Err(repr::cannot_use_set_at_with_ids());
+        }
+
         self.check_dim(v.len())?;
 
-        let mut slot = self
+        let mut exclusive = self
             .store
             .slot(id)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
-        slot.data()
+        exclusive
+            .data()
+            .0
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
-        Ok(Guard::new(slot.stage_publish()))
+        let stage_publish = exclusive.stage_publish();
+        Ok(Guard::new(stage_publish))
     }
 
     fn prune_accessor(
@@ -947,7 +976,7 @@ impl FullPrecision for i8 {}
 mod tests {
     use super::*;
 
-    use std::fmt::Display;
+    use std::{assert_matches, fmt::Display};
 
     use diskann::graph::test::synthetic::Grid;
     use diskann_utils::{assert_contains, lazy_format, views::rowmajor::MatrixMut};
@@ -964,6 +993,8 @@ mod tests {
     //--------//
     // Config //
     //--------//
+
+    const IDS: ids::Config = ids::Config::new::<usize>();
 
     #[test]
     fn test_locate_start_point_ids_at() {
@@ -1004,7 +1035,7 @@ mod tests {
             let full = make_config()
                 .locate_start_point_ids_at(at)
                 .unwrap()
-                .build()
+                .build(repr::Options { ids: None })
                 .unwrap();
             let guard = repr::private::Representation::read_guard(&full).unwrap();
             let reader = full.reader(guard);
@@ -1053,6 +1084,8 @@ mod tests {
         start_points.row_mut(0).fill(-2.0);
         start_points.row_mut(1).fill(2.0);
 
+        let options = repr::Options { ids: Some(IDS) };
+
         let full = <_ as repr::RepresentationConfig>::build(
             Full::<f32>::config(
                 Capacity::new(data.nrows()),
@@ -1061,6 +1094,7 @@ mod tests {
                 start_points.clone(),
             )
             .unwrap(),
+            options,
         )
         .unwrap();
 
@@ -1091,7 +1125,7 @@ mod tests {
         }
 
         for (i, row) in data.rows().enumerate() {
-            let guard = repr::private::Insert::set(&full, row).unwrap();
+            let guard = repr::private::Insert::set(&full, row, i).unwrap();
             let slot = repr::Guard::id(&guard);
             reference.insert(LogicalId(i), SlotId(slot), row);
             repr::Guard::publish(guard);
@@ -1252,7 +1286,7 @@ mod tests {
     fn test_guard_and_reuse() {
         let (full, mut reference) = make_test_repr(Metric::L2);
 
-        let err = repr::private::Insert::set(&full, &[-10.0, -10.0])
+        let err = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize)
             .unwrap_err()
             .to_string();
         assert_contains!(err, "could not allocate a new slot");
@@ -1282,7 +1316,7 @@ mod tests {
 
             assert!(reader.read(slot.value()).is_none());
 
-            let err = repr::private::Insert::set(&full, &[-2.0, 1.0])
+            let err = repr::private::Insert::set(&full, &[-2.0, 1.0], 1000usize)
                 .unwrap_err()
                 .to_string();
             assert_contains!(err, "could not allocate a new slot");
@@ -1294,7 +1328,7 @@ mod tests {
         //
         // Dropping a `guard` does not publish.
         {
-            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0]).unwrap();
+            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize).unwrap();
             assert_eq!(
                 repr::Guard::id(&guard),
                 slot.value(),
@@ -1311,7 +1345,7 @@ mod tests {
         {
             let read_guard = repr::private::Representation::read_guard(&full).unwrap();
             let reader = full.reader(read_guard);
-            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0]).unwrap();
+            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize).unwrap();
             assert_eq!(
                 repr::Guard::id(&guard),
                 slot.value(),
@@ -1331,12 +1365,69 @@ mod tests {
         let (full, _) = make_test_repr(Metric::L2);
 
         for dim in [1, 3] {
-            let err = repr::private::Insert::set(&full, vec![1.0; dim].as_slice()).unwrap_err();
+            let err = repr::private::Insert::set(&full, vec![1.0; dim].as_slice(), 1000usize)
+                .unwrap_err();
             assert_contains!(
                 err.to_string(),
                 format!("expected slice of length 2 - instead got {dim}"),
             );
         }
+    }
+
+    #[test]
+    fn test_set_without_ids() {
+        let start_points = rowmajor::Owned::from_element(1, 2, 0.0f32);
+        let full = Full::<f32>::config(
+            Capacity::new(1),
+            MaxDegree::new(0),
+            Metric::L2,
+            start_points,
+        )
+        .unwrap()
+        .build(repr::Options { ids: None })
+        .unwrap();
+
+        let err = repr::private::Insert::set(&full, &[1.0, 2.0], 0usize).unwrap_err();
+        assert_contains!(err.to_string(), "ID translation is not configured");
+
+        // The only slot must have been released - otherwise this fails to allocate.
+        let err = repr::private::Insert::set(&full, &[1.0, 2.0], 0usize).unwrap_err();
+        assert_contains!(err.to_string(), "ID translation is not configured");
+    }
+
+    #[test]
+    fn test_set_at_with_ids() {
+        let (full, _) = make_test_repr(Metric::L2);
+
+        let err = repr::private::Insert::set_at(&full, &[1.0, 2.0], 0).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "cannot use `set_at` when ID translation is enabled"
+        );
+    }
+
+    #[test]
+    fn test_try_ids() {
+        use repr::private::Representation;
+
+        let (full, _) = make_test_repr(Metric::L2);
+        assert!(full.try_ids::<usize>().is_ok());
+        assert_matches!(full.try_ids::<u32>().err(), Some(repr::IdError::WrongType));
+
+        let start_points = rowmajor::Owned::from_element(1, 2, 0.0f32);
+        let full = Full::<f32>::config(
+            Capacity::new(1),
+            MaxDegree::new(0),
+            Metric::L2,
+            start_points,
+        )
+        .unwrap()
+        .build(repr::Options { ids: None })
+        .unwrap();
+        assert_matches!(
+            full.try_ids::<usize>().err(),
+            Some(repr::IdError::NotConfigured)
+        );
     }
 
     #[test]
@@ -1455,6 +1546,8 @@ mod tests {
         let start_point = gen_vec::<T>(dim, &mut rng);
         let query = gen_vec::<T>(dim, &mut rng);
 
+        let options = repr::Options { ids: Some(IDS) };
+
         let full = <_ as repr::RepresentationConfig>::build(
             Full::<T>::config(
                 Capacity::new(1),
@@ -1463,13 +1556,14 @@ mod tests {
                 rowmajor::Owned::<T>::row_vector(start_point.clone().into()),
             )
             .unwrap(),
+            options,
         )
         .unwrap();
 
         // We know the internal start IDs begin at 0. This is not a stability guarantee.
         let start_id: u32 = 0;
         let internal_query = {
-            let guard = repr::private::Insert::set(&full, &query).unwrap();
+            let guard = repr::private::Insert::set(&full, &query, 1usize).unwrap();
             let id = <_ as repr::Guard>::id(&guard);
             <_ as repr::Guard>::publish(guard);
             id
