@@ -47,11 +47,9 @@ where
 
 #[inline(always)]
 fn expanded_ip(x: &[i16], y: &[u8]) -> distances::Result<f32> {
-    let len = distances::check_lengths!(x, y)?;
-    // Keep constant lengths visible to the compiler for these common dimensions.
-    Ok(match len {
+    // A fixed trip count lets LLVM unroll all four AVX2 blocks for 256 dimensions.
+    Ok(match distances::check_lengths!(x, y)? {
         256 => simd_op(&IP, ARCH, &x[..256], &y[..256]),
-        896 => simd_op(&IP, ARCH, &x[..896], &y[..896]),
         _ => simd_op(&IP, ARCH, x, y),
     })
 }

@@ -35,11 +35,29 @@ fn use_v3() -> bool {
     }
 }
 
-/// Prepare a reusable query for same-bit-width MinMax rows.
+/// Prepare a query once before a flat scan over same-bit-width MinMax rows.
+/// The query owns its codes and compensation terms. For MinMax8 on V3 builds
+/// without AVX-512, queries made up of whole 16-lane groups are widened to `i16`.
 ///
 /// # Errors
 /// Returns [`DimTooLarge`] if the logical dimension exceeds the accumulator
 /// limit for this bit width. Validation precedes allocation and backend selection.
+///
+/// # Example
+///
+/// ```rust
+/// use diskann_quantization::minmax::{DataRef, build_minmax_query};
+/// use diskann_vector::{PreprocessedDistanceFunction, distance::Metric};
+///
+/// # fn scan(query: DataRef<'_, 8>, rows: &[DataRef<'_, 8>], mut emit: impl FnMut(usize, f32))
+/// #     -> Result<(), Box<dyn std::error::Error>> {
+/// let prepared = build_minmax_query(query, Metric::CosineNormalized)?;
+/// for (id, &row) in rows.iter().enumerate() {
+///     emit(id, prepared.evaluate_similarity(row)?);
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub fn build_minmax_query<const NBITS: usize>(
     query: DataRef<'_, NBITS>,
     metric: Metric,
@@ -59,8 +77,8 @@ where
     }
 
     let bits = query.vector();
-    let codes = if NBITS == 8 && use_v3() && dim >= 256 && dim.is_multiple_of(64) {
-        // Four 16-lane vectors per iteration. Keep partial blocks packed.
+    // Strategy4x1 handles up to three trailing 16-lane groups after its main loop.
+    let codes = if NBITS == 8 && use_v3() && dim != 0 && dim.is_multiple_of(16) {
         Codes::Expanded(bits.as_slice().iter().copied().map(i16::from).collect())
     } else {
         Codes::packed(bits)
@@ -90,11 +108,13 @@ mod tests {
 
     #[test]
     fn selects_backend_by_width_and_logical_dimension() {
-        for dim in [192, 255, 257, 319, 33_025] {
+        for dim in [0, 1, 15, 17, 31, 63, 65, 255, 257, 319, 33_025] {
             let q = MinMax8Query::new(Data::<8>::new_boxed(dim).reborrow());
             assert!(matches!(q.codes, Codes::Packed(_)), "dim={dim}");
         }
-        for dim in [256, 320, 384, 768, 896, 1024, 33_024] {
+        for dim in [
+            16, 32, 48, 64, 80, 96, 112, 128, 192, 256, 272, 320, 384, 768, 896, 1024, 33_024,
+        ] {
             let q = MinMax8Query::new(Data::<8>::new_boxed(dim).reborrow());
             assert_eq!(matches!(q.codes, Codes::Expanded(_)), use_v3(), "dim={dim}");
         }

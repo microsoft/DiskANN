@@ -784,25 +784,43 @@ mod minmax_vector_tests {
     test_minmax_compensated!(unsigned_minmax_compensated_test_u8, 8, 0x09fa14c42a9d7d98);
 
     #[test]
-    fn prepared_minmax8_matches_packed_query() {
-        use crate::minmax::MinMax8Query;
-        use diskann_vector::PreprocessedDistanceFunction;
+    fn prepared_minmax8_matches_pairwise_for_all_metrics() {
+        use crate::minmax::build_minmax_query;
+        use diskann_vector::{PreprocessedDistanceFunction, distance::Metric};
 
         let mut rng = StdRng::seed_from_u64(0xa18997);
         for dim in [
-            1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 255, 256, 257, 895, 896, 897,
+            1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 80, 96, 112, 128, 192, 240, 255, 256, 257, 272,
+            320, 384, 768, 895, 896, 897, 1024, 33_024, 33_025,
         ] {
             let (q, _) = random_minmax_vector::<8>(dim, &mut rng);
-            let prepared = MinMax8Query::new(q.reborrow());
-            for _ in 0..4 {
-                let (row, _) = random_minmax_vector::<8>(dim, &mut rng);
-                let expected: distances::Result<f32> =
-                    MinMaxIP::evaluate(q.reborrow(), row.reborrow());
-                let actual = prepared.evaluate_similarity(row.reborrow()).unwrap();
-                assert_eq!(actual.to_bits(), expected.unwrap().to_bits(), "dim={dim}");
+            let q = q.reborrow();
+            let wrong = Data::<8>::new_boxed(dim + 1);
+            for metric in [
+                Metric::InnerProduct,
+                Metric::CosineNormalized,
+                Metric::Cosine,
+                Metric::L2,
+            ] {
+                let prepared = build_minmax_query(q, metric).unwrap();
+                for _ in 0..2 {
+                    let (row, _) = random_minmax_vector::<8>(dim, &mut rng);
+                    let row = row.reborrow();
+                    let expected: distances::Result<f32> = match metric {
+                        Metric::InnerProduct => MinMaxIP::evaluate(q, row),
+                        Metric::CosineNormalized => MinMaxCosineNormalized::evaluate(q, row),
+                        Metric::Cosine => MinMaxCosine::evaluate(q, row),
+                        Metric::L2 => MinMaxL2Squared::evaluate(q, row),
+                    };
+                    let actual = prepared.evaluate_similarity(row).unwrap();
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.unwrap().to_bits(),
+                        "dim={dim}, metric={metric}"
+                    );
+                }
+                assert!(prepared.evaluate_similarity(wrong.reborrow()).is_err());
             }
-            let (wrong, _) = random_minmax_vector::<8>(dim + 1, &mut rng);
-            assert!(prepared.inner_product(wrong.reborrow()).is_err());
         }
     }
 
