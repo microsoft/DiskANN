@@ -249,7 +249,12 @@ pub(crate) mod private {
         /// defer commitment of the write until external code is ready.
         ///
         /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
-        fn set<I>(&'a self, element: T, id: I) -> ANNResult<Self::Guard>
+        fn set<I>(
+            &'a self,
+            guard: &'a epoch::WriteGuard<'a>,
+            element: T,
+            id: I,
+        ) -> ANNResult<Self::Guard>
         where
             I: Send + 'static;
 
@@ -259,7 +264,12 @@ pub(crate) mod private {
         /// This function may only be used when ID translation is disabled.
         ///
         /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
-        fn set_at(&'a self, element: T, slot: u32) -> ANNResult<Self::Guard>;
+        fn set_at(
+            &'a self,
+            gaurd: &'a epoch::WriteGuard<'a>,
+            element: T,
+            slot: u32,
+        ) -> ANNResult<Self::Guard>;
 
         /// # Panics
         ///

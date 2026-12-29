@@ -571,23 +571,29 @@ impl Quantized {
 
         // Initialize start points.
         let num_start_points = start_points.nrows();
-        for (i, (slot_index, row)) in
-            std::iter::zip(start_point_ids, start_points.rows()).enumerate()
         {
-            #[expect(
-                clippy::expect_used,
-                reason = "failing this is an internal, unrecoverable bug"
-            )]
-            let mut slot = this
+            let write_guard = this
                 .store
-                .slot(slot_index)
-                .expect("internal store should leave frozen points available for writing");
+                .write_guard()
+                .expect("stores have at least one guard slot");
+            for (i, (slot_index, row)) in
+                std::iter::zip(start_point_ids, start_points.rows()).enumerate()
+            {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "failing this is an internal, unrecoverable bug"
+                )]
+                let mut slot = this
+                    .store
+                    .slot(&write_guard, slot_index)
+                    .expect("internal store should leave frozen points available for writing");
 
-            this.set(row, slot.data()).with_context(|| {
-                lazy_format!(move, "on start point {} of {}", i + 1, num_start_points)
-            })?;
+                this.set(row, slot.data()).with_context(|| {
+                    lazy_format!(move, "on start point {} of {}", i + 1, num_start_points)
+                })?;
 
-            slot.freeze();
+                slot.freeze();
+            }
         }
 
         Ok(this)
@@ -702,7 +708,12 @@ impl repr::Search for Quantized {
 impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
     type Guard = Guard<'a>;
 
-    fn set<I>(&'a self, v: &'a [f32], id: I) -> ANNResult<Self::Guard>
+    fn set<I>(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        v: &'a [f32],
+        id: I,
+    ) -> ANNResult<Self::Guard>
     where
         I: Send + 'static,
     {
@@ -720,7 +731,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
 
         let mut exclusive = self
             .store
-            .acquire()
+            .acquire(guard)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, exclusive.data())?;
@@ -729,7 +740,12 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
         Ok(Guard::new(exclusive.stage_publish()))
     }
 
-    fn set_at(&self, v: &[f32], id: u32) -> ANNResult<Guard<'_>> {
+    fn set_at(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        v: &[f32],
+        id: u32,
+    ) -> ANNResult<Self::Guard> {
         if self.has_ids() {
             return Err(repr::cannot_use_set_at_with_ids());
         }
@@ -748,7 +764,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
 
         let mut exclusive = self
             .store
-            .slot(id)
+            .slot(guard, id)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, exclusive.data())?;
@@ -1296,8 +1312,9 @@ mod tests {
         let mut reference = Reference::new(grid.dim().into());
 
         if fill {
+            let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
             for (i, row) in data.rows().enumerate() {
-                let guard = repr::private::Insert::set(&quantized, row, i).unwrap();
+                let guard = repr::private::Insert::set(&quantized, &write_guard, row, i).unwrap();
                 let id = repr::Guard::id(&guard);
 
                 reference.insert(LogicalId(i), SlotId(id), row);
@@ -1653,16 +1670,20 @@ mod tests {
     #[test]
     fn test_set_capacity_exhaustion() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, true);
+        let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 1000usize).unwrap_err();
+        let err = repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0], 1000usize)
+            .unwrap_err();
         assert_contains!(err.to_string(), "could not allocate a new slot",);
     }
 
     #[test]
     fn test_set_dim_mismatch() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
+        let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0, 3.0], 1000usize).unwrap_err();
+        let err = repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0, 3.0], 1000usize)
+            .unwrap_err();
         assert_contains!(
             err.to_string(),
             "vector dim 3 does not match quantizer dim 2",
@@ -1683,19 +1704,25 @@ mod tests {
         .build(repr::Options { ids: None })
         .unwrap();
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 0usize).unwrap_err();
+        let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
+
+        let err =
+            repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0], 0usize).unwrap_err();
         assert_contains!(err.to_string(), "ID translation is not configured");
 
         // The only slot must have been released - otherwise this fails to allocate.
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 0usize).unwrap_err();
+        let err =
+            repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0], 0usize).unwrap_err();
         assert_contains!(err.to_string(), "ID translation is not configured");
     }
 
     #[test]
     fn test_set_at_with_ids() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
+        let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
 
-        let err = repr::private::Insert::set_at(&quantized, &[1.0, 2.0], 0).unwrap_err();
+        let err =
+            repr::private::Insert::set_at(&quantized, &write_guard, &[1.0, 2.0], 0).unwrap_err();
         assert_contains!(
             err.to_string(),
             "cannot use `set_at` when ID translation is enabled"
@@ -1761,21 +1788,34 @@ mod tests {
 
         // Free up one slot.
         let slot = quantized.start_point_ids.end();
-        repr::private::Representation::retire(
-            &quantized,
-            &quantized.store.write_guard().unwrap(),
-            slot,
-        )
-        .unwrap();
+        {
+            let write_guard = quantized.store.write_guard().unwrap();
+            repr::private::Representation::retire(&quantized, &write_guard, slot).unwrap();
+        }
+
+        for i in 0..epoch::Registry::RECLAIM_DEPTH - 1 {
+            assert_eq!(
+                repr::private::Representation::reclaim(&quantized),
+                Some(0),
+                "failed on attempt {i}",
+            );
+        }
+
+        let write_guard = quantized.store.write_guard().unwrap();
 
         // Insert something that is incompressible.
-        let err =
-            repr::private::Insert::set(&quantized, &[f32::INFINITY, f32::INFINITY], 1000usize)
-                .unwrap_err();
+        let err = repr::private::Insert::set(
+            &quantized,
+            &write_guard,
+            &[f32::INFINITY, f32::INFINITY],
+            1000usize,
+        )
+        .unwrap_err();
         assert_contains!(err.to_string(), "infinity");
 
         // If we insert again, this should succeed.
-        let guard = repr::private::Insert::set(&quantized, &[1.0, 2.0], 1000usize).unwrap();
+        let guard =
+            repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0], 1000usize).unwrap();
         assert_eq!(repr::Guard::id(&guard), slot);
     }
 }

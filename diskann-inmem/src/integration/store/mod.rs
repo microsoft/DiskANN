@@ -43,8 +43,16 @@ macro_rules! boilerplate {
 
             /// Acquire a slot, returning a [`Writer`]. Returns `None` if no slot is
             /// available for writing.
-            pub fn acquire(&self) -> Option<$writer<'_>> {
-                self.store.acquire().map($writer::new)
+            ///
+            /// Returns `true` if `f` was called. Otherwise, returns `false`.
+            pub fn acquire<F, R>(&self, f: F) -> R
+            where
+                F: FnOnce(Option<$writer>) -> R,
+            {
+                match self.store.write_guard() {
+                    Ok(g) => f(self.store.acquire(&g).map($writer::new)),
+                    Err($crate::epoch::Unavailable) => f(None),
+                }
             }
 
             /// Attempt to retire slot `i`. Returns `true` only if the slot was successfully

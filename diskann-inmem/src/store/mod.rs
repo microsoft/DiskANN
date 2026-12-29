@@ -414,15 +414,20 @@ where
     ///
     /// This method first consults the freelist and falls back to scanning the tags list
     /// if no ID is available from the fast path.
-    pub(crate) fn acquire(&self) -> Option<Exclusive<'_, T>> {
+    pub(crate) fn acquire<'a>(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+    ) -> Option<Exclusive<'a, T>> {
+        self.registry.assert_guard_belongs(guard.read_guard());
+
         for _ in 0..SCAN_ADVANCE_RETRY_LIMIT {
             match self.freelist.pop() {
                 freelist::Id::Found(id) => {
-                    if let Some(slot) = self.slot(id) {
+                    if let Some(slot) = self.slot(guard, id) {
                         return Some(slot);
                     }
                 }
-                freelist::Id::Scan => match self.scan_acquire() {
+                freelist::Id::Scan => match self.scan_acquire(guard) {
                     Some(slot) => return Some(slot),
                     None => {
                         self.try_drain();
@@ -431,6 +436,31 @@ where
             }
         }
         None
+    }
+
+    /// Retire a slot in the `PROTECTED` state.
+    ///
+    /// This must be called by the owner of the `PROTECTED` slot and will panic if the slot
+    /// is not marked as [`Tag::PROTECTED`].
+    fn retire_protected(&self, guard: &epoch::WriteGuard<'_>, id: u32) {
+        self.registry.assert_guard_belongs(guard.read_guard());
+        let tag = &self.tags[id.into_usize()];
+
+        match tag.compare_exchange(
+            Tag::PROTECTED,
+            Tag::RETIRING,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                unsafe { slots::Slots::retire(self.slots(), id, Lifecycle::new()) };
+                self.registry.enqueue_retired(guard, id);
+            }
+            Err(wrong) => {
+                std::hint::cold_path();
+                panic!("CONCURRENCY VIOLATION: Slot was in the {} state", wrong);
+            }
+        }
     }
 
     /// Attempt to retire slot `i`. If successful, this slot will be placed in an internal
@@ -497,7 +527,9 @@ where
     ///
     /// Periodically, the freelist is checked to see if another thread has found an available
     /// slot for us.
-    fn scan_acquire(&self) -> Option<Exclusive<'_, T>> {
+    fn scan_acquire<'a>(&'a self, guard: &'a epoch::WriteGuard<'a>) -> Option<Exclusive<'a, T>> {
+        self.registry.assert_guard_belongs(guard.read_guard());
+
         // This is potentially quite slow, so scan approximately `1 / SCAN_ADVANCE_RETRY_LIMIT`
         // of the writable range. The outer retry loop provides broader coverage.
         let mut remaining = self
@@ -528,7 +560,7 @@ where
                 if tag.load(Ordering::Relaxed) == Tag::AVAILABLE {
                     if acquired.is_none() {
                         // SAFETY: We're guaranteed that `tag` belongs to `slot`.
-                        acquired = unsafe { self.try_acquire(tag, slot) };
+                        acquired = unsafe { self.try_acquire(guard, tag, slot) };
                     } else {
                         self.freelist.push(slot);
                     }
@@ -542,7 +574,7 @@ where
             chunks_since_freelist_check += 1;
             if chunks_since_freelist_check == CHECK_FREELIST_EVERY {
                 if let Some(id) = self.freelist.pop_recycled()
-                    && let Some(slot) = self.slot(id)
+                    && let Some(slot) = self.slot(guard, id)
                 {
                     return Some(slot);
                 }
@@ -556,11 +588,17 @@ where
     ///
     /// Returns `None` if `i` is not within [`Self::id_limit`] or if the slot is not currently
     /// acquirable.
-    pub(crate) fn slot(&self, i: u32) -> Option<Exclusive<'_, T>> {
+    pub(crate) fn slot<'a>(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        i: u32,
+    ) -> Option<Exclusive<'a, T>> {
+        self.registry.assert_guard_belongs(guard.read_guard());
+
         let tag = &self.tags.get(i.into_usize())?;
 
         // SAFETY: We've guaranteed that `tag` belongs to `slot`.
-        unsafe { self.try_acquire(tag, i) }
+        unsafe { self.try_acquire(guard, tag, i) }
     }
 
     /// Try to acquire `slot` with the associated `tag`.
@@ -569,7 +607,14 @@ where
     ///
     /// Caller asserts that `tag` was obtained from `self.tags[slot]`. This is meant as
     /// a performance optimization where `tag` is first queried for potential availability.
-    unsafe fn try_acquire<'a>(&'a self, tag: &'a AtomicTag, slot: u32) -> Option<Exclusive<'a, T>> {
+    ///
+    /// Additionally, `guard` must belong to `self`'s [`epoch::Registry`].
+    unsafe fn try_acquire<'a>(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        tag: &'a AtomicTag,
+        slot: u32,
+    ) -> Option<Exclusive<'a, T>> {
         if tag.load(Ordering::Relaxed) != Tag::AVAILABLE {
             return None;
         }
@@ -596,8 +641,11 @@ where
 
                 Some(Exclusive {
                     data: slots::TxExclusive::new(data),
-                    tag: TagGuard(tag),
-                    slot,
+                    tag: TagGuard {
+                        store: self,
+                        slot,
+                        guard,
+                    },
                 })
             }
             Err(_) => None,
@@ -703,19 +751,37 @@ diskann::convert_error!(RetireError);
 
 /// Protect an [`AtomicTag`], marking it as [`Tag::AVAILABLE`] when dropped.
 #[derive(Debug)]
-struct TagGuard<'a>(&'a AtomicTag);
+struct TagGuard<'a, T>
+where
+    T: slots::Slots,
+{
+    store: &'a Store<T>,
+    slot: u32,
+    guard: &'a epoch::WriteGuard<'a>,
+}
 
-impl<'a> TagGuard<'a> {
+impl<'a, T> TagGuard<'a, T>
+where
+    T: slots::Slots,
+{
     #[must_use]
-    fn dismiss(self) -> &'a AtomicTag {
-        let me = ManuallyDrop::new(self);
-        me.0
+    fn dismiss(self) -> (&'a Store<T>, u32, &'a epoch::WriteGuard<'a>) {
+        let Self { store, slot, guard } = self;
+        let _ = ManuallyDrop::new(self);
+        (store, slot, guard)
+    }
+
+    fn slot(&self) -> u32 {
+        self.slot
     }
 }
 
-impl Drop for TagGuard<'_> {
+impl<T> Drop for TagGuard<'_, T>
+where
+    T: slots::Slots,
+{
     fn drop(&mut self) {
-        self.0.store(Tag::AVAILABLE, Ordering::Release);
+        self.store.tags[self.slot.into_usize()].store(Tag::AVAILABLE, Ordering::Release);
     }
 }
 
@@ -736,8 +802,7 @@ where
     T: slots::Slots,
 {
     data: slots::TxExclusive<T::Exclusive<'a>>,
-    tag: TagGuard<'a>,
-    slot: u32,
+    tag: TagGuard<'a, T>,
 }
 
 impl<'a, T> Exclusive<'a, T>
@@ -761,12 +826,11 @@ where
     /// If the preparation step fails via panic, the parent [`Store`] will be left in a valid
     /// state.
     pub(crate) fn stage_publish(self) -> StagedPublish<'a, T> {
-        let Self { data, tag, slot } = self;
+        let Self { data, tag } = self;
 
         StagedPublish {
             staged: data.publish(Lifecycle::new()),
             tag,
-            slot,
         }
     }
 
@@ -786,13 +850,13 @@ where
         // could be partially completed and we don't know where it failed.
         //
         // The best we can do is leak the slot.
-        let tag = tag.dismiss();
+        let (store, slot, _guard) = tag.dismiss();
 
         // Finish the commit.
         staged.commit(Lifecycle::new());
 
         // At this stage, the transaction is complete and we can mark the slot as readable.
-        tag.store(Tag::FROZEN, Ordering::Release);
+        store.tags[slot.into_usize()].store(Tag::FROZEN, Ordering::Release);
     }
 
     // Test //
@@ -800,7 +864,7 @@ where
     /// Return the slot associated with this write.
     #[cfg(test)]
     pub(crate) fn slot(&self) -> u32 {
-        self.slot
+        self.tag.slot()
     }
 }
 
@@ -824,8 +888,7 @@ where
     T: slots::Slots,
 {
     staged: slots::TxStaged<<T::Exclusive<'a> as slots::Exclusive>::ToPublish>,
-    tag: TagGuard<'a>,
-    slot: u32,
+    tag: TagGuard<'a, T>,
 }
 
 impl<'a, T> StagedPublish<'a, T>
@@ -834,27 +897,64 @@ where
 {
     /// Return the slot associated with this write.
     pub(crate) fn slot(&self) -> u32 {
-        self.slot
+        self.tag.slot()
     }
 
     /// Consume the slot and publish the written data for all readers.
     ///
     /// Return the internal slot ID.
     pub(crate) fn publish(self) -> u32 {
-        let Self { staged, tag, slot } = self;
+        let Self { staged, tag } = self;
 
         // Dismiss the guard on `tag`.
         //
         // If the commit fails, it could be partially completed and we don't know where
         // it failed. The best we can do is to leak the slot.
-        let tag = tag.dismiss();
+        let (store, slot, _guard) = tag.dismiss();
 
         // Commit the transaction.
         staged.commit(Lifecycle::new());
 
         // The transaction is complete. Mark the slot as readable.
-        tag.store(Tag::PUBLISHED, Ordering::Release);
+        store.tags[slot.into_usize()].store(Tag::PUBLISHED, Ordering::Release);
         slot
+    }
+}
+
+//-----------//
+// Protected //
+//-----------//
+
+#[derive(Debug)]
+pub(crate) struct Protected<'a, T>
+where
+    T: slots::Slots,
+{
+    store: &'a Store<T>,
+    slot: u32,
+    guard: &'a epoch::WriteGuard<'a>,
+}
+
+impl<'a, T> Protected<'a, T>
+where
+    T: slots::Slots,
+{
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    pub(crate) fn publish(self) {
+        let me = ManuallyDrop::new(self);
+        me.store.tags[me.slot.into_usize()].store(Tag::PUBLISHED, Ordering::Release);
+    }
+}
+
+impl<T> Drop for Protected<'_, T>
+where
+    T: slots::Slots,
+{
+    fn drop(&mut self) {
+        self.store.retire_protected(&self.guard, self.slot);
     }
 }
 
@@ -899,12 +999,14 @@ mod tests {
         let layout = Layout::new(IdLimit::new(id_limit), MaxDegree::new(0));
         let store = Store::new(layout, config, Checked::config())?;
 
+        let write_guard = store.write_guard().unwrap();
         for (i, id) in (entries..(entries + frozen as usize)).enumerate() {
-            let mut slot = store.slot(id.try_into().unwrap()).unwrap();
+            let mut slot = store.slot(&write_guard, id.try_into().unwrap()).unwrap();
             slot.data().set(i as u64);
             slot.freeze();
         }
 
+        drop(write_guard);
         Ok(store)
     }
 
@@ -977,7 +1079,10 @@ mod tests {
         let reader = reader(&s);
 
         let idx = {
-            let mut slot = s.acquire().expect("a fresh store has free slots");
+            let write_guard = s.write_guard().unwrap();
+            let mut slot = s
+                .acquire(&write_guard)
+                .expect("a fresh store has free slots");
             let idx = slot.slot();
             slot.data().set(10);
 
@@ -999,7 +1104,10 @@ mod tests {
         let reader = reader(&s);
 
         let idx = {
-            let mut slot = s.acquire().expect("a fresh store has free slots");
+            let write_guard = s.write_guard().unwrap();
+            let mut slot = s
+                .acquire(&write_guard)
+                .expect("a fresh store has free slots");
             let idx = slot.slot();
             slot.data().set(100);
 
@@ -1016,7 +1124,10 @@ mod tests {
 
         // Repeat the above to move to `StagedPublish`.
         let idx = {
-            let mut slot = s.acquire().expect("a fresh store has free slots");
+            let write_guard = s.write_guard().unwrap();
+            let mut slot = s
+                .acquire(&write_guard)
+                .expect("a fresh store has free slots");
             slot.data().set(100);
 
             // Before the slot is dropped - we should not be able to read it.
@@ -1039,11 +1150,12 @@ mod tests {
     fn staging_panic_releases_slot() {
         let s = store(4, 0).unwrap();
         let reader = reader(&s);
+        let write_guard = s.write_guard().unwrap();
 
         // Panic during `freeze` //
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            s.slot(0).unwrap().freeze();
+            s.slot(&write_guard, 0).unwrap().freeze();
         }))
         .unwrap_err();
 
@@ -1054,7 +1166,7 @@ mod tests {
         // Panic during `stage_publish` //
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let _ = s.slot(0).unwrap().stage_publish();
+            let _ = s.slot(&write_guard, 0).unwrap().stage_publish();
         }))
         .unwrap_err();
 
@@ -1063,7 +1175,7 @@ mod tests {
         assert_eq!(s.tag_for(0), Tag::AVAILABLE);
 
         // The slot is still usable.
-        let mut slot = s.slot(0).unwrap();
+        let mut slot = s.slot(&write_guard, 0).unwrap();
         slot.data().set(10);
         slot.stage_publish().publish();
 
@@ -1075,12 +1187,13 @@ mod tests {
     #[test]
     fn commit_panic_leaks_slot() {
         let s = store(4, 0).unwrap();
+        let write_guard = s.write_guard().unwrap();
         let reader = reader(&s);
 
         // Panic during `freeze` //
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut slot = s.slot(0).unwrap();
+            let mut slot = s.slot(&write_guard, 0).unwrap();
             slot.data().set(10);
             slot.data().panic_on_commit();
             slot.freeze();
@@ -1090,12 +1203,15 @@ mod tests {
         checked::assert_panic_on_commit(result);
         assert!(reader.read(0).is_none());
         assert_eq!(s.tag_for(0), Tag::OWNED);
-        assert!(s.slot(0).is_none(), "slot should be effectively leaked");
+        assert!(
+            s.slot(&write_guard, 0).is_none(),
+            "slot should be effectively leaked"
+        );
 
         // Panic during `publish` //
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut slot = s.slot(1).unwrap();
+            let mut slot = s.slot(&write_guard, 1).unwrap();
             slot.data().set(10);
             slot.data().panic_on_commit();
             slot.stage_publish().publish();
@@ -1105,17 +1221,22 @@ mod tests {
         checked::assert_panic_on_commit(result);
         assert!(reader.read(1).is_none());
         assert_eq!(s.tag_for(1), Tag::OWNED);
-        assert!(s.slot(1).is_none(), "slot should be effectively leaked");
+        assert!(
+            s.slot(&write_guard, 1).is_none(),
+            "slot should be effectively leaked"
+        );
     }
 
     #[test]
     fn acquire_exhausts_then_reports_none() {
         let s = store(2, 1).unwrap();
+        let write_guard = s.write_guard().unwrap();
+
         // Hold the guards so the slots stay owned.
-        let _a = s.acquire().expect("first writable slot");
-        let _b = s.acquire().expect("second writable slot");
+        let _a = s.acquire(&write_guard).expect("first writable slot");
+        let _b = s.acquire(&write_guard).expect("second writable slot");
         assert!(
-            s.acquire().is_none(),
+            s.acquire(&write_guard).is_none(),
             "all writable slots are owned, so acquire must fail"
         );
     }
@@ -1150,7 +1271,7 @@ mod tests {
             Err(RetireError::SlotIsReserved { .. })
         ));
         // An owned slot is not retirable.
-        let slot = s.acquire().unwrap();
+        let slot = s.acquire(&guard).unwrap();
         assert!(matches!(
             s.retire(&guard, slot.slot() as usize),
             Err(RetireError::SlotIsReserved { .. })
@@ -1162,7 +1283,8 @@ mod tests {
         let s = store(4, 1).unwrap();
 
         let idx = {
-            let mut slot = s.acquire().unwrap();
+            let write_guard = s.write_guard().unwrap();
+            let mut slot = s.acquire(&write_guard).unwrap();
             slot.data().set(101);
             slot.stage_publish().publish()
         };
@@ -1195,10 +1317,13 @@ mod tests {
 
         // Claim all slots.
         let mut count = 0;
-        while let Some(mut slot) = s.acquire() {
-            slot.data().set(count as u64);
-            slot.stage_publish().publish();
-            count += 1;
+        {
+            let write_guard = s.write_guard().unwrap();
+            while let Some(mut slot) = s.acquire(&write_guard) {
+                slot.data().set(count as u64);
+                slot.stage_publish().publish();
+                count += 1;
+            }
         }
 
         assert_eq!(count, entries);
@@ -1218,12 +1343,19 @@ mod tests {
             }
         }
 
+        for i in 0..epoch::Registry::RECLAIM_DEPTH - 1 {
+            assert_eq!(s.try_drain(), Some(0), "failed on attempt {i}",);
+        }
+
         // Verify that we can claim all slots again.
         let mut count = 0;
-        while let Some(mut slot) = s.acquire() {
-            slot.data().set(count as u64);
-            slot.stage_publish().publish();
-            count += 1;
+        {
+            let write_guard = s.write_guard().unwrap();
+            while let Some(mut slot) = s.acquire(&write_guard) {
+                slot.data().set(count as u64);
+                slot.stage_publish().publish();
+                count += 1;
+            }
         }
 
         assert_eq!(count, entries);

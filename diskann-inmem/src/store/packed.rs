@@ -570,7 +570,8 @@ mod tests {
     }
 
     fn publish(s: &Store<Packed>, i: u32, tag: u32) {
-        let mut slot = s.slot(i).unwrap();
+        let guard = s.write_guard().unwrap();
+        let mut slot = s.slot(&guard, i).unwrap();
         slot.data().as_mut_slice().copy_from_slice(&payload(i, tag));
 
         let stage_publish = slot.stage_publish();
@@ -663,11 +664,12 @@ mod tests {
     #[test]
     fn test_acquire_publish_and_abort() {
         let s = store(IdLimit::new(ENTRIES), PAYLOAD_BYTES).unwrap();
+        let write_guard = s.write_guard().unwrap();
         let reader = reader(&s);
 
         for &i in BOUNDARIES {
             {
-                let mut slot = s.slot(i).unwrap();
+                let mut slot = s.slot(&write_guard, i).unwrap();
                 slot.data().as_mut_slice().copy_from_slice(&payload(i, 0));
 
                 assert!(reader.read(i).is_none());
@@ -717,8 +719,9 @@ mod tests {
             i.is_multiple_of(2)
         }
 
+        let guard = s.write_guard().unwrap();
         for &i in BOUNDARIES {
-            let mut slot = s.slot(i).unwrap();
+            let mut slot = s.slot(&guard, i).unwrap();
             slot.data().as_mut_slice().copy_from_slice(&payload(i, 0));
             if is_frozen(i) {
                 slot.freeze();
@@ -733,11 +736,10 @@ mod tests {
         assert_ne!(num_published, 0);
 
         let reader = reader(&s);
-        let guard = s.write_guard().unwrap();
         for &i in BOUNDARIES {
             assert_eq!(reader.read(i), Some(payload(i, 0).as_slice()));
             assert!(
-                s.slot(i).is_none(),
+                s.slot(&guard, i).is_none(),
                 "this slot should be previously acquired - it cannot be acquired again"
             );
 
@@ -792,7 +794,7 @@ mod tests {
             let exclusive = 3;
             assert!(!BOUNDARIES.contains(&exclusive));
 
-            let owned = s.slot(exclusive).unwrap();
+            let owned = s.slot(&guard, exclusive).unwrap();
             assert_matches!(
                 s.retire(&guard, owned.slot() as usize),
                 Err(store::RetireError::SlotIsReserved { .. }),
@@ -816,9 +818,12 @@ mod tests {
         // of words. This is mainly to help Miri run faster.
         let entries = 140;
         let s = store(IdLimit::new(entries), PAYLOAD_BYTES).unwrap();
+        let write_guard = s.write_guard().unwrap();
 
         // Acquire all slots in the store.
-        let mut slots: Vec<_> = (0..entries).map(|_| s.acquire().unwrap()).collect();
+        let mut slots: Vec<_> = (0..entries)
+            .map(|_| s.acquire(&write_guard).unwrap())
+            .collect();
 
         // Ensure that each slot is uniquely seen.
         let mut seen = vec![false; entries.into_usize()];
@@ -828,16 +833,19 @@ mod tests {
             seen[i] = true;
         }
         assert!(seen.iter().all(is_set));
-        assert!(s.acquire().is_none(), "there are no more slots left",);
+        assert!(
+            s.acquire(&write_guard).is_none(),
+            "there are no more slots left",
+        );
 
         // Drop the last writer to make its slot available again.
         let last = slots.pop().unwrap();
         let i = last.slot();
         drop(last);
 
-        let replacement = s.acquire().unwrap();
+        let replacement = s.acquire(&write_guard).unwrap();
         assert_eq!(replacement.slot(), i);
-        assert!(s.acquire().is_none());
+        assert!(s.acquire(&write_guard).is_none());
     }
 
     #[test]
@@ -854,9 +862,9 @@ mod tests {
                 .collect();
 
             {
-                let guard = s.write_guard().unwrap();
+                let write_guard = s.write_guard().unwrap();
                 for &i in BOUNDARIES {
-                    s.retire(&guard, i.into_usize()).unwrap();
+                    s.retire(&write_guard, i.into_usize()).unwrap();
                     assert!(reader.read(i).is_none());
                 }
             }
@@ -872,8 +880,9 @@ mod tests {
             assert_matches!(s.try_drain(), None);
             assert_matches!(s.try_drain(), None);
 
+            let write_guard = s.write_guard().unwrap();
             for (&i, data) in BOUNDARIES.iter().zip(borrowed) {
-                assert!(s.slot(i).is_none(), "slot has been retired",);
+                assert!(s.slot(&write_guard, i).is_none(), "slot has been retired",);
                 assert_eq!(
                     data,
                     payload(i, 0).as_slice(),
@@ -907,19 +916,28 @@ mod tests {
 
         let s = store(IdLimit::new(entries), PAYLOAD_BYTES).unwrap();
 
-        // Freeze the last slot.
-        let frozen = entries - 1;
-        let mut slot = s.slot(frozen).unwrap();
-        slot.data()
-            .as_mut_slice()
-            .copy_from_slice(&payload(frozen, 0));
-        slot.freeze();
+        let frozen = {
+            // Freeze the last slot.
+            let write_guard = s.write_guard().unwrap();
+            let frozen = entries - 1;
+            let mut slot = s.slot(&write_guard, frozen).unwrap();
+            slot.data()
+                .as_mut_slice()
+                .copy_from_slice(&payload(frozen, 0));
+            slot.freeze();
+            frozen
+        };
 
         // Here, we go through the whole lifecycle multiple times, acquiring all slots,
         // retiring, reclaiming, and again.
         for generation in 0..2 {
+            for i in 0..epoch::Registry::RECLAIM_DEPTH - 2 {
+                assert_eq!(s.try_drain(), Some(0), "failed on attempt {i}",);
+            }
+
+            let guard = s.write_guard().unwrap();
             let mut seen = vec![false; entries.into_usize()];
-            while let Some(mut slot) = s.acquire() {
+            while let Some(mut slot) = s.acquire(&guard) {
                 let i = slot.slot();
                 assert_ne!(i, frozen);
                 assert!(!seen[i.into_usize()], "duplicate slot {i}");
@@ -944,7 +962,6 @@ mod tests {
             }
 
             if generation == 0 {
-                let guard = s.write_guard().unwrap();
                 for i in 0..frozen {
                     s.retire(&guard, i.into_usize()).unwrap();
                 }
@@ -964,12 +981,16 @@ mod tests {
         let s = &store(IdLimit::new(entries), PAYLOAD_BYTES).unwrap();
         let barrier = &Barrier::new(WORKERS.into_usize());
 
-        let frozen = entries - 1;
-        let mut slot = s.slot(frozen).unwrap();
-        slot.data()
-            .as_mut_slice()
-            .copy_from_slice(&payload(frozen, 0));
-        slot.freeze();
+        let frozen = {
+            let write_guard = s.write_guard().unwrap();
+            let frozen = entries - 1;
+            let mut slot = s.slot(&write_guard, frozen).unwrap();
+            slot.data()
+                .as_mut_slice()
+                .copy_from_slice(&payload(frozen, 0));
+            slot.freeze();
+            frozen
+        };
 
         // This test operates in two phases.
         //

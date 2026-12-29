@@ -203,7 +203,7 @@ pub struct Write<'a, R> {
 
 impl<'a, R> Write<'a, R> {
     /// See: [`crate::index::Write::set`].
-    fn set<'q>(&self, vector: R::Vector<'q>, id: u32) -> ANNResult<u32>
+    fn set<'q>(&'q self, vector: R::Vector<'q>, id: u32) -> ANNResult<u32>
     where
         R: repr::Insert,
         'a: 'q,
@@ -213,7 +213,8 @@ impl<'a, R> Write<'a, R> {
         //
         // The internal `Guard` is sufficient for local rollback, but not after
         // `set_element` returns.
-        let guard = repr::private::Insert::set_at(&self.index.representation, vector, id)?;
+        let guard =
+            repr::private::Insert::set_at(&self.index.representation, &self.guard, vector, id)?;
         let internal = <_ as repr::Guard>::id(&guard);
 
         // Now that insert has succeeded - publish the slot. This method cannot fail, so
@@ -229,7 +230,7 @@ impl<'a, R> Write<'a, R> {
     }
 
     /// See: [`crate::index::Write::insert`].
-    pub fn insert<'q>(&self, vector: R::Vector<'q>, id: u32) -> ANNResult<()>
+    pub fn insert<'q>(&'q self, vector: R::Vector<'q>, id: u32) -> ANNResult<()>
     where
         R: repr::Insert,
         'a: 'q,

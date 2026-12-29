@@ -103,6 +103,11 @@ impl Tag {
     /// The slot has been published and is freely readable. See [`Tag`].
     pub(crate) const PUBLISHED: Self = Self::new(u8::MAX - 1);
 
+    /// The slot has been published and is freely readable. However, it is exclusively owned
+    /// by some worker and only that worker is allowed to transition out of the `PUBLISHED`
+    /// state.
+    pub(crate) const PROTECTED: Self = Self::new(u8::MAX - 2);
+
     //------------//
     // Low Values //
     //------------//
@@ -138,7 +143,7 @@ impl Tag {
     pub(crate) fn can_read(self) -> bool {
         // Tags are split into `high` (readable) and `low` (non-readable) values so this
         // check reduces to a single comparison.
-        self >= Self::PUBLISHED
+        self >= Self::PROTECTED
     }
 
     /// Construct a new [`Tag`] with `value`.
@@ -163,6 +168,8 @@ impl std::fmt::Display for Tag {
             f.write_str("Tag(OWNED)")
         } else if me == Self::RETIRING {
             f.write_str("Tag(RETIRING)")
+        } else if me == Self::PROTECTED {
+            f.write_str("Tag(PROTECTED)")
         } else if me == Self::FROZEN {
             f.write_str("Tag(FROZEN)")
         } else if me == Self::PUBLISHED {
@@ -181,6 +188,7 @@ impl std::fmt::Display for Tag {
 pub(crate) enum Exhaustive {
     Frozen,
     Published,
+    Protected,
     Available,
     Owned,
     Retiring,
@@ -194,6 +202,7 @@ impl Exhaustive {
         match tag {
             Tag::FROZEN => Self::Frozen,
             Tag::PUBLISHED => Self::Published,
+            Tag::PROTECTED => Self::Protected,
             Tag::AVAILABLE => Self::Available,
             Tag::OWNED => Self::Owned,
             Tag::RETIRING => Self::Retiring,
@@ -460,10 +469,11 @@ mod tests {
         assert_eq!(Tag::RETIRING.to_string(), "Tag(RETIRING)");
         assert_eq!(Tag::FROZEN.to_string(), "Tag(FROZEN)");
         assert_eq!(Tag::PUBLISHED.to_string(), "Tag(PUBLISHED)");
+        assert_eq!(Tag::PROTECTED.to_string(), "Tag(PROTECTED)");
 
         // Guard against future changes.
         assert_eq!(Tag::new(Tag::RETIRING.value() + 1).to_string(), "Tag(3)");
-        assert_eq!(Tag::new(Tag::PUBLISHED.value() - 1).to_string(), "Tag(253)");
+        assert_eq!(Tag::new(Tag::PROTECTED.value() - 1).to_string(), "Tag(252)");
     }
 
     #[test]

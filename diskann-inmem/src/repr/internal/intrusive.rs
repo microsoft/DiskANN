@@ -279,9 +279,10 @@ mod tests {
 
         let mut reference = Reference::new(dim);
         let mut data = vec![0.0; dim];
+        let write_guard = store.write_guard().unwrap();
         for i in (0..fill_to).rev() {
             data.fill(i as f32);
-            let mut exclusive = store.acquire().unwrap();
+            let mut exclusive = store.acquire(&write_guard).unwrap();
             exclusive
                 .data()
                 .as_mut_slice()
@@ -293,7 +294,7 @@ mod tests {
 
         for i in 0..frozen {
             data.fill(-(i as f32));
-            let mut exclusive = store.acquire().unwrap();
+            let mut exclusive = store.acquire(&write_guard).unwrap();
             exclusive
                 .data()
                 .as_mut_slice()
@@ -303,6 +304,7 @@ mod tests {
             exclusive.freeze();
         }
 
+        drop(write_guard);
         (store, reference)
     }
 
@@ -360,25 +362,24 @@ mod tests {
         //    This tests that we correctly make these points unreadable.
         //
         for lookahead in lookaheads {
+            let write_guard = store.write_guard().unwrap();
+
             // Retired
-            let g0 = store.acquire().unwrap();
-            let g1 = store.acquire().unwrap();
+            let g0 = store.acquire(&write_guard).unwrap();
+            let g1 = store.acquire(&write_guard).unwrap();
 
             // Abort
-            let g2 = store.acquire().unwrap();
-            let g3 = store.acquire().unwrap().stage_publish();
+            let g2 = store.acquire(&write_guard).unwrap();
+            let g3 = store.acquire(&write_guard).unwrap().stage_publish();
 
             // Held
-            let g4 = store.acquire().unwrap();
-            let g5 = store.acquire().unwrap().stage_publish();
+            let g4 = store.acquire(&write_guard).unwrap();
+            let g5 = store.acquire(&write_guard).unwrap().stage_publish();
 
             // Do the submit + retire loop.
-            {
-                let guard = store.write_guard().unwrap();
-                for g in [g0, g1] {
-                    let id = g.stage_publish().publish();
-                    store.retire(&guard, id.into_usize()).unwrap();
-                }
+            for g in [g0, g1] {
+                let id = g.stage_publish().publish();
+                store.retire(&write_guard, id.into_usize()).unwrap();
             }
 
             // Abort
@@ -425,6 +426,8 @@ mod tests {
             // Ensure we hold onto `g4` and `g5` for the duration of the above check.
             drop(g4);
             drop(g5);
+
+            store.try_drain();
         }
     }
 
@@ -501,23 +504,19 @@ mod tests {
         //
         // 2. We publish two new points and immediately retire them.
         //    This tests that we correctly make these points unreadable.
-        let g0 = store.acquire().unwrap();
-        let g1 = store.acquire().unwrap();
-        let g2 = store.acquire().unwrap();
-        let g3 = store.acquire().unwrap().stage_publish();
+        let write_guard = store.write_guard().unwrap();
+        let g0 = store.acquire(&write_guard).unwrap();
+        let g1 = store.acquire(&write_guard).unwrap();
+        let g2 = store.acquire(&write_guard).unwrap();
+        let g3 = store.acquire(&write_guard).unwrap().stage_publish();
 
-        {
-            let guard = store.write_guard().unwrap();
-            for g in [g0, g1] {
-                let id = g.stage_publish().publish();
-                store.retire(&guard, id.into_usize()).unwrap();
-            }
+        for g in [g0, g1] {
+            let id = g.stage_publish().publish();
+            store.retire(&write_guard, id.into_usize()).unwrap();
         }
 
         let mut prune = Prune::new(
-            store
-                .with_read_guard(|intrusive, guard| intrusive.reader(guard))
-                .unwrap(),
+            store.slots().reader(write_guard.read_guard().share()),
             TestDistance,
         );
 

@@ -369,20 +369,26 @@ where
         let store = Store::new(layout, store, (packed, ids))?;
 
         // Initialize start points.
-        for (i, row) in std::iter::zip(start_point_ids, start_points.rows()) {
-            #[expect(
-                clippy::expect_used,
-                reason = "failing this is an internal, unrecoverable bug"
-            )]
-            let mut slot = store
-                .slot(i)
-                .expect("internal store should leave frozen-points available for writing");
-            slot.data()
-                .0
-                .as_mut_slice()
-                .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(row));
+        {
+            let write_guard = store
+                .write_guard()
+                .expect("stores have at least one guard slot");
 
-            slot.freeze();
+            for (i, row) in std::iter::zip(start_point_ids, start_points.rows()) {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "failing this is an internal, unrecoverable bug"
+                )]
+                let mut slot = store
+                    .slot(&write_guard, i)
+                    .expect("internal store should leave frozen-points available for writing");
+                slot.data()
+                    .0
+                    .as_mut_slice()
+                    .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(row));
+
+                slot.freeze();
+            }
         }
 
         Ok(Self {
@@ -494,7 +500,7 @@ where
 {
     type Guard = Guard<'a>;
 
-    fn set<I>(&'a self, v: &'a [T], id: I) -> ANNResult<Guard<'a>>
+    fn set<I>(&'a self, guard: &'a epoch::WriteGuard<'a>, v: &'a [T], id: I) -> ANNResult<Guard<'a>>
     where
         I: Send + 'static,
     {
@@ -502,7 +508,7 @@ where
 
         let mut exclusive = self
             .store
-            .acquire()
+            .acquire(guard)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         let data = exclusive.data();
@@ -522,7 +528,12 @@ where
         Ok(Guard::new(stage_publish))
     }
 
-    fn set_at(&self, v: &[T], id: u32) -> ANNResult<Guard<'_>> {
+    fn set_at(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        v: &[T],
+        id: u32,
+    ) -> ANNResult<Guard<'a>> {
         if self.has_ids() {
             return Err(repr::cannot_use_set_at_with_ids());
         }
@@ -531,7 +542,7 @@ where
 
         let mut exclusive = self
             .store
-            .slot(id)
+            .slot(guard, id)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         exclusive
@@ -1124,12 +1135,15 @@ mod tests {
             }
         }
 
+        let write_guard = repr::private::Representation::write_guard(&full).unwrap();
         for (i, row) in data.rows().enumerate() {
-            let guard = repr::private::Insert::set(&full, row, i).unwrap();
+            let guard = repr::private::Insert::set(&full, &write_guard, row, i).unwrap();
             let slot = repr::Guard::id(&guard);
             reference.insert(LogicalId(i), SlotId(slot), row);
             repr::Guard::publish(guard);
         }
+
+        drop(write_guard);
 
         (full, reference)
     }
@@ -1286,10 +1300,13 @@ mod tests {
     fn test_guard_and_reuse() {
         let (full, mut reference) = make_test_repr(Metric::L2);
 
-        let err = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize)
-            .unwrap_err()
-            .to_string();
-        assert_contains!(err, "could not allocate a new slot");
+        {
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let err = repr::private::Insert::set(&full, &write_guard, &[-10.0, -10.0], 1000usize)
+                .unwrap_err()
+                .to_string();
+            assert_contains!(err, "could not allocate a new slot");
+        }
 
         let id = LogicalId(2);
         let slot = reference.slot_id_for(id);
@@ -1299,24 +1316,19 @@ mod tests {
         // This reader observes the retirement of `id/slot`. Dropping it should allow the
         // system to progress so we can reuse the slot.
         {
-            let guard = repr::private::Representation::read_guard(&full).unwrap();
-            let reader = full.reader(guard);
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let reader = full.reader(write_guard.read_guard().share());
             assert_eq!(
                 reader.read(slot.value()).unwrap(),
                 bytemuck::bytes_of(&[-1.0f32, 1.0])
             );
 
-            repr::private::Representation::retire(
-                &full,
-                &full.store.write_guard().unwrap(),
-                slot.value(),
-            )
-            .unwrap();
+            repr::private::Representation::retire(&full, &write_guard, slot.value()).unwrap();
             reference.delete(id);
 
             assert!(reader.read(slot.value()).is_none());
 
-            let err = repr::private::Insert::set(&full, &[-2.0, 1.0], 1000usize)
+            let err = repr::private::Insert::set(&full, &write_guard, &[-2.0, 1.0], 1000usize)
                 .unwrap_err()
                 .to_string();
             assert_contains!(err, "could not allocate a new slot");
@@ -1324,11 +1336,31 @@ mod tests {
             // `reader` gets dropped.
         }
 
+        // Reclaim.
+        //
+        // We subtract 2 from the guaranteed reclaim depth:
+        //
+        // * The `set` above will have advanced the epoch while trying to find space, but
+        //   is limited to a single advancement.
+        //
+        // * The `set` below will also try to advance the epoch and will succeed.
+        {
+            for i in 0..epoch::Registry::RECLAIM_DEPTH - 2 {
+                assert_eq!(
+                    repr::private::Representation::reclaim(&full),
+                    Some(0),
+                    "failed on cycle {i}",
+                );
+            }
+        }
+
         // Values are not readable until published.
         //
         // Dropping a `guard` does not publish.
         {
-            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize).unwrap();
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let guard = repr::private::Insert::set(&full, &write_guard, &[-10.0, -10.0], 1000usize)
+                .unwrap();
             assert_eq!(
                 repr::Guard::id(&guard),
                 slot.value(),
@@ -1343,9 +1375,10 @@ mod tests {
         }
 
         {
-            let read_guard = repr::private::Representation::read_guard(&full).unwrap();
-            let reader = full.reader(read_guard);
-            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize).unwrap();
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let reader = full.reader(write_guard.read_guard().share());
+            let guard = repr::private::Insert::set(&full, &write_guard, &[-10.0, -10.0], 1000usize)
+                .unwrap();
             assert_eq!(
                 repr::Guard::id(&guard),
                 slot.value(),
@@ -1364,9 +1397,15 @@ mod tests {
     fn test_set_dim_mismatch() {
         let (full, _) = make_test_repr(Metric::L2);
 
+        let write_guard = repr::private::Representation::write_guard(&full).unwrap();
         for dim in [1, 3] {
-            let err = repr::private::Insert::set(&full, vec![1.0; dim].as_slice(), 1000usize)
-                .unwrap_err();
+            let err = repr::private::Insert::set(
+                &full,
+                &write_guard,
+                vec![1.0; dim].as_slice(),
+                1000usize,
+            )
+            .unwrap_err();
             assert_contains!(
                 err.to_string(),
                 format!("expected slice of length 2 - instead got {dim}"),
@@ -1387,11 +1426,13 @@ mod tests {
         .build(repr::Options { ids: None })
         .unwrap();
 
-        let err = repr::private::Insert::set(&full, &[1.0, 2.0], 0usize).unwrap_err();
+        let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+
+        let err = repr::private::Insert::set(&full, &write_guard, &[1.0, 2.0], 0usize).unwrap_err();
         assert_contains!(err.to_string(), "ID translation is not configured");
 
         // The only slot must have been released - otherwise this fails to allocate.
-        let err = repr::private::Insert::set(&full, &[1.0, 2.0], 0usize).unwrap_err();
+        let err = repr::private::Insert::set(&full, &write_guard, &[1.0, 2.0], 0usize).unwrap_err();
         assert_contains!(err.to_string(), "ID translation is not configured");
     }
 
@@ -1399,7 +1440,9 @@ mod tests {
     fn test_set_at_with_ids() {
         let (full, _) = make_test_repr(Metric::L2);
 
-        let err = repr::private::Insert::set_at(&full, &[1.0, 2.0], 0).unwrap_err();
+        let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+
+        let err = repr::private::Insert::set_at(&full, &write_guard, &[1.0, 2.0], 0).unwrap_err();
         assert_contains!(
             err.to_string(),
             "cannot use `set_at` when ID translation is enabled"
@@ -1563,7 +1606,8 @@ mod tests {
         // We know the internal start IDs begin at 0. This is not a stability guarantee.
         let start_id: u32 = 0;
         let internal_query = {
-            let guard = repr::private::Insert::set(&full, &query, 1usize).unwrap();
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let guard = repr::private::Insert::set(&full, &write_guard, &query, 1usize).unwrap();
             let id = <_ as repr::Guard>::id(&guard);
             <_ as repr::Guard>::publish(guard);
             id

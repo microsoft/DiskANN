@@ -116,8 +116,11 @@ impl super::Testable for simple::Store {
     type Writer<'a> = simple::Writer<'a>;
     type ReaderState<'a> = ReaderState<'a>;
 
-    fn writer(&self) -> Option<Self::Writer<'_>> {
-        <simple::Store>::acquire(self)
+    fn writer<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(Option<Self::Writer<'_>>) -> R,
+    {
+        <simple::Store>::acquire(self, f)
     }
 
     fn reader_state<'a>(

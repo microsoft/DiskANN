@@ -632,7 +632,7 @@ where
     // slot and reserve said translation within the DashMap without blocking.
     //
     // This goes hand-in-hand with proper roll-back.
-    fn set<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<u32>
+    fn set<'q>(&'q self, vector: R::Vector<'q>, id: M) -> ANNResult<u32>
     where
         R: repr::Insert,
         'a: 'q,
@@ -642,7 +642,12 @@ where
         //
         // The internal `Guard` is sufficient for local rollback, but not after
         // `set_element` returns.
-        let guard = repr::private::Insert::set(&self.index.representation, vector, id.clone())?;
+        let guard = repr::private::Insert::set(
+            &self.index.representation,
+            &self.guard,
+            vector,
+            id.clone(),
+        )?;
         let internal = <_ as repr::Guard>::id(&guard);
 
         // Set external to internal mapping.
@@ -671,7 +676,7 @@ where
     ///
     /// Currently, there is no protection against concurrent deletion and reinsertion for
     /// the same `id`. This will be addressed in the near future.
-    pub fn insert<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<()>
+    pub fn insert<'q>(&'q self, vector: R::Vector<'q>, id: M) -> ANNResult<()>
     where
         R: repr::Insert,
         'a: 'q,

@@ -102,8 +102,11 @@ impl super::Testable for checked::Store {
     type Writer<'a> = checked::Writer<'a>;
     type ReaderState<'a> = ReaderState<'a>;
 
-    fn writer(&self) -> Option<Self::Writer<'_>> {
-        <checked::Store>::acquire(self)
+    fn writer<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(Option<Self::Writer<'_>>) -> R,
+    {
+        <checked::Store>::acquire(self, f)
     }
 
     fn reader_state<'a>(
