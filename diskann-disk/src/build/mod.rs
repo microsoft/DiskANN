@@ -12,4 +12,11 @@ pub mod builder;
 pub mod configuration;
 
 // Re-export key types for convenience
-pub use configuration::{QuantizationType, SphericalBits, disk_index_build_parameter};
+pub use builder::DiskIndexBuilder;
+#[cfg(feature = "pipnn")]
+pub use builder::pipnn::PipnnBuildElement;
+pub use configuration::{
+    BuildConfig, DISK_SECTOR_LEN, InvalidMemBudget, MemoryBudget, Quantization, SphericalBits,
+    VamanaBuildConfig, VamanaRepresentation, disk_index_build_parameter,
+};
+pub use diskann_inmem::repr::FullPrecision;

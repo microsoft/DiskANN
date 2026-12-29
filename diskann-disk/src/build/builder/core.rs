@@ -8,9 +8,8 @@ use std::{
     mem::{self, size_of},
 };
 
-use crate::data_model::GraphDataType;
 use byteorder::{LittleEndian, ReadBytesExt};
-use diskann::ANNResult;
+use diskann::{ANNResult, utils::VectorRepr};
 use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann_providers::{
     model::{GRAPH_SLACK_FACTOR, MAX_PQ_TRAINING_SET_SIZE},
@@ -28,8 +27,7 @@ use rand::seq::SliceRandom;
 use tracing::info;
 
 use crate::{
-    QuantizationType, SphericalBits,
-    build::configuration::{CommonBuildConfig, VamanaBuildConfig},
+    build::{BuildConfig, Quantization, SphericalBits, VamanaBuildConfig},
     disk_index_build_parameter::BYTES_IN_GB,
     storage::DiskIndexWriter,
     utils::instrumentation::{BuildMergedVamanaIndexCheckpoint, PerfLogger},
@@ -49,20 +47,20 @@ fn estimate_build_index_ram_usage(
     dim: u64,
     datasize: u64,
     graph_degree: u64,
-    build_quantization_type: &QuantizationType,
+    build_quantization: Option<&Quantization>,
 ) -> f64 {
     let graph_size =
         (num_points * graph_degree * mem::size_of::<u32>() as u64) as f64 * GRAPH_SLACK_FACTOR;
 
-    let single_vec_size = match *build_quantization_type {
-        QuantizationType::FP => dim.next_multiple_of(8u64) * datasize,
+    let single_vec_size = match build_quantization {
+        None => dim.next_multiple_of(8u64) * datasize,
         // We can skip PQ pivots data as it is very small(~3MB) for even large datasets like OAI-3072.
-        QuantizationType::PQ { num_chunks } => num_chunks as u64,
+        Some(Quantization::PQ { num_chunks }) => num_chunks.get() as u64,
         // `+ std::mem::size_of::<f32>()` for f32 compensation metadata for the scalar quantizer.
-        QuantizationType::SQ { nbits, .. } => {
-            (nbits as u64 * dim).div_ceil(8) + std::mem::size_of::<f32>() as u64
+        Some(Quantization::SQ { nbits, .. }) => {
+            (*nbits as u64 * dim).div_ceil(8) + std::mem::size_of::<f32>() as u64
         }
-        QuantizationType::Spherical(SphericalBits::One) => {
+        Some(Quantization::Spherical(SphericalBits::One)) => {
             DataRef::<1>::canonical_bytes(dim as usize) as u64
         }
     };
@@ -71,31 +69,34 @@ fn estimate_build_index_ram_usage(
 }
 
 /// Builds a merged Vamana index from overlapping dataset shards.
-pub(super) struct MergedVamanaIndexBuilder<'a, Data, StorageProvider>
+pub(super) struct MergedVamanaIndexBuilder<'a, T, StorageProvider>
 where
-    Data: GraphDataType<VectorIdType = u32>,
+    T: VectorRepr,
     StorageProvider: StorageReadProvider + StorageWriteProvider,
 {
-    config: &'a CommonBuildConfig,
+    config: &'a BuildConfig,
     index_writer: &'a DiskIndexWriter,
+    quantization: Option<Quantization>,
     storage_provider: &'a StorageProvider,
     rng: diskann_providers::utils::StandardRng,
-    _phantom: PhantomData<Data>,
+    _phantom: PhantomData<T>,
 }
 
-impl<'a, Data, StorageProvider> MergedVamanaIndexBuilder<'a, Data, StorageProvider>
+impl<'a, T, StorageProvider> MergedVamanaIndexBuilder<'a, T, StorageProvider>
 where
-    Data: GraphDataType<VectorIdType = u32>,
-    StorageProvider: StorageReadProvider<Reader: Send> + StorageWriteProvider + 'static,
+    T: VectorRepr,
+    StorageProvider: StorageReadProvider<Reader: Send> + StorageWriteProvider,
 {
     pub(super) fn new(
-        config: &'a CommonBuildConfig,
+        config: &'a BuildConfig,
         index_writer: &'a DiskIndexWriter,
+        quantization: Option<Quantization>,
         storage_provider: &'a StorageProvider,
     ) -> Self {
         Self {
             config,
             index_writer,
+            quantization,
             storage_provider,
             rng: diskann_providers::utils::create_rnd_from_optional_seed(config.seed),
             _phantom: PhantomData,
@@ -110,7 +111,7 @@ where
         build_shard: impl Fn(diskann::graph::Config, usize, &str, &str) -> ANNResult<()>,
     ) -> ANNResult<()> {
         let mut logger = PerfLogger::new_disk_index_build_logger();
-        let dataset_file = self.index_writer.get_dataset_file();
+        let dataset_file = self.index_writer.dataset_file();
         let merged_index_prefix = self.index_writer.get_merged_index_prefix();
         let output_vamana = self.index_writer.get_mem_index_file();
         let max_degree = vamana.graph.pruned_degree_u32().get();
@@ -121,7 +122,7 @@ where
         for shard_id in 0..num_parts {
             self.build_shard_index(
                 vamana,
-                &dataset_file,
+                dataset_file,
                 &merged_index_prefix,
                 shard_id,
                 &build_shard,
@@ -135,15 +136,12 @@ where
         Ok(())
     }
 
-    fn retrieve_shard_data_from_ids<T>(
+    fn retrieve_shard_data_from_ids(
         &self,
         dataset_file: &str,
         shard_ids_file: &str,
         shard_base_file: &str,
-    ) -> ANNResult<()>
-    where
-        T: Default + bytemuck::Pod,
-    {
+    ) -> ANNResult<()> {
         let storage_provider = self.storage_provider;
         let shard_ids = read_bin::<u32>(&mut storage_provider.open_reader(shard_ids_file)?)?;
         let shard_size = shard_ids.nrows();
@@ -201,11 +199,7 @@ where
             DiskIndexWriter::get_merged_index_subshard_data_file(merged_index_prefix, shard_id);
         let shard_ids_file =
             DiskIndexWriter::get_merged_index_subshard_id_map_file(merged_index_prefix, shard_id);
-        self.retrieve_shard_data_from_ids::<Data::VectorDataType>(
-            dataset_file,
-            &shard_ids_file,
-            &shard_base_file,
-        )?;
+        self.retrieve_shard_data_from_ids(dataset_file, &shard_ids_file, &shard_base_file)?;
         info!("Generated data for shard {}", shard_id);
 
         let graph = diskann::graph::config::Builder::new(
@@ -435,8 +429,8 @@ where
         let ram_budget_in_bytes = vamana.memory_budget.in_bytes() as f64;
         let shard_degree = 2 * vamana.graph.pruned_degree_u32().get() / 3;
 
-        partition_with_ram_budget::<Data::VectorDataType, _, _>(
-            &self.index_writer.get_dataset_file(),
+        partition_with_ram_budget::<T, _, _>(
+            self.index_writer.dataset_file(),
             metadata.ndims(),
             sampling_rate,
             ram_budget_in_bytes,
@@ -446,13 +440,13 @@ where
             &mut self.rng,
             pool,
             |num_points, dim| {
-                let datasize = std::mem::size_of::<Data::VectorDataType>() as u64;
+                let datasize = std::mem::size_of::<T>() as u64;
                 estimate_build_index_ram_usage(
                     num_points,
                     dim,
                     datasize,
                     u64::from(shard_degree),
-                    &vamana.build_quantization,
+                    self.quantization.as_ref(),
                 )
             },
         )
@@ -486,22 +480,24 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndexBuildStrategy {
     OneShot,
     Merged,
 }
 
-pub(crate) fn determine_build_strategy<Data: GraphDataType>(
+pub(super) fn determine_build_strategy<T: VectorRepr>(
     metadata: Metadata,
     vamana: &VamanaBuildConfig,
+    build_quantization: Option<&Quantization>,
 ) -> IndexBuildStrategy {
     let index_build_ram_limit_in_bytes = vamana.memory_budget.in_bytes() as f64;
     let estimated_index_ram_in_bytes = estimate_build_index_ram_usage(
         metadata.npoints() as u64,
         metadata.ndims() as u64,
-        mem::size_of::<Data::VectorDataType>() as u64,
+        mem::size_of::<T>() as u64,
         vamana.graph.max_degree().get() as u64,
-        &vamana.build_quantization,
+        build_quantization,
     );
 
     info!(
@@ -528,14 +524,10 @@ pub(crate) fn determine_build_strategy<Data: GraphDataType>(
 
 #[cfg(test)]
 pub(crate) mod disk_index_builder_tests {
-    use std::{io::Read, sync::Arc, time::Instant};
+    use std::{io::Read, num::NonZeroUsize, sync::Arc};
 
-    use crate::test_utils::{GraphDataF32VectorU32Data, GraphDataF32VectorUnitData};
-    use diskann::{
-        ANNResult,
-        graph::config,
-        utils::{IntoUsize, VectorRepr},
-    };
+    use crate::test_utils::GraphDataF32VectorUnitData;
+    use diskann::{ANNResult, utils::IntoUsize};
     use diskann_providers::storage::VirtualStorageProvider;
     use diskann_providers::storage::{
         get_compressed_pq_file, get_disk_index_file, get_pq_pivot_file,
@@ -551,12 +543,8 @@ pub(crate) mod disk_index_builder_tests {
 
     use super::*;
     use crate::{
-        build::{
-            builder::build::DiskIndexBuilder,
-            configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
-        },
-        data_model::{CachingStrategy, GraphHeader},
-        disk_index_build_parameter::{MemoryBudget, NumPQChunks},
+        build::{BuildConfig, DiskIndexBuilder, FullPrecision, MemoryBudget, VamanaRepresentation},
+        data_model::{CachingStrategy, GraphDataType, GraphHeader},
         search::provider::{
             aligned_file_reader::VirtualAlignedReaderFactory, disk_provider::DiskIndexSearcher,
             disk_vertex_provider_factory::DiskVertexProviderFactory,
@@ -571,10 +559,9 @@ pub(crate) mod disk_index_builder_tests {
 
     pub struct TestParams {
         pub dim: usize,
-        pub full_dim: usize,
         pub max_degree: u32,
         pub num_pq_chunks: usize,
-        pub build_quantization_type: QuantizationType,
+        pub build_quantization_type: VamanaRepresentation,
         pub l_build: u32,
         pub data_path: String,
         pub index_path_prefix: String,
@@ -589,11 +576,10 @@ pub(crate) mod disk_index_builder_tests {
     impl Default for TestParams {
         fn default() -> Self {
             Self {
-                dim: 128, // D
-                full_dim: 128,
+                dim: 128,      // D
                 max_degree: 4, // R
                 num_pq_chunks: 128,
-                build_quantization_type: QuantizationType::FP, // No quantization, i.e. QuantizationType::FP
+                build_quantization_type: VamanaRepresentation::Full,
                 l_build: 50,
                 data_path: TEST_DATA_FILE.to_string(),
                 index_path_prefix: INDEX_PATH_PREFIX.to_string(),
@@ -643,7 +629,7 @@ pub(crate) mod disk_index_builder_tests {
         pub params: TestParams,
     }
 
-    impl<StorageProvider: StorageReadProvider + StorageWriteProvider + 'static>
+    impl<StorageProvider: StorageReadProvider + StorageWriteProvider>
         IndexBuildFixture<StorageProvider>
     {
         pub fn new(storage_provider: StorageProvider, params: TestParams) -> ANNResult<Self> {
@@ -653,68 +639,71 @@ pub(crate) mod disk_index_builder_tests {
             })
         }
 
-        pub fn build<T>(&self) -> ANNResult<()>
-        where
-            T: GraphDataType<VectorIdType = u32>,
-            StorageProvider::Reader: Send,
-        {
-            let config = config::Builder::new_with(
+        pub fn vamana(&self) -> VamanaBuildConfig {
+            let graph = diskann::graph::config::Builder::new_with(
                 self.params.max_degree.into_usize(),
-                config::MaxDegree::default_slack(),
+                diskann::graph::config::MaxDegree::default_slack(),
                 self.params.l_build.into_usize(),
                 self.params.metric.into(),
                 |b| {
                     b.saturate_after_prune(true);
                 },
             )
-            .build()?;
+            .build()
+            .unwrap();
+            VamanaBuildConfig::new(
+                graph,
+                MemoryBudget::try_from_gb(self.params.index_build_ram_gb).unwrap(),
+            )
+        }
 
-            let metadata =
-                load_metadata_from_file(self.storage_provider.as_ref(), &self.params.data_path)
-                    .unwrap();
-
-            assert_eq!(
-                self.params.dim,
-                metadata.ndims(),
-                "Parameters dimension {} and data dimension {} are not equal",
-                self.params.dim,
-                metadata.ndims(),
-            );
-
-            let mut config = DiskIndexBuildConfig::new(
+        pub fn builder<T: VectorRepr>(&self) -> DiskIndexBuilder<T> {
+            let mut config = BuildConfig::new(
                 self.params.metric,
                 self.params.num_threads,
-                NumPQChunks::new_with(self.params.num_pq_chunks, self.params.full_dim)?,
-                VamanaBuildConfig {
-                    graph: config,
-                    memory_budget: MemoryBudget::try_from_gb(self.params.index_build_ram_gb)?,
-                    build_quantization: self.params.build_quantization_type,
-                    prefetch_lookahead: None,
-                },
+                NonZeroUsize::new(self.params.num_pq_chunks).unwrap(),
+                self.params.block_size,
             )
             .with_seed(100);
             if let Some(count) = self.params.data_compression_chunk_vector_count {
                 config = config.with_data_compression_chunk_vector_count(count);
             }
-
-            let disk_index_writer = DiskIndexWriter::new(
-                self.params.data_path.clone(),
-                self.params.index_path_prefix.clone(),
-                self.params.associated_data_path.clone(),
-                self.params.block_size,
-            )?;
-
-            let mut disk_index = DiskIndexBuilder::<T, _>::new(
-                self.storage_provider.as_ref(),
+            let builder = DiskIndexBuilder::new(
+                &self.params.data_path,
+                &self.params.index_path_prefix,
                 config,
-                disk_index_writer,
             );
+            match &self.params.associated_data_path {
+                Some(path) => builder.with_associated_data::<u32>(path),
+                None => builder,
+            }
+        }
 
-            let timer = Instant::now();
-            disk_index.build()?;
-            println!("Indexing time: {} seconds", timer.elapsed().as_secs_f64());
+        pub(in crate::build::builder) fn expected_strategy<T: VectorRepr>(
+            &self,
+        ) -> IndexBuildStrategy {
+            let vamana = self.vamana();
+            let metadata =
+                load_metadata_from_file(self.storage_provider.as_ref(), &self.params.data_path)
+                    .unwrap();
+            assert_eq!(self.params.dim, metadata.ndims());
+            let quantization = match &self.params.build_quantization_type {
+                VamanaRepresentation::Full => None,
+                VamanaRepresentation::Quantized(q) => Some(q),
+            };
+            determine_build_strategy::<T>(metadata, &vamana, quantization)
+        }
 
-            Ok(())
+        pub fn build<T>(&self) -> ANNResult<()>
+        where
+            T: VectorRepr + FullPrecision,
+            StorageProvider::Reader: Send,
+        {
+            self.builder::<T>().build_vamana(
+                self.storage_provider.as_ref(),
+                &self.vamana(),
+                self.params.build_quantization_type,
+            )
         }
 
         pub fn compare_pq_compressed_files(&self) {
@@ -780,7 +769,7 @@ pub(crate) mod disk_index_builder_tests {
         let params = params_customizer(base_params);
 
         let fixture = IndexBuildFixture::new(new_vfs(), params).unwrap();
-        fixture.build::<GraphDataF32VectorUnitData>().unwrap();
+        fixture.build::<f32>().unwrap();
 
         // Validate search recall against ground truth for tests
         verify_search_result_with_ground_truth::<GraphDataF32VectorUnitData>(
@@ -824,7 +813,7 @@ pub(crate) mod disk_index_builder_tests {
             ..TestParams::default()
         };
         let fixture = IndexBuildFixture::new(new_vfs(), params).unwrap();
-        fixture.build::<GraphDataF32VectorUnitData>().unwrap();
+        fixture.build::<f32>().unwrap();
         verify_search_result_with_ground_truth::<GraphDataF32VectorUnitData>(
             &fixture.params,
             10,
@@ -848,7 +837,7 @@ pub(crate) mod disk_index_builder_tests {
         let fixture = IndexBuildFixture::new(new_vfs(), params).unwrap();
 
         // Build the index with the associated data
-        fixture.build::<GraphDataF32VectorU32Data>().unwrap();
+        fixture.build::<f32>().unwrap();
 
         // Assert that all data was kept in memory and no files were written to the disk.
         let mem_index_file_path = format!("{}_mem.index.data", fixture.params.index_path_prefix);
@@ -891,7 +880,11 @@ pub(crate) mod disk_index_builder_tests {
 
         let fixture = IndexBuildFixture::new(new_vfs(), params).unwrap();
 
-        fixture.build::<GraphDataF32VectorUnitData>().unwrap();
+        assert_eq!(
+            fixture.expected_strategy::<f32>(),
+            IndexBuildStrategy::Merged
+        );
+        fixture.build::<f32>().unwrap();
 
         verify_search_result_with_ground_truth::<GraphDataF32VectorUnitData>(
             &fixture.params,
@@ -906,23 +899,24 @@ pub(crate) mod disk_index_builder_tests {
             .unwrap();
     }
 
-    #[rstest]
-    #[case(QuantizationType::SQ { nbits: 2, standard_deviation: None }, "SQ quantization is only supported for 1 bit")]
-    fn test_build_quantization_type_failure_cases(
-        #[case] build_quantization_type: QuantizationType,
-        #[case] error_message: &str,
-    ) {
-        let storage_provider = VirtualStorageProvider::new_overlay(test_data_root());
-        let disk_index_builder = create_disk_index_builder(
-            128, // dim
-            128, // num_pq_chunks
-            &storage_provider,
-            build_quantization_type,
-        )
-        .and_then(|mut builder| builder.build());
-
-        let err = disk_index_builder.err().unwrap();
-        assert!(err.to_string().contains(error_message));
+    #[test]
+    fn unsupported_sq_width_fails_before_search_pq() {
+        let params = TestParams {
+            build_quantization_type: "SQ_2".parse().unwrap(),
+            index_path_prefix: "/unsupported_sq".into(),
+            ..TestParams::default()
+        };
+        let fixture = IndexBuildFixture::new(new_vfs(), params).unwrap();
+        let err = fixture.build::<f32>().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SQ quantization is only supported for 1 bit")
+        );
+        assert!(
+            !fixture
+                .storage_provider
+                .exists(&fixture.params.pq_compressed_path())
+        );
     }
 
     fn load_file_to_vec<StorageType: StorageReadProvider>(
@@ -1095,47 +1089,6 @@ pub(crate) mod disk_index_builder_tests {
         let offset = block_id * block_size + node_id_in_block * node_length;
         offset + block_size
     }
-
-    fn create_disk_index_builder(
-        dim: usize,
-        num_of_pq_chunks: usize,
-        storage_provider: &VirtualStorageProvider<OverlayFS>,
-        build_quantization_type: QuantizationType,
-    ) -> ANNResult<
-        DiskIndexBuilder<'_, GraphDataF32VectorUnitData, VirtualStorageProvider<OverlayFS>>,
-    > {
-        let memory_budget = MemoryBudget::try_from_gb(1.0)?;
-        let num_pq_chunks = NumPQChunks::new_with(num_of_pq_chunks, dim)?;
-
-        let graph =
-            config::Builder::new_with(4, config::MaxDegree::default_slack(), 50, L2.into(), |b| {
-                b.saturate_after_prune(true);
-            })
-            .build()?;
-        let config = DiskIndexBuildConfig::new(
-            L2,
-            1,
-            num_pq_chunks,
-            VamanaBuildConfig {
-                graph,
-                memory_budget,
-                build_quantization: build_quantization_type,
-                prefetch_lookahead: None,
-            },
-        );
-
-        let disk_index_writer = DiskIndexWriter::new(
-            TEST_DATA_FILE.to_string(),
-            "index_path_prefix".to_string(),
-            None,
-            DEFAULT_DISK_SECTOR_LEN,
-        )?;
-
-        Ok(DiskIndexBuilder::<
-            GraphDataF32VectorUnitData,
-            VirtualStorageProvider<OverlayFS>,
-        >::new(storage_provider, config, disk_index_writer))
-    }
 }
 
 #[cfg(test)]
@@ -1143,26 +1096,30 @@ mod ram_estimation_tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::QuantizationType;
 
     #[rstest]
-    #[case(QuantizationType::FP)]
-    #[case(QuantizationType::PQ { num_chunks: 15 })]
-    #[case(QuantizationType::SQ { nbits: 1, standard_deviation: None })]
-    #[case(QuantizationType::Spherical(SphericalBits::One))]
-    fn test_estimate_build_index_ram_usage(#[case] build_quantization_type: QuantizationType) {
+    #[case(None)]
+    #[case(Some(Quantization::PQ {
+        num_chunks: std::num::NonZeroUsize::new(15).unwrap(),
+    }))]
+    #[case(Some(Quantization::SQ {
+        nbits: 1,
+        standard_deviation: None,
+    }))]
+    #[case(Some(Quantization::Spherical(SphericalBits::One)))]
+    fn test_estimate_build_index_ram_usage(#[case] build_quantization: Option<Quantization>) {
         let num_points = 1000;
         let dim = 128;
         let size_of_t = std::mem::size_of::<f32>() as u64;
         let graph_degree = 50;
 
-        let single_vec_size = match build_quantization_type {
-            QuantizationType::FP => dim * size_of_t,
-            QuantizationType::PQ { num_chunks } => num_chunks as u64,
-            QuantizationType::SQ { nbits, .. } => {
+        let single_vec_size = match build_quantization {
+            None => dim * size_of_t,
+            Some(Quantization::PQ { num_chunks }) => num_chunks.get() as u64,
+            Some(Quantization::SQ { nbits, .. }) => {
                 (nbits as u64 * dim).div_ceil(8) + std::mem::size_of::<f32>() as u64
             }
-            QuantizationType::Spherical(SphericalBits::One) => {
+            Some(Quantization::Spherical(SphericalBits::One)) => {
                 DataRef::<1>::canonical_bytes(dim as usize) as u64
             }
         };
@@ -1178,7 +1135,7 @@ mod ram_estimation_tests {
             dim,
             size_of_t,
             graph_degree,
-            &build_quantization_type,
+            build_quantization.as_ref(),
         );
 
         assert_eq!(actual_ram_usage, expected_ram_usage);

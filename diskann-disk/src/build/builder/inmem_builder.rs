@@ -25,21 +25,19 @@ use diskann_providers::{
     utils::{ParallelIteratorInPool, RayonThreadPoolRef, VectorDataIterator},
 };
 use diskann_utils::views::rowmajor::{self, Matrix};
-use diskann_vector::distance::Metric;
 use rayon::iter::IntoParallelIterator;
 use tracing::{debug, info};
 
-use super::{
-    backend::{QuantizedBackend, VamanaBackend},
-    build::start_point_from_medoid,
+use super::{backend::TrainedQuantizer, build::start_point_from_medoid};
+use crate::{
+    build::BuildConfig,
+    error::{ErrorKind, diskann_error},
 };
-use crate::error::{ErrorKind, diskann_error};
 
 pub(super) struct InmemRunner<'a, P> {
-    metric: Metric,
+    config: &'a BuildConfig,
     num_threads: NonZeroUsize,
     prefetch_lookahead: Option<NonZeroUsize>,
-    seed: Option<u64>,
     storage_provider: &'a P,
     pool: RayonThreadPoolRef<'a>,
 }
@@ -49,14 +47,12 @@ where
     P: StorageReadProvider<Reader: Send> + StorageWriteProvider,
 {
     pub(super) fn new(
-        metric: Metric,
-        num_threads: usize,
+        config: &'a BuildConfig,
         prefetch_lookahead: Option<NonZeroUsize>,
-        seed: Option<u64>,
         storage_provider: &'a P,
         pool: RayonThreadPoolRef<'a>,
     ) -> ANNResult<Self> {
-        let num_threads = NonZeroUsize::new(num_threads)
+        let num_threads = NonZeroUsize::new(config.num_threads)
             .or_else(|| std::thread::available_parallelism().ok())
             .ok_or_else(|| {
                 diskann_error!(
@@ -65,39 +61,15 @@ where
                 )
             })?;
         Ok(Self {
-            metric,
+            config,
             num_threads,
             prefetch_lookahead,
-            seed,
             storage_provider,
             pool,
         })
     }
 
-    pub(super) fn build<T: VectorRepr>(
-        &self,
-        backend: &VamanaBackend,
-        graph: Config,
-        num_points: usize,
-        data_path: &str,
-        save_path: &str,
-    ) -> ANNResult<()> {
-        match backend {
-            VamanaBackend::FullF32 => {
-                self.build_full::<f32>(graph, num_points, data_path, save_path)
-            }
-            VamanaBackend::FullF16 => {
-                self.build_full::<half::f16>(graph, num_points, data_path, save_path)
-            }
-            VamanaBackend::FullU8 => self.build_full::<u8>(graph, num_points, data_path, save_path),
-            VamanaBackend::FullI8 => self.build_full::<i8>(graph, num_points, data_path, save_path),
-            VamanaBackend::Quantized(quantized) => {
-                self.build_quantized::<T>(quantized, graph, num_points, data_path, save_path)
-            }
-        }
-    }
-
-    fn build_full<T>(
+    pub(super) fn build_full<T>(
         &self,
         graph: Config,
         num_points: usize,
@@ -116,7 +88,7 @@ where
                 Ok(repr::Full::config(
                     capacity,
                     max_degree,
-                    self.metric,
+                    self.config.metric,
                     rowmajor::Ref::row_vector(medoid).to_rowmajor_owned(),
                 )?
                 .prefetch(self.prefetch_lookahead)
@@ -127,9 +99,9 @@ where
         )
     }
 
-    fn build_quantized<T>(
+    pub(super) fn build_quantized<T>(
         &self,
-        backend: &QuantizedBackend,
+        quantizer: &TrainedQuantizer,
         graph: Config,
         num_points: usize,
         data_path: &str,
@@ -149,7 +121,7 @@ where
                     rowmajor::Ref::row_vector(&data).to_rowmajor_owned()
                 };
                 Ok(repr::Quantized::config(
-                    backend.for_build(),
+                    quantizer.for_graph(),
                     capacity,
                     max_degree,
                     start_point,
@@ -189,8 +161,11 @@ where
         // Only the disk layout step needs the associated data stream.
         let vectors = VectorDataIterator::<_, T>::new(data_path, None, self.storage_provider)?;
         let (mut index, start_id) = {
-            let (medoid, start_id) =
-                start_point_from_medoid::<T, _>(data_path, self.seed, self.storage_provider)?;
+            let (medoid, start_id) = start_point_from_medoid::<T, _>(
+                data_path,
+                self.config.seed,
+                self.storage_provider,
+            )?;
             let start_ids = Range::start_plus(start_id, 1)
                 .ok_or_else(|| ANNError::message("start point ID should not be u32::MAX"))?;
             let config = make_config(

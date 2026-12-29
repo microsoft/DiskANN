@@ -3,45 +3,44 @@
  * Licensed under the MIT license.
  */
 
-use std::{fmt, fmt::Display, str::FromStr};
+use std::{fmt, fmt::Display, num::NonZeroUsize, str::FromStr};
 
 use diskann_quantization::num::Positive;
 use serde::{
-    Deserializer, Serializer,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{self, Visitor},
 };
 use thiserror::Error;
 
 const EXPECTED_QUANTIZATION_TEMPLATE: &str = "Expected 'FP', 'PQ_N', 'SQ_NBITS'(STDDEV=2.0 by default), 'SQ_NBITS_STDDEV', or 'SPHERICAL_NBITS', got: ";
 
-/// - `PQ`: Product Quantization with a specified number of chunks.
-/// - `SQ`: Scalar Quantization with a specified number of bits per dimension and a standard deviation.
-/// - `Spherical`: Spherical Quantization with a supported bit width.
-///
-/// The `Default` implementation returns `FP` (Full Precision).
-#[derive(Debug, Copy, Default, PartialEq, Clone)]
-pub enum QuantizationType {
-    /// No quantization - uses full precision
-    #[default]
-    FP,
-
+/// Quantization used during Vamana graph construction, not disk search.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum Quantization {
     /// Product Quantization (PQ)
     PQ {
         /// Number of PQ chunks
-        num_chunks: usize,
+        num_chunks: NonZeroUsize,
     },
-
+    /// Scalar Quantization (SQ)
     SQ {
-        /// Number of bits per dimension for
+        /// Number of bits per dimension (wire format accepts other widths; training requires 1).
         nbits: usize,
         /// The number of maximal standard deviations to use for the
         /// encoding's dynamic range. This number **must** be positive, and generally should
         /// be greater than 1.0.
         standard_deviation: Option<Positive<f64>>,
     },
-
     /// Spherical quantization.
     Spherical(SphericalBits),
+}
+
+/// Select a Vamana representation at runtime, for example from a configuration file.
+#[derive(Debug, Copy, Clone, Default, PartialEq)]
+pub enum VamanaRepresentation {
+    #[default]
+    Full,
+    Quantized(Quantization),
 }
 
 #[derive(Debug, Error)]
@@ -82,139 +81,114 @@ impl Display for SphericalBits {
     }
 }
 
-impl serde::Serialize for QuantizationType {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for QuantizationType {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct QuantizationTypeVisitor;
-
-        impl Visitor<'_> for QuantizationTypeVisitor {
-            type Value = QuantizationType;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a string like \"PQ_192\" or \"FP\"")
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<QuantizationType, E>
-            where
-                E: de::Error,
-            {
-                QuantizationType::from_str(value).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(QuantizationTypeVisitor)
-    }
-}
-
-impl FromStr for QuantizationType {
+impl FromStr for Quantization {
     type Err = QuantizationTypeParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let clean_s = s.trim().to_lowercase();
-        let parts = clean_s.split('_').collect::<Vec<_>>();
-
-        match parts[0] {
-            "fp" => {
-                if parts.len() != 1 {
-                    return Err(QuantizationTypeParseError(format!(
-                        "{} {}",
-                        EXPECTED_QUANTIZATION_TEMPLATE, s
-                    )));
-                };
-                Ok(QuantizationType::FP)
-            }
-            "pq" => {
-                if parts.len() != 2 {
-                    return Err(QuantizationTypeParseError(format!(
-                        "{} {}",
-                        EXPECTED_QUANTIZATION_TEMPLATE, s
-                    )));
-                }
-                let num_chunks = parts[1].parse::<usize>().map_err(|_| {
-                    QuantizationTypeParseError(format!("{} {}", EXPECTED_QUANTIZATION_TEMPLATE, s))
+        let invalid =
+            || QuantizationTypeParseError(format!("{} {}", EXPECTED_QUANTIZATION_TEMPLATE, s));
+        let clean = s.trim().to_lowercase();
+        let parts = clean.split('_').collect::<Vec<_>>();
+        match parts.as_slice() {
+            ["pq", chunks] => {
+                let chunks = chunks.parse().map_err(|_| invalid())?;
+                let num_chunks = NonZeroUsize::new(chunks).ok_or_else(|| {
+                    QuantizationTypeParseError("The num_chunks should be more than 0 for PQ".into())
                 })?;
-                if num_chunks == 0 {
-                    return Err(QuantizationTypeParseError(
-                        "The num_chunks should be more than 0 for PQ".to_string(),
-                    ));
-                }
-                Ok(QuantizationType::PQ { num_chunks })
+                Ok(Self::PQ { num_chunks })
             }
-            "sq" => {
-                if parts.len() < 2 || parts.len() > 3 {
-                    return Err(QuantizationTypeParseError(format!(
-                        "{} {}",
-                        EXPECTED_QUANTIZATION_TEMPLATE, s
-                    )));
-                }
-
-                let nbits = parts[1].parse::<usize>().map_err(|_| {
-                    QuantizationTypeParseError(format!("{} {}", EXPECTED_QUANTIZATION_TEMPLATE, s))
-                })?;
-                let standard_deviation = if parts.len() == 2 {
-                    None
-                } else {
-                    let value = parts[2].parse::<f64>().map_err(|_| {
-                        QuantizationTypeParseError(format!(
-                            "{} {}",
-                            EXPECTED_QUANTIZATION_TEMPLATE, s
-                        ))
-                    })?;
-                    Some(Positive::new(value).map_err(|_| {
-                        QuantizationTypeParseError(format!(
-                            "{} {}",
-                            EXPECTED_QUANTIZATION_TEMPLATE, s
-                        ))
-                    })?)
-                };
-
-                Ok(QuantizationType::SQ {
+            ["sq", bits] | ["sq", bits, _] => {
+                let nbits = bits.parse().map_err(|_| invalid())?;
+                let standard_deviation = parts
+                    .get(2)
+                    .map(|s| {
+                        let value = s.parse().map_err(|_| invalid())?;
+                        Positive::new(value).map_err(|_| invalid())
+                    })
+                    .transpose()?;
+                Ok(Self::SQ {
                     nbits,
                     standard_deviation,
                 })
             }
-            "spherical" => {
-                if parts.len() != 2 {
-                    return Err(QuantizationTypeParseError(format!(
-                        "{} {}",
-                        EXPECTED_QUANTIZATION_TEMPLATE, s
-                    )));
-                }
-                Ok(QuantizationType::Spherical(parts[1].parse()?))
-            }
-            _ => Err(QuantizationTypeParseError(format!(
-                "{} {}",
-                EXPECTED_QUANTIZATION_TEMPLATE, s
-            ))),
+            ["spherical", bits] => Ok(Self::Spherical(bits.parse()?)),
+            _ => Err(invalid()),
         }
     }
 }
 
-impl Display for QuantizationType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl FromStr for VamanaRepresentation {
+    type Err = QuantizationTypeParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.trim().eq_ignore_ascii_case("fp") {
+            Ok(Self::Full)
+        } else {
+            s.parse().map(Self::Quantized)
+        }
+    }
+}
+
+impl Display for Quantization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            QuantizationType::PQ { num_chunks } => write!(f, "PQ_{}", num_chunks),
-            QuantizationType::FP => write!(f, "FP"),
-            QuantizationType::Spherical(nbits) => write!(f, "SPHERICAL_{}", nbits),
-            QuantizationType::SQ {
+            Self::PQ { num_chunks } => write!(f, "PQ_{num_chunks}"),
+            Self::Spherical(nbits) => write!(f, "SPHERICAL_{nbits}"),
+            Self::SQ {
                 nbits,
                 standard_deviation,
             } => match standard_deviation {
-                Some(sd) => write!(f, "SQ_{}_{}", nbits, sd.into_inner()),
-                None => write!(f, "SQ_{}", nbits),
+                Some(sd) => write!(f, "SQ_{nbits}_{}", sd.into_inner()),
+                None => write!(f, "SQ_{nbits}"),
             },
         }
+    }
+}
+
+impl Display for VamanaRepresentation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full => f.write_str("FP"),
+            Self::Quantized(quantization) => quantization.fmt(f),
+        }
+    }
+}
+
+struct ParseString<T>(std::marker::PhantomData<T>);
+
+impl<T: FromStr<Err = QuantizationTypeParseError>> Visitor<'_> for ParseString<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a quantization string like \"PQ_192\"")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<T, E> {
+        value.parse().map_err(E::custom)
+    }
+}
+
+impl Serialize for Quantization {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Quantization {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(ParseString(std::marker::PhantomData))
+    }
+}
+
+impl Serialize for VamanaRepresentation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for VamanaRepresentation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(ParseString(std::marker::PhantomData))
     }
 }
 
@@ -223,128 +197,74 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use VamanaRepresentation::{Full, Quantized};
 
     #[rstest]
-    #[case("PQ_128", Ok(QuantizationType::PQ { num_chunks: 128 }))]
-    #[case("FP", Ok(QuantizationType::FP))]
-    #[case("pq_64", Ok(QuantizationType::PQ { num_chunks: 64 }))]
-    #[case("SQ_1_2.0", Ok(QuantizationType::SQ {
+    #[case(" fP ", Full, "FP")]
+    #[case("pq_64", Quantized(Quantization::PQ { num_chunks: NonZeroUsize::new(64).unwrap() }), "PQ_64")]
+    #[case("SQ_1", Quantized(Quantization::SQ { nbits: 1, standard_deviation: None }), "SQ_1")]
+    #[case("SQ_1_2.0", Quantized(Quantization::SQ {
         nbits: 1,
         standard_deviation: Some(Positive::new(2.0).unwrap())
-    }))]
-    #[case("SQ_1", Ok(QuantizationType::SQ {
-        nbits: 1,
-        standard_deviation: None
-    }))]
-    #[case("SPHERICAL_1", Ok(QuantizationType::Spherical(SphericalBits::One)))]
-    #[case("", Err(()))]
-    #[case("FP_1", Err(()))]
-    #[case("invalid", Err(()))]
-    #[case("PQ_abc", Err(()))]
-    #[case("PQ128", Err(()))]
-    #[case("PQ_4_", Err(()))]
-    #[case("PQ_0", Err(()))]
-    #[case("SQ_2.0", Err(()))]
-    #[case("SQ_1_-1", Err(()))]
-    #[case("SQ_1_2.0_3", Err(()))]
-    #[case("SQ_1_abc", Err(()))]
-    #[case("SPHERICAL", Err(()))]
-    #[case("SPHERICAL_0", Err(()))]
-    #[case("SPHERICAL_2", Err(()))]
-    #[case("SPHERICAL_abc", Err(()))]
-    fn test_parse_quantization_type(
+    }), "SQ_1_2")]
+    #[case(" sq_8_2.98 ", Quantized(Quantization::SQ {
+        nbits: 8,
+        standard_deviation: Some(Positive::new(2.98).unwrap())
+    }), "SQ_8_2.98")]
+    #[case(
+        "Spherical_1",
+        Quantized(Quantization::Spherical(SphericalBits::One)),
+        "SPHERICAL_1"
+    )]
+    fn legacy_wire_format(
         #[case] input: &str,
-        #[case] expected: Result<QuantizationType, ()>,
+        #[case] expected: VamanaRepresentation,
+        #[case] canonical: &str,
     ) {
-        let result = input.parse::<QuantizationType>();
-
+        let old_bytes = bincode::serialize(canonical).unwrap();
+        let input_bytes = bincode::serialize(input).unwrap();
+        assert_eq!(input.parse::<VamanaRepresentation>().unwrap(), expected);
+        assert_eq!(expected.to_string(), canonical);
+        assert_eq!(bincode::serialize(&expected).unwrap(), old_bytes);
+        assert_eq!(
+            bincode::deserialize::<VamanaRepresentation>(&input_bytes).unwrap(),
+            expected
+        );
         match expected {
-            Ok(expected_value) => assert_eq!(result.unwrap(), expected_value),
-            Err(_) => assert!(result.is_err(), "Expected parse error for input: {}", input),
+            Full => assert!(input.parse::<Quantization>().is_err()),
+            Quantized(q) => {
+                assert_eq!(input.parse::<Quantization>().unwrap(), q);
+                assert_eq!(q.to_string(), canonical);
+                assert_eq!(bincode::serialize(&q).unwrap(), old_bytes);
+                assert_eq!(
+                    bincode::deserialize::<Quantization>(&input_bytes).unwrap(),
+                    q
+                );
+            }
         }
     }
 
     #[test]
-    fn test_default_implementation() {
-        // Test the Default implementation
-        let default_quant = QuantizationType::default();
-        assert_eq!(default_quant, QuantizationType::FP);
-    }
-
-    #[rstest]
-    #[case(QuantizationType::PQ { num_chunks: 16 }, "PQ_16")]
-    #[case(QuantizationType::FP, "FP")]
-    #[case(QuantizationType::Spherical(SphericalBits::One), "SPHERICAL_1")]
-    #[case(
-        QuantizationType::SQ { nbits: 8, standard_deviation: None },
-        "SQ_8"
-    )]
-    #[case(
-        QuantizationType::SQ {
-            nbits: 8,
-            standard_deviation: Some(Positive::new(2.98).unwrap())
-        },
-        "SQ_8_2.98"
-    )]
-    fn fmt_quantization_type(#[case] quantization: QuantizationType, #[case] expected: &str) {
-        assert_eq!(quantization.to_string(), expected);
-    }
-
-    #[test]
-    fn test_serialize_deserialize_quantization_type_fp() {
-        let quant = QuantizationType::FP;
-        let serialized = bincode::serialize(&quant).unwrap();
-        let deserialized: QuantizationType = bincode::deserialize(&serialized).unwrap();
-        assert_eq!(quant, deserialized);
-    }
-
-    #[test]
-    fn test_serialize_deserialize_quantization_type_pq() {
-        let quant = QuantizationType::PQ { num_chunks: 128 };
-        let serialized = bincode::serialize(&quant).unwrap();
-        let deserialized: QuantizationType = bincode::deserialize(&serialized).unwrap();
-        assert_eq!(quant, deserialized);
-    }
-
-    #[test]
-    fn test_serialize_deserialize_quantization_type_sq() {
-        let quant = QuantizationType::SQ {
-            nbits: 1,
-            standard_deviation: Some(Positive::new(2.0).unwrap()),
-        };
-        let serialized = bincode::serialize(&quant).unwrap();
-        let deserialized: QuantizationType = bincode::deserialize(&serialized).unwrap();
-        assert_eq!(quant, deserialized);
-    }
-
-    #[test]
-    fn test_serialize_deserialize_quantization_type_spherical() {
-        let quant = QuantizationType::Spherical(SphericalBits::One);
-        let serialized = bincode::serialize(&quant).unwrap();
-        let deserialized: QuantizationType = bincode::deserialize(&serialized).unwrap();
-        assert_eq!(quant, deserialized);
-    }
-
-    #[test]
-    fn test_roundtrip_serialization() {
-        let types = vec![
-            QuantizationType::FP,
-            QuantizationType::PQ { num_chunks: 256 },
-            QuantizationType::SQ {
-                nbits: 8,
-                standard_deviation: None,
-            },
-            QuantizationType::SQ {
-                nbits: 8,
-                standard_deviation: Some(Positive::new(1.5).unwrap()),
-            },
-            QuantizationType::Spherical(SphericalBits::One),
-        ];
-
-        for quant_type in types {
-            let serialized = bincode::serialize(&quant_type).unwrap();
-            let deserialized: QuantizationType = bincode::deserialize(&serialized).unwrap();
-            assert_eq!(quant_type, deserialized);
+    fn invalid_quantization() {
+        for input in [
+            "",
+            "FP_1",
+            "invalid",
+            "PQ_abc",
+            "PQ128",
+            "PQ_4_",
+            "PQ_0",
+            "SQ_2.0",
+            "SQ_1_-1",
+            "SQ_1_2.0_3",
+            "SQ_1_abc",
+            "SPHERICAL",
+            "SPHERICAL_0",
+            "SPHERICAL_2",
+            "SPHERICAL_abc",
+        ] {
+            assert!(input.parse::<Quantization>().is_err(), "{input}");
+            assert!(input.parse::<VamanaRepresentation>().is_err(), "{input}");
         }
     }
 }

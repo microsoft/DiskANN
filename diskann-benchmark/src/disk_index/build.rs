@@ -8,17 +8,11 @@ use std::fmt;
 
 use diskann::{graph::config, utils::VectorRepr};
 use diskann_benchmark_runner::utils::MicroSeconds;
-use diskann_disk::{
-    build::{
-        builder::build::DiskIndexBuilder,
-        configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
-    },
-    data_model::AdHoc,
-    disk_index_build_parameter::{MemoryBudget, NumPQChunks, DISK_SECTOR_LEN},
-    storage::DiskIndexWriter,
+use diskann_disk::build::{
+    BuildConfig, DiskIndexBuilder, FullPrecision, MemoryBudget, VamanaBuildConfig, DISK_SECTOR_LEN,
 };
 use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};
-use diskann_providers::utils::{load_metadata_from_file, DEFAULT_SEED_FOR_TESTS};
+use diskann_providers::utils::DEFAULT_SEED_FOR_TESTS;
 use diskann_vector::distance::Metric;
 use opentelemetry::global;
 use opentelemetry::trace::Tracer;
@@ -58,9 +52,8 @@ pub(super) fn build_disk_index<T, StorageProviderType>(
     params: &DiskIndexBuild,
 ) -> anyhow::Result<DiskBuildStats>
 where
-    T: VectorRepr,
-    StorageProviderType: StorageReadProvider + StorageWriteProvider + 'static,
-    <StorageProviderType as StorageReadProvider>::Reader: std::marker::Send,
+    T: VectorRepr + FullPrecision,
+    StorageProviderType: StorageReadProvider<Reader: Send> + StorageWriteProvider,
 {
     let previous_tracer_provider = global::tracer_provider();
     let span_collector = {
@@ -76,7 +69,7 @@ where
     }
 
     let metric: Metric = params.distance.into();
-    let config = config::Builder::new_with(
+    let graph = config::Builder::new_with(
         params.max_degree,
         config::MaxDegree::default_slack(),
         params.l_build,
@@ -86,36 +79,17 @@ where
         },
     )
     .build()?;
-
-    let data_path = params.data.to_string_lossy().to_string();
-
-    let metadata = load_metadata_from_file(storage_provider, &data_path)?;
-
-    let config = DiskIndexBuildConfig::new(
+    let config = BuildConfig::new(
         metric,
         params.num_threads,
-        NumPQChunks::new_with(params.num_pq_chunks.get(), metadata.ndims())?,
-        VamanaBuildConfig {
-            graph: config,
-            memory_budget: MemoryBudget::try_from_gb(params.build_ram_limit_gb)?,
-            build_quantization: params.quantization_type,
-            prefetch_lookahead: None,
-        },
+        params.num_pq_chunks,
+        DISK_SECTOR_LEN,
     )
     .with_seed(DEFAULT_SEED_FOR_TESTS);
-
-    let disk_index_writer = DiskIndexWriter::new(
-        data_path,
-        params.save_path.clone(),
-        Option::None,
-        DISK_SECTOR_LEN,
-    )?;
-
-    let mut disk_index = DiskIndexBuilder::<AdHoc<T>, StorageProviderType>::new(
-        storage_provider,
-        config,
-        disk_index_writer,
-    );
+    let vamana =
+        VamanaBuildConfig::new(graph, MemoryBudget::try_from_gb(params.build_ram_limit_gb)?);
+    let builder =
+        DiskIndexBuilder::<T>::new(params.data.to_string_lossy(), &params.save_path, config);
 
     let span = {
         let tracer = opentelemetry::global::tracer("benchmark");
@@ -123,7 +97,7 @@ where
     };
 
     let start = std::time::Instant::now();
-    disk_index.build()?;
+    builder.build_vamana(storage_provider, &vamana, params.quantization_type)?;
     let total_time: MicroSeconds = start.elapsed().into();
 
     drop(span);

@@ -7,7 +7,6 @@ use std::{
     mem,
 };
 
-use crate::data_model::GraphDataType;
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use diskann::ANNResult;
 use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};
@@ -47,7 +46,7 @@ where
     medoid: u32,
     vamana_frozen_num: u64,
     node_len: u64,
-    associated_data_length: usize,
+    associated_data_bytes: usize,
     read_blk_size: usize,
     write_blk_size: usize,
 }
@@ -68,7 +67,7 @@ where
             medoid: 0,
             vamana_frozen_num: 0,
             node_len: 0,
-            associated_data_length: 0,
+            associated_data_bytes: 0,
             read_blk_size: READ_WRITE_BLOCK_SIZE,
             write_blk_size: READ_WRITE_BLOCK_SIZE,
         }
@@ -208,11 +207,12 @@ impl DiskIndexWriter {
         &self,
         state: &mut DiskIndexWriterState<StorageProvider>,
         storage_provider: &StorageProvider,
+        associated_data_element_size: usize,
     ) -> ANNResult<()>
     where
         StorageProvider: StorageReadProvider,
     {
-        (state.associated_data_reader, state.associated_data_length) = match &self
+        (state.associated_data_reader, state.associated_data_bytes) = match &self
             .associated_data_file
         {
             Some(associated_data_stream) => {
@@ -235,7 +235,10 @@ impl DiskIndexWriter {
                     ));
                 }
 
-                (Option::Some(associated_data_reader), length)
+                (
+                    Some(associated_data_reader),
+                    length * associated_data_element_size,
+                )
             }
 
             None => (Option::None, 0),
@@ -261,21 +264,19 @@ impl DiskIndexWriter {
         Ok(())
     }
 
-    fn read_neighbors<Data, StorageProvider>(
+    fn read_neighbors<T, StorageProvider>(
         &self,
         state: &mut DiskIndexWriterState<StorageProvider>,
         block_buf: &mut [u8],
     ) -> ANNResult<()>
     where
-        Data: GraphDataType<VectorIdType = u32>,
         StorageProvider: StorageReadProvider,
     {
         block_buf.fill(0);
 
         // write coords of node first
         if let Some(dataset_reader) = state.dataset_reader.as_mut() {
-            let mut cur_node_coords =
-                vec![0u8; (state.dims as usize) * mem::size_of::<Data::VectorDataType>()];
+            let mut cur_node_coords = vec![0u8; (state.dims as usize) * mem::size_of::<T>()];
 
             dataset_reader.read_exact(&mut cur_node_coords)?;
             block_buf[..cur_node_coords.len()].copy_from_slice(&cur_node_coords);
@@ -288,7 +289,7 @@ impl DiskIndexWriter {
         debug_assert!(num_nbrs > 0 || state.num_pts == 1);
         debug_assert!(num_nbrs <= state.max_degree);
 
-        let num_nbrs_start = state.dims as usize * mem::size_of::<Data::VectorDataType>();
+        let num_nbrs_start = state.dims as usize * mem::size_of::<T>();
         let nbrs_buf_start = num_nbrs_start + mem::size_of::<u32>();
 
         // write num_nbrs
@@ -305,16 +306,15 @@ impl DiskIndexWriter {
         Self::copy_neighbors(state, nbrs_buf)?;
 
         if let Some(associated_data_reader) = state.associated_data_reader.as_mut() {
-            let cur_node_associated_data = &mut block_buf[(state.node_len as usize
-                - state.associated_data_length * mem::size_of::<Data::AssociatedDataType>())
-                ..(state.node_len as usize)];
+            let end = state.node_len as usize;
+            let cur_node_associated_data = &mut block_buf[end - state.associated_data_bytes..end];
             associated_data_reader.read_exact(cur_node_associated_data)?;
         }
 
         Ok(())
     }
 
-    fn write_header<Data, Writer, StorageProvider>(
+    fn write_header<Writer, StorageProvider>(
         &self,
         state: &mut DiskIndexWriterState<StorageProvider>,
         block_size: usize,
@@ -323,7 +323,6 @@ impl DiskIndexWriter {
         writer: &mut Writer,
     ) -> ANNResult<()>
     where
-        Data: GraphDataType<VectorIdType = u32>,
         Writer: Write + Seek,
         StorageProvider: StorageReadProvider,
     {
@@ -341,7 +340,7 @@ impl DiskIndexWriter {
             state.vamana_frozen_num,
             vamana_frozen_loc,
             disk_index_file_size,
-            state.associated_data_length * mem::size_of::<Data::AssociatedDataType>(),
+            state.associated_data_bytes,
         );
 
         let header = GraphHeader::new(
@@ -376,14 +375,14 @@ impl DiskIndexWriter {
     ///
     /// After the metadata structure, the graph is laid out as a sequence of vertices and relevant data
     /// including the vector, #out neighbors, list of out neighbors, associated_data and appropriate padding.
-    /// `| vector (dim * size_of<VectorDataType> bytes) | neighbor_count (4 bytes) | neighbors (neighbor_count * 4 bytes) |
-    /// ... | filler | associated_data (associated_data_length * size_of<AssociatedDataType> bytes) |`
+    /// `| vector (dim * size_of<T> bytes) | neighbor_count (4 bytes) | neighbors (neighbor_count * 4 bytes) |
+    /// ... | filler | associated_data (associated_data_bytes bytes) |`
     ///
     /// The node_len and length of filler are calculated as follow：
     ///
-    /// `node_length = (max_degree + 1) * size_of<u32> + dim * size_of<VectorDataType> + associated_data_length * size_of<AssociatedDataType>`
+    /// `node_length = (max_degree + 1) * size_of<u32> + dim * size_of<T> + associated_data_bytes`
     ///
-    /// `filler length = node_len -  (length of vector + 4 + 4 * neighbor_count + associated_data_length * size_of<AssociatedDataType>)`
+    /// `filler length = node_len - (length of vector + 4 + 4 * neighbor_count + associated_data_bytes)`
     ///
     /// The filler is used to pad each node to node_len bytes on the disk, so it is possible to calculate the block number and offset of a node with its Id.
     ///
@@ -397,26 +396,31 @@ impl DiskIndexWriter {
     ///
     /// # Arguments
     /// * `storage_provider` - the storage provider for I/O operations
-    pub fn create_disk_layout<Data, StorageProvider>(
+    /// * `associated_data_element_size` - bytes per element in the associated data file
+    pub fn create_disk_layout<T, StorageProvider>(
         &self,
         storage_provider: &StorageProvider,
+        associated_data_element_size: usize,
     ) -> ANNResult<()>
     where
-        Data: GraphDataType<VectorIdType = u32>,
         StorageProvider: StorageReadProvider + StorageWriteProvider,
     {
         let block_size = self.block_size;
         let mut state: DiskIndexWriterState<StorageProvider> = DiskIndexWriterState::new();
 
         self.open_dataset_reader(&mut state, storage_provider)?;
-        self.open_associated_data_reader(&mut state, storage_provider)?;
+        self.open_associated_data_reader(
+            &mut state,
+            storage_provider,
+            associated_data_element_size,
+        )?;
         self.open_vamana_reader(&mut state, storage_provider)?;
 
-        let vector_size = state.dims * (mem::size_of::<Data::VectorDataType>() as u64);
+        let vector_size = state.dims * (mem::size_of::<T>() as u64);
 
         state.node_len = ((state.max_degree as u64 + 1) * (mem::size_of::<u32>() as u64))
             + vector_size
-            + (state.associated_data_length * mem::size_of::<Data::AssociatedDataType>()) as u64;
+            + state.associated_data_bytes as u64;
 
         let num_nodes_per_block = (block_size as u64) / state.node_len; // 0 if node_len > block_size
 
@@ -424,10 +428,7 @@ impl DiskIndexWriter {
         info!("medoid: {}B", state.medoid);
         info!("node_len: {}B", state.node_len);
         info!("num_nodes_per_sector: {}B", num_nodes_per_block);
-        info!(
-            "associated_data_length: {}B",
-            state.associated_data_length * mem::size_of::<Data::AssociatedDataType>()
-        );
+        info!("associated_data_length: {}B", state.associated_data_bytes);
 
         // number of sectors (1 for meta data)
         let num_blocks = if num_nodes_per_block > 0 {
@@ -463,7 +464,7 @@ impl DiskIndexWriter {
                             break;
                         }
 
-                        self.read_neighbors::<Data, _>(&mut state, &mut node_buf)?;
+                        self.read_neighbors::<T, _>(&mut state, &mut node_buf)?;
 
                         // get offset into sector_buf
                         let sector_node_buf_start = (sector_node_id * state.node_len) as usize;
@@ -487,7 +488,7 @@ impl DiskIndexWriter {
                         info!("Sector #{} written", node_idx * num_block_per_node);
                     }
 
-                    self.read_neighbors::<Data, _>(&mut state, &mut multi_block_buf)?;
+                    self.read_neighbors::<T, _>(&mut state, &mut multi_block_buf)?;
 
                     diskann_writer.write_all(&multi_block_buf)?;
                 }
@@ -496,7 +497,7 @@ impl DiskIndexWriter {
 
         diskann_writer.rewind()?;
         let disk_index_file_size = (num_blocks + 1) * (block_size as u64);
-        self.write_header::<Data, _, _>(
+        self.write_header(
             &mut state,
             block_size,
             num_nodes_per_block,
@@ -528,14 +529,6 @@ impl DiskIndexWriter {
         get_disk_index_file(&self.index_path_prefix)
     }
 
-    pub fn get_index_path_prefix(&self) -> String {
-        self.index_path_prefix.clone()
-    }
-
-    pub fn get_dataset_file(&self) -> String {
-        self.dataset_file.clone()
-    }
-
     pub fn get_mem_index_file(&self) -> String {
         get_mem_index_file(&self.index_path_prefix)
     }
@@ -559,7 +552,6 @@ impl DiskIndexWriter {
 
 #[cfg(test)]
 mod disk_index_storage_test {
-    use crate::test_utils::GraphDataF32VectorU32Data;
     use diskann_providers::storage::VirtualStorageProvider;
     use diskann_utils::{io::write_bin, test_data_root, views::rowmajor};
     use vfs::OverlayFS;
@@ -588,7 +580,7 @@ mod disk_index_storage_test {
             )
             .unwrap();
             index_writer
-                .create_disk_layout::<GraphDataF32VectorU32Data, _>(&storage_provider)
+                .create_disk_layout::<f32, _>(&storage_provider, 0)
                 .unwrap();
 
             let disk_layout_file = index_writer.disk_index_file();
@@ -645,7 +637,7 @@ mod disk_index_storage_test {
             .unwrap();
 
             storage
-                .create_disk_layout::<GraphDataF32VectorU32Data, _>(&storage_provider)
+                .create_disk_layout::<f32, _>(&storage_provider, size_of::<u32>())
                 .unwrap();
 
             let disk_layout_file = storage.disk_index_file();
@@ -699,7 +691,7 @@ mod disk_index_storage_test {
             .unwrap();
 
             storage
-                .create_disk_layout::<GraphDataF32VectorU32Data, _>(&storage_provider)
+                .create_disk_layout::<f32, _>(&storage_provider, 0)
                 .unwrap();
 
             let disk_layout_file = storage.disk_index_file();
@@ -773,7 +765,7 @@ mod disk_index_storage_test {
         }
 
         index_writer
-            .create_disk_layout::<GraphDataF32VectorU32Data, _>(&storage_provider)
+            .create_disk_layout::<f32, _>(&storage_provider, 0)
             .unwrap();
 
         let mut disk_layout: Vec<u8> = Vec::new();

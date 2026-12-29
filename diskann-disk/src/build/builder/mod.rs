@@ -5,13 +5,15 @@
 
 //! Disk index builders and related functionality.
 mod backend;
-pub mod build;
+mod build;
 pub(crate) mod core;
 
 mod inmem_builder;
 
 #[cfg(feature = "pipnn")]
-pub mod pipnn;
+pub(super) mod pipnn;
 
 #[cfg(test)]
 mod tests;
+
+pub use build::DiskIndexBuilder;

@@ -267,52 +267,40 @@ where
 
 #[cfg(test)]
 mod disk_vertex_provider_tests {
-    use std::sync::Arc;
+    use std::{num::NonZeroUsize, sync::Arc};
 
     use crate::{data_model::GraphDataType, test_utils::GraphDataF32VectorU32Data};
     use diskann::graph::config;
+    use diskann_providers::storage::get_disk_index_file;
     use diskann_providers::storage::{
         StorageReadProvider, StorageWriteProvider, VirtualStorageProvider,
     };
-    use diskann_providers::{storage::get_disk_index_file, utils::load_metadata_from_file};
     use diskann_utils::test_data_root;
     use vfs::OverlayFS;
 
     use crate::{
-        QuantizationType,
-        build::{
-            builder::build::DiskIndexBuilder,
-            configuration::{DiskIndexBuildConfig, VamanaBuildConfig},
-        },
+        build::{BuildConfig, DISK_SECTOR_LEN, DiskIndexBuilder, MemoryBudget, VamanaBuildConfig},
         data_model::{CachingStrategy, GraphHeader},
-        disk_index_build_parameter::{DISK_SECTOR_LEN, MemoryBudget, NumPQChunks},
         search::provider::aligned_file_reader::VirtualAlignedReaderFactory,
         search::{
             provider::disk_vertex_provider_factory::DiskVertexProviderFactory,
             traits::{VertexProvider, VertexProviderFactory},
         },
-        storage::DiskIndexWriter,
     };
 
     fn generate_disk_index_with_associated_data<StorageProviderType>(
         storage_provider: &StorageProviderType,
         index_path_prefix: &str,
     ) where
-        StorageProviderType: StorageReadProvider + StorageWriteProvider,
-        <StorageProviderType as StorageReadProvider>::Reader: std::marker::Send,
-        StorageProviderType: 'static,
+        StorageProviderType: StorageReadProvider<Reader: Send> + StorageWriteProvider,
     {
         let max_degree = 4;
         let l_build = 50;
         let data_path = "/disk_index_search/disk_index_siftsmall_learn_256pts_data.fbin";
         let associated_data_path = "/sift/siftsmall_learn_256pts_u32_associated_data.fbin";
 
-        let metadata = load_metadata_from_file(storage_provider, data_path).unwrap();
-
         let memory_budget = MemoryBudget::try_from_gb(1.0).unwrap();
-        let num_pq_chunks = NumPQChunks::new_with(128, metadata.ndims()).unwrap();
-
-        let config = config::Builder::new_with(
+        let graph = config::Builder::new_with(
             max_degree,
             config::MaxDegree::default_slack(),
             l_build,
@@ -323,32 +311,13 @@ mod disk_vertex_provider_tests {
         )
         .build()
         .unwrap();
-
-        let config = DiskIndexBuildConfig::new(
+        let vamana = VamanaBuildConfig::new(graph, memory_budget);
+        let config = BuildConfig::new(
             diskann_vector::distance::Metric::L2,
             1,
-            num_pq_chunks,
-            VamanaBuildConfig {
-                graph: config,
-                memory_budget,
-                build_quantization: QuantizationType::FP,
-                prefetch_lookahead: None,
-            },
-        );
-        let disk_index_writer = DiskIndexWriter::new(
-            data_path.to_string(),
-            index_path_prefix.to_string(),
-            Some(associated_data_path.to_string()),
+            NonZeroUsize::new(128).unwrap(),
             DISK_SECTOR_LEN,
-        )
-        .unwrap();
-
-        let mut disk_index: DiskIndexBuilder<GraphDataF32VectorU32Data, StorageProviderType> =
-            DiskIndexBuilder::<GraphDataF32VectorU32Data, StorageProviderType>::new(
-                storage_provider,
-                config,
-                disk_index_writer,
-            );
+        );
 
         let mem_index_file_path = format!("{}_mem.index.data", index_path_prefix);
         let mem_index_associated_data_path =
@@ -366,7 +335,10 @@ mod disk_vertex_provider_tests {
                 .expect("Failed to delete mem index associated data file");
         }
 
-        disk_index.build().unwrap();
+        DiskIndexBuilder::<f32>::new(data_path, index_path_prefix, config)
+            .with_associated_data::<u32>(associated_data_path)
+            .build_vamana_full(storage_provider, &vamana)
+            .unwrap();
 
         // Assert that all data was kept in memory and no files were written to the disk.
         assert!(!storage_provider.exists(&mem_index_file_path));
