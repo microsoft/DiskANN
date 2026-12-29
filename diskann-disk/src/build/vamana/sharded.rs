@@ -28,10 +28,12 @@ use tracing::info;
 
 use crate::{
     build::{BuildConfig, Quantization, SphericalBits, VamanaBuildConfig},
-    disk_index_build_parameter::BYTES_IN_GB,
     storage::DiskIndexWriter,
-    utils::instrumentation::{BuildMergedVamanaIndexCheckpoint, PerfLogger},
     utils::partition_with_ram_budget,
+    utils::{
+        BYTES_IN_GB,
+        instrumentation::{BuildMergedVamanaIndexCheckpoint, PerfLogger},
+    },
 };
 
 /// Overhead factor for RAM estimation during index build (10% buffer).
@@ -69,7 +71,7 @@ fn estimate_build_index_ram_usage(
 }
 
 /// Builds a merged Vamana index from overlapping dataset shards.
-pub(super) struct MergedVamanaIndexBuilder<'a, T, StorageProvider>
+pub(in crate::build) struct MergedVamanaIndexBuilder<'a, T, StorageProvider>
 where
     T: VectorRepr,
     StorageProvider: StorageReadProvider + StorageWriteProvider,
@@ -87,7 +89,7 @@ where
     T: VectorRepr,
     StorageProvider: StorageReadProvider<Reader: Send> + StorageWriteProvider,
 {
-    pub(super) fn new(
+    pub(in crate::build) fn new(
         config: &'a BuildConfig,
         index_writer: &'a DiskIndexWriter,
         quantization: Option<Quantization>,
@@ -103,7 +105,7 @@ where
         }
     }
 
-    pub(super) fn build(
+    pub(in crate::build) fn build(
         mut self,
         vamana: &VamanaBuildConfig,
         metadata: Metadata,
@@ -486,7 +488,7 @@ pub(crate) enum IndexBuildStrategy {
     Merged,
 }
 
-pub(super) fn determine_build_strategy<T: VectorRepr>(
+pub(in crate::build) fn determine_build_strategy<T: VectorRepr>(
     metadata: Metadata,
     vamana: &VamanaBuildConfig,
     build_quantization: Option<&Quantization>,
@@ -679,9 +681,7 @@ pub(crate) mod disk_index_builder_tests {
             }
         }
 
-        pub(in crate::build::builder) fn expected_strategy<T: VectorRepr>(
-            &self,
-        ) -> IndexBuildStrategy {
+        pub(in crate::build) fn expected_strategy<T: VectorRepr>(&self) -> IndexBuildStrategy {
             let vamana = self.vamana();
             let metadata =
                 load_metadata_from_file(self.storage_provider.as_ref(), &self.params.data_path)

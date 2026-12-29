@@ -30,7 +30,7 @@ mod disk_index_build_tests {
     use vfs::OverlayFS;
 
     use crate::{
-        build::builder::core::{
+        build::vamana::sharded::{
             IndexBuildStrategy,
             disk_index_builder_tests::{
                 IndexBuildFixture, TestParams, new_vfs, verify_search_result_with_ground_truth,

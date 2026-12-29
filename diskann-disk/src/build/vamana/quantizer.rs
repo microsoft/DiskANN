@@ -31,7 +31,7 @@ use crate::{
     error::{ErrorKind, diskann_error},
 };
 
-pub(super) enum TrainedQuantizer {
+pub(in crate::build) enum TrainedQuantizer {
     Product {
         quantizer: quantized::product::Product,
         cache_capacity: Option<NonZeroUsize>,
@@ -54,7 +54,7 @@ impl TrainedQuantizer {
     }
 
     /// Train and persist PQ/SQ quantizers once for all shards.
-    pub(super) fn train<T, StorageProvider>(
+    pub(in crate::build) fn train<T, StorageProvider>(
         quantization: Quantization,
         config: &BuildConfig,
         num_points: usize,

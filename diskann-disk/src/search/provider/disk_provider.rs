@@ -976,7 +976,7 @@ mod disk_provider_tests {
 
     use super::*;
     use crate::{
-        build::builder::core::disk_index_builder_tests::{IndexBuildFixture, TestParams},
+        build::vamana::sharded::disk_index_builder_tests::{IndexBuildFixture, TestParams},
         data_model::CachingStrategy,
         error::{ErrorKind, error_kind},
         search::provider::aligned_file_reader::VirtualAlignedReaderFactory,

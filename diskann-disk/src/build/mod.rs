@@ -8,15 +8,20 @@
 //! This module contains all the components needed for building disk indexes,
 //! including builders and configuration parameters.
 
-pub mod builder;
-pub mod configuration;
-
-// Re-export key types for convenience
-pub use builder::DiskIndexBuilder;
+mod builder;
+mod config;
+mod graph_io;
 #[cfg(feature = "pipnn")]
-pub use builder::pipnn::PipnnBuildElement;
-pub use configuration::{
-    BuildConfig, DISK_SECTOR_LEN, InvalidMemBudget, MemoryBudget, Quantization, SphericalBits,
-    VamanaBuildConfig, disk_index_build_parameter,
-};
+mod pipnn;
+mod quantization;
+pub(crate) mod vamana;
+
+#[cfg(test)]
+mod tests;
+
+pub use builder::DiskIndexBuilder;
+pub use config::{BuildConfig, DISK_SECTOR_LEN, InvalidMemBudget, MemoryBudget, VamanaBuildConfig};
 pub use diskann_inmem::repr::FullPrecision;
+#[cfg(feature = "pipnn")]
+pub use pipnn::PipnnBuildElement;
+pub use quantization::{Quantization, QuantizationTypeParseError, SphericalBits};

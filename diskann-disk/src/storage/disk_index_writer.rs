@@ -76,7 +76,7 @@ where
 
 /// DiskIndexWriter is used to write disk index data to the storage system.
 /// The storage system and data types are provided as parameters to methods that need them.
-pub struct DiskIndexWriter {
+pub(crate) struct DiskIndexWriter {
     /// Dataset file
     dataset_file: String,
 
@@ -120,10 +120,6 @@ impl DiskIndexWriter {
 
     pub fn index_path_prefix(&self) -> &String {
         &self.index_path_prefix
-    }
-
-    pub fn block_size(&self) -> usize {
-        self.block_size
     }
 
     fn get_neighbors_number<StorageProvider>(

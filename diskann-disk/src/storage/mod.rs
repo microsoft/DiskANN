@@ -11,7 +11,7 @@
 pub mod disk_index_reader;
 
 mod disk_index_writer;
-pub use disk_index_writer::DiskIndexWriter;
+pub(crate) use disk_index_writer::DiskIndexWriter;
 
 pub mod quant;
 

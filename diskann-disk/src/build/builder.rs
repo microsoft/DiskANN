@@ -14,17 +14,14 @@ use diskann_providers::{
         PQStorage, StorageReadProvider, StorageWriteProvider, get_compressed_pq_file,
         get_pq_pivot_file,
     },
-    utils::{
-        MAX_MEDOID_SAMPLE_SIZE, RayonThreadPoolRef, create_rnd_from_optional_seed,
-        create_thread_pool, find_medoid_with_sampling, load_metadata_from_file,
-    },
+    utils::{RayonThreadPoolRef, create_thread_pool, load_metadata_from_file},
 };
 use diskann_utils::io::Metadata;
 use tracing::info;
 
+use super::vamana::{InmemRunner, TrainedQuantizer, sharded};
 #[cfg(feature = "pipnn")]
-use super::pipnn;
-use super::{backend, core, inmem_builder::InmemRunner};
+use super::{graph_io, pipnn};
 use crate::{
     build::{BuildConfig, FullPrecision, Quantization, VamanaBuildConfig},
     storage::{
@@ -191,7 +188,7 @@ impl<T: VectorRepr> DiskIndexBuilder<T> {
     {
         let ctx = self.open(storage)?;
         info!("Training quantizer for {} quantized builds.", quantization);
-        let quantizer = backend::TrainedQuantizer::train::<T, _>(
+        let quantizer = TrainedQuantizer::train::<T, _>(
             quantization,
             &ctx.config,
             ctx.metadata.npoints(),
@@ -261,14 +258,14 @@ where
         let build_shard = |graph, num_points, data_path: &str, save_path: &str| {
             build_one(&runner, graph, num_points, data_path, save_path)
         };
-        match core::determine_build_strategy::<T>(ctx.metadata, vamana, quantization.as_ref()) {
-            core::IndexBuildStrategy::OneShot => build_shard(
+        match sharded::determine_build_strategy::<T>(ctx.metadata, vamana, quantization.as_ref()) {
+            sharded::IndexBuildStrategy::OneShot => build_shard(
                 vamana.graph.clone(),
                 ctx.metadata.npoints(),
                 ctx.writer.dataset_file(),
                 &ctx.writer.get_mem_index_file(),
             ),
-            core::IndexBuildStrategy::Merged => core::MergedVamanaIndexBuilder::<T, P>::new(
+            sharded::IndexBuildStrategy::Merged => sharded::MergedVamanaIndexBuilder::<T, P>::new(
                 &ctx.config,
                 &ctx.writer,
                 quantization,
@@ -301,7 +298,7 @@ impl<T: pipnn::PipnnBuildElement> DiskIndexBuilder<T> {
         Self::build_with(&ctx, |pool| {
             let data_path = ctx.writer.dataset_file();
             let (_, start_id) =
-                start_point_from_medoid::<T, _>(data_path, ctx.config.seed, ctx.storage)?;
+                graph_io::start_point_from_medoid::<T, _>(data_path, ctx.config.seed, ctx.storage)?;
             pipnn::build_inmem_index::<T, _>(
                 ctx.config.metric,
                 start_id,
@@ -313,20 +310,4 @@ impl<T: pipnn::PipnnBuildElement> DiskIndexBuilder<T> {
             )
         })
     }
-}
-
-pub(super) fn start_point_from_medoid<T, P>(
-    path: &str,
-    random_seed: Option<u64>,
-    reader: &P,
-) -> ANNResult<(Vec<T>, u32)>
-where
-    T: VectorRepr,
-    P: StorageReadProvider,
-{
-    let mut rng = create_rnd_from_optional_seed(random_seed);
-    let (medoid, medoid_id) =
-        find_medoid_with_sampling::<T, _>(path, reader, MAX_MEDOID_SAMPLE_SIZE, &mut rng)?;
-
-    Ok((medoid, u32::try_from(medoid_id)?))
 }
