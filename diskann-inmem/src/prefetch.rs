@@ -178,10 +178,7 @@ unsafe impl<const BYTES: usize> Prefetch for Unrolled<BYTES> {
 /// # Safety
 ///
 /// The memory range `[ptr, ptr.add(len))` must be valid.
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64",
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 pub(crate) unsafe fn prefetch(ptr: *const u8, len: usize) {
     let stride = Bytes::CACHELINE.value();
@@ -192,10 +189,7 @@ pub(crate) unsafe fn prefetch(ptr: *const u8, len: usize) {
     }
 }
 
-#[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    target_arch = "aarch64"
-)))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) unsafe fn prefetch(_ptr: *const u8, _len: usize) {}
 
 ///////////
