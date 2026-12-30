@@ -6,10 +6,13 @@
 use diskann_wide::{SIMDMask, SIMDMulAdd, SIMDPartialOrd, SIMDSelect, SIMDSumTree, SIMDVector};
 
 use super::common::square_norm;
-use crate::multi_vector::{BlockTransposed, BlockTransposedRef, Overflow};
+use crate::multi_vector::Overflow;
 use diskann_utils::{
     strided::Strided,
-    views::rowmajor::{self, Matrix, MatrixMut},
+    views::{
+        block_transposed::{self, BlockTransposed},
+        rowmajor::{self, Matrix, MatrixMut},
+    },
 };
 
 ////////////////////////////////
@@ -19,14 +22,28 @@ use diskann_utils::{
 diskann_wide::alias!(f32s = f32x8);
 diskann_wide::alias!(u32s = u32x8);
 
-// A computation strategy where the final distance values are accumulated in-place.
-//
-// This is sufficient for low-dimensional clusterings but suffers when the dimensionality
-// increases.
-//
-// Return the residual distance.
+/// Equivalent to [`distances_in_place_view`] for the original packed matrix view.
+#[deprecated(note = "use distances_in_place_view with diskann_utils::views::block_transposed::Ref")]
+#[expect(deprecated, reason = "preserve the original packed input signature")]
 pub fn distances_in_place(
-    dataset: BlockTransposedRef<'_, f32, 16>,
+    dataset: crate::multi_vector::BlockTransposedRef<'_, f32, 16>,
+    data_norms: &[f32],
+    centers: rowmajor::Ref<'_, f32>,
+    center_norms: &[f32],
+    nearest: &mut [u32],
+) -> f32 {
+    distances_in_place_view(dataset.view(), data_norms, centers, center_norms, nearest)
+}
+
+/// Write the nearest center index for each logical row and return the sum of squared
+/// distances to those centers. Both norm slices must contain squared L2 norms.
+///
+/// # Panics
+///
+/// Panics if the dimensions do not match, either matrix has the wrong number of
+/// norms, or `nearest` does not have one slot per data row.
+pub fn distances_in_place_view(
+    dataset: block_transposed::Ref<'_, f32, 16>,
     data_norms: &[f32],
     centers: rowmajor::Ref<'_, f32>,
     center_norms: &[f32],
@@ -372,7 +389,7 @@ fn update_centroids(mut centers: rowmajor::Mut<'_, f32>, data: Strided<'_, f32>,
 pub(crate) fn lloyds_inner(
     data: Strided<'_, f32>,
     square_norms: &[f32],
-    transpose: BlockTransposedRef<'_, f32, 16>,
+    transpose: block_transposed::Ref<'_, f32, 16>,
     mut centers: rowmajor::Mut<'_, f32>,
     max_reps: usize,
 ) -> (Vec<u32>, f32) {
@@ -406,7 +423,7 @@ pub(crate) fn lloyds_inner(
     let mut residual = 0.0;
 
     for i in 0..max_reps {
-        residual = distances_in_place(
+        residual = distances_in_place_view(
             transpose,
             square_norms,
             centers.as_view(),
@@ -462,7 +479,8 @@ pub fn lloyds(
         "data and centers must have the same dimension",
     );
 
-    let transpose = BlockTransposed::<f32, 16>::try_from_matrix_view(data)?;
+    let transpose =
+        block_transposed::Owned::<f32, 16>::try_from_rowmajor(data).map_err(Overflow::from)?;
     let square_norms: Vec<f32> = data.rows().map(square_norm).collect();
     Ok(lloyds_inner(
         data.into(),
@@ -490,6 +508,25 @@ mod tests {
     ////////////////////////
     // Distances in Place //
     ////////////////////////
+
+    #[test]
+    #[expect(deprecated, reason = "exercise the original public signature")]
+    fn legacy_packed_view_still_assigns_nearest_centers() {
+        let data = rowmajor::Ref::try_from_data(&[2.0f32, 7.0], 2, 1).unwrap();
+        let packed =
+            crate::multi_vector::BlockTransposed::<f32, 16>::try_from_matrix_view(data).unwrap();
+        let centers = rowmajor::Ref::try_from_data(&[1.0f32, 7.0], 2, 1).unwrap();
+        let mut nearest = [u32::MAX; 2];
+        let residual = distances_in_place(
+            packed.as_view(),
+            &[4.0, 49.0],
+            centers,
+            &[1.0, 49.0],
+            &mut nearest,
+        );
+        assert_eq!(nearest, [0, 1]);
+        assert_eq!(residual, 1.0);
+    }
 
     // The strategy here is we need to test a wide range of dimensions, dataset sizes,
     // and nubmer of centers ... and have the dimensions be small enough that this can run
@@ -538,8 +575,8 @@ mod tests {
 
             let data_norms: Vec<f32> = data.rows().map(square_norm).collect();
 
-            let residual = distances_in_place(
-                BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            let residual = distances_in_place_view(
+                block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                     .unwrap()
                     .as_view(),
                 &data_norms,
@@ -603,8 +640,8 @@ mod tests {
         let center_norms = vec![0.0; ncenters];
         let mut nearest = vec![0; ndata];
 
-        let _ = distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+        let _ = distances_in_place_view(
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -774,8 +811,8 @@ mod tests {
         let centers = rowmajor::Owned::from_element(2, 8, 0.0);
         let center_norms = vec![0.0; centers.nrows()];
         let mut nearest = vec![0; data.nrows()];
-        distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+        distances_in_place_view(
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -793,8 +830,8 @@ mod tests {
         let centers = rowmajor::Owned::from_element(2, 9, 0.0); // Incorrect
         let center_norms = vec![0.0; centers.nrows()];
         let mut nearest = vec![0; data.nrows()];
-        distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+        distances_in_place_view(
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -812,8 +849,8 @@ mod tests {
         let centers = rowmajor::Owned::from_element(2, 8, 0.0);
         let center_norms = vec![0.0; centers.nrows() + 1]; // Incorrect
         let mut nearest = vec![0; data.nrows()];
-        distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+        distances_in_place_view(
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -831,8 +868,8 @@ mod tests {
         let centers = rowmajor::Owned::from_element(2, 8, 0.0);
         let center_norms = vec![0.0; centers.nrows()];
         let mut nearest = vec![0; data.nrows() + 1]; // Incorrect
-        distances_in_place(
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+        distances_in_place_view(
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &data_norms,
@@ -855,7 +892,7 @@ mod tests {
         lloyds_inner(
             data.as_view().into(),
             &square_norms,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             centers.as_view_mut(),
@@ -873,7 +910,7 @@ mod tests {
         lloyds_inner(
             data.as_view().into(),
             &square_norms,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data_incorrect.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data_incorrect.as_view())
                 .unwrap()
                 .as_view(),
             centers.as_view_mut(),
@@ -891,7 +928,7 @@ mod tests {
         lloyds_inner(
             data.as_view().into(),
             &square_norms,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data_incorrect.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data_incorrect.as_view())
                 .unwrap()
                 .as_view(), // Incorrect
             centers.as_view_mut(),
@@ -908,7 +945,7 @@ mod tests {
         lloyds_inner(
             data.as_view().into(),
             &square_norms,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             centers.as_view_mut(),
@@ -924,7 +961,8 @@ mod tests {
     fn lloyds_reports_packed_extent_overflow() {
         let data = rowmajor::Ref::try_from_data(&[] as &[f32], usize::MAX, 0).unwrap();
         let mut centers = rowmajor::Owned::from_element(1, 0, 0.0);
-        assert!(lloyds(data, centers.as_view_mut(), 1).is_err());
+        let err = lloyds(data, centers.as_view_mut(), 1).unwrap_err();
+        assert_eq!(err.0, Overflow::for_type::<f32>(usize::MAX, 0));
     }
 
     #[test]

@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Exhaustive TopK selection over a packed `A` candidate matrix (`BlockTransposed<f32, MR>`)
+//! Exhaustive TopK selection over a packed `A` candidate matrix (`block_transposed::Owned<f32, MR>`)
 //! and an unpacked `B` query matrix (`rowmajor::Ref<f32>`), without materializing the score
 //! matrix. For each query row `i` in `B`, output row `i` holds the `output.ncols()`
 //! nearest candidates, closest first. IDs are row indices into `A`.
@@ -33,7 +33,10 @@ use std::num::NonZeroUsize;
 
 use diskann_utils::{
     slice::insert_sorted,
-    views::rowmajor::{self, Matrix, MatrixMut},
+    views::{
+        block_transposed::{self, BlockTransposed},
+        rowmajor::{self, Matrix, MatrixMut},
+    },
 };
 use diskann_vector::{Norm, norm::FastL2NormSquared};
 use diskann_wide::{Architecture, arch::Target};
@@ -46,7 +49,7 @@ use crate::{
         microkernel::packed_x_unpacked::{TopKWide, dot_tile},
         num::{Bytes, DimK},
     },
-    multi_vector::{BlockTransposed, BlockTransposedRef, Overflow, TopKCandidate},
+    multi_vector::TopKCandidate,
 };
 
 /// Immutable matrix storage and half squared row norms (`0.5 * ||a||²`) prepared from the
@@ -72,9 +75,11 @@ impl WithNorms<rowmajor::Owned<f32>> {
     }
 }
 
-impl<const MR: usize> WithNorms<BlockTransposed<f32, MR>> {
-    pub(crate) fn try_pack(matrix: rowmajor::Ref<'_, f32>) -> Result<Self, Overflow> {
-        let packed = BlockTransposed::try_from_matrix_view(matrix)?;
+impl<const MR: usize> WithNorms<block_transposed::Owned<f32, MR>> {
+    pub(crate) fn try_pack(
+        matrix: rowmajor::Ref<'_, f32>,
+    ) -> Result<Self, block_transposed::LayoutError> {
+        let packed = block_transposed::Owned::try_from_rowmajor(matrix)?;
         let half_norms = half_squared_norms(matrix, packed.padded_nrows());
         Ok(Self {
             matrix: packed,
@@ -428,7 +433,7 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
     /// Panics if these shape requirements are not met.
     pub(crate) fn new_ip(
         arch: A,
-        a: BlockTransposedRef<'a, f32, MR>,
+        a: block_transposed::Ref<'a, f32, MR>,
         b: rowmajor::Ref<'a, f32>,
         output: rowmajor::Mut<'a, TopKCandidate>,
     ) -> Self {
@@ -443,7 +448,7 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
     /// Has the same shape requirements and panics as [`Driver::new_ip`].
     pub(crate) fn new_l2(
         arch: A,
-        a: &'a WithNorms<BlockTransposed<f32, MR>>,
+        a: &'a WithNorms<block_transposed::Owned<f32, MR>>,
         b: rowmajor::Ref<'a, f32>,
         output: rowmajor::Mut<'a, TopKCandidate>,
     ) -> Self {
@@ -460,7 +465,7 @@ impl<'a, A, const MR: usize, const NR: usize> Driver<'a, A, MR, NR> {
     )]
     fn with_params(
         arch: A,
-        a: BlockTransposedRef<'a, f32, MR>,
+        a: block_transposed::Ref<'a, f32, MR>,
         b: rowmajor::Ref<'a, f32>,
         output: rowmajor::Mut<'a, TopKCandidate>,
         score: Scoring<&'a [[f32; MR]]>,
@@ -610,7 +615,6 @@ fn finalize_l2_row(row: &mut [TopKCandidate], query: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multi_vector::BlockTransposed;
     use diskann_wide::arch::Scalar;
 
     #[test]
@@ -656,7 +660,8 @@ mod tests {
                 4.0 + pos.row as f32 / 8.0
             }
         });
-        let packed_c = WithNorms::<BlockTransposed<f32, MR>>::try_pack(c.as_view()).unwrap();
+        let packed_c =
+            WithNorms::<block_transposed::Owned<f32, MR>>::try_pack(c.as_view()).unwrap();
         let (a_norms, rem) = packed_c.half_norms.as_chunks::<MR>();
         assert!(rem.is_empty());
         let miri_blocks = [NR + 1];

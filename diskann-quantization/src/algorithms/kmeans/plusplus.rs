@@ -7,7 +7,10 @@ use std::collections::HashSet;
 
 use diskann_utils::{
     strided::Strided,
-    views::rowmajor::{self, Matrix, MatrixMut},
+    views::{
+        block_transposed::{self, BlockTransposed},
+        rowmajor::{self, Matrix, MatrixMut},
+    },
 };
 use diskann_wide::{SIMDMulAdd, SIMDPartialOrd, SIMDSelect, SIMDVector};
 use rand::{
@@ -17,9 +20,9 @@ use rand::{
 use thiserror::Error;
 
 use super::common::square_norm;
-use crate::multi_vector::{BlockTransposed, BlockTransposedRef, Overflow};
+use crate::multi_vector::Overflow;
 
-/// An internal trait implemented for `BlockTransposed` used to accelerate
+/// An internal trait implemented for `block_transposed::Owned` used to accelerate
 ///
 /// 1. Computation of distances between a newly selected kmeans++ center and all elements
 ///    in the dataset.
@@ -30,7 +33,7 @@ use crate::multi_vector::{BlockTransposed, BlockTransposedRef, Overflow};
 ///
 /// All of these operations are fused for efficiency.
 ///
-/// This trait is only meant to be implemented by `BlockTransposed`.
+/// This trait is only meant to be implemented by `block_transposed::Owned`.
 pub(crate) trait MicroKernel {
     /// The intermediate value storing inner products.
     type Intermediate;
@@ -51,7 +54,7 @@ pub(crate) trait MicroKernel {
     ///
     /// # SAFETY
     ///
-    /// `block` must be the base pointer of a data block in a `BlockTransposed<f32, N>`
+    /// `block` must be the base pointer of a data block in a `block_transposed::Owned<f32, N>`
     /// whose column count equals `this.len()`. That is, `N * this.len()` elements must
     /// be readable from `block`.
     unsafe fn accum_full(block: *const f32, this: &[f32]) -> Self::Intermediate;
@@ -81,7 +84,7 @@ pub(crate) trait MicroKernel {
 
 diskann_wide::alias!(f32s = f32x8);
 
-impl MicroKernel for BlockTransposed<f32, 16> {
+impl MicroKernel for block_transposed::Owned<f32, 16> {
     // Process 16-dimensions concurrently, split across two `Wide`s.
     type Intermediate = (f32s, f32s);
     type RollingSum = f64;
@@ -237,13 +240,13 @@ impl MicroKernel for BlockTransposed<f32, 16> {
 /// Return the sum of the new `square_distances`.
 fn update_distances<const N: usize>(
     square_distances: &mut [f32],
-    transpose: BlockTransposedRef<'_, f32, N>,
+    transpose: block_transposed::Ref<'_, f32, N>,
     norms: &[f32],
     this: &[f32],
     this_square_norm: f32,
 ) -> f64
 where
-    BlockTransposed<f32, N>: MicroKernel,
+    block_transposed::Owned<f32, N>: MicroKernel,
 {
     // Establish our safety requirements.
     // Check 1.
@@ -265,8 +268,8 @@ where
         "norms and dataset must have the same length",
     );
 
-    let splat = BlockTransposed::<f32, N>::splat(this_square_norm);
-    let mut rolling_sum = <BlockTransposed<f32, N> as MicroKernel>::RollingSum::default();
+    let splat = block_transposed::Owned::<f32, N>::splat(this_square_norm);
+    let mut rolling_sum = <block_transposed::Owned<f32, N> as MicroKernel>::RollingSum::default();
 
     let iter =
         std::iter::zip(norms.chunks_exact(N), square_distances.chunks_exact_mut(N)).enumerate();
@@ -279,9 +282,9 @@ where
 
         // SAFETY: The pointer `base` does point to a full block and by Check 1,
         // `transpose.ncols() == this.len()`.
-        let intermediate = unsafe { BlockTransposed::<f32, N>::accum_full(base, this) };
+        let intermediate = unsafe { block_transposed::Owned::<f32, N>::accum_full(base, this) };
 
-        rolling_sum = BlockTransposed::<f32, N>::finish(
+        rolling_sum = block_transposed::Owned::<f32, N>::finish(
             intermediate,
             splat,
             rolling_sum,
@@ -297,14 +300,14 @@ where
         // `transpose.full_blocks() < transpose.num_blocks()`.
         let base = unsafe { transpose.block_ptr_unchecked(transpose.full_blocks()) };
 
-        // A full accumulation is fine because `BlockTransposed` allocates at the granularity
-        // of blocks. We will just ignore the extra lanes.
+        // A full accumulation is fine because `block_transposed::Owned` allocates at the
+        // granularity of blocks. We will just ignore the extra lanes.
         // SAFETY: The pointer `base` does point to a full block and by Check 1,
         // `transpose.ncols() == this.len()`.
-        let intermediate = unsafe { BlockTransposed::<f32, N>::accum_full(base, this) };
+        let intermediate = unsafe { block_transposed::Owned::<f32, N>::accum_full(base, this) };
 
         let start = N * transpose.full_blocks();
-        rolling_sum = BlockTransposed::<f32, N>::finish_last(
+        rolling_sum = block_transposed::Owned::<f32, N>::finish_last(
             intermediate,
             splat,
             rolling_sum,
@@ -314,7 +317,7 @@ where
         );
     }
 
-    BlockTransposed::<f32, N>::complete_sum(rolling_sum)
+    block_transposed::Owned::<f32, N>::complete_sum(rolling_sum)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Error)]
@@ -379,12 +382,12 @@ impl KMeansPlusPlusError {
 pub(crate) fn kmeans_plusplus_into_inner<const N: usize>(
     mut points: rowmajor::Mut<'_, f32>,
     data: Strided<'_, f32>,
-    transpose: BlockTransposedRef<'_, f32, N>,
+    transpose: block_transposed::Ref<'_, f32, N>,
     norms: &[f32],
     rng: &mut dyn RngCore,
 ) -> Result<(), KMeansPlusPlusError>
 where
-    BlockTransposed<f32, N>: MicroKernel,
+    block_transposed::Owned<f32, N>: MicroKernel,
 {
     assert_eq!(norms.len(), data.nrows());
     assert_eq!(transpose.nrows(), data.nrows());
@@ -508,8 +511,12 @@ pub fn kmeans_plusplus_into(
 
     const GROUPSIZE: usize = 16;
     let transpose =
-        BlockTransposed::<f32, GROUPSIZE>::try_from_matrix_view(data).map_err(|err| {
-            KMeansPlusPlusError::new(0, centers.nrows(), FailureReason::PackingOverflow(err))
+        block_transposed::Owned::<f32, GROUPSIZE>::try_from_rowmajor(data).map_err(|err| {
+            KMeansPlusPlusError::new(
+                0,
+                centers.nrows(),
+                FailureReason::PackingOverflow(err.into()),
+            )
         })?;
     let mut norms: Vec<f32> = vec![0.0; data.nrows()];
 
@@ -615,7 +622,7 @@ mod tests {
     // floating point values.
     fn test_update_distances_impl<const N: usize, R>(num_points: usize, dim: usize, rng: &mut R)
     where
-        BlockTransposed<f32, N>: MicroKernel,
+        block_transposed::Owned<f32, N>: MicroKernel,
         R: Rng,
     {
         let context = lazy_format!(
@@ -635,7 +642,8 @@ mod tests {
         let mut samples = rowmajor::Owned::<f32>::from_element(num_samples, dim, 0.0);
         let mut distances = vec![f32::INFINITY; num_points];
         let distribution = Uniform::<u32>::new(0, (num_points + dim) as u32).unwrap();
-        let transpose = BlockTransposed::<f32, N>::try_from_matrix_view(data.as_view()).unwrap();
+        let transpose =
+            block_transposed::Owned::<f32, N>::try_from_rowmajor(data.as_view()).unwrap();
 
         let mut last_residual = f64::INFINITY;
         for i in 0..num_samples {
@@ -1039,7 +1047,7 @@ mod tests {
         let this_square_norm = 0.0;
         update_distances::<16>(
             &mut square_distances,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &norms,
@@ -1060,7 +1068,7 @@ mod tests {
         let this_square_norm = 0.0;
         update_distances::<16>(
             &mut square_distances,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &norms,
@@ -1081,7 +1089,7 @@ mod tests {
         let this_square_norm = 0.0;
         update_distances::<16>(
             &mut square_distances,
-            BlockTransposed::<f32, 16>::try_from_matrix_view(data.as_view())
+            block_transposed::Owned::<f32, 16>::try_from_rowmajor(data.as_view())
                 .unwrap()
                 .as_view(),
             &norms,

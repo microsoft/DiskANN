@@ -17,7 +17,10 @@ use std::{
     ops::{Add, Mul},
 };
 
-use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+use diskann_utils::views::{
+    block_transposed::{self, BlockTransposed, BlockTransposedMut},
+    rowmajor::{self, Matrix, MatrixMut},
+};
 use diskann_wide::{
     Const, SIMDCast, SIMDDotProduct, SIMDMinMax, SIMDReinterpret, SIMDVector, SupportedLaneCount,
     arch::{Architecture, Scalar, Target},
@@ -34,7 +37,7 @@ use crate::{
         util::LoadStore,
     },
     minmax::{Coefficients, DataRef, MinMaxMeta},
-    multi_vector::{BlockTransposed, MatRef, Overflow},
+    multi_vector::{MatRef, Overflow},
 };
 
 diskann_wide::alias!(i8x32<W> = i8x32);
@@ -57,7 +60,7 @@ pub(crate) const fn max_k(a_bits: usize, b_bits: usize) -> usize {
 
 #[derive(Debug)]
 pub(crate) struct PackedA<T: Copy, const MR: usize, const PACK: usize> {
-    codes: BlockTransposed<T, MR, PACK>,
+    codes: block_transposed::Owned<T, MR, PACK>,
     meta: Vec<Coefficients<[f32; MR]>>,
     a_bits: usize,
 }
@@ -79,7 +82,7 @@ where
         Unsigned: Representation<A_BITS>,
     {
         let k = a.repr().intrinsic_dim();
-        let mut codes = BlockTransposed::try_new(a.num_vectors(), k)?;
+        let mut codes = block_transposed::Owned::try_new(a.num_vectors(), k)?;
         let panels = codes.num_blocks();
         Overflow::check::<Coefficients<[f32; MR]>>(panels, 1)?;
         let mut meta = vec![

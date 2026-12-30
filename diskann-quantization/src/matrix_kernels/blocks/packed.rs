@@ -5,13 +5,12 @@
 
 use std::num::NonZeroUsize;
 
-use crate::{
-    matrix_kernels::{
-        bounds::{self, Bound},
-        num::{DimK, Elements},
-        ptr::Slice,
-    },
-    multi_vector::BlockTransposedRef,
+use diskann_utils::views::block_transposed::{self, BlockTransposed};
+
+use crate::matrix_kernels::{
+    bounds::{self, Bound},
+    num::{DimK, Elements},
+    ptr::Slice,
 };
 
 /// Index of a packed panel/block within its parent [`View`].
@@ -71,19 +70,11 @@ impl<'a, T, const SZ: usize, const PACK: usize> View<'a, T, SZ, PACK> {
         assert!(SZ.is_multiple_of(PACK), "SZ must be divisible by PACK");
     };
 
-    /// Construct a [`View`] from a [`BlockTransposedRef`].
+    /// Construct a [`View`] from a [`block_transposed::Ref`].
     ///
-    /// The mapping of parameters is as follows:
-    ///
-    /// * The group size `SZ` is taken from the `GROUP` const-generic on [`BlockTransposedRef`].
-    /// * The number of groups in each block is [`BlockTransposedRef::ncols`].
-    /// * The number of blocks is [`BlockTransposedRef::num_blocks`].
-    ///
-    /// Returns `None` if any of the runtime values is zero.
-    pub(crate) fn from_block_transposed(v: BlockTransposedRef<'a, T, SZ, PACK>) -> Option<Self>
-    where
-        T: Copy,
-    {
+    /// Keep the logical contraction dimension while borrowing all physical blocks,
+    /// including the padded tail. Empty inputs return `None`.
+    pub(crate) fn from_block_transposed(v: block_transposed::Ref<'a, T, SZ, PACK>) -> Option<Self> {
         if SZ == 0 {
             return None;
         }
@@ -91,9 +82,9 @@ impl<'a, T, const SZ: usize, const PACK: usize> View<'a, T, SZ, PACK> {
         let blocks = NonZeroUsize::new(v.num_blocks())?;
         let k = DimK::new(NonZeroUsize::new(v.ncols())?);
 
-        // SAFETY: `BlockTransposedRef` sizes its allocation as `SZ * blocks * padded_ncols`,
-        // and `padded_ncols` is `padded_k::<PACK>(ncols)`.
-        Some(unsafe { Self::new(Slice::new(v.as_slice()), blocks, k) })
+        // SAFETY: The view's backing slice has exactly `SZ * blocks * padded_k::<PACK>(k)`
+        // elements. `into_slice` retains the original borrow lifetime.
+        Some(unsafe { Self::new(Slice::new(v.into_slice()), blocks, k) })
     }
 
     /// # Safety
@@ -347,10 +338,13 @@ mod tests {
 
     use diskann_utils::{
         assert_contains,
-        views::rowmajor::{self, Matrix},
+        views::{
+            block_transposed::{self, BlockTransposed},
+            rowmajor::{self, Matrix},
+        },
     };
 
-    use crate::{matrix_kernels::test_util::panic_message_for, multi_vector::BlockTransposed};
+    use crate::matrix_kernels::test_util::panic_message_for;
 
     /// Pin the physical element order against the source matrix, rather than inferring it
     /// from the layout documentation. Kernels index panel memory with this offset formula.
@@ -375,7 +369,8 @@ mod tests {
             value
         });
 
-        let bt = BlockTransposed::<f32, SZ, PACK>::try_from_matrix_view(matrix.as_view()).unwrap();
+        let bt =
+            block_transposed::Owned::<f32, SZ, PACK>::try_from_rowmajor(matrix.as_view()).unwrap();
         let padded = bt.padded_ncols();
 
         let view = View::<f32, SZ, PACK>::from_block_transposed(bt.as_view()).unwrap();

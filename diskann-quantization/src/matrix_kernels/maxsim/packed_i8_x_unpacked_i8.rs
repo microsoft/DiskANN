@@ -1184,9 +1184,12 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     use diskann_wide::arch::aarch64::Neon;
 
-    use diskann_utils::views::rowmajor::{self, Matrix};
+    use diskann_utils::views::{
+        block_transposed::{self, BlockTransposed},
+        rowmajor::{self, Matrix},
+    };
 
-    use crate::{matrix_kernels::maxsim, multi_vector::BlockTransposed};
+    use crate::matrix_kernels::maxsim;
 
     /// Convert an element of `a` into [`PrepareB::AElem`] before packing.
     trait ConvertA: PrepareB<AElem: Default> {
@@ -1222,11 +1225,11 @@ mod tests {
 
     fn pack_a<A, const MR: usize, const PACK: usize>(
         a: &rowmajor::Owned<i8>,
-    ) -> BlockTransposed<A::AElem, MR, PACK>
+    ) -> block_transposed::Owned<A::AElem, MR, PACK>
     where
         A: ConvertA,
     {
-        BlockTransposed::try_from_matrix_view(a.map(|x| A::convert_a(*x)).as_view()).unwrap()
+        block_transposed::Owned::try_from_rowmajor(a.map(|x| A::convert_a(*x)).as_view()).unwrap()
     }
 
     /////////////////

@@ -1,0 +1,15 @@
+error: lifetime may not live long enough
+  --> tests/compile-fail/multi/block_transposed_mut_invariant.rs:15:5
+   |
+ 9 | fn bad<'long, 'short, 'a>(
+   |        -----  ------ lifetime `'short` defined here
+   |        |
+   |        lifetime `'long` defined here
+...
+15 |     v
+   |     ^ function was supposed to return data with lifetime `'long` but it is returning data with lifetime `'short`
+   |
+   = help: consider adding the following bound: `'short: 'long`
+   = note: requirement occurs because of the type `diskann_utils::views::block_transposed::Mut<'_, &u8, 4, 2>`, which makes the generic argument `&u8` invariant
+   = note: the struct `diskann_utils::views::block_transposed::Mut<'a, T, GROUP, PACK>` is invariant over the parameter `T`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

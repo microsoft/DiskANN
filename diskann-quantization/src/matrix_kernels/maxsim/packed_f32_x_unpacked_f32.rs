@@ -456,7 +456,8 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     use diskann_wide::arch::aarch64::Neon;
 
-    use crate::{matrix_kernels::maxsim, multi_vector::BlockTransposed};
+    use crate::matrix_kernels::maxsim;
+    use diskann_utils::views::block_transposed::{self, BlockTransposed};
 
     /////////////////
     // MicroKernel //
@@ -727,7 +728,8 @@ mod tests {
                 maxsim::test::generate_f32(total_a_rows, k.value().get(), total_b_cols, rng);
 
             // Massage the input data in the form needed by the kernel.
-            let a_bt = BlockTransposed::<f32, MR>::try_from_matrix_view(ref_a.as_view()).unwrap();
+            let a_bt =
+                block_transposed::Owned::<f32, MR>::try_from_rowmajor(ref_a.as_view()).unwrap();
             let b = ref_b.transpose();
 
             let mut c = vec![f32::NAN; a_bt.nrows()];
