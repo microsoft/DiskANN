@@ -203,30 +203,23 @@ pub struct Write<'a, R> {
 
 impl<'a, R> Write<'a, R> {
     /// See: [`crate::index::Write::set`].
-    fn set<'q>(&'q self, vector: R::Vector<'q>, id: u32) -> ANNResult<u32>
+    fn set<'q>(
+        &'q self,
+        vector: R::Vector<'q>,
+        id: u32,
+    ) -> ANNResult<<R as repr::private::Insert<'q, R::Vector<'q>>>::Protected>
     where
         R: repr::Insert,
-        'a: 'q,
     {
-        // TODO: Proper cleanup via `Guard` or some other mechanism on the event of
-        // insert failure after `set_element` returns.
-        //
-        // The internal `Guard` is sufficient for local rollback, but not after
-        // `set_element` returns.
-        let guard =
+        let protected =
             repr::private::Insert::set_at(&self.index.representation, &self.guard, vector, id)?;
-        let internal = <_ as repr::Guard>::id(&guard);
-
-        // Now that insert has succeeded - publish the slot. This method cannot fail, so
-        // we do not need to worry about potentially unwinding the ID mapping.
-        <_ as repr::Guard>::publish(guard);
 
         // This is a rather expensive update.
         //
         // However, counters are only active with the `integration-test` feature, which
         // is not expected to be enabled for general use.
         self.index.local_counters().set_vector(1);
-        Ok(internal)
+        Ok(protected)
     }
 
     /// See: [`crate::index::Write::insert`].
@@ -238,12 +231,22 @@ impl<'a, R> Write<'a, R> {
         // TODO: It would be great to fuse setting with creation of the search accessor.
         //
         // For some quantization schemes, it could avoid compressing the vector twice.
-        let internal = self.set(vector, id)?;
+        //
+        // N.B.: `protected` will roll back the stored data if dropped before calling `publish`.
+        let protected = self.set(vector, id)?;
+        let internal = <_ as repr::Protected>::id(&protected);
+
         let mut access = self.insert_access(vector)?;
         let fut =
             diskann::graph::algorithms::insert::insert(&mut access, &self.index.graph, internal);
 
-        poll_synchronous(fut)
+        poll_synchronous(fut)?;
+
+        // Insert completed successfully. We no longer need to protect this internal slot
+        // and can finish the publication process.
+        <_ as repr::Protected>::publish(protected);
+
+        Ok(())
     }
 
     /// Run the prune algorithm on the ids specified by `range`.
@@ -270,15 +273,14 @@ impl<'a, R> Write<'a, R> {
         R: repr::Insert,
         'a: 'q,
     {
-        Ok(algorithms::Insert::new(
-            repr::private::Insert::insert_search_accessor(
-                &self.index.representation,
-                vector,
-                &self.guard,
-                self.index.local_counters(),
-            )?,
-            self.prune_accessor(),
-        ))
+        let (search, prune) = repr::private::Insert::insert_accessors(
+            &self.index.representation,
+            vector,
+            &self.guard,
+            self.index.local_counters(),
+        )?;
+
+        Ok(algorithms::Insert::new(search, prune))
     }
 
     /// See: [`crate::index::Write::prune_accessor`].

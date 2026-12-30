@@ -210,6 +210,14 @@ typed_int!(
 );
 
 impl IdLimit {
+    /// An [`IdLimit`] value that can never be [`Self::is_in_bounds`].
+    ///
+    /// As such, this constant can be used as a sentinel value, indicating a slot reservation
+    /// or uninitialized slot.
+    ///
+    /// This is enabled by the exclusive upper-bound on ranges described by [`IdLimit`].
+    pub(crate) const SENTINEL: IdLimit = IdLimit::new(u32::MAX);
+
     /// Return `true` if `i` is within `[0..self)`.
     pub const fn is_in_bounds(self, i: u32) -> bool {
         i < self.value()

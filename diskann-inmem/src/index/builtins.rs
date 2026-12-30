@@ -31,7 +31,7 @@ where
     M: Id,
 {
     index: Arc<Index<R, M>>,
-    data: rowmajor::Owned<T>,
+    data: Arc<rowmajor::Owned<T>>,
     ids: HashMap<u32, usize>,
 }
 
@@ -46,7 +46,7 @@ where
 {
     pub(super) fn new(
         index: Arc<Index<R, M>>,
-        data: rowmajor::Owned<T>,
+        data: Arc<rowmajor::Owned<T>>,
         ids: &[u32],
     ) -> ANNResult<Self> {
         // Convert IDs to positions in `data`.

@@ -26,7 +26,7 @@ mod internal_docs {
     //!
     //! * [`Exclusive::freeze`]: Mark the data as an internal "frozen" point. In this stage,
     //!   data is readable.
-    //! * [`Exclusive::stage_publish`]: Perform the first part in a two-stage commit to
+    //! * [`Exclusive::protect`]: Perform the first part in a two-stage commit to
     //!   publish data as readable. [`StagedPublish::publish`] must be called to finish the
     //!   commit and make data readable.
     //!
@@ -493,15 +493,18 @@ where
         let current = tag.load(Ordering::Relaxed);
 
         // We can only perform a deletion if the generation is not in a reserved state.
-        if current.is_reserved() {
+        if current != Tag::PUBLISHED {
             return Err(RetireError::SlotIsReserved { tag: current });
         }
 
-        let retiring = Tag::RETIRING;
-
         // Even if we make this change, we can't access any data until we wait for the
         // epoch to be bumped. As such, relaxed semantics are fine.
-        match tag.compare_exchange(current, retiring, Ordering::Relaxed, Ordering::Relaxed) {
+        match tag.compare_exchange(
+            Tag::PUBLISHED,
+            Tag::RETIRING,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
             Ok(_) => {
                 // Set the metadata in the mirror as well.
                 //
@@ -511,6 +514,9 @@ where
                 unsafe { slots::Slots::retire(self.slots(), i as u32, Lifecycle::new()) };
                 self.registry.enqueue_retired(guard, i as u32);
                 Ok(())
+            }
+            Err(actual) if actual.is_reserved() || actual == Tag::PROTECTED => {
+                Err(RetireError::SlotIsReserved { tag: actual })
             }
             Err(_) => Err(RetireError::CouldNotClaimSlot),
         }
@@ -641,7 +647,7 @@ where
 
                 Some(Exclusive {
                     data: slots::TxExclusive::new(data),
-                    tag: TagGuard {
+                    owned: Owned {
                         store: self,
                         slot,
                         guard,
@@ -751,7 +757,7 @@ diskann::convert_error!(RetireError);
 
 /// Protect an [`AtomicTag`], marking it as [`Tag::AVAILABLE`] when dropped.
 #[derive(Debug)]
-struct TagGuard<'a, T>
+struct Owned<'a, T>
 where
     T: slots::Slots,
 {
@@ -760,7 +766,7 @@ where
     guard: &'a epoch::WriteGuard<'a>,
 }
 
-impl<'a, T> TagGuard<'a, T>
+impl<'a, T> Owned<'a, T>
 where
     T: slots::Slots,
 {
@@ -776,7 +782,7 @@ where
     }
 }
 
-impl<T> Drop for TagGuard<'_, T>
+impl<T> Drop for Owned<'_, T>
 where
     T: slots::Slots,
 {
@@ -794,7 +800,7 @@ where
 ///
 /// # Safety
 ///
-/// The `tag` field **must** be located after `data` to ensure that `data` gets dropped
+/// The `owned` field **must** be located after `data` to ensure that `data` gets dropped
 /// first. This will effectively abort any pending operations *before* the tag gets reset.
 #[derive(Debug)]
 pub(crate) struct Exclusive<'a, T>
@@ -802,7 +808,7 @@ where
     T: slots::Slots,
 {
     data: slots::TxExclusive<T::Exclusive<'a>>,
-    tag: TagGuard<'a, T>,
+    owned: Owned<'a, T>,
 }
 
 impl<'a, T> Exclusive<'a, T>
@@ -820,18 +826,27 @@ where
         &mut self.data
     }
 
-    /// Prepare to publish this slot without publishing.
-    ///
-    /// This runs the validation step on the pending changes in a two-phased commit style.
-    /// If the preparation step fails via panic, the parent [`Store`] will be left in a valid
-    /// state.
-    pub(crate) fn stage_publish(self) -> StagedPublish<'a, T> {
-        let Self { data, tag } = self;
+    pub(crate) fn protect(self) -> Protected<'a, T> {
+        let Self { data, owned } = self;
 
-        StagedPublish {
-            staged: data.publish(Lifecycle::new()),
-            tag,
-        }
+        // Keep the `tag` guard alive for the first stage of the commit.
+        //
+        // At this point, it's still safe to roll back.
+        let staged = data.publish(Lifecycle::new());
+
+        // Disarm the `tag` guard for the next stage. If this stage fails, the transaction
+        // could be partially completed and we don't know where it failed.
+        //
+        // The best we can do is leak the slot.
+        let (store, slot, guard) = owned.dismiss();
+
+        // Finish the commit.
+        staged.commit(Lifecycle::new());
+
+        // At this stage, the transaction is complete and we can mark the slot as readable.
+        store.tags[slot.into_usize()].store(Tag::PROTECTED, Ordering::Release);
+
+        Protected { store, slot, guard }
     }
 
     /// Stage and commit this slot as "frozen".
@@ -839,7 +854,7 @@ where
     /// If staging panics, the slot is returned to the parent [`Store`]. If committing
     /// panics, the slot is leaked and remains "owned".
     pub(crate) fn freeze(self) {
-        let Self { data, tag, .. } = self;
+        let Self { data, owned } = self;
 
         // Keep the `tag` guard alive for the first stage of the commit.
         //
@@ -850,7 +865,7 @@ where
         // could be partially completed and we don't know where it failed.
         //
         // The best we can do is leak the slot.
-        let (store, slot, _guard) = tag.dismiss();
+        let (store, slot, _guard) = owned.dismiss();
 
         // Finish the commit.
         staged.commit(Lifecycle::new());
@@ -862,62 +877,9 @@ where
     // Test //
 
     /// Return the slot associated with this write.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "integration-test"))]
     pub(crate) fn slot(&self) -> u32 {
-        self.tag.slot()
-    }
-}
-
-//---------------//
-// StagedPublish //
-//---------------//
-
-/// A staged commit for publishing data.
-///
-/// Dropping a [`StagedPublish`] without calling [`StagedPublish::publish`] aborts the
-/// write and invokes [`slots::Staged::abort`].
-///
-/// # Safety
-///
-/// The `tag` field **must** be located after `staged` to ensure that `staged` gets dropped
-/// first. This will effectively abort any pending operations *before* the tag gets reset.
-#[derive(Debug)]
-#[must_use]
-pub(crate) struct StagedPublish<'a, T>
-where
-    T: slots::Slots,
-{
-    staged: slots::TxStaged<<T::Exclusive<'a> as slots::Exclusive>::ToPublish>,
-    tag: TagGuard<'a, T>,
-}
-
-impl<'a, T> StagedPublish<'a, T>
-where
-    T: slots::Slots,
-{
-    /// Return the slot associated with this write.
-    pub(crate) fn slot(&self) -> u32 {
-        self.tag.slot()
-    }
-
-    /// Consume the slot and publish the written data for all readers.
-    ///
-    /// Return the internal slot ID.
-    pub(crate) fn publish(self) -> u32 {
-        let Self { staged, tag } = self;
-
-        // Dismiss the guard on `tag`.
-        //
-        // If the commit fails, it could be partially completed and we don't know where
-        // it failed. The best we can do is to leak the slot.
-        let (store, slot, _guard) = tag.dismiss();
-
-        // Commit the transaction.
-        staged.commit(Lifecycle::new());
-
-        // The transaction is complete. Mark the slot as readable.
-        store.tags[slot.into_usize()].store(Tag::PUBLISHED, Ordering::Release);
-        slot
+        self.owned.slot()
     }
 }
 
@@ -926,6 +888,7 @@ where
 //-----------//
 
 #[derive(Debug)]
+#[must_use]
 pub(crate) struct Protected<'a, T>
 where
     T: slots::Slots,
@@ -943,9 +906,10 @@ where
         self.slot
     }
 
-    pub(crate) fn publish(self) {
+    pub(crate) fn publish(self) -> u32 {
         let me = ManuallyDrop::new(self);
         me.store.tags[me.slot.into_usize()].store(Tag::PUBLISHED, Ordering::Release);
+        me.slot
     }
 }
 
@@ -1089,7 +1053,7 @@ mod tests {
             // Before the slot is dropped - we should not be able to read it.
             assert!(reader.read(idx).is_none());
             assert!(!s.can_read_approximate(idx.into_usize()).unwrap());
-            slot.stage_publish().publish();
+            slot.protect().publish();
             idx
         };
 
@@ -1134,8 +1098,8 @@ mod tests {
             assert!(reader.read(idx).is_none());
             assert!(!s.can_read_approximate(idx.into_usize()).unwrap());
 
-            let stage_publish = slot.stage_publish();
-            let idx = stage_publish.slot();
+            let protected = slot.protect();
+            let idx = protected.slot();
 
             // NOTE: We do not explicitly publish the slot.
             idx
@@ -1163,10 +1127,10 @@ mod tests {
         assert!(reader.read(0).is_none());
         assert_eq!(s.tag_for(0), Tag::AVAILABLE);
 
-        // Panic during `stage_publish` //
+        // Panic during `protect` //
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let _ = s.slot(&write_guard, 0).unwrap().stage_publish();
+            let _ = s.slot(&write_guard, 0).unwrap().protect();
         }))
         .unwrap_err();
 
@@ -1177,7 +1141,7 @@ mod tests {
         // The slot is still usable.
         let mut slot = s.slot(&write_guard, 0).unwrap();
         slot.data().set(10);
-        slot.stage_publish().publish();
+        slot.protect().publish();
 
         assert_eq!(reader.read(0).unwrap().get(), 10);
         assert_eq!(s.tag_for(0), Tag::PUBLISHED);
@@ -1214,7 +1178,7 @@ mod tests {
             let mut slot = s.slot(&write_guard, 1).unwrap();
             slot.data().set(10);
             slot.data().panic_on_commit();
-            slot.stage_publish().publish();
+            slot.protect().publish();
         }))
         .unwrap_err();
 
@@ -1286,7 +1250,7 @@ mod tests {
             let write_guard = s.write_guard().unwrap();
             let mut slot = s.acquire(&write_guard).unwrap();
             slot.data().set(101);
-            slot.stage_publish().publish()
+            slot.protect().publish()
         };
 
         let guard = s.write_guard().unwrap();
@@ -1321,7 +1285,7 @@ mod tests {
             let write_guard = s.write_guard().unwrap();
             while let Some(mut slot) = s.acquire(&write_guard) {
                 slot.data().set(count as u64);
-                slot.stage_publish().publish();
+                slot.protect().publish();
                 count += 1;
             }
         }
@@ -1353,7 +1317,7 @@ mod tests {
             let write_guard = s.write_guard().unwrap();
             while let Some(mut slot) = s.acquire(&write_guard) {
                 slot.data().set(count as u64);
-                slot.stage_publish().publish();
+                slot.protect().publish();
                 count += 1;
             }
         }

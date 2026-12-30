@@ -474,12 +474,11 @@ mod tests {
 
         assert_all_unreadable();
 
-        // ToPublish::drop
         let mut exclusive = store.slot(&guard, 0).unwrap();
         exclusive.data().0.set(10);
         exclusive.data().1.set(20);
         exclusive.data().2.set(30);
-        drop(exclusive.stage_publish());
+        drop(exclusive);
 
         assert_all_unreadable();
 
@@ -539,7 +538,7 @@ mod tests {
             let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().0.set(10);
             exclusive.data().2.set(30);
-            let _ = exclusive.stage_publish();
+            let _ = exclusive.protect();
         }))
         .unwrap_err();
 
@@ -550,7 +549,7 @@ mod tests {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().1.set(20);
-            let _ = exclusive.stage_publish();
+            let _ = exclusive.protect();
         }))
         .unwrap_err();
 
@@ -561,7 +560,7 @@ mod tests {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().2.set(30);
-            let _ = exclusive.stage_publish();
+            let _ = exclusive.protect();
         }))
         .unwrap_err();
 
@@ -573,7 +572,7 @@ mod tests {
         exclusive.data().0.set(10);
         exclusive.data().1.set(20);
         exclusive.data().2.set(30);
-        exclusive.stage_publish().publish();
+        exclusive.protect().publish();
 
         assert_eq!(first.read(0).unwrap().get(), 10);
         assert_eq!(second.read(0).unwrap().get(), 20);
@@ -646,7 +645,7 @@ mod tests {
             data.1.set(20);
             data.2.set(30);
             data.1.panic_on_commit();
-            let _ = exclusive.stage_publish().publish();
+            let _ = exclusive.protect().publish();
         }))
         .unwrap_err();
 

@@ -103,7 +103,7 @@ macro_rules! boilerplate {
 
             /// Publish the slot - making it accessible to readers.
             pub fn publish(self) {
-                self.slot.stage_publish().publish();
+                self.slot.protect().publish();
             }
         }
     };

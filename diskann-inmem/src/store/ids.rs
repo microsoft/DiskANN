@@ -593,7 +593,6 @@ mod tests {
     };
 
     use diskann::utils::IntoUsize;
-    use diskann_utils::assert_contains;
     use hashbrown::{HashMap, HashSet};
 
     use crate::{
@@ -628,7 +627,7 @@ mod tests {
             let exclusive = store.slot(&guard, 0).unwrap();
 
             // Panics!
-            let _ = exclusive.stage_publish();
+            let _ = exclusive.protect();
         }))
         .unwrap_err();
 
@@ -657,11 +656,11 @@ mod tests {
 
         let mut e = store.slot(&guard, 1).unwrap();
         e.data().write(Box::new(1usize)).unwrap();
-        e.stage_publish().publish();
+        e.protect().publish();
 
         let mut e = store.slot(&guard, 2).unwrap();
         e.data().write(Box::new(2usize)).unwrap();
-        e.stage_publish().publish();
+        e.protect().publish();
 
         store.retire(&guard, 2).unwrap();
 
@@ -731,7 +730,7 @@ mod tests {
                 slot.data()
                     .write(PanicOnDrop::new(armed.clone(), i))
                     .unwrap();
-                slot.stage_publish().publish();
+                slot.protect().publish();
             }
 
             store.retire(&guard, 0).unwrap();
@@ -783,11 +782,6 @@ mod tests {
         let mut exclusive = store.slot(&guard, 0).unwrap();
         let dbg = format!("{:?}", exclusive.data());
         assert_eq!(dbg, "Exclusive { written: false, .. }");
-
-        exclusive.data().write(Box::new(10usize)).unwrap();
-        let staged = exclusive.stage_publish();
-        let dbg = format!("{:?}", staged);
-        assert_contains!(dbg, "Staged { .. }");
     }
 
     // This test uses a combination of readers, writers, and retirers in a loop with
@@ -914,7 +908,7 @@ mod tests {
                                 );
 
                                 count += 1;
-                                data.stage_publish().publish();
+                                data.protect().publish();
                                 writes.fetch_add(1, Ordering::Relaxed);
                                 state = State::Fail0;
                             }
@@ -931,7 +925,7 @@ mod tests {
                             State::Fail2 => {
                                 // Stage the publish but don't commit.
                                 data.data().write(Box::new(count)).unwrap();
-                                let _staged = data.stage_publish();
+                                let _protected = data.protect();
                                 state = State::Succeed;
                             }
                         }
@@ -1022,7 +1016,7 @@ mod tests {
                 tag::Exhaustive::Available => {
                     let mut exclusive = store.slot(&write_guard, id).unwrap();
                     exclusive.data().write(Box::new(id as usize)).unwrap();
-                    exclusive.stage_publish().publish();
+                    exclusive.protect().publish();
                 }
                 other => panic!("invalid state: {:?}", other),
             }

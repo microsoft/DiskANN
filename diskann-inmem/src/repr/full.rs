@@ -72,7 +72,7 @@ use crate::{
 /// In release builds, this method truncates `bytes.len()` to a multiple of `size_of::<T>()`.
 ///
 /// Debug builds assert that the length is in fact a multiple.
-fn unaligned_from_bytes<T>(bytes: &[u8]) -> UnalignedSlice<'_, T>
+pub(super) fn unaligned_from_bytes<T>(bytes: &[u8]) -> UnalignedSlice<'_, T>
 where
     T: bytemuck::Pod,
 {
@@ -469,7 +469,7 @@ repr::internal::macros::representation!(
 );
 
 repr::internal::macros::set_guard!(
-    /// A [`repr::Guard`] for [`Full`].
+    /// A [`repr::Packed`] for [`Full`].
     (Packed, Optional<ids::Untyped>)
 );
 
@@ -498,9 +498,14 @@ impl<'a, T> repr::private::Insert<'a, &'a [T]> for Full<T>
 where
     T: FullPrecision,
 {
-    type Guard = Guard<'a>;
+    type Protected = Protected<'a>;
 
-    fn set<I>(&'a self, guard: &'a epoch::WriteGuard<'a>, v: &'a [T], id: I) -> ANNResult<Guard<'a>>
+    fn set<I>(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        v: &'a [T],
+        id: I,
+    ) -> ANNResult<Protected<'a>>
     where
         I: Send + 'static,
     {
@@ -524,8 +529,7 @@ where
             None => return Err(repr::cannot_use_set_without_ids()),
         }
 
-        let stage_publish = exclusive.stage_publish();
-        Ok(Guard::new(stage_publish))
+        Ok(Protected::new(exclusive.protect()))
     }
 
     fn set_at(
@@ -533,7 +537,7 @@ where
         guard: &'a epoch::WriteGuard<'a>,
         v: &[T],
         id: u32,
-    ) -> ANNResult<Guard<'a>> {
+    ) -> ANNResult<Protected<'a>> {
         if self.has_ids() {
             return Err(repr::cannot_use_set_at_with_ids());
         }
@@ -551,8 +555,7 @@ where
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
-        let stage_publish = exclusive.stage_publish();
-        Ok(Guard::new(stage_publish))
+        Ok(Protected::new(exclusive.protect()))
     }
 
     fn prune_accessor(
@@ -1137,10 +1140,10 @@ mod tests {
 
         let write_guard = repr::private::Representation::write_guard(&full).unwrap();
         for (i, row) in data.rows().enumerate() {
-            let guard = repr::private::Insert::set(&full, &write_guard, row, i).unwrap();
-            let slot = repr::Guard::id(&guard);
+            let protected = repr::private::Insert::set(&full, &write_guard, row, i).unwrap();
+            let slot = repr::Protected::id(&protected);
             reference.insert(LogicalId(i), SlotId(slot), row);
-            repr::Guard::publish(guard);
+            repr::Protected::publish(protected);
         }
 
         drop(write_guard);
@@ -1344,7 +1347,7 @@ mod tests {
         //   is limited to a single advancement.
         //
         // * The `set` below will also try to advance the epoch and will succeed.
-        {
+        let reclaim = || {
             for i in 0..epoch::Registry::RECLAIM_DEPTH - 2 {
                 assert_eq!(
                     repr::private::Representation::reclaim(&full),
@@ -1352,40 +1355,54 @@ mod tests {
                     "failed on cycle {i}",
                 );
             }
-        }
+        };
 
-        // Values are not readable until published.
+        reclaim();
+
+        // Values are readable in the `protected` state.
         //
-        // Dropping a `guard` does not publish.
+        // Dropping a `guard` undoes this action.
         {
+            let data: &[f32] = &[-10.0, -10.0];
             let write_guard = repr::private::Representation::write_guard(&full).unwrap();
-            let guard = repr::private::Insert::set(&full, &write_guard, &[-10.0, -10.0], 1000usize)
-                .unwrap();
+            let protected =
+                repr::private::Insert::set(&full, &write_guard, data, 1000usize).unwrap();
             assert_eq!(
-                repr::Guard::id(&guard),
+                repr::Protected::id(&protected),
                 slot.value(),
                 "expected the same slot to be reused because of the tight capacity"
             );
 
             let read_guard = repr::private::Representation::read_guard(&full).unwrap();
             let reader = full.reader(read_guard);
-            assert!(reader.read(slot.value()).is_none());
+            assert_eq!(
+                reader.read(slot.value()).unwrap(),
+                bytemuck::must_cast_slice::<f32, u8>(&data)
+            );
 
-            // Dropping means the slot is reclaimed.
+            drop(protected);
+
+            assert!(
+                reader.read(slot.value()).is_none(),
+                "dropping a `protected` marks the slot as retiring"
+            );
         }
+
+        reclaim();
 
         {
             let write_guard = repr::private::Representation::write_guard(&full).unwrap();
             let reader = full.reader(write_guard.read_guard().share());
-            let guard = repr::private::Insert::set(&full, &write_guard, &[-10.0, -10.0], 1000usize)
-                .unwrap();
+            let protected =
+                repr::private::Insert::set(&full, &write_guard, &[-10.0, -10.0], 1000usize)
+                    .unwrap();
             assert_eq!(
-                repr::Guard::id(&guard),
+                repr::Protected::id(&protected),
                 slot.value(),
                 "expected the same slot to be reused because of the tight capacity"
             );
 
-            repr::Guard::publish(guard);
+            repr::Protected::publish(protected);
             assert_eq!(
                 reader.read(slot.value()).unwrap(),
                 bytemuck::bytes_of(&[-10.0f32, -10.0]),
@@ -1607,9 +1624,10 @@ mod tests {
         let start_id: u32 = 0;
         let internal_query = {
             let write_guard = repr::private::Representation::write_guard(&full).unwrap();
-            let guard = repr::private::Insert::set(&full, &write_guard, &query, 1usize).unwrap();
-            let id = <_ as repr::Guard>::id(&guard);
-            <_ as repr::Guard>::publish(guard);
+            let protected =
+                repr::private::Insert::set(&full, &write_guard, &query, 1usize).unwrap();
+            let id = <_ as repr::Protected>::id(&protected);
+            <_ as repr::Protected>::publish(protected);
             id
         };
 

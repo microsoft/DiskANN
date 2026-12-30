@@ -289,7 +289,7 @@ mod tests {
                 .copy_from_slice(bytemuck::must_cast_slice(&data));
             let slot = exclusive.slot();
             reference.insert(LogicalId(i), SlotId(slot), &data);
-            exclusive.stage_publish().publish();
+            exclusive.protect().publish();
         }
 
         for i in 0..frozen {
@@ -370,15 +370,15 @@ mod tests {
 
             // Abort
             let g2 = store.acquire(&write_guard).unwrap();
-            let g3 = store.acquire(&write_guard).unwrap().stage_publish();
+            let g3 = store.acquire(&write_guard).unwrap().protect();
 
             // Held
             let g4 = store.acquire(&write_guard).unwrap();
-            let g5 = store.acquire(&write_guard).unwrap().stage_publish();
+            let g5 = store.acquire(&write_guard).unwrap();
 
             // Do the submit + retire loop.
             for g in [g0, g1] {
-                let id = g.stage_publish().publish();
+                let id = g.protect().publish();
                 store.retire(&write_guard, id.into_usize()).unwrap();
             }
 
@@ -508,10 +508,10 @@ mod tests {
         let g0 = store.acquire(&write_guard).unwrap();
         let g1 = store.acquire(&write_guard).unwrap();
         let g2 = store.acquire(&write_guard).unwrap();
-        let g3 = store.acquire(&write_guard).unwrap().stage_publish();
+        let g3 = store.acquire(&write_guard).unwrap();
 
         for g in [g0, g1] {
-            let id = g.stage_publish().publish();
+            let id = g.protect().publish();
             store.retire(&write_guard, id.into_usize()).unwrap();
         }
 

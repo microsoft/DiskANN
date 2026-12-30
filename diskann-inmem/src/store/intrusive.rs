@@ -636,7 +636,7 @@ mod tests {
             // Before the slot is dropped - we should not be able to read it.
             assert!(reader.read(idx).is_none());
             assert!(!s.can_read_approximate(idx).unwrap());
-            slot.stage_publish().publish();
+            slot.protect().publish();
             idx
         };
 
@@ -729,7 +729,7 @@ mod tests {
         let guard = s.write_guard().unwrap();
         let idx = {
             let slot = s.acquire(&guard).unwrap();
-            slot.stage_publish().publish() as usize
+            slot.protect().publish() as usize
         };
 
         assert!(s.retire(&guard, idx).is_ok());
@@ -764,7 +764,7 @@ mod tests {
         {
             let write_guard = s.write_guard().unwrap();
             while let Some(slot) = s.acquire(&write_guard) {
-                slot.stage_publish().publish();
+                slot.protect().publish();
                 count += 1;
             }
         }
@@ -788,7 +788,7 @@ mod tests {
         {
             let write_guard = s.write_guard().unwrap();
             while let Some(slot) = s.acquire(&write_guard) {
-                slot.stage_publish().publish();
+                slot.protect().publish();
                 count += 1;
             }
         }

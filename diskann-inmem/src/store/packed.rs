@@ -574,9 +574,9 @@ mod tests {
         let mut slot = s.slot(&guard, i).unwrap();
         slot.data().as_mut_slice().copy_from_slice(&payload(i, tag));
 
-        let stage_publish = slot.stage_publish();
-        assert_eq!(stage_publish.slot(), i);
-        assert_eq!(stage_publish.publish(), i);
+        let protected = slot.protect();
+        assert_eq!(protected.slot(), i);
+        assert_eq!(protected.publish(), i);
     }
 
     fn is_set(x: &bool) -> bool {
@@ -727,7 +727,7 @@ mod tests {
                 slot.freeze();
                 num_frozen += 1;
             } else {
-                slot.stage_publish().publish();
+                slot.protect().publish();
                 num_published += 1;
             }
         }
@@ -945,7 +945,7 @@ mod tests {
                 slot.data()
                     .as_mut_slice()
                     .copy_from_slice(&payload(i, generation));
-                slot.stage_publish().publish();
+                slot.protect().publish();
             }
 
             assert!(seen[..frozen.into_usize()].iter().all(is_set));

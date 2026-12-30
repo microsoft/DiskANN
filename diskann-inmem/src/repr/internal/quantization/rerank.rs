@@ -329,7 +329,7 @@ mod tests {
 
                     reranker.store(std::slice::from_ref(&v), exclusive.data());
 
-                    exclusive.stage_publish().publish();
+                    exclusive.protect().publish();
                 }
             }
 

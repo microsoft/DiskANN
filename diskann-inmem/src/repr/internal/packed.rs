@@ -325,10 +325,10 @@ mod tests {
                 .as_mut_slice()
                 .copy_from_slice(bytemuck::must_cast_slice(&data));
 
-            let stage_publish = exclusive.stage_publish();
-            let slot = stage_publish.slot();
+            let protected = exclusive.protect();
+            let slot = protected.slot();
             reference.insert(LogicalId(i), SlotId(slot), &data);
-            stage_publish.publish();
+            protected.publish();
         }
 
         for (i, &slot) in frozen_slots.iter().enumerate() {
@@ -462,11 +462,11 @@ mod tests {
 
                 // Abort
                 let g2 = store.acquire(&write_guard).unwrap();
-                let g3 = store.acquire(&write_guard).unwrap().stage_publish();
+                let g3 = store.acquire(&write_guard).unwrap().protect();
 
                 // Held
                 let g4 = store.acquire(&write_guard).unwrap();
-                let g5 = store.acquire(&write_guard).unwrap().stage_publish();
+                let g5 = store.acquire(&write_guard).unwrap();
 
                 let ids = test_ids(
                     &reference,
@@ -485,7 +485,7 @@ mod tests {
 
                 // Do the submit + retire loop.
                 for g in [g0, g1] {
-                    let id = g.stage_publish().publish();
+                    let id = g.protect().publish();
                     store.retire(&write_guard, id.into_usize()).unwrap();
                 }
 
@@ -582,7 +582,7 @@ mod tests {
         let g0 = store.acquire(&write_guard).unwrap();
         let g1 = store.acquire(&write_guard).unwrap();
         let g2 = store.acquire(&write_guard).unwrap();
-        let g3 = store.acquire(&write_guard).unwrap().stage_publish();
+        let g3 = store.acquire(&write_guard).unwrap();
 
         let mut candidates = test_ids(
             &reference,
@@ -595,7 +595,7 @@ mod tests {
         candidates.shuffle(&mut rng);
 
         for g in [g0, g1] {
-            let id = g.stage_publish().publish();
+            let id = g.protect().publish();
             store.retire(&write_guard, id.into_usize()).unwrap();
         }
 

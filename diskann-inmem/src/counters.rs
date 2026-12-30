@@ -175,3 +175,47 @@ mod inner {
         }
     }
 }
+
+/// An atomic countdown that notifies the caller once when it hits zero and then remains
+/// disabled.
+#[cfg(any(test, feature = "integration-test"))]
+#[derive(Debug)]
+pub(crate) struct Countdown(std::sync::atomic::AtomicUsize);
+
+#[cfg(any(test, feature = "integration-test"))]
+impl Countdown {
+    /// Return a countdown that will never trigger.
+    pub(crate) fn disabled() -> Self {
+        Self::new(0)
+    }
+
+    /// Create a countdown that will trigger once `count` decrements have been triggered.
+    ///
+    /// A count of 0 disables the countdown.
+    pub(crate) fn new(count: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(count))
+    }
+
+    /// Decrement the countdown.
+    ///
+    /// Returns `true` only if this decrement causes the countdown to hit 0.
+    #[must_use = "countdowns are meant to trigger an error deep in call stack"]
+    pub(crate) fn decrement(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut current = self.0.load(Relaxed);
+        loop {
+            if current == 0 {
+                return false;
+            }
+
+            match self
+                .0
+                .compare_exchange(current, current - 1, Relaxed, Relaxed)
+            {
+                Ok(_) => return current == 1,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
