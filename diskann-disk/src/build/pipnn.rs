@@ -33,7 +33,7 @@ use diskann_utils::{
 };
 use diskann_vector::{PureDistanceFunction, distance::Metric};
 
-use super::inmem_builder;
+use super::graph_io;
 use crate::error::{ErrorKind, diskann_error};
 
 /// Element types supported by the disk PiPNN builder.
@@ -269,7 +269,7 @@ where
 {
     let graph = build_graph::<T, _>(metric, config, data_path, storage_provider, pool)?;
     let writer = storage_provider.create_for_write(save_path)?;
-    inmem_builder::write_graph(graph.iter().map(|row| Ok(&**row)), writer, start_id)?;
+    graph_io::write_graph(graph.iter().map(|row| Ok(&**row)), writer, start_id)?;
     Ok(())
 }
 
