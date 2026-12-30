@@ -72,16 +72,21 @@ where
         let k = k.get();
         let mut queue = NeighborPriorityQueue::new(k);
         let mut batch = Vec::with_capacity(k.clamp(MIN_BATCH_SIZE, MAX_BATCH_SIZE));
+        let mut cutoff = f32::INFINITY;
         let mut cmps: u32 = 0;
 
         visitor
             .distances_unordered(|id, dist| {
                 cmps += 1;
-                // Flush before pushing so the push never triggers reallocation.
-                if batch.len() == batch.capacity() {
-                    queue.batch_insert(&mut batch);
+                // Pending candidates can only tighten the bound. Keep ties because
+                // the queue prefers later arrivals at the same distance.
+                if dist <= cutoff {
+                    batch.push(Neighbor::new(id, dist));
+                    if batch.len() == batch.capacity() {
+                        queue.batch_insert(&mut batch);
+                        cutoff = queue.cutoff();
+                    }
                 }
-                batch.push(Neighbor::new(id, dist));
             })
             .await
             .escalate("flat scan must complete to produce correct k-NN results")?;
@@ -237,5 +242,36 @@ mod tests {
                 assert_eq!(outcome.stats.cmps as usize, len);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cutoff_keeps_late_ties_and_counts_rejected_distances() {
+        use crate::{graph::glue::CopyIds, neighbor::Neighbor};
+        use diskann_utils::views::rowmajor;
+        use std::num::NonZeroUsize;
+
+        const B: usize = super::MIN_BATCH_SIZE;
+        let mut values = vec![2.0; B];
+        values.extend([3.0; B]);
+        values.extend([2.0, 1.0, 2.0]);
+        let len = values.len();
+        let items = rowmajor::Owned::try_from_data(values.into_boxed_slice(), len, 1).unwrap();
+        let provider = flat_provider::Provider::new(items).unwrap();
+        let mut visitor = flat_provider::Visitor::new(&provider, &[0.0]).unwrap();
+        let mut output = Vec::<Neighbor<u32>>::new();
+        let stats = super::knn_search(
+            &mut visitor,
+            NonZeroUsize::new(3).unwrap(),
+            CopyIds,
+            &mut output,
+        )
+        .await
+        .unwrap();
+
+        let last = len as u32 - 1;
+        let ids: Vec<_> = output.iter().map(|n| *n.id()).collect();
+        assert_eq!(ids, [last - 1, last, last - 2]);
+        assert_eq!(stats.cmps as usize, len);
+        assert_eq!(stats.result_count, 3);
     }
 }

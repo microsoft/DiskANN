@@ -277,7 +277,7 @@ impl<I> NeighborPriorityQueue<I> {
     /// The largest distance `insert` accepts: the worst distance when the queue
     /// is full, otherwise infinity.
     #[inline(always)]
-    fn cutoff(&self) -> f32 {
+    pub(crate) fn cutoff(&self) -> f32 {
         if self.size == self.capacity {
             self.distances[self.size - 1]
         } else {
