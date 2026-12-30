@@ -184,16 +184,16 @@ pub(crate) struct Countdown(std::sync::atomic::AtomicUsize);
 
 #[cfg(any(test, feature = "integration-test"))]
 impl Countdown {
-    /// Return a countdown that will never trigger.
-    pub(crate) fn disabled() -> Self {
-        Self::new(0)
-    }
-
     /// Create a countdown that will trigger once `count` decrements have been triggered.
     ///
     /// A count of 0 disables the countdown.
     pub(crate) fn new(count: usize) -> Self {
         Self(std::sync::atomic::AtomicUsize::new(count))
+    }
+
+    /// Permanently disable the countdown.
+    pub(crate) fn disable(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Decrement the countdown.

@@ -774,7 +774,7 @@ where
     M: Id,
 {
     ids: &'a DashMap<M, u32>,
-    id: M,
+    id: ManuallyDrop<M>,
 }
 
 impl<'a, M> Reserved<'a, M>
@@ -787,7 +787,7 @@ where
             Entry::Occupied(_) => Err(ANNError::message("external ID already exists")),
             Entry::Vacant(vacant) => {
                 vacant.insert(IdLimit::SENTINEL.value());
-                Ok(Self { ids, id })
+                Ok(Self { ids, id: ManuallyDrop::new(id) })
             }
         }
     }
@@ -801,7 +801,10 @@ where
 
     fn dismiss(self) {
         // Since `Clear` has trivial drop, we can forget it without leaking memory.
-        let _ = ManuallyDrop::new(self);
+        let mut me = ManuallyDrop::new(self);
+
+        // SAFETY: We've taken ownership of `self`.
+        unsafe { ManuallyDrop::drop(&mut me.id) }
     }
 }
 
@@ -811,6 +814,9 @@ where
 {
     fn drop(&mut self) {
         self.ids.remove(&self.id);
+
+        // SAFETY: We're in `Drop`.
+        unsafe { ManuallyDrop::drop(&mut self.id) };
     }
 }
 

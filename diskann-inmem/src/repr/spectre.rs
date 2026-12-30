@@ -39,7 +39,7 @@ use crate::{
     prefetch, repr,
     store::{
         self, Store,
-        checked::{self, Checked},
+        checked::Checked,
         ids,
         optional::Optional,
         packed::{self, Packed},
@@ -75,16 +75,33 @@ impl Id {
     /// verified with [`Self::is_panic_on_clone`].
     ///
     /// Providing `None` will never panic.
-    pub fn panic_on_clone(value: String, clones: Option<NonZeroUsize>) -> Self {
+    pub fn panic_on_clone(value: &str, clones: NonZeroUsize) -> Self {
         Self {
             value: value.into(),
-            panic_on_clone: clones.map(|c| Arc::new(Countdown::new(c.get()))),
+            panic_on_clone: Some(Arc::new(Countdown::new(clones.get()))),
+        }
+    }
+
+    /// Disable the clone panic for `self` and all clones.
+    ///
+    /// This is useful once the operation under test has finished to avoid panics during
+    /// later verification.
+    pub fn disarm(&self) {
+        if let Some(panic_on_clone) = self.panic_on_clone.as_ref() {
+            panic_on_clone.disable()
         }
     }
 
     /// Return the ID.
     pub fn as_str(&self) -> &str {
         &self.value
+    }
+
+    /// Return `true` if `payload` came from an [`Id`] panicking on clone.
+    pub fn is_panic_on_clone(payload: &(dyn std::any::Any + Send)) -> bool {
+        payload
+            .downcast_ref::<String>()
+            .is_some_and(|message| message.ends_with("panicking on clone"))
     }
 }
 
@@ -191,6 +208,7 @@ pub struct Spectre {
 }
 
 impl Spectre {
+    /// Construct a new [`Config`].
     pub fn config(
         capacity: Capacity,
         max_degree: MaxDegree,
@@ -206,6 +224,7 @@ impl Spectre {
     ///
     /// This is purely for testing purposes and is **not** a good idea for general
     /// representations.
+    #[cfg(test)]
     pub(crate) fn inspect_store(&self) -> &SpectreStore {
         &self.store
     }
@@ -262,15 +281,11 @@ impl Spectre {
 
     fn make_prune_accessor<'a>(
         &'a self,
-        error: InjectedError,
+        fault: Option<Fault>,
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> accessors::Prune<'a> {
-        let distance = if let InjectedError::Distance(calculations) = error {
-            Distance::new(self.metric, calculations)
-        } else {
-            Distance::disarmed(self.metric)
-        };
+        let distance = Distance::new(self.metric, fault, Site::PruneDistance);
 
         let prune =
             repr::internal::packed::Prune::new(self.reader(guard.read_guard().share()), distance);
@@ -301,37 +316,137 @@ impl Spectre {
     }
 }
 
+/// A query or insert vector for [`Spectre`], optionally carrying a [`Fault`].
+///
+/// Faults are scoped to the operation using this vector. Concurrent operations using
+/// clean vectors are unaffected.
 #[derive(Debug, Clone, Copy)]
 pub struct Vector<'a> {
     data: &'a [f32],
-    error: InjectedError,
+    fault: Option<Fault>,
 }
 
 impl<'a> Vector<'a> {
-    pub fn new(data: &'a [f32], error: InjectedError) -> Self {
-        Self { data, error }
+    /// A vector that will not intentionally fail.
+    pub fn new(data: &'a [f32]) -> Self {
+        Self { data, fault: None }
+    }
+
+    /// A vector that will trigger `fault` during the operation it is used in.
+    pub fn with_fault(data: &'a [f32], fault: Fault) -> Self {
+        Self {
+            data,
+            fault: Some(fault),
+        }
+    }
+
+    /// Return the vector data.
+    pub fn data(&self) -> &'a [f32] {
+        self.data
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum InjectedError {
-    /// Succeed to the best of your ability. Don't error or panic anywhere intentionally.
-    None,
-
-    /// Fail during search after the specified number of calculations.
+/// A fault to inject into an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Trigger on the `after`-th distance computed by the search accessor.
     ///
-    /// * [`ANNError`] values should downcast to [`Boom`].
-    QueryDistance(NonZeroUsize),
+    /// For inserts, this fires during the initial candidate search, before any edges
+    /// are formed.
+    QueryDistance { after: NonZeroUsize, kind: Kind },
 
-    /// Fail during prune distances.
+    /// Trigger on the `after`-th distance computed by the prune accessor.
     ///
-    /// Currently, this panics. Use
-    Distance(NonZeroUsize),
+    /// Only active for inserts (see [`repr::private::Insert::insert_accessors`]).
+    PruneDistance { after: NonZeroUsize, kind: Kind },
+
+    /// Panic while committing the slot data in `set`. This leaks the slot in the `OWNED`
+    /// state by design.
+    #[cfg(test)]
+    CommitPanic,
 }
 
-impl InjectedError {
-    pub fn is_distance_panic(panic: &Box<dyn std::any::Any + Send>) -> bool {
-        todo!();
+impl Fault {
+    /// Convenience constructor for [`Fault::QueryDistance`].
+    pub fn query_distance(after: NonZeroUsize, kind: Kind) -> Self {
+        Self::QueryDistance { after, kind }
+    }
+
+    /// Convenience constructor for [`Fault::PruneDistance`].
+    pub fn prune_distance(after: NonZeroUsize, kind: Kind) -> Self {
+        Self::PruneDistance { after, kind }
+    }
+
+    fn trigger(self, site: Site) -> Option<Trigger> {
+        match (self, site) {
+            (Self::QueryDistance { after, kind }, Site::QueryDistance)
+            | (Self::PruneDistance { after, kind }, Site::PruneDistance) => {
+                Some(Trigger::new(after, kind, site))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// How a [`Fault`] manifests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Return an error that converts to an [`ANNError`] downcastable to [`Boom`].
+    Error,
+    /// Panic with a [`SpectrePanic`] payload.
+    Panic,
+}
+
+/// Where a distance-based [`Fault`] fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Site {
+    QueryDistance,
+    PruneDistance,
+}
+
+/// The panic payload used by [`Kind::Panic`] faults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpectrePanic {
+    pub site: Site,
+}
+
+impl SpectrePanic {
+    /// Return the [`Site`] if `payload` came from a [`Kind::Panic`] fault.
+    pub fn site(payload: &(dyn std::any::Any + Send)) -> Option<Site> {
+        payload.downcast_ref::<Self>().map(|p| p.site)
+    }
+}
+
+/// An armed countdown for a single [`Fault`].
+#[derive(Debug)]
+struct Trigger {
+    countdown: Countdown,
+    kind: Kind,
+    site: Site,
+}
+
+impl Trigger {
+    fn new(after: NonZeroUsize, kind: Kind, site: Site) -> Self {
+        Self {
+            countdown: Countdown::new(after.get()),
+            kind,
+            site,
+        }
+    }
+
+    fn check(&self) -> Result<(), Boom> {
+        if self.countdown.decrement() {
+            match self.kind {
+                Kind::Error => Err(Boom),
+                #[expect(
+                    clippy::panic,
+                    reason = "injecting panics is the point of `Kind::Panic`"
+                )]
+                Kind::Panic => std::panic::panic_any(SpectrePanic { site: self.site }),
+            }
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -341,27 +456,19 @@ repr::internal::macros::representation!(
 
 repr::internal::macros::set_guard!((Packed, Checked, Optional<ids::Untyped>));
 
-/// A distance computation that can error at a configured point.
+/// A distance computation that can fail at a configured point.
 #[derive(Debug)]
 struct Distance {
     distance: VDistance<f32, f32>,
-    countdown: Countdown,
+    trigger: Option<Trigger>,
 }
 
 impl Distance {
-    /// A distance computation for the provided metric that will never error.
-    fn disarmed(metric: Metric) -> Self {
+    /// A distance computation that fires `fault` if it targets `site`.
+    fn new(metric: Metric, fault: Option<Fault>, site: Site) -> Self {
         Self {
             distance: VDistance::new(metric, None),
-            countdown: Countdown::disabled(),
-        }
-    }
-
-    /// A distance computation that will error after the specified number of calculations.
-    fn new(metric: Metric, calculations: NonZeroUsize) -> Self {
-        Self {
-            distance: VDistance::new(metric, None),
-            countdown: Countdown::new(calculations.get()),
+            trigger: fault.and_then(|f| f.trigger(site)),
         }
     }
 }
@@ -371,14 +478,14 @@ impl repr::internal::RawDistance for Distance {
 
     #[inline(always)]
     fn eval(&self, x: &[u8], y: &[u8]) -> Result<f32, Self::Error> {
-        if self.countdown.decrement() {
-            Err(Boom)
-        } else {
-            Ok(self.distance.call_unaligned(
-                repr::full::unaligned_from_bytes(x),
-                repr::full::unaligned_from_bytes(y),
-            ))
+        if let Some(trigger) = &self.trigger {
+            trigger.check()?;
         }
+
+        Ok(self.distance.call_unaligned(
+            repr::full::unaligned_from_bytes(x),
+            repr::full::unaligned_from_bytes(y),
+        ))
     }
 }
 
@@ -389,17 +496,10 @@ struct QueryDistance<'a> {
 }
 
 impl<'a> QueryDistance<'a> {
-    fn disarmed(query: &'a [f32], metric: Metric) -> Self {
+    fn new(query: Vector<'a>, metric: Metric) -> Self {
         Self {
-            query,
-            distance: Distance::disarmed(metric),
-        }
-    }
-
-    fn new(query: &'a [f32], metric: Metric, calculations: NonZeroUsize) -> Self {
-        Self {
-            query,
-            distance: Distance::new(metric, calculations),
+            query: query.data,
+            distance: Distance::new(metric, query.fault, Site::QueryDistance),
         }
     }
 }
@@ -416,10 +516,8 @@ impl repr::internal::RawQueryDistance for QueryDistance<'_> {
     }
 }
 
-/// Error type yielded by [`Spectre`] when using:
-///
-/// * [`InjectedError::QueryDistance`]: Should result in an [`ANNError`] that downcasts to
-///   this type.
+/// Error type yielded by [`Kind::Error`] faults. The resulting [`ANNError`] should downcast
+/// to this type.
 #[derive(Debug, Error)]
 #[error("distance calculation failed")]
 pub struct Boom;
@@ -435,11 +533,7 @@ impl<'a> repr::private::Search<'a, Vector<'a>> for Spectre {
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
         self.check_dim(query.data.len())?;
 
-        let distance = if let InjectedError::QueryDistance(calculations) = query.error {
-            QueryDistance::new(query.data, self.metric, calculations)
-        } else {
-            QueryDistance::disarmed(query.data, self.metric)
-        };
+        let distance = QueryDistance::new(query, self.metric);
 
         let expand_beam = repr::internal::packed::ExpandBeam::new(
             self.reader(guard),
@@ -461,6 +555,10 @@ impl<'a> repr::private::Search<'a, Vector<'a>> for Spectre {
 
 impl repr::Search for Spectre {
     type Query<'a> = Vector<'a>;
+}
+
+impl repr::Insert for Spectre {
+    type Vector<'a> = Vector<'a>;
 }
 
 impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
@@ -492,6 +590,11 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
 
         // Assign `checked`.
         data.1.set(slot.into());
+
+        #[cfg(test)]
+        if v.fault == Some(Fault::CommitPanic) {
+            data.1.panic_on_commit();
+        }
 
         // Assign IDs.
         match &mut data.2 {
@@ -545,7 +648,7 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
             counters.fork(),
         )?;
 
-        let prune = self.make_prune_accessor(vector.error, guard, counters);
+        let prune = self.make_prune_accessor(vector.fault, guard, counters);
         Ok((search, prune))
     }
 
@@ -556,8 +659,6 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
     ) -> crate::index::accessors::Prune<'a> {
         // With just the raw `prune_accessor` interface, we don't have a great local way
         // of injecting errors, so we don't.
-        self.make_prune_accessor(InjectedError::None, guard, counters)
+        self.make_prune_accessor(None, guard, counters)
     }
 }
-
-// Tests //
