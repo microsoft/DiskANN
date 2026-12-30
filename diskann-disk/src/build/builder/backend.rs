@@ -9,12 +9,11 @@ use std::num::NonZeroUsize;
 
 use diskann::{ANNError, ANNResult, utils::VectorRepr};
 use diskann_inmem::{self as di, repr::quantized};
-use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann_providers::{
     common::MinMaxElement,
     model::{MAX_PQ_TRAINING_SET_SIZE, pq::train_pq},
-    storage::{PQStorage, SQStorage},
-    utils::{BridgeErr, PQPathNames, create_thread_pool, gen_random_slice},
+    storage::StorageReadProvider,
+    utils::{BridgeErr, create_thread_pool, gen_random_slice},
 };
 use diskann_quantization::{
     algorithms::transforms::{TargetDim, TransformKind},
@@ -23,7 +22,6 @@ use diskann_quantization::{
     spherical::{PreScale, SphericalQuantizer, SupportedMetric},
 };
 use diskann_utils::views::rowmajor;
-use tracing::info;
 
 use crate::{
     QuantizationType, SphericalBits,
@@ -43,26 +41,17 @@ use crate::{
 ///   [`QuantizationType::FP`]. This makes [`MinMaxElement`] suitable as a **source** for
 ///   index builds, but not a native type for index builds.
 ///
-/// # Side Effects
-///
 /// Training vectors are read from `data_path` with `Self` as the element type.
-///
-/// There are occasionaly side-effects as a result of training depending on `quantization`.
-///
-/// * [`QuantizationType::PQ`]: The quantizer is saved according to [`PQPathNames`].
-/// * [`QuantizationType::SQ`]: The quantizer is saved according to [`SQStorage`].
-/// * All other types: No current side-effects.
 pub trait BuildElement: std::fmt::Debug + Sized + Send + Sync + 'static {
     fn backend<P>(
         quantization: &QuantizationType,
         config: &CommonBuildConfig,
         num_points: usize,
         data_path: &str,
-        index_path_prefix: &str,
         storage_provider: &P,
     ) -> ANNResult<Backend<Self>>
     where
-        P: StorageReadProvider + StorageWriteProvider;
+        P: StorageReadProvider;
 }
 
 /// An opaque backend for creating in-memory index builders.
@@ -78,19 +67,17 @@ impl<T> Backend<T> {
         config: &CommonBuildConfig,
         num_points: usize,
         data_path: &str,
-        index_path_prefix: &str,
         storage_provider: &P,
     ) -> ANNResult<Self>
     where
         T: BuildElement,
-        P: StorageReadProvider + StorageWriteProvider,
+        P: StorageReadProvider,
     {
         T::backend(
             quantization,
             config,
             num_points,
             data_path,
-            index_path_prefix,
             storage_provider,
         )
     }
@@ -131,17 +118,15 @@ macro_rules! full_precision {
                 config: &CommonBuildConfig,
                 num_points: usize,
                 data_path: &str,
-                index_path_prefix: &str,
                 storage_provider: &P,
             ) -> ANNResult<Backend<$T>>
             where
-                P: StorageReadProvider + StorageWriteProvider {
+                P: StorageReadProvider {
                 full_precision::<$T, _>(
                     quantization,
                     config,
                     num_points,
                     data_path,
-                    index_path_prefix,
                     storage_provider,
                 )
             }
@@ -159,19 +144,17 @@ fn full_precision<T, P>(
     config: &CommonBuildConfig,
     num_points: usize,
     data_path: &str,
-    index_path_prefix: &str,
     storage_provider: &P,
 ) -> ANNResult<Backend<T>>
 where
     T: VectorRepr + di::repr::FullPrecision,
-    P: StorageReadProvider + StorageWriteProvider,
+    P: StorageReadProvider,
 {
     match train_quantizer::<T, _>(
         quantization,
         config,
         num_points,
         data_path,
-        index_path_prefix,
         storage_provider,
     )? {
         Some(backend) => Ok(backend),
@@ -194,18 +177,16 @@ where
         config: &CommonBuildConfig,
         num_points: usize,
         data_path: &str,
-        index_path_prefix: &str,
         storage_provider: &P,
     ) -> ANNResult<Backend<Self>>
     where
-        P: StorageReadProvider + StorageWriteProvider,
+        P: StorageReadProvider,
     {
         match train_quantizer::<Self, _>(
             quantization,
             config,
             num_points,
             data_path,
-            index_path_prefix,
             storage_provider,
         )? {
             Some(backend) => Ok(backend),
@@ -287,12 +268,11 @@ fn train_quantizer<T, StorageProvider>(
     config: &CommonBuildConfig,
     num_points: usize,
     data_path: &str,
-    index_path_prefix: &str,
     storage_provider: &StorageProvider,
 ) -> ANNResult<Option<Backend<T>>>
 where
     T: VectorRepr,
-    StorageProvider: StorageReadProvider + StorageWriteProvider,
+    StorageProvider: StorageReadProvider,
 {
     let p_val = MAX_PQ_TRAINING_SET_SIZE / (num_points as f64);
     match *quantization {
@@ -313,19 +293,6 @@ where
                     create_thread_pool(config.num_threads)?.as_ref(),
                 )?
             };
-            // The compressed data path and pivots path are derived from the index prefix.
-            // are different than the ones used in quant vector generation.
-            let pq_paths = PQPathNames::new(index_path_prefix);
-            let pq_build_storage =
-                PQStorage::new(&pq_paths.pivots, &pq_paths.compressed_data, None);
-            pq_build_storage.write_pivot_data(
-                table.get_pq_table(),
-                None,
-                table.get_chunk_offsets(),
-                table.get_num_centers(),
-                table.get_dim(),
-                storage_provider,
-            )?;
 
             let quantizer =
                 quantized::product::Product::new(table.into_table(), config.metric.into(), None)?;
@@ -364,10 +331,6 @@ where
                 rowmajor::Ref::try_from_data(&train_data_vector, train_size, train_dim)
                     .bridge_err()?,
             );
-
-            info!("Now quantizer is trained and saving to file");
-            let sq_storage = SQStorage::new(index_path_prefix);
-            sq_storage.save_quantizer(&quantizer, storage_provider)?;
 
             let quantizer =
                 quantized::scalar::Scalar::<1>::new(quantizer, config.metric.try_into()?);

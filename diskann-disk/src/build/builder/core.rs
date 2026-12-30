@@ -10,10 +10,10 @@ use std::{
 
 use crate::data_model::GraphDataType;
 use byteorder::{LittleEndian, ReadBytesExt};
-use diskann::ANNResult;
+use diskann::{ANNResult, graph::config::defaults::GRAPH_SLACK_FACTOR};
 use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann_providers::{
-    model::{GRAPH_SLACK_FACTOR, MAX_PQ_TRAINING_SET_SIZE},
+    model::MAX_PQ_TRAINING_SET_SIZE,
     utils::{
         READ_WRITE_BLOCK_SIZE, RayonThreadPoolRef, SampleVectorReader, SamplingDensity,
         load_metadata_from_file,
@@ -52,8 +52,8 @@ fn estimate_build_index_ram_usage(
     graph_degree: u64,
     build_quantization_type: &QuantizationType,
 ) -> f64 {
-    let graph_size =
-        (num_points * graph_degree * mem::size_of::<u32>() as u64) as f64 * GRAPH_SLACK_FACTOR;
+    let graph_size = (num_points * graph_degree * mem::size_of::<u32>() as u64) as f64
+        * f64::from(GRAPH_SLACK_FACTOR);
 
     let single_vec_size = match *build_quantization_type {
         QuantizationType::FP => dim.next_multiple_of(8u64) * datasize,
@@ -1175,7 +1175,7 @@ mod ram_estimation_tests {
         let mut expected_ram_usage = (num_points as f64)
             * (graph_degree as f64)
             * (std::mem::size_of::<u32>() as f64)
-            * GRAPH_SLACK_FACTOR
+            * f64::from(GRAPH_SLACK_FACTOR)
             + (num_points * single_vec_size) as f64;
         expected_ram_usage *= OVERHEAD_FACTOR;
 

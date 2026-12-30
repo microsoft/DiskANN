@@ -678,24 +678,6 @@ pub fn compute_pq_distance(
     Ok(())
 }
 
-/// Compute the pq distance between the query and the given single pq's coordinates.
-pub fn compute_pq_distance_for_pq_coordinates(
-    pq_coordinates: &[u8],
-    num_pq_chunks: usize,
-    query_centroid_l2_distance: &[f32],
-    pq_distance_scratch: &mut [f32],
-) -> ANNResult<()> {
-    pq_dist_lookup(
-        pq_coordinates,
-        1, // n_pts = 1 since we are only computing distance for a single pq coordinate
-        num_pq_chunks,
-        query_centroid_l2_distance,
-        pq_distance_scratch,
-    )?;
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod fixed_chunk_pq_table_test {
     use core::ops::Range;

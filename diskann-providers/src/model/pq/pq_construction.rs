@@ -7,7 +7,6 @@ use std::{
     io::{Seek, SeekFrom, Write},
     mem::size_of,
     num::NonZeroUsize,
-    sync::atomic::AtomicBool,
     time::Instant,
     vec,
 };
@@ -20,8 +19,8 @@ use diskann::{
 };
 use diskann_quantization::{
     CompressInto,
-    product::{BasicTableView, TransposedTable, train::TrainQuantizer},
-    views::{ChunkOffsets, ChunkOffsetsView},
+    product::{TransposedTable, train::TrainQuantizer},
+    views::ChunkOffsets,
 };
 use diskann_utils::{
     io::Metadata,
@@ -66,28 +65,39 @@ pub fn train_pq(
     rng: &mut dyn rand::RngCore,
     pool: crate::utils::RayonThreadPoolRef<'_>,
 ) -> ANNResult<FixedChunkPQTable> {
-    let dim = data.ncols();
-    let pivot_args = GeneratePivotArguments::new(
+    let parameters = GeneratePivotArguments::new(
         data.nrows(),
         data.ncols(),
         NUM_PQ_CENTROIDS,
         num_pq_chunks,
         5,
     )?;
-    let mut offsets = vec![0; num_pq_chunks + 1];
-    let mut full_pivot_data = vec![0.0; NUM_PQ_CENTROIDS * dim];
 
-    generate_pq_pivots_from_membuf(
-        &pivot_args,
-        data.as_slice(),
-        &mut offsets,
-        &mut full_pivot_data,
-        rng,
-        &mut (false),
-        pool,
-    )?;
+    let dim = NonZeroUsize::new(parameters.dim())
+        .ok_or_else(|| ANNError::message("dim must be non-zero"))?;
+    let num_chunks = NonZeroUsize::new(parameters.num_pq_chunks())
+        .ok_or_else(|| ANNError::message("num_pq_chunks must be non-zero"))?;
+    let chunk_offsets = ChunkOffsets::partition(dim, num_chunks).bridge_err()?;
 
-    FixedChunkPQTable::new(dim, full_pivot_data.into(), offsets.into())
+    let trainer = diskann_quantization::product::train::LightPQTrainingParameters::new(
+        parameters.num_centers(),
+        parameters.max_k_means_reps(),
+    );
+
+    let rng_builder = create_rnd_provider_from_seed(rand::distr::StandardUniform {}.sample(rng));
+    let basic_table = pool.install(|| -> Result<_, ANNError> {
+        trainer
+            .train(
+                data,
+                chunk_offsets.as_view(),
+                diskann_quantization::Parallelism::Rayon,
+                &rng_builder,
+                &diskann_quantization::cancel::DontCancel,
+            )
+            .map_err(ANNError::new)
+    })?;
+
+    FixedChunkPQTable::try_from(basic_table)
 }
 
 /// given training data in train_data of dimensions num_train * dim, generate
@@ -169,101 +179,6 @@ where
         storage_provider,
     )?;
 
-    Ok(())
-}
-
-/// Given `train_data_slice` of dimensions num_train * dim,
-/// partition the dimensions in `num_pq_chunks` chunks and generate PQ pivots
-/// using k-means++ init and k-means algorithm.
-/// This API doesn't involve reading/writing to disk and is used for in-memory.
-///
-/// If make_zero_mean is true, calculate the `centroid` of all the points and
-/// subtract the centroid from each point before running k-means.
-/// `centroid` is stored in the `centroid` vector which must be of size `dim`.
-///
-/// The `offsets` vector is used to store the start and end offsets of each chunk.
-/// The size of the `offsets` vector must be `num_pq_chunks + 1`.
-///
-/// Result is stored in the `full_pivot_data`, which must be of size `num_centers * dim`.
-pub fn generate_pq_pivots_from_membuf<T: Copy + Into<f32>>(
-    parameters: &GeneratePivotArguments,
-    train_data_slice: &[T],
-    offsets: &mut [usize],
-    full_pivot_data: &mut [f32],
-    rng: &mut (impl Rng + ?Sized),
-    cancellation_token: &mut bool,
-    pool: RayonThreadPoolRef<'_>,
-) -> ANNResult<()> {
-    if full_pivot_data.len() != parameters.num_centers() * parameters.dim() {
-        return Err(ANNError::message(
-            "Error: full_pivot_data size is not num_centers * dim.",
-        ));
-    }
-
-    if offsets.len() != parameters.num_pq_chunks() + 1 {
-        return Err(ANNError::message(
-            "Error: invalid offsets buffer input size.",
-        ));
-    }
-
-    if *cancellation_token {
-        return Err(ANNError::message(
-            "Error: Cancellation requested by caller.",
-        ));
-    }
-
-    // Convert train_data to f32
-    let train_data = train_data_slice
-        .iter()
-        .map(|x| (*x).into())
-        .collect::<Vec<f32>>();
-
-    // Calculate the chunk offsets, filling the caller-owned buffer.
-    let dim = NonZeroUsize::new(parameters.dim())
-        .ok_or_else(|| ANNError::message("dim must be non-zero"))?;
-    let chunk_offsets_view = ChunkOffsetsView::partition_into(dim, offsets).bridge_err()?;
-
-    let trainer = diskann_quantization::product::train::LightPQTrainingParameters::new(
-        parameters.num_centers(),
-        parameters.max_k_means_reps(),
-    );
-
-    let rng_builder = create_rnd_provider_from_seed(rand::distr::StandardUniform {}.sample(rng));
-    let basic_table = pool.install(|| -> Result<_, ANNError> {
-        // SAFETY: The pointer for `cancellation_token` is valid for this local lifetime,
-        // and we do not otherwise access `cancellation_token`.
-        //
-        // The particular semantics of `cancellation_token` make it useless for cancellation
-        // in a pure Rust implementation, but the other side of the reference is held by
-        // C++, which has no qualms about multiple mutators.
-        //
-        // Since this occupies only a single byte - the fallout of mixing non-atomic (C++)
-        // and atomic (Rust) accesses should be minimal on x86 and Arm.
-        //
-        // If this type were more than 1 byte, however, we would have concerns about the
-        // non-atomic side technically being allowed to tear writes.
-        let atomic_bool: &AtomicBool = unsafe { AtomicBool::from_ptr(cancellation_token) };
-        let cancelation = diskann_quantization::cancel::AtomicCancelation::new(atomic_bool);
-
-        let table = trainer
-            .train(
-                rowmajor::Ref::try_from_data(
-                    train_data.as_slice(),
-                    parameters.num_train(),
-                    parameters.dim(),
-                )
-                .bridge_err()?,
-                chunk_offsets_view,
-                diskann_quantization::Parallelism::Rayon,
-                &rng_builder,
-                &cancelation,
-            )
-            .map_err(ANNError::new)?;
-
-        Ok(table)
-    })?;
-
-    full_pivot_data.copy_from_slice(basic_table.view_pivots().as_slice());
     Ok(())
 }
 
@@ -474,51 +389,6 @@ where
     Ok(())
 }
 
-/// Compute PQ codes for a batch of vectors using in-memory pivots.
-///
-/// Given vector data with dimensions from `parameters` and PQ pivots computed
-/// earlier, partition the coordinates into `num_pq_chunks` and find the closest
-/// pivot for each vector chunk. This API does not read or write storage.
-pub fn generate_pq_data_from_pivots_from_membuf_batch<T: VectorRepr + Sync>(
-    parameters: &GeneratePivotArguments,
-    vector_data: &[T],
-    pivot_data: &[f32],
-    offsets: &[usize],
-    pq_out: &mut [u8],
-    pool: RayonThreadPoolRef<'_>,
-) -> ANNResult<()> {
-    // Perform minimal error checking at this level, mainly on the sizes of `vector_data`
-    // and `pq_out`.
-    //
-    // More dimensionality checking is deferred to the table construction.
-    let num_train = parameters.num_train();
-    let num_pq_chunks = parameters.num_pq_chunks();
-    let dim = parameters.dim();
-
-    if vector_data.len() != num_train * dim {
-        return Err(ANNError::message(
-            "Error: Vector data length has the incorrect size!",
-        ));
-    }
-    if pq_out.len() != num_train * num_pq_chunks {
-        return Err(ANNError::message("Error: Invalid PQ buffer input size."));
-    }
-
-    let table = BasicTableView::new(
-        rowmajor::Ref::try_from_data(pivot_data, parameters.num_centers(), dim).bridge_err()?,
-        ChunkOffsetsView::new(offsets).bridge_err()?,
-    )
-    .map_err(|err| ANNError::message(diskann_quantization::error::format(&err)))?;
-
-    pq_out
-        .par_chunks_mut(num_pq_chunks)
-        .zip(vector_data.par_chunks(dim))
-        .try_for_each_in_pool(pool, |(pq_slice, vector)| {
-            let data = T::as_f32(vector).map_err(ANNError::new)?;
-            table.compress_into(&*data, pq_slice).map_err(ANNError::new)
-        })
-}
-
 #[cfg(test)]
 mod pq_test {
     use std::{
@@ -538,12 +408,12 @@ mod pq_test {
     use vfs::OverlayFS;
 
     use super::*;
-    #[cfg(not(coverage))]
-    use crate::{model::pq::debug, utils::ParallelIteratorInPool};
     use crate::{
-        model::{FixedChunkPQTable, pq::METADATA_SIZE},
+        model::pq::METADATA_SIZE,
         utils::{create_thread_pool_for_test, read_bin_from},
     };
+    #[cfg(not(coverage))]
+    use crate::{model::pq::debug, utils::ParallelIteratorInPool};
 
     /// Test helper: Gets all instances of a chunk from the training data for all records
     /// in the training data. Each vector in the training dataset is divided into chunks
@@ -641,38 +511,6 @@ mod pq_test {
         assert_eq!(*chunk_offsets.element(2, 0), 8);
         assert_eq!(chunk_offsets.nrows(), 3);
         assert_eq!(chunk_offsets.ncols(), 1);
-    }
-
-    #[rstest]
-    #[case(2)]
-    #[case(3)]
-    fn generate_pq_pivots_membuf_test(#[case] num_pq_chunks: usize) {
-        let num_train = 5;
-        let dim = 8;
-        let num_centers = 2;
-
-        let train_data: [f32; 40] = [
-            1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32, 2.0f32, 2.0f32,
-            2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.1f32, 2.1f32, 2.1f32, 2.1f32, 2.1f32, 2.1f32,
-            2.1f32, 2.1f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32,
-            100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32,
-        ];
-
-        let mut full_pivot_data: Vec<f32> = vec![0.0; num_centers * dim];
-        let mut offsets: Vec<usize> = vec![0; num_pq_chunks + 1];
-        let pool = create_thread_pool_for_test();
-        let result = generate_pq_pivots_from_membuf(
-            &GeneratePivotArguments::new(num_train, dim, num_centers, num_pq_chunks, 5).unwrap(),
-            &train_data, // train_data
-            &mut offsets,
-            &mut full_pivot_data,
-            &mut crate::utils::create_rnd_in_tests(),
-            &mut (false),
-            pool.as_ref(),
-        );
-
-        assert!(result.is_ok());
-        assert_eq!(full_pivot_data.len(), 16);
     }
 
     #[rstest]
@@ -838,55 +676,6 @@ mod pq_test {
         storage_provider.delete(data_file).unwrap();
         storage_provider.delete(pq_pivots_path).unwrap();
         storage_provider.delete(pq_compressed_vectors_path).unwrap();
-    }
-
-    #[rstest]
-    #[case(2)]
-    #[case(3)]
-    fn generate_pq_data_from_pivots_membuf_test(#[case] num_pq_chunks: usize) {
-        let num_train: usize = 5;
-        let dim: usize = 8;
-        let num_centers: usize = 2;
-        let max_k_means_reps: usize = 5;
-
-        let train_data: Vec<f32> = vec![
-            1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32, 2.0f32, 2.0f32,
-            2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.1f32, 2.1f32, 2.1f32, 2.1f32, 2.1f32, 2.1f32,
-            2.1f32, 2.1f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32, 2.2f32,
-            100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32,
-        ];
-
-        let mut offsets: Vec<usize> = vec![usize::MAX; num_pq_chunks + 1];
-        let mut pivot_data: Vec<f32> = vec![f32::MAX; num_centers * dim];
-        let pool = create_thread_pool_for_test();
-        generate_pq_pivots_from_membuf(
-            &GeneratePivotArguments::new(
-                num_train,
-                dim,
-                num_centers,
-                num_pq_chunks,
-                max_k_means_reps,
-            )
-            .unwrap(),
-            &train_data,
-            &mut offsets,
-            &mut pivot_data,
-            &mut crate::utils::create_rnd_in_tests(),
-            &mut (false),
-            pool.as_ref(),
-        )
-        .unwrap();
-
-        let table = FixedChunkPQTable::new(dim, pivot_data.into(), offsets.into()).unwrap();
-        let mut pq: Vec<u8> = vec![0; num_pq_chunks];
-        for i in 0..num_train {
-            table
-                .compress_into(&train_data[dim * i..dim * (i + 1)], &mut pq)
-                .unwrap();
-        }
-
-        assert!(!table.get_chunk_offsets().contains(&usize::MAX));
-        assert!(!table.get_pq_table().contains(&f32::MAX));
     }
 
     #[cfg(not(coverage))]
@@ -1099,35 +888,20 @@ mod pq_test {
                 .collect(),
         };
 
-        // Generate pivot data
-        let mut full_pivot_data: Vec<f32> = vec![0.0; NUM_PQ_CENTROIDS * dim];
-        let mut offsets: Vec<usize> = vec![0; num_pq_chunks + 1];
+        // Train PQ table and compress
         let pool = create_thread_pool_for_test();
-        let result = generate_pq_pivots_from_membuf(
-            &GeneratePivotArguments::new(
-                npts,
-                dim,
-                NUM_PQ_CENTROIDS,
-                num_pq_chunks,
-                crate::model::pq::pq_construction::NUM_KMEANS_REPS_PQ,
-            )
-            .unwrap(),
-            &full_data_vector,
-            &mut offsets,
-            &mut full_pivot_data,
+        let table = train_pq(
+            rowmajor::Ref::try_from_data(&full_data_vector, npts, dim).unwrap(),
+            num_pq_chunks,
             &mut crate::utils::create_rnd_in_tests(),
-            &mut (false),
             pool.as_ref(),
-        );
-        assert!(result.is_ok());
+        )
+        .unwrap();
 
-        let table = FixedChunkPQTable::new(dim, full_pivot_data.into(), offsets.into()).unwrap();
-        let mut membuf_pq_data: Vec<u8> = vec![0; num_pq_chunks];
+        let mut pq_code: Vec<u8> = vec![0; num_pq_chunks];
         for i in 0..npts {
-            let result = table.compress_into(
-                &full_data_vector[(dim * i)..(dim * (i + 1))],
-                &mut membuf_pq_data,
-            );
+            let result =
+                table.compress_into(&full_data_vector[(dim * i)..(dim * (i + 1))], &mut pq_code);
             assert!(result.is_ok());
         }
     }
@@ -1245,31 +1019,16 @@ mod pq_test {
             )
             .unwrap();
 
-        // Generate pivot data
-        let mut full_pivot_data: Vec<f32> = vec![0.0; NUM_PQ_CENTROIDS * train_dim];
-        let mut offsets: Vec<usize> = vec![0; num_pq_chunks + 1];
-        let pivot_args = GeneratePivotArguments::new(
-            train_size,
-            train_dim,
-            NUM_PQ_CENTROIDS,
-            num_pq_chunks,
-            crate::model::pq::pq_construction::NUM_KMEANS_REPS_PQ,
-        )
-        .unwrap();
+        // Train PQ table in memory
         let pool = create_thread_pool_for_test();
-
-        generate_pq_pivots_from_membuf(
-            &pivot_args,
-            &train_data_vector,
-            &mut offsets,
-            &mut full_pivot_data,
+        let fixed_chunk_pq_table = train_pq(
+            rowmajor::Ref::try_from_data(&train_data_vector, train_size, train_dim).unwrap(),
+            num_pq_chunks,
             &mut crate::utils::create_rnd_in_tests(),
-            &mut (false),
             pool.as_ref(),
         )
         .unwrap();
 
-        // use membuf function to generate pq data
         let (mut full_data_vector, train_size, train_dim) = pq_storage
             .get_random_train_data_slice::<f32, VirtualStorageProvider<OverlayFS>>(
                 1.0,
@@ -1278,30 +1037,15 @@ mod pq_test {
             )
             .unwrap();
 
-        // Update the pivot arguments with the full number of dataset elements.
-        let pivot_args = GeneratePivotArguments::new(
-            train_size,
-            pivot_args.dim(),
-            pivot_args.num_centers(),
-            pivot_args.num_pq_chunks(),
-            pivot_args.max_k_means_reps(),
-        )
-        .unwrap();
-
-        let pool = create_thread_pool_for_test();
         let mut pq_data: Vec<u8> = vec![0; num_pq_chunks * train_size];
-        generate_pq_data_from_pivots_from_membuf_batch(
-            &pivot_args,
-            &full_data_vector,
-            &full_pivot_data,
-            &offsets,
-            &mut pq_data,
-            pool.as_ref(),
-        )
-        .unwrap();
-
-        let fixed_chunk_pq_table =
-            FixedChunkPQTable::new(train_dim, full_pivot_data.into(), offsets.into()).unwrap();
+        pq_data
+            .par_chunks_mut(num_pq_chunks)
+            .zip(full_data_vector.par_chunks(train_dim))
+            .for_each_in_pool(pool.as_ref(), |(pq_slice, vector)| {
+                fixed_chunk_pq_table
+                    .compress_into(vector, pq_slice)
+                    .unwrap();
+            });
 
         // Hook into here to test pairwise distances.
         let pairs = [(0, 1), (1, 0), (10, 10), (23, 42)];
