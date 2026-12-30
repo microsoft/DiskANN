@@ -6,8 +6,8 @@
 //! MaxSim for packed MinMax A and tiled MinMax B.
 //!
 //! B tiles are decoded once and reused across A panels. Compensation precedes
-//! reduction because coefficients differ per B vector. Codes are zero-padded to PACK;
-//! compensation and accumulator limits use logical K.
+//! reduction because coefficients differ per B vector. Only the query needs padding.
+//! The dot kernel completes a partial document pack without reading the next row.
 //!
 //! Outputs are unnegated maximum inner products. NaN candidates are ignored;
 //! empty B or all-NaN comparisons leave negative infinity.
@@ -18,42 +18,24 @@ use std::{
 };
 
 use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
-use diskann_wide::{
-    Const, SIMDCast, SIMDDotProduct, SIMDMinMax, SIMDReinterpret, SIMDVector, SupportedLaneCount,
-    arch::{Architecture, Scalar, Target},
-};
+use diskann_wide::{Const, SIMDCast, SIMDMinMax, SIMDVector, SupportedLaneCount, arch::Scalar};
 
 use crate::{
     bits::{Representation, Unsigned},
+    integer::{Epilogue, Gemm},
     matrix_kernels::{
-        Cache, blocking,
-        blocks::{packed, unpacked},
-        bounds, driver,
-        num::{Bytes, DimK, Elements},
-        ptr::Slice,
+        Cache, blocking, driver,
+        gemm::{self, Padded, Panel, Scratch},
+        num::{Bytes, Elements},
+        unsigned::{UnpackedCode, UnsignedDot, max_k, store_packs},
         util::LoadStore,
     },
     minmax::{Coefficients, DataRef, MinMaxMeta},
     multi_vector::{BlockTransposed, MatRef, Overflow},
 };
 
-diskann_wide::alias!(i8x32<W> = i8x32);
-diskann_wide::alias!(i8x64<W> = i8x64);
-diskann_wide::alias!(i16x16<W> = i16x16);
-diskann_wide::alias!(i16x32<W> = i16x32);
 diskann_wide::alias!(i32x16<W> = i32x16);
 diskann_wide::alias!(i32x8<W> = i32x8);
-diskann_wide::alias!(u8x32<W> = u8x32);
-diskann_wide::alias!(u8x64<W> = u8x64);
-diskann_wide::alias!(u32x4<W> = u32x4);
-diskann_wide::alias!(u32x8<W> = u32x8);
-diskann_wide::alias!(u32x16<W> = u32x16);
-
-// Signed backends determine the shared accumulation limit.
-pub(crate) const fn max_k(a_bits: usize, b_bits: usize) -> usize {
-    assert!(a_bits > 0 && a_bits <= 8 && b_bits > 0 && b_bits <= 8);
-    (i32::MAX as usize) / (((1 << a_bits) - 1) * ((1 << b_bits) - 1))
-}
 
 #[derive(Debug)]
 pub(crate) struct PackedA<T: Copy, const MR: usize, const PACK: usize> {
@@ -90,20 +72,31 @@ where
             };
             panels
         ];
+        // Reuse one row across all panels. Keep short queries on the
+        // stack. The packed matrix bounds the size of a longer row.
+        // Keep the last pack zero-padded. Decode only the logical K fields.
+        let len = if panels == 0 { 0 } else { codes.padded_ncols() };
+        let mut local = [T::default(); 256];
+        let mut heap;
+        let decoded = if let Some(row) = local.get_mut(..len) {
+            row
+        } else {
+            heap = vec![T::default(); len];
+            &mut heap[..]
+        };
         for (i, row) in a.rows().enumerate() {
             let m = row.meta();
             let coefficients = &mut meta[i / MR];
             coefficients.a[i % MR] = m.a;
             coefficients.b[i % MR] = m.b;
             coefficients.n[i % MR] = m.n;
-            let v = row.vector();
-            let mut dst = codes
-                .get_row_mut(i)
-                .expect("A and its packing have equal row counts");
-            for j in 0..k {
-                // SAFETY: MinMaxMeta exposes exactly k codes for every row.
-                dst.set(j, T::from(unsafe { v.get_unchecked(j) } as u8));
+            if k == 0 {
+                continue;
             }
+            row.vector()
+                .decode_into(&mut decoded[..k], T::from)
+                .expect("query scratch covers logical K");
+            store_packs(&mut codes, i, decoded);
         }
         Ok(Self {
             codes,
@@ -112,50 +105,18 @@ where
         })
     }
 
-    fn as_view(&self) -> Option<AView<'_, T, MR, PACK>> {
-        Some(AView {
-            codes: packed::View::from_block_transposed(self.codes.as_view())?,
-            meta: &self.meta,
-            k: DimK::new(NonZeroUsize::new(self.codes.ncols())?),
-        })
+    pub(crate) fn nrows(&self) -> usize {
+        self.codes.nrows()
+    }
+
+    pub(crate) fn dim(&self) -> usize {
+        self.codes.ncols()
     }
 
     fn panel_bytes(&self) -> Bytes {
         let codes = Elements::<T>::new(MR * self.codes.padded_ncols()).bytes();
         Bytes::new(codes.value() + size_of::<Coefficients<[f32; MR]>>())
     }
-}
-
-#[derive(Clone, Copy)]
-struct AView<'a, T, const MR: usize, const PACK: usize> {
-    codes: packed::View<'a, T, MR, PACK>,
-    meta: &'a [Coefficients<[f32; MR]>],
-    k: DimK,
-}
-
-impl<T: Copy, const MR: usize, const PACK: usize> AView<'_, T, MR, PACK> {
-    #[inline]
-    fn visit_panels(&self, mut visitor: impl FnMut(APanel<'_, T, MR, PACK>, usize)) {
-        // SAFETY: PackedA constructs codes and coefficients with the same panel count and K.
-        unsafe {
-            self.codes.visit_panels(self.k, |codes, i| {
-                let i = i.value();
-                visitor(
-                    APanel {
-                        codes,
-                        meta: &self.meta[i],
-                    },
-                    i,
-                );
-            });
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct APanel<'a, T, const MR: usize, const PACK: usize> {
-    codes: packed::Panel<'a, T, MR, PACK>,
-    meta: &'a Coefficients<[f32; MR]>,
 }
 
 //--------//
@@ -171,7 +132,7 @@ pub(crate) struct Driver<
     const PACK: usize,
 > {
     arch: W,
-    a: AView<'a, W::AElem, MR, PACK>,
+    a: &'a PackedA<W::AElem, MR, PACK>,
     b: rowmajor::Ref<'a, u8>,
     decode_tile: DecodeTileFn<W::BElem>,
     c: &'a mut [f32],
@@ -186,13 +147,8 @@ impl<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: u
     /// Panics if K exceeds the accumulator limit for these bit widths or the
     /// canonical document storage size overflows.
     /// Valid integer dot products may still round when converted to f32.
-    ///
-    /// # Safety
-    ///
-    /// A must have nonzero row count and dimension, B must have the same dimension,
-    /// and C must have exactly A's logical row count.
     #[expect(clippy::expect_used)]
-    pub(crate) unsafe fn new<const B_BITS: usize>(
+    pub(crate) fn new<const B_BITS: usize>(
         arch: W,
         a: &'a PackedA<W::AElem, MR, PACK>,
         b: MatRef<'a, MinMaxMeta<B_BITS>>,
@@ -209,8 +165,7 @@ impl<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: u
                 "B bit width exceeds the backend's supported range"
             )
         };
-        let dim = a.codes.ncols();
-        bounds::check_eq!(bounds::Bound::new(b.repr().intrinsic_dim()), dim);
+        debug_assert_eq!(b.repr().intrinsic_dim(), a.dim());
         Self::from_canonical(
             arch,
             a,
@@ -225,7 +180,6 @@ impl<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: u
 
     // Keep common initialization out of the bit-width-specific constructors.
     #[inline(never)]
-    #[expect(clippy::expect_used)]
     fn from_canonical(
         arch: W,
         a: &'a PackedA<W::AElem, MR, PACK>,
@@ -235,12 +189,9 @@ impl<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: u
         b_bits: usize,
         decode_tile: DecodeTileFn<W::BElem>,
     ) -> Self {
-        let rows = a.codes.nrows();
-        let a_bytes = a.panel_bytes();
+        let dim = a.dim();
         let a_bits = a.a_bits;
-        let a = a.as_view().expect("A and K must be nonempty");
-        let dim = a.k.value().get();
-        bounds::check_eq!(bounds::Bound::new(c.len()), rows);
+        debug_assert_eq!(a.nrows(), c.len());
         let max = max_k(a_bits, b_bits);
         assert!(
             dim <= max,
@@ -248,8 +199,8 @@ impl<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: u
         );
         let b_rows_per_tile = blocking::PackedUnpacked::new(
             cache,
-            a_bytes,
-            BScratch::<W::BElem>::row_bytes::<PACK>(a.k),
+            a.panel_bytes(),
+            BScratch::<W::BElem>::row_bytes(dim),
             NR,
         )
         .b_cols_in_l1;
@@ -268,7 +219,6 @@ impl<W, const MR: usize, const NR: usize, const PACK: usize> driver::Drive
     for Driver<'_, W, MR, NR, PACK>
 where
     W: ExtraWide<MR, PACK> + LoadStore<f32, MR>,
-    for<'a> PanelKernel<'a, W, MR, NR, PACK>: driver::PanelKernel,
 {
     fn drive(&mut self) {
         self.arch.run(
@@ -276,33 +226,29 @@ where
             || {
                 self.c.fill(f32::NEG_INFINITY);
                 let mut scratch = BScratch::<W::BElem>::default();
-                let mut start = 0;
-                while let Some(remaining) = NonZeroUsize::new(self.b.nrows() - start) {
-                    let count = remaining.min(self.b_rows_per_tile);
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "count is bounded by the remaining rows"
-                    )]
-                    let source = self
-                        .b
-                        .subview(start..start + count.get())
-                        .expect("B tile in bounds");
-                    let b = scratch.prepare::<PACK>(source, self.a.k, self.decode_tile);
-                    self.a.visit_panels(
-                        #[inline(always)]
-                        |a, panel| {
-                            let row = panel * MR;
-                            let end = (row + MR).min(self.c.len());
-                            let c = self.arch.load(&self.c[row..end]);
-                            // SAFETY: A and B share K by the driver contract.
-                            let kernel =
-                                unsafe { PanelKernel::<W, MR, NR, PACK>::new(self.arch, a, b, c) };
-                            // Reapply target features at the panel kernel boundary.
-                            let c = self.arch.run(kernel);
-                            self.arch.store(c, &mut self.c[row..end]);
-                        },
-                    );
-                    start += count.get();
+                let packs = self.a.codes.padded_ncols() / PACK;
+                let panels = gemm::groups(&self.a.codes).chunks_exact(packs);
+                for docs in self.b.window_iter(self.b_rows_per_tile) {
+                    let tile = scratch.prepare(docs, self.a.dim(), self.decode_tile);
+                    // Decode once per document tile. The last query panel
+                    // has full packs but only the live lanes have outputs.
+                    for ((codes, query), dst) in
+                        panels.clone().zip(&self.a.meta).zip(self.c.chunks_mut(MR))
+                    {
+                        let mut maximum = Maximum::<MR, PACK> {
+                            query,
+                            docs: tile.meta,
+                            dim: tile.codes.ncols(),
+                            scores: self.arch.load(dst),
+                        };
+                        Gemm::<_, Panel<_, NR>>::from_panel(
+                            Padded::<W, W::Kernel, MR, PACK>(codes),
+                            tile.codes.as_view(),
+                            dst.len(),
+                        )
+                        .run(self.arch, &mut maximum);
+                        self.arch.store(maximum.scores, dst);
+                    }
                 }
             },
         );
@@ -310,15 +256,17 @@ where
 }
 
 #[derive(Default)]
-struct BScratch<T> {
-    codes: Vec<T>,
-    meta: Vec<Coefficients<f32>>,
+struct BScratch<T: Copy + Default> {
+    codes: Scratch<T, 128>,
+    meta: Scratch<Coefficients<f32>, 16>,
+    // Defer initialization of the larger inline tile. A single short
+    // document must not clear two KiB of unused word storage.
+    tile: Option<[T; 1024]>,
 }
 
-// Only decoding is specialized by bit width; allocation, padding, and tile views are shared.
+// Only decoding is specialized by bit width; allocation and tile views are shared.
 type DecodeTileFn<T> = fn(
     source: rowmajor::Ref<'_, u8>,
-    k: DimK,
     codes: rowmajor::Mut<'_, T>,
     coefficients: &mut [Coefficients<f32>],
 );
@@ -332,22 +280,17 @@ type DecodeTileFn<T> = fn(
 )]
 fn decode_tile<const B_BITS: usize, T: UnpackedCode>(
     source: rowmajor::Ref<'_, u8>,
-    k: DimK,
     mut codes: rowmajor::Mut<'_, T>,
     coefficients: &mut [Coefficients<f32>],
 ) where
     Unsigned: Representation<B_BITS>,
 {
-    let dim = k.value().get();
+    let dim = codes.ncols();
     assert_eq!(source.nrows(), codes.nrows(), "one output row per document");
     assert_eq!(
         source.nrows(),
         coefficients.len(),
         "one coefficient record per document"
-    );
-    assert!(
-        dim <= codes.ncols(),
-        "tile rows must hold the logical dimension"
     );
 
     for ((bytes, dst), meta) in source.rows().zip(codes.rows_mut()).zip(coefficients) {
@@ -355,314 +298,101 @@ fn decode_tile<const B_BITS: usize, T: UnpackedCode>(
             DataRef::<B_BITS>::from_canonical_front(bytes, dim).expect("canonical document row");
         *meta = row.meta().into();
         row.vector()
-            .decode_into(&mut dst[..dim], T::from_code)
+            .decode_into(dst, T::from_code)
             .expect("B output must match the logical code count");
     }
 }
 
-/// Codes and coefficients share row order; code rows are zero-padded to PACK.
-#[derive(Clone, Copy)]
-struct BTile<'a, T, const PACK: usize> {
-    codes: unpacked::View<'a, T>,
+/// Each code row has logical K coordinates and one coefficient record.
+struct BTile<'a, T> {
+    codes: rowmajor::Mut<'a, T>,
     meta: &'a [Coefficients<f32>],
-    k: DimK,
-    physical_k: DimK,
-}
-
-impl<T: Copy, const PACK: usize> BTile<'_, T, PACK> {
-    /// # Safety
-    ///
-    /// `codes` must be the NR-row panel of this tile starting at `start`.
-    #[inline(always)]
-    unsafe fn bind_panel<'a, const NR: usize>(
-        &'a self,
-        codes: unpacked::Panel<'a, T, NR>,
-        start: usize,
-    ) -> BPanel<'a, T, NR, PACK> {
-        // SAFETY: Preparation gives each code row one coefficient record in the same order.
-        let meta = unsafe {
-            &*self
-                .meta
-                .as_ptr()
-                .add(start)
-                .cast::<[Coefficients<f32>; NR]>()
-        };
-        BPanel {
-            codes,
-            meta,
-            k: self.k,
-            physical_k: self.physical_k,
-        }
-    }
-}
-
-struct BPanel<'a, T, const NR: usize, const PACK: usize> {
-    codes: unpacked::Panel<'a, T, NR>,
-    meta: &'a [Coefficients<f32>; NR],
-    k: DimK,
-    physical_k: DimK,
-}
-
-#[inline]
-#[expect(clippy::expect_used)]
-fn padded_k<const PACK: usize>(k: DimK) -> DimK {
-    DimK::new(
-        NonZeroUsize::new(k.value().get().next_multiple_of(PACK))
-            .expect("padding a positive dimension remains positive"),
-    )
 }
 
 impl<T: Copy + Default> BScratch<T> {
-    /// Prepare a nonempty tile. The decoder writes logical columns; padding bypasses it.
+    /// Reuse storage for the decoded rows across all query panels.
     ///
     /// # Panics
     ///
-    /// Panics if the source tile is empty or its output storage size overflows.
+    /// Panics if the decoded tile exceeds the address space.
     #[expect(clippy::expect_used)]
-    fn prepare<const PACK: usize>(
+    fn prepare(
         &mut self,
         source: rowmajor::Ref<'_, u8>,
-        k: DimK,
-        decode: impl FnOnce(rowmajor::Ref<'_, u8>, DimK, rowmajor::Mut<'_, T>, &mut [Coefficients<f32>]),
-    ) -> BTile<'_, T, PACK> {
-        let count = NonZeroUsize::new(source.nrows()).expect("B tile must be nonempty");
-        let dim = k.value().get();
-        let physical_k = padded_k::<PACK>(k);
-        let stride = physical_k.value().get();
-        self.codes.resize(count.get() * stride, T::default());
-        self.meta.resize(count.get(), Coefficients::default());
-        let mut codes = rowmajor::Mut::try_from_data(&mut self.codes, count.get(), stride)
+        stride: usize,
+        decode: DecodeTileFn<T>,
+    ) -> BTile<'_, T> {
+        let count = source.nrows();
+        let len = rowmajor::Layout::<T>::new(count, stride)
+            .expect("the document tile fits the cache budget")
+            .num_elements();
+        let storage = if len > self.codes.inline_capacity() && len <= 1024 {
+            &mut self.tile.get_or_insert_with(|| [T::default(); 1024])[..len]
+        } else {
+            self.codes.resize(len)
+        };
+        let meta = self.meta.resize(count);
+        let mut codes = rowmajor::Mut::try_from_data(storage, count, stride)
             .expect("resized tile storage matches its shape");
-        // Empty per-row fills can still lower to memset calls.
-        if dim < stride {
-            for dst in codes.rows_mut() {
-                dst[dim..].fill(T::default());
-            }
-        }
-        decode(source, k, codes, &mut self.meta);
-        BTile {
-            // SAFETY: The buffers contain count rows, each with stride initialized codes.
-            codes: unsafe { unpacked::View::new(Slice::new(&self.codes), count, physical_k) },
-            meta: &self.meta,
-            k,
-            physical_k,
-        }
+        decode(source, codes.as_view_mut(), meta);
+        BTile { codes, meta }
     }
 
-    fn row_bytes<const PACK: usize>(k: DimK) -> Bytes {
-        let codes = Elements::<T>::new(padded_k::<PACK>(k).value().get()).bytes();
+    fn row_bytes(dim: usize) -> Bytes {
+        let codes = Elements::<T>::new(dim).bytes();
         Bytes::new(codes.value() + size_of::<Coefficients<f32>>())
     }
 }
 
-//-------------//
-// PanelKernel //
-//-------------//
-
-struct PanelKernel<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: usize>
-{
-    arch: W,
-    a: APanel<'a, W::AElem, MR, PACK>,
-    b: BTile<'a, W::BElem, PACK>,
-    c: [f32; MR],
+/// A document's scale and offset can change the winner. Compensate each
+/// dot product before comparing it with the maximum for this query lane.
+struct Maximum<'a, const MR: usize, const PACK: usize> {
+    query: &'a Coefficients<[f32; MR]>,
+    docs: &'a [Coefficients<f32>],
+    dim: usize,
+    scores: [f32; MR],
 }
 
-impl<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: usize>
-    PanelKernel<'a, W, MR, NR, PACK>
+impl<W: ExtraWide<MR, PACK>, const MR: usize, const PACK: usize> Epilogue<W, W::Acc>
+    for Maximum<'_, MR, PACK>
 {
-    /// # Safety
-    ///
-    /// A's logical dimension must equal B's.
-    unsafe fn new(
+    #[inline(always)]
+    #[expect(clippy::expect_used)]
+    fn apply<const R: usize, const P: usize>(
+        &mut self,
         arch: W,
-        a: APanel<'a, W::AElem, MR, PACK>,
-        b: BTile<'a, W::BElem, PACK>,
-        c: [f32; MR],
-    ) -> Self {
-        bounds::check_eq!(a.codes.k(), b.k);
-        Self { arch, a, b, c }
-    }
-}
-
-impl<W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: usize, const N: usize>
-    unpacked::PanelVisitor<W::BElem, N> for &mut PanelKernel<'_, W, MR, NR, PACK>
-{
-    #[inline(always)]
-    fn visit(&mut self, codes: unpacked::Panel<'_, W::BElem, N>, start: unpacked::BandIndex) {
-        let this = &mut **self;
-        // SAFETY: Both full and trailing panels come from this kernel's B tile.
-        let b = unsafe { this.b.bind_panel(codes, start.value()) };
-        let mut kernel = MicroKernel {
-            arch: this.arch,
-            a: this.a,
-            b,
-            c: &mut this.c,
+        row: usize,
+        _: usize,
+        _: usize,
+        products: [[W::Acc; P]; R],
+    ) {
+        const { assert!(P == 1, "one query panel per reduction") };
+        let docs = self.docs[row..]
+            .first_chunk::<R>()
+            .expect("one coefficient per document");
+        let query = Coefficients {
+            a: &self.query.a,
+            b: &self.query.b,
+            n: &self.query.n,
         };
-        driver::MicroKernel::micro_kernel(&mut kernel);
+        arch.max_into(
+            products.map(|v| v[0]),
+            query,
+            docs,
+            self.dim,
+            &mut self.scores,
+        );
     }
 }
 
-impl<W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: usize>
-    Target<W, [f32; MR]> for PanelKernel<'_, W, MR, NR, PACK>
-where
-    Self: driver::PanelKernel,
-{
-    #[inline(always)]
-    fn run(mut self, _: W) -> [f32; MR] {
-        driver::PanelKernel::panel_kernel(&mut self);
-        self.c
-    }
-}
-
-macro_rules! panel_kernel {
-    ($nr:literal, [$($tail:literal),*]) => {
-        impl<W: ExtraWide<MR, PACK>, const MR: usize, const PACK: usize>
-            driver::PanelKernel for PanelKernel<'_, W, MR, $nr, PACK>
-        {
-            #[inline(always)]
-            fn panel_kernel(&mut self) {
-                let b = self.b;
-                let mut visitor = self;
-                // SAFETY: Preparation constructs B with physical_k elements per row.
-                let tail = unsafe {
-                    b.codes.visit_panels::<$nr>(b.physical_k, &mut *visitor)
-                };
-                if let Some(tail) = tail {
-                    $(
-                        if let Some(panel) = tail.try_as_panel::<$tail>() {
-                            unpacked::PanelVisitor::visit(&mut visitor, panel, tail.start());
-                            return;
-                        }
-                    )*
-                    unreachable!("all remainders below NR are handled");
-                }
-            }
-        }
-    };
-}
-
-panel_kernel!(2, [1]);
-panel_kernel!(4, [1, 2, 3]);
-panel_kernel!(8, [1, 2, 3, 4, 5, 6, 7]);
-
-//-------------//
-// MicroKernel //
-//-------------//
-
-struct MicroKernel<'a, W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: usize>
-{
-    arch: W,
-    a: APanel<'a, W::AElem, MR, PACK>,
-    b: BPanel<'a, W::BElem, NR, PACK>,
-    c: &'a mut [f32; MR],
-}
-
-/// # Safety
-///
-/// `a` must contain at least MR * PACK readable elements, and for every
-/// `j < NR`, `b.add(bstride * j)` must contain PACK readable elements.
-#[inline(always)]
-unsafe fn accumulate_pack<W, const MR: usize, const NR: usize, const PACK: usize>(
-    arch: W,
-    a: Slice<'_, W::AElem>,
-    b: Slice<'_, W::BElem>,
-    bstride: Elements<W::BElem>,
-    acc: &mut [W::Acc; NR],
-) where
-    W: ExtraWide<MR, PACK>,
-{
-    // SAFETY: The caller provides a full padded A pack.
-    let a = unsafe { arch.load_a(a) };
-    for (j, acc) in acc.iter_mut().enumerate() {
-        // SAFETY: The caller guarantees a full pack in every B column.
-        let b = unsafe { arch.splat(b.add(bstride * j)) };
-        *acc = arch.dot(*acc, a, b);
-    }
-}
-
-impl<W: ExtraWide<MR, PACK>, const MR: usize, const NR: usize, const PACK: usize>
-    driver::MicroKernel for MicroKernel<'_, W, MR, NR, PACK>
-{
-    #[inline(always)]
-    fn micro_kernel(&mut self) {
-        let physical_k = self.b.physical_k;
-        let k = self.b.k.value().get();
-        let mut acc = [self.arch.zero_acc(); NR];
-        let ap = self.a.codes.as_ptr();
-        let bp = self.b.codes.as_ptr();
-        let astride = self.a.codes.pack_stride();
-        let bstride = self.b.codes.stride(physical_k);
-
-        let packs = physical_k.value().get() / PACK;
-        for pack in 0..packs {
-            // SAFETY: A and every B row are zero-padded to a multiple of PACK.
-            unsafe {
-                accumulate_pack::<W, MR, NR, PACK>(
-                    self.arch,
-                    ap.add(astride * pack),
-                    bp.add(Elements::new(pack * PACK)),
-                    bstride,
-                    &mut acc,
-                );
-            }
-        }
-        let a_meta = Coefficients {
-            a: &self.a.meta.a,
-            b: &self.a.meta.b,
-            n: &self.a.meta.n,
-        };
-        self.arch.max_into(acc, a_meta, self.b.meta, k, self.c);
-    }
-}
 //----------//
 // Backends //
 //----------//
 
-/// Convert an unsigned code to the backend's decoded storage type.
-pub(crate) trait UnpackedCode: Copy + Default {
-    fn from_code(code: u8) -> Self;
-}
-
-impl UnpackedCode for i8 {
-    fn from_code(code: u8) -> Self {
-        code as i8
-    }
-}
-
-impl UnpackedCode for i16 {
-    fn from_code(code: u8) -> Self {
-        i16::from(code)
-    }
-}
-
-impl UnpackedCode for u8 {
-    fn from_code(code: u8) -> Self {
-        code
-    }
-}
-
-/// Backends accept A codes in 0..=255; B is limited by `MAX_B_BITS`.
-pub(crate) trait ExtraWide<const MR: usize, const PACK: usize>: Architecture {
-    /// Largest unsigned B width valid for every A code.
-    const MAX_B_BITS: usize;
-
-    type AElem: Copy + Default + From<u8>;
-    type BElem: UnpackedCode;
-    type Wide: Copy;
-    type Splat: Copy;
-    type Acc: Copy;
-
-    /// # Safety
-    ///
-    /// `a` must contain at least MR * PACK initialized, readable elements.
-    unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide;
-
-    fn zero_acc(self) -> Self::Acc;
-
-    /// Accumulate MR dot products of PACK elements without mixing rows.
-    fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc;
-
-    /// Compensate with logical K and update maxima, ignoring NaNs.
+/// Compensate with logical K and update maxima, ignoring NaNs.
+pub(crate) trait ExtraWide<const MR: usize, const PACK: usize>:
+    UnsignedDot<MR, PACK>
+{
     fn max_into<const NR: usize>(
         self,
         acc: [Self::Acc; NR],
@@ -671,11 +401,6 @@ pub(crate) trait ExtraWide<const MR: usize, const PACK: usize>: Architecture {
         k: usize,
         scores: &mut [f32; MR],
     );
-
-    /// # Safety
-    ///
-    /// B must contain PACK readable elements, including any zero padding.
-    unsafe fn splat(self, b: Slice<'_, Self::BElem>) -> Self::Splat;
 }
 
 #[inline(always)]
@@ -714,158 +439,29 @@ fn compensated_max_into<I, F, const MR: usize, const NR: usize>(
     *scores = best.to_array();
 }
 
-/// # Safety
-///
-/// `b` must contain at least PACK initialized, readable elements.
-#[inline(always)]
-unsafe fn load_pack<T: Copy, const PACK: usize>(b: Slice<'_, T>) -> [T; PACK] {
-    bounds::check_ge!(b.len(), PACK);
-    // SAFETY: The caller provides a full pack; no array alignment is required.
-    unsafe { b.as_ptr().cast::<[T; PACK]>().read_unaligned() }
+// One reduction serves every packing that produces the same accumulator.
+macro_rules! reduction {
+    ($arch:ty, $mr:literal, $acc:ty, $reduce:ident) => {
+        impl<const PACK: usize> ExtraWide<$mr, PACK> for $arch
+        where
+            $arch: UnsignedDot<$mr, PACK, Acc = $acc>,
+        {
+            #[inline(always)]
+            fn max_into<const NR: usize>(
+                self,
+                acc: [Self::Acc; NR],
+                query: Coefficients<&[f32; $mr]>,
+                docs: &[Coefficients<f32>; NR],
+                k: usize,
+                scores: &mut [f32; $mr],
+            ) {
+                $reduce(self, acc, query, docs, k, scores);
+            }
+        }
+    };
 }
-
-/// # Safety
-///
-/// B must contain two readable elements.
-#[inline(always)]
-unsafe fn pack_i16_pair(b: Slice<'_, i16>) -> u32 {
-    // SAFETY: The caller provides two readable elements.
-    let [lo, hi] = unsafe { load_pack::<_, 2>(b) };
-    u32::from(lo as u16) | (u32::from(hi as u16) << 16)
-}
-
-impl ExtraWide<16, 4> for Scalar {
-    const MAX_B_BITS: usize = 7;
-
-    type AElem = u8;
-    type BElem = i8;
-    type Wide = u8x64<Scalar>;
-    type Splat = i8x64<Scalar>;
-    type Acc = i32x16<Scalar>;
-
-    #[inline(always)]
-    unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-        // SAFETY: The caller provides 64 initialized elements.
-        Self::Wide::from_array(self, unsafe { load_pack::<_, 64>(a) })
-    }
-
-    #[inline(always)]
-    fn zero_acc(self) -> Self::Acc {
-        SIMDVector::default(self)
-    }
-
-    #[inline(always)]
-    fn max_into<const NR: usize>(
-        self,
-        acc: [Self::Acc; NR],
-        query: Coefficients<&[f32; 16]>,
-        docs: &[Coefficients<f32>; NR],
-        k: usize,
-        scores: &mut [f32; 16],
-    ) {
-        compensated_max_into(self, acc, query, docs, k, scores);
-    }
-
-    #[inline(always)]
-    fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-        acc.dot_simd(a, b)
-    }
-
-    #[inline(always)]
-    unsafe fn splat(self, b: Slice<'_, i8>) -> Self::Splat {
-        // SAFETY: The caller provides four readable elements.
-        let values = unsafe { load_pack::<_, 4>(b) };
-        let quad = u32::from_le_bytes(values.map(|x| x as u8));
-        u32x16::<Scalar>::splat(self, quad).reinterpret_simd()
-    }
-}
-
-impl ExtraWide<16, 2> for Scalar {
-    const MAX_B_BITS: usize = 8;
-
-    type AElem = i16;
-    type BElem = i16;
-    type Wide = i16x32<Scalar>;
-    type Splat = Self::Wide;
-    type Acc = i32x16<Scalar>;
-
-    #[inline(always)]
-    unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-        // SAFETY: The caller provides 32 initialized elements.
-        Self::Wide::from_array(self, unsafe { load_pack::<_, 32>(a) })
-    }
-
-    #[inline(always)]
-    fn zero_acc(self) -> Self::Acc {
-        SIMDVector::default(self)
-    }
-
-    #[inline(always)]
-    fn max_into<const NR: usize>(
-        self,
-        acc: [Self::Acc; NR],
-        query: Coefficients<&[f32; 16]>,
-        docs: &[Coefficients<f32>; NR],
-        k: usize,
-        scores: &mut [f32; 16],
-    ) {
-        compensated_max_into(self, acc, query, docs, k, scores);
-    }
-
-    #[inline(always)]
-    fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-        acc.dot_simd(a, b)
-    }
-
-    #[inline(always)]
-    unsafe fn splat(self, b: Slice<'_, i16>) -> Self::Splat {
-        // SAFETY: Inherited from the caller.
-        u32x16::<Scalar>::splat(self, unsafe { pack_i16_pair(b) }).reinterpret_simd()
-    }
-}
-
-impl ExtraWide<8, 2> for Scalar {
-    const MAX_B_BITS: usize = 8;
-    type AElem = i16;
-    type BElem = i16;
-    type Wide = i16x16<Scalar>;
-    type Splat = Self::Wide;
-    type Acc = i32x8<Scalar>;
-
-    #[inline(always)]
-    unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-        // SAFETY: The caller provides 16 initialized elements.
-        Self::Wide::from_array(self, unsafe { load_pack::<_, 16>(a) })
-    }
-
-    #[inline(always)]
-    fn zero_acc(self) -> Self::Acc {
-        SIMDVector::default(self)
-    }
-
-    #[inline(always)]
-    fn max_into<const NR: usize>(
-        self,
-        acc: [Self::Acc; NR],
-        query: Coefficients<&[f32; 8]>,
-        docs: &[Coefficients<f32>; NR],
-        k: usize,
-        scores: &mut [f32; 8],
-    ) {
-        compensated_max_into(self, acc, query, docs, k, scores);
-    }
-
-    #[inline(always)]
-    fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-        acc.dot_simd(a, b)
-    }
-
-    #[inline(always)]
-    unsafe fn splat(self, b: Slice<'_, i16>) -> Self::Splat {
-        // SAFETY: The caller provides two readable elements.
-        u32x8::<Scalar>::splat(self, unsafe { pack_i16_pair(b) }).reinterpret_simd()
-    }
-}
+reduction!(Scalar, 16, i32x16<Scalar>, compensated_max_into);
+reduction!(Scalar, 8, i32x8<Scalar>, compensated_max_into);
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64 {
@@ -913,284 +509,9 @@ mod x86_64 {
         );
     }
 
-    impl ExtraWide<8, 4> for V3 {
-        const MAX_B_BITS: usize = 6;
-        type AElem = u8;
-        type BElem = i8;
-        type Wide = u8x32<V3>;
-        type Splat = i8x32<V3>;
-        type Acc = i32x8<V3>;
-
-        #[inline(always)]
-        unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-            // SAFETY: The caller provides 32 initialized elements.
-            Self::Wide::from_array(self, unsafe { load_pack::<_, 32>(a) })
-        }
-
-        #[inline(always)]
-        fn zero_acc(self) -> Self::Acc {
-            SIMDVector::default(self)
-        }
-
-        #[inline(always)]
-        fn max_into<const NR: usize>(
-            self,
-            acc: [Self::Acc; NR],
-            query: Coefficients<&[f32; 8]>,
-            docs: &[Coefficients<f32>; NR],
-            k: usize,
-            scores: &mut [f32; 8],
-        ) {
-            compensated_max_into(self, acc, query, docs, k, scores);
-        }
-
-        #[inline(always)]
-        fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-            // The largest pair is 2 * 255 * 63 = 32130, below i16 saturation.
-            acc.dot_simd(self.mm256_maddubs_epi16(a, b), i16x16::<V3>::splat(self, 1))
-        }
-        #[inline(always)]
-        unsafe fn splat(self, b: Slice<'_, i8>) -> Self::Splat {
-            // SAFETY: The caller provides four readable elements.
-            let values = unsafe { load_pack::<_, 4>(b) };
-            let quad = u32::from_le_bytes(values.map(|v| v as u8));
-            u32x8::<V3>::splat(self, quad).reinterpret_simd()
-        }
-    }
-
-    impl ExtraWide<8, 2> for V3 {
-        const MAX_B_BITS: usize = 8;
-        type AElem = i16;
-        type BElem = i16;
-        type Wide = i16x16<V3>;
-        type Splat = Self::Wide;
-        type Acc = i32x8<V3>;
-
-        #[inline(always)]
-        unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-            // SAFETY: The caller provides 16 initialized elements.
-            Self::Wide::from_array(self, unsafe { load_pack::<_, 16>(a) })
-        }
-
-        #[inline(always)]
-        fn zero_acc(self) -> Self::Acc {
-            SIMDVector::default(self)
-        }
-
-        #[inline(always)]
-        fn max_into<const NR: usize>(
-            self,
-            acc: [Self::Acc; NR],
-            query: Coefficients<&[f32; 8]>,
-            docs: &[Coefficients<f32>; NR],
-            k: usize,
-            scores: &mut [f32; 8],
-        ) {
-            compensated_max_into(self, acc, query, docs, k, scores);
-        }
-
-        #[inline(always)]
-        fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-            acc.dot_simd(a, b)
-        }
-
-        #[inline(always)]
-        unsafe fn splat(self, b: Slice<'_, i16>) -> Self::Splat {
-            // SAFETY: The caller provides two readable elements.
-            u32x8::<V3>::splat(self, unsafe { pack_i16_pair(b) }).reinterpret_simd()
-        }
-    }
-
-    impl ExtraWide<16, 4> for V3 {
-        const MAX_B_BITS: usize = 6;
-
-        type AElem = u8;
-        type BElem = i8;
-        type Wide = u8x64<V3>;
-        type Splat = i8x64<V3>;
-        type Acc = i32x16<V3>;
-
-        #[inline(always)]
-        unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-            // SAFETY: The caller provides 64 initialized elements.
-            Self::Wide::from_array(self, unsafe { load_pack::<_, 64>(a) })
-        }
-
-        #[inline(always)]
-        fn zero_acc(self) -> Self::Acc {
-            SIMDVector::default(self)
-        }
-
-        #[inline(always)]
-        fn max_into<const NR: usize>(
-            self,
-            acc: [Self::Acc; NR],
-            query: Coefficients<&[f32; 16]>,
-            docs: &[Coefficients<f32>; NR],
-            k: usize,
-            scores: &mut [f32; 16],
-        ) {
-            compensated_max_into_v3(self, acc, query, docs, k, scores);
-        }
-
-        #[inline(always)]
-        fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-            let a = a.split();
-            let b = b.split();
-            let acc = acc.split();
-            let ones = i16x16::<V3>::splat(self, 1);
-            // Each saturated i16 pair is at most 2 * 255 * 63 = 32130, so it is exact.
-            i32x16::<V3>::new(
-                acc.lo.dot_simd(self.mm256_maddubs_epi16(a.lo, b.lo), ones),
-                acc.hi.dot_simd(self.mm256_maddubs_epi16(a.hi, b.hi), ones),
-            )
-        }
-
-        #[inline(always)]
-        unsafe fn splat(self, b: Slice<'_, i8>) -> Self::Splat {
-            // SAFETY: The caller provides four readable elements.
-            let values = unsafe { load_pack::<_, 4>(b) };
-            let quad = u32::from_le_bytes(values.map(|x| x as u8));
-            let half: i8x32<V3> = u32x8::<V3>::splat(self, quad).reinterpret_simd();
-            i8x64::<V3>::new(half, half)
-        }
-    }
-
-    impl ExtraWide<16, 2> for V3 {
-        const MAX_B_BITS: usize = 8;
-
-        type AElem = i16;
-        type BElem = i16;
-        type Wide = i16x32<V3>;
-        type Splat = Self::Wide;
-        type Acc = i32x16<V3>;
-
-        #[inline(always)]
-        unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-            // SAFETY: The caller provides 32 initialized elements.
-            Self::Wide::from_array(self, unsafe { load_pack::<_, 32>(a) })
-        }
-
-        #[inline(always)]
-        fn zero_acc(self) -> Self::Acc {
-            SIMDVector::default(self)
-        }
-
-        #[inline(always)]
-        fn max_into<const NR: usize>(
-            self,
-            acc: [Self::Acc; NR],
-            query: Coefficients<&[f32; 16]>,
-            docs: &[Coefficients<f32>; NR],
-            k: usize,
-            scores: &mut [f32; 16],
-        ) {
-            compensated_max_into_v3(self, acc, query, docs, k, scores);
-        }
-
-        #[inline(always)]
-        fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-            acc.dot_simd(a, b)
-        }
-
-        #[inline(always)]
-        unsafe fn splat(self, b: Slice<'_, i16>) -> Self::Splat {
-            // SAFETY: Inherited from the caller.
-            let pair = unsafe { pack_i16_pair(b) };
-            let half: i16x16<V3> = u32x8::<V3>::splat(self, pair).reinterpret_simd();
-            i16x32::<V3>::new(half, half)
-        }
-    }
-
-    impl ExtraWide<16, 4> for V4 {
-        const MAX_B_BITS: usize = 7;
-
-        type AElem = u8;
-        type BElem = i8;
-        type Wide = u8x64<V4>;
-        type Splat = i8x64<V4>;
-        type Acc = i32x16<V4>;
-
-        #[inline(always)]
-        unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-            // SAFETY: The caller provides 64 initialized elements.
-            Self::Wide::from_array(self, unsafe { load_pack::<_, 64>(a) })
-        }
-
-        #[inline(always)]
-        fn zero_acc(self) -> Self::Acc {
-            SIMDVector::default(self)
-        }
-
-        #[inline(always)]
-        fn max_into<const NR: usize>(
-            self,
-            acc: [Self::Acc; NR],
-            query: Coefficients<&[f32; 16]>,
-            docs: &[Coefficients<f32>; NR],
-            k: usize,
-            scores: &mut [f32; 16],
-        ) {
-            compensated_max_into(self, acc, query, docs, k, scores);
-        }
-
-        #[inline(always)]
-        fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-            acc.dot_simd(a, b)
-        }
-
-        #[inline(always)]
-        unsafe fn splat(self, b: Slice<'_, i8>) -> Self::Splat {
-            // SAFETY: The caller provides four readable elements.
-            let values = unsafe { load_pack::<_, 4>(b) };
-            let quad = u32::from_le_bytes(values.map(|x| x as u8));
-            u32x16::<V4>::splat(self, quad).reinterpret_simd()
-        }
-    }
-
-    impl ExtraWide<16, 2> for V4 {
-        const MAX_B_BITS: usize = 8;
-
-        type AElem = i16;
-        type BElem = i16;
-        type Wide = i16x32<V4>;
-        type Splat = Self::Wide;
-        type Acc = i32x16<V4>;
-
-        #[inline(always)]
-        unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-            // SAFETY: The caller provides 32 initialized elements.
-            Self::Wide::from_array(self, unsafe { load_pack::<_, 32>(a) })
-        }
-
-        #[inline(always)]
-        fn zero_acc(self) -> Self::Acc {
-            SIMDVector::default(self)
-        }
-
-        #[inline(always)]
-        fn max_into<const NR: usize>(
-            self,
-            acc: [Self::Acc; NR],
-            query: Coefficients<&[f32; 16]>,
-            docs: &[Coefficients<f32>; NR],
-            k: usize,
-            scores: &mut [f32; 16],
-        ) {
-            compensated_max_into(self, acc, query, docs, k, scores);
-        }
-
-        #[inline(always)]
-        fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-            acc.dot_simd(a, b)
-        }
-
-        #[inline(always)]
-        unsafe fn splat(self, b: Slice<'_, i16>) -> Self::Splat {
-            // SAFETY: Inherited from the caller.
-            u32x16::<V4>::splat(self, unsafe { pack_i16_pair(b) }).reinterpret_simd()
-        }
-    }
+    reduction!(V3, 8, i32x8<V3>, compensated_max_into);
+    reduction!(V3, 16, i32x16<V3>, compensated_max_into_v3);
+    reduction!(V4, 16, i32x16<V4>, compensated_max_into);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1198,98 +519,11 @@ mod aarch64 {
     use super::*;
     use diskann_wide::arch::aarch64::Neon;
 
-    impl ExtraWide<8, 4> for Neon {
-        const MAX_B_BITS: usize = 8;
-        type AElem = u8;
-        type BElem = u8;
-        type Wide = u8x32<Neon>;
-        type Splat = Self::Wide;
-        type Acc = u32x8<Neon>;
+    diskann_wide::alias!(u32x8<W> = u32x8);
+    diskann_wide::alias!(u32x16<W> = u32x16);
 
-        #[inline(always)]
-        unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-            // SAFETY: The caller provides 32 initialized elements.
-            Self::Wide::from_array(self, unsafe { load_pack::<_, 32>(a) })
-        }
-
-        #[inline(always)]
-        fn zero_acc(self) -> Self::Acc {
-            SIMDVector::default(self)
-        }
-
-        #[inline(always)]
-        fn max_into<const NR: usize>(
-            self,
-            acc: [Self::Acc; NR],
-            query: Coefficients<&[f32; 8]>,
-            docs: &[Coefficients<f32>; NR],
-            k: usize,
-            scores: &mut [f32; 8],
-        ) {
-            compensated_max_into(self, acc, query, docs, k, scores);
-        }
-
-        #[inline(always)]
-        fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-            acc.dot_simd(a, b)
-        }
-
-        #[inline(always)]
-        unsafe fn splat(self, b: Slice<'_, u8>) -> Self::Splat {
-            // SAFETY: The caller provides four readable elements.
-            let values = unsafe { load_pack::<_, 4>(b) };
-            let quarter = u32x4::<Neon>::splat(self, u32::from_le_bytes(values)).reinterpret_simd();
-            u8x32::<Neon>::new(quarter, quarter)
-        }
-    }
-
-    impl ExtraWide<16, 4> for Neon {
-        const MAX_B_BITS: usize = 8;
-
-        type AElem = u8;
-        type BElem = u8;
-        type Wide = u8x64<Neon>;
-        type Splat = Self::Wide;
-        type Acc = u32x16<Neon>;
-
-        #[inline(always)]
-        unsafe fn load_a(self, a: Slice<'_, Self::AElem>) -> Self::Wide {
-            // SAFETY: The caller provides 64 initialized elements.
-            Self::Wide::from_array(self, unsafe { load_pack::<_, 64>(a) })
-        }
-
-        #[inline(always)]
-        fn zero_acc(self) -> Self::Acc {
-            SIMDVector::default(self)
-        }
-
-        #[inline(always)]
-        fn max_into<const NR: usize>(
-            self,
-            acc: [Self::Acc; NR],
-            query: Coefficients<&[f32; 16]>,
-            docs: &[Coefficients<f32>; NR],
-            k: usize,
-            scores: &mut [f32; 16],
-        ) {
-            compensated_max_into(self, acc, query, docs, k, scores);
-        }
-
-        #[inline(always)]
-        fn dot(self, acc: Self::Acc, a: Self::Wide, b: Self::Splat) -> Self::Acc {
-            acc.dot_simd(a, b)
-        }
-
-        #[inline(always)]
-        unsafe fn splat(self, b: Slice<'_, u8>) -> Self::Splat {
-            // SAFETY: The caller provides four readable elements.
-            let values = unsafe { load_pack::<_, 4>(b) };
-            let quad = u32::from_le_bytes(values);
-            let quarter = u32x4::<Neon>::splat(self, quad).reinterpret_simd();
-            let half = u8x32::<Neon>::new(quarter, quarter);
-            u8x64::<Neon>::new(half, half)
-        }
-    }
+    reduction!(Neon, 8, u32x8<Neon>, compensated_max_into);
+    reduction!(Neon, 16, u32x16<Neon>, compensated_max_into);
 }
 
 #[cfg(test)]
@@ -1302,23 +536,11 @@ mod tests {
     use crate::{
         bits::{Representation, Unsigned},
         distances,
-        matrix_kernels::maxsim::test::packed_x_unpacked_test_dims,
+        matrix_kernels::{gemm::PanelProduct, maxsim::test::packed_x_unpacked_test_dims},
         minmax::{DataRef, MinMaxCompensation, MinMaxIP},
         multi_vector::{Defaulted, Mat},
         test_util::Check,
     };
-
-    #[test]
-    fn i16_pair_preserves_lane_order_and_bits() {
-        for (values, expected) in [
-            ([1, 255], 0x00ff_0001),
-            ([255, 1], 0x0001_00ff),
-            ([-1, i16::MIN], 0x8000_ffff),
-        ] {
-            // SAFETY: values contains both initialized elements of the pair.
-            assert_eq!(unsafe { pack_i16_pair(Slice::new(&values)) }, expected);
-        }
-    }
 
     fn random_minmax_matrix<const BITS: usize>(
         rows: usize,
@@ -1411,13 +633,11 @@ mod tests {
     where
         W: ExtraWide<MR, PACK> + LoadStore<f32, MR>,
         Unsigned: Representation<B_BITS>,
-        for<'b> PanelKernel<'b, W, MR, NR, PACK>: driver::PanelKernel,
     {
         assert!(a.codes.nrows() > 0 && a.codes.ncols() > 0);
         assert_eq!(a.codes.nrows(), c.len());
         assert_eq!(a.codes.ncols(), b.repr().intrinsic_dim());
-        // SAFETY: Nonempty A/K, matching dimensions and output length were checked above.
-        unsafe { Driver::<W, MR, NR, PACK>::new(arch, a, b, c, Cache::detect()) }
+        Driver::<W, MR, NR, PACK>::new(arch, a, b, c, Cache::detect())
     }
 
     fn assert_driver_contract<
@@ -1431,7 +651,6 @@ mod tests {
     ) where
         W: ExtraWide<MR, PACK> + LoadStore<f32, MR>,
         Unsigned: Representation<B_BITS>,
-        for<'a> PanelKernel<'a, W, MR, NR, PACK>: driver::PanelKernel,
     {
         let mut rng = StdRng::seed_from_u64(0x63de91a0ba5c8742);
         for shape in packed_x_unpacked_test_dims(MR, NR) {
@@ -1503,6 +722,49 @@ mod tests {
     }
 
     #[test]
+    fn last_quad_and_document_tail_can_change_the_compensated_winner() {
+        use crate::{
+            minmax::build_minmax_max_sim,
+            multi_vector::{MaxSimIsa, QueryMatRef},
+        };
+
+        // The first 16 queries represent +1 in each coordinate. The last
+        // represents -1. Five dimensions leave nonzero offsets on a padded pack.
+        let mut a = constant_minmax_matrix::<8>(17, 5, 255, 1.0, -254.0);
+        a.get_row_mut(16).unwrap().set_meta(MinMaxCompensation {
+            dim: 5,
+            a: 1.0,
+            b: -256.0,
+            n: 5.0 * 255.0,
+            norm_squared: 0.0,
+        });
+
+        // The first eight documents represent [1; 5]. The last has smaller
+        // codes but represents [2, 2, 2, 2, 3]. Its dot product is 11 or -11.
+        let mut b = constant_minmax_matrix::<4>(9, 5, 15, 1.0, -14.0);
+        let mut tail = b.get_row_mut(8).unwrap();
+        for (i, code) in [1, 1, 1, 1, 2].into_iter().enumerate() {
+            tail.vector_mut().set(i, code).unwrap();
+        }
+        tail.set_meta(MinMaxCompensation {
+            dim: 5,
+            a: 1.0,
+            b: 1.0,
+            n: 6.0,
+            norm_squared: 0.0,
+        });
+        let mut expected = [-11.0; 17];
+        expected[16] = 5.0; // The negative query prefers -5 to -11.
+
+        for isa in [MaxSimIsa::Scalar, MaxSimIsa::Auto] {
+            let kernel = build_minmax_max_sim::<8, 4>(isa, QueryMatRef::from(a.as_view())).unwrap();
+            let mut scores = [f32::NAN; 17];
+            kernel.compute_max_sim(b.as_view(), &mut scores).unwrap();
+            assert_eq!(scores, expected, "{isa:?}");
+        }
+    }
+
+    #[test]
     fn decodes_documents_once_per_tile() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1510,14 +772,13 @@ mod tests {
 
         fn counting_decode<const B_BITS: usize>(
             source: rowmajor::Ref<'_, u8>,
-            k: DimK,
             codes: rowmajor::Mut<'_, i16>,
             coefficients: &mut [Coefficients<f32>],
         ) where
             Unsigned: Representation<B_BITS>,
         {
             CALLS.fetch_add(1, Ordering::Relaxed);
-            decode_tile::<B_BITS, _>(source, k, codes, coefficients);
+            decode_tile::<B_BITS, _>(source, codes, coefficients);
         }
 
         fn check<const B_BITS: usize>()
@@ -1579,7 +840,6 @@ mod tests {
     ) where
         W: ExtraWide<MR, PACK> + LoadStore<f32, MR>,
         Unsigned: Representation<B_BITS>,
-        for<'a> PanelKernel<'a, W, MR, NR, PACK>: driver::PanelKernel,
     {
         let a = constant_minmax_matrix::<8>(MR + 1, 3, 1, 1.0, 0.0);
         let mut b = constant_minmax_matrix::<B_BITS>(NR + 1, 3, (1 << B_BITS) - 1, 1.0, 0.0);
@@ -1682,7 +942,6 @@ mod tests {
         where
             W: ExtraWide<8, PACK> + LoadStore<f32, 8>,
             Unsigned: Representation<B_BITS>,
-            for<'a> PanelKernel<'a, W, 8, NR, PACK>: driver::PanelKernel,
         {
             assert_driver_contract::<W, B_BITS, 8, NR, PACK>(arch);
             assert_microkernel_nan_reduction::<W, 8, NR, PACK>(arch);
@@ -1709,50 +968,43 @@ mod tests {
             let packed = PackedA::<T, MR, PACK>::new(a.as_view()).unwrap();
             assert_eq!(packed.codes.nrows(), m);
             assert_eq!(packed.codes.ncols(), k);
-            assert!(packed.as_view().is_none());
+            assert!(packed.codes.as_slice().is_empty());
         }
         let mut rng = StdRng::seed_from_u64(0x0ae4b97f2c186d35);
-        let a = random_minmax_matrix::<A_BITS>(MR + 1, 5, &mut rng);
-        let packed = PackedA::<T, MR, PACK>::new(a.as_view()).unwrap();
-        let padded_cols = 5usize.div_ceil(PACK) * PACK;
-        assert_eq!(packed.codes.nrows(), MR + 1);
-        assert_eq!(packed.codes.ncols(), 5);
-        assert_eq!(packed.codes.padded_nrows(), 2 * MR);
-        assert_eq!(packed.codes.padded_ncols(), padded_cols);
-        for row in 0..2 * MR {
-            for col in 0..padded_cols {
-                let index = (row / MR) * MR * padded_cols
-                    + (col / PACK) * MR * PACK
-                    + (row % MR) * PACK
-                    + col % PACK;
-                let expected = if row <= MR && col < 5 {
-                    T::from(a.get_row(row).unwrap().vector().get(col).unwrap() as u8)
-                } else {
-                    T::default()
-                };
-                assert_eq!(packed.codes.as_slice()[index], expected);
+        // Cross the scratch boundary with full and partial K packs.
+        let dims: &[usize] = if cfg!(miri) {
+            &[5]
+        } else {
+            &[5, 255, 256, 257]
+        };
+        for &k in dims {
+            let a = random_minmax_matrix::<A_BITS>(MR + 1, k, &mut rng);
+            let packed = PackedA::<T, MR, PACK>::new(a.as_view()).unwrap();
+            let padded_cols = k.next_multiple_of(PACK);
+            assert_eq!(packed.codes.nrows(), MR + 1);
+            assert_eq!(packed.codes.ncols(), k);
+            assert_eq!(packed.codes.padded_nrows(), 2 * MR);
+            assert_eq!(packed.codes.padded_ncols(), padded_cols);
+            for row in 0..2 * MR {
+                for col in 0..padded_cols {
+                    let index = (row / MR) * MR * padded_cols
+                        + (col / PACK) * MR * PACK
+                        + (row % MR) * PACK
+                        + col % PACK;
+                    let expected = if row <= MR && col < k {
+                        T::from(a.get_row(row).unwrap().vector().get(col).unwrap() as u8)
+                    } else {
+                        T::default()
+                    };
+                    assert_eq!(packed.codes.as_slice()[index], expected);
+                }
+                let meta = a.get_row(row).map(|v| v.meta()).unwrap_or_default();
+                let panel = &packed.meta[row / MR];
+                assert_eq!(panel.a[row % MR], meta.a);
+                assert_eq!(panel.b[row % MR], meta.b);
+                assert_eq!(panel.n[row % MR], meta.n);
             }
-            let meta = a.get_row(row).map(|v| v.meta()).unwrap_or_default();
-            let panel = &packed.meta[row / MR];
-            assert_eq!(panel.a[row % MR], meta.a);
-            assert_eq!(panel.b[row % MR], meta.b);
-            assert_eq!(panel.n[row % MR], meta.n);
         }
-        let mut visited = 0;
-        packed.as_view().unwrap().visit_panels(|panel, i| {
-            assert_eq!(i, visited);
-            assert!(std::ptr::eq(panel.meta, &packed.meta[i]));
-            assert_eq!(
-                panel.codes.as_ptr().as_ptr(),
-                packed
-                    .codes
-                    .as_slice()
-                    .as_ptr()
-                    .wrapping_add(i * MR * padded_cols),
-            );
-            visited += 1;
-        });
-        assert_eq!(visited, packed.meta.len());
     }
 
     #[test]
@@ -1773,8 +1025,7 @@ mod tests {
             cases: [(usize, usize, usize); 2],
         ) {
             for (k, a_bytes, b_bytes) in cases {
-                let dim = DimK::new(NonZeroUsize::new(k).unwrap());
-                assert_eq!(BScratch::<T>::row_bytes::<PACK>(dim).value(), b_bytes);
+                assert_eq!(BScratch::<T>::row_bytes(k).value(), b_bytes);
                 for rows in [1, 16, 17] {
                     let a = constant_minmax_matrix::<8>(rows, k, 0, 1.0, 0.0);
                     let packed = PackedA::<T, 16, PACK>::new(a.as_view()).unwrap();
@@ -1782,8 +1033,8 @@ mod tests {
                 }
             }
         }
-        check::<u8, 4>([(256, 4288, 268), (257, 4352, 272)]);
-        check::<i16, 2>([(256, 8384, 524), (257, 8448, 528)]);
+        check::<u8, 4>([(256, 4288, 268), (257, 4352, 269)]);
+        check::<i16, 2>([(256, 8384, 524), (257, 8448, 526)]);
     }
 
     #[test]
@@ -1800,9 +1051,7 @@ mod tests {
         );
         let expected = reference_max_inner_products(a.as_view(), b.as_view());
         let mut scores = vec![f32::NAN; a.num_vectors()];
-        // SAFETY: A is nonempty; both inputs have K=3 and scores covers every A row.
-        let mut driver =
-            unsafe { Driver::<_, 8, 2, 2>::new(arch, &packed, b.as_view(), &mut scores, cache) };
+        let mut driver = Driver::<_, 8, 2, 2>::new(arch, &packed, b.as_view(), &mut scores, cache);
         assert_eq!(driver.b_rows_per_tile.get(), 6);
         driver::Drive::drive(&mut driver);
         assert_scores_close(driver.c, &expected, format_args!("compact metadata tiling"));
@@ -1821,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn b_preparation_preserves_metadata_and_zero_padding() {
+    fn b_preparation_preserves_metadata_and_logical_stride() {
         macro_rules! check {
             ($($bits:literal),+) => {$(
                 assert_b_preparation::<i8, $bits, 4>(-1, |code| code as i8);
@@ -1835,36 +1084,30 @@ mod tests {
     }
 
     #[test]
-    fn b_panels_bind_coefficients_at_full_and_tail_offsets() {
-        let k = DimK::new(NonZeroUsize::new(3).unwrap());
-        let mut rng = StdRng::seed_from_u64(0xda7bc35e83012e29);
-        let source = random_minmax_matrix::<4>(5, k.value().get(), &mut rng);
-        let mut scratch = BScratch::<u8>::default();
-        let tile = scratch.prepare::<4>(
-            source.as_view().as_canonical_view().unwrap(),
-            k,
-            decode_tile::<4, u8>,
-        );
-        let mut actual = Vec::new();
-        let visit = |codes: unpacked::Panel<'_, u8, 2>, start: unpacked::BandIndex| {
-            // SAFETY: The tile's traversal supplies this panel and its offset.
-            let panel = unsafe { tile.bind_panel(codes, start.value()) };
-            actual.extend(panel.meta.iter().map(|m| (m.a, m.b, m.n)));
+    fn epilogue_compensates_full_blocks_and_tails_at_their_row_offsets() {
+        let query = Coefficients {
+            a: [1.0; 16],
+            b: [1.0; 16],
+            n: [0.0; 16],
         };
-        // SAFETY: Preparation records the view's padded dimension.
-        let tail = unsafe { tile.codes.visit_panels::<2>(tile.physical_k, visit) }.unwrap();
-        // SAFETY: The remainder comes from the same tile and contains one row.
-        let panel =
-            unsafe { tile.bind_panel(tail.try_as_panel::<1>().unwrap(), tail.start().value()) };
-        actual.extend(panel.meta.iter().map(|m| (m.a, m.b, m.n)));
-        let expected: Vec<_> = source
-            .rows()
-            .map(|row| {
-                let m = row.meta();
-                (m.a, m.b, m.n)
-            })
-            .collect();
-        assert_eq!(actual, expected);
+        // Zero code products leave only the document sum. Reading the
+        // first coefficients again would incorrectly preserve the old best.
+        let docs = [1.0, 2.0, 4.0, 3.0, 5.0].map(|n| Coefficients {
+            n,
+            ..Default::default()
+        });
+        let arch = Scalar::new();
+        let mut maximum = Maximum::<16, 4> {
+            query: &query,
+            docs: &docs,
+            dim: 3,
+            scores: [2.0; 16],
+        };
+        let zero = i32x16::<Scalar>::default(arch);
+        maximum.apply(arch, 2, 0, 16, [[zero]; 2]);
+        assert_eq!(maximum.scores, [4.0; 16]);
+        maximum.apply(arch, 4, 0, 16, [[zero]]);
+        assert_eq!(maximum.scores, [5.0; 16]);
     }
 
     fn assert_b_preparation<T, const B_BITS: usize, const PACK: usize>(
@@ -1875,11 +1118,11 @@ mod tests {
         Unsigned: Representation<B_BITS>,
     {
         let mut scratch = BScratch::<T>::default();
-        for dim in [1, PACK - 1, PACK, PACK + 1, 15, 16, 17] {
-            let k = DimK::new(NonZeroUsize::new(dim).unwrap());
+        for dim in [1, PACK - 1, PACK, PACK + 1, 8, 15, 16, 17, 64, 65] {
             let stride = crate::minmax::Data::<B_BITS>::canonical_bytes(dim);
             // Unaligned storage and dirty high bits exercise the packed input boundary.
-            let mut storage = vec![0xff; 1 + 3 * stride];
+            let n = scratch.meta.inline_capacity() + 1;
+            let mut storage = vec![0xff; 1 + n * stride];
             let bytes = &mut storage[1..];
             for (i, raw) in bytes.chunks_exact_mut(stride).enumerate() {
                 let mut row =
@@ -1901,21 +1144,22 @@ mod tests {
                     norm_squared: (i * i + 1) as f32,
                 });
             }
-            let b = MatRef::new(MinMaxMeta::<B_BITS>::new(3, dim), bytes).unwrap();
+            let b = MatRef::new(MinMaxMeta::<B_BITS>::new(n, dim), bytes).unwrap();
             let source = b.as_canonical_view().unwrap();
-            for (start, count) in [(0, 3), (2, 1), (1, 2)] {
+            // Cross the inline limit in both directions with dirty scratch.
+            for (start, count) in [(0, n), (1, n - 1), (2, 1), (0, n), (1, 2)] {
                 scratch.codes.fill(sentinel);
+                if let Some(tile) = &mut scratch.tile {
+                    tile.fill(sentinel);
+                }
                 scratch.meta.fill(Coefficients::default());
-                let tile = scratch.prepare::<PACK>(
+                let tile = scratch.prepare(
                     source.subview(start..start + count).unwrap(),
-                    k,
+                    dim,
                     decode_tile::<B_BITS, T>,
                 );
-                let padded = padded_k::<PACK>(k);
-                let row_len = padded.value().get();
-                // SAFETY: Preparation constructs the view with the recorded padded dimension.
-                let codes = unsafe { tile.codes.as_std_slice(tile.physical_k) };
-                assert_eq!(codes.len(), count * row_len);
+                let codes = tile.codes.as_slice();
+                assert_eq!(codes.len(), count * dim);
                 assert_eq!(tile.meta.len(), count);
                 for i in 0..count {
                     let row = b.get_row(start + i).unwrap();
@@ -1927,16 +1171,11 @@ mod tests {
                     );
                     for j in 0..dim {
                         assert_eq!(
-                            codes[i * row_len + j],
+                            codes[i * dim + j],
                             convert(row.vector().get(j).unwrap() as u8),
                             "B tile: K={dim}, start={start}, count={count}, row={i}, column={j}"
                         );
                     }
-                    assert!(
-                        codes[i * row_len + dim..(i + 1) * row_len]
-                            .iter()
-                            .all(|&v| v == T::default())
-                    );
                 }
             }
         }
@@ -1953,7 +1192,6 @@ mod tests {
     ) where
         W: ExtraWide<MR, PACK> + LoadStore<f32, MR>,
         Unsigned: Representation<B_BITS>,
-        for<'a> PanelKernel<'a, W, MR, NR, PACK>: driver::PanelKernel,
     {
         let mut rng = StdRng::seed_from_u64(0x8f61d9c34a257be0);
         let mut shapes: Vec<_> = (1..NR).map(|n| (MR + 1, n, PACK + 1)).collect();
@@ -1985,9 +1223,6 @@ mod tests {
     ) where
         W: ExtraWide<MR, PACK>,
     {
-        let k = DimK::new(NonZeroUsize::new(1).unwrap());
-        let a_codes = vec![W::AElem::default(); MR * PACK];
-        let b_codes = vec![W::BElem::default(); NR * PACK];
         arch.run(|| {
             let mut n = [0.0; MR];
             n[MR - 1] = f32::NAN;
@@ -2010,26 +1245,14 @@ mod tests {
                         n: f32::NAN,
                     }; NR];
                     b_meta[column].n = score;
-                    let mut c = [initial; MR];
-                    let mut kernel = MicroKernel::<W, MR, NR, PACK> {
-                        arch,
-                        a: APanel {
-                            // SAFETY: A is one full MR panel, padded to PACK for logical K=1.
-                            codes: unsafe { packed::Panel::new(Slice::new(&a_codes), k) },
-                            meta: &a_meta,
-                        },
-                        b: BPanel {
-                            // SAFETY: B contains NR rows of PACK initialized codes.
-                            codes: unsafe {
-                                unpacked::Panel::new(Slice::new(&b_codes), padded_k::<PACK>(k))
-                            },
-                            meta: &b_meta,
-                            k,
-                            physical_k: padded_k::<PACK>(k),
-                        },
-                        c: &mut c,
+                    let mut maximum = Maximum::<MR, PACK> {
+                        query: &a_meta,
+                        docs: &b_meta,
+                        dim: 1,
+                        scores: [initial; MR],
                     };
-                    driver::MicroKernel::micro_kernel(&mut kernel);
+                    maximum.apply(arch, 0, 0, MR, [[W::Acc::default(arch)]; NR]);
+                    let c = maximum.scores;
                     let mut expected = [initial.max(score); MR];
                     expected[MR - 1] = initial;
                     assert_eq!(
@@ -2061,7 +1284,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_half_reduction_matches_whole_rows() {
-        use diskann_wide::arch::x86_64::V3;
+        use diskann_wide::{Architecture, arch::x86_64::V3};
 
         fn check<const NR: usize>(arch: V3) {
             arch.run(|| {
@@ -2154,25 +1377,18 @@ mod tests {
             assert!((1..=8).contains(&W::MAX_B_BITS));
             let max_b = u8::MAX >> (8 - W::MAX_B_BITS);
             arch.run(|| {
-                let codes: Vec<_> = (0..MR * PACK)
-                    .map(|i| {
-                        W::AElem::from(if (i / PACK).is_multiple_of(2) {
-                            u8::MAX
-                        } else {
-                            1
-                        })
-                    })
-                    .collect();
-                let b_codes = [W::BElem::from_code(max_b); PACK];
-                // SAFETY: The buffers contain one complete A pack and B pack.
-                let (a, b) = unsafe {
-                    (
-                        arch.load_a(Slice::new(&codes)),
-                        arch.splat(Slice::new(&b_codes)),
-                    )
-                };
-                let acc = arch.dot(arch.zero_acc(), a, b);
-                let acc = arch.dot(acc, a, b);
+                // Two consecutive packs catch both saturating pair sums
+                // and an accumulator reset between packs.
+                let group = std::array::from_fn(|i| {
+                    [W::AElem::from(if i.is_multiple_of(2) { u8::MAX } else { 1 }); PACK]
+                });
+                let codes = [group; 2];
+                let b_codes = vec![W::BElem::from_code(max_b); 2 * PACK];
+                let [acc] = Padded::<W, W::Kernel, MR, PACK>(&codes).product::<1>(
+                    arch,
+                    rowmajor::Ref::row_vector(&b_codes),
+                    0,
+                );
                 let coefficients = Coefficients {
                     a: &[1.0; MR],
                     b: &[0.0; MR],
@@ -2356,7 +1572,6 @@ mod tests {
         fn check_backend<W, const NR: usize, const PACK: usize>(arch: W)
         where
             W: ExtraWide<16, PACK> + LoadStore<f32, 16>,
-            for<'a> PanelKernel<'a, W, 16, NR, PACK>: driver::PanelKernel,
         {
             assert_driver_contract::<W, 8, 16, NR, PACK>(arch);
             assert_driver_target_shapes::<W, 8, 16, NR, PACK>(arch);
@@ -2366,7 +1581,6 @@ mod tests {
         fn assert_unsigned_byte_products<W, const NR: usize, const PACK: usize>(arch: W)
         where
             W: ExtraWide<16, PACK> + LoadStore<f32, 16>,
-            for<'a> PanelKernel<'a, W, 16, NR, PACK>: driver::PanelKernel,
         {
             if cfg!(miri) {
                 return;

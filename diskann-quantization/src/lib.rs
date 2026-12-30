@@ -185,6 +185,7 @@ pub(crate) mod flatbuffers;
 pub mod algorithms;
 
 // matrix kernels
+mod integer;
 mod matrix_kernels;
 
 /// Unstable cache diagnostics for platform investigation.
