@@ -1,0 +1,2491 @@
+/*
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT license.
+ */
+
+//! Block-transposed matrix views with configurable packing.
+//!
+//! This module mirrors [`super::rowmajor`] for matrices where groups of `GROUP` logical
+//! rows are stored in transposed panels to support wide SIMD loads. An optional packing
+//! factor `PACK` interleaves adjacent columns within each group (for example, `PACK = 2`
+//! for packed-pair instructions such as `vpmaddwd`).
+//!
+//! # Layout
+//!
+//! ## `PACK = 1` (standard block-transpose)
+//!
+//! Given a logical matrix with rows `a`, `b`, `c`, `d`, `e` (each with 4 columns)
+//! and `GROUP = 3`:
+//!
+//! ```text
+//!            Group Size (3)
+//!            <---------->
+//!
+//!            +----------+    ^
+//!            | a0 b0 c0 |    |
+//!  Block 0   | a1 b1 c1 |    | Block Size (4)
+//!  (Full)    | a2 b2 c2 |    |
+//!            | a3 b3 c3 |    |
+//!            +----------+    v
+//!            +----------+
+//!            | d0 e0 XX |
+//!  Block 1   | d1 e1 XX |
+//!  (Partial) | d2 e2 XX |
+//!            | d3 e3 XX |
+//!            +----------+
+//! ```
+//!
+//! ## `PACK = 2` (super-packed)
+//!
+//! With `GROUP = 4`, `PACK = 2`, and a logical matrix with rows `a`, `b`, `c`, `d`,
+//! `e`, `f` (each with 5 columns), adjacent column-pairs are interleaved per row within
+//! each group panel:
+//!
+//! ```text
+//!              GROUP x PACK (4 x 2 = 8)
+//!              <----------------------------->
+//!
+//!              +-----------------------------+    ^
+//!              | a0 a1  b0 b1  c0 c1  d0 d1  |    |  col-pair (0, 1)
+//!              | a2 a3  b2 b3  c2 c3  d2 d3  |    |  col-pair (2, 3)
+//!    Block 0   | a4 __  b4 __  c4 __  d4 __  |    |  col-pair (4, pad)
+//!    (Full)    +-----------------------------+    v
+//!              +-----------------------------+
+//!              | e0 e1  f0 f1  XX XX  XX XX  |       col-pair (0, 1)
+//!    Block 1   | e2 e3  f2 f3  XX XX  XX XX  |       col-pair (2, 3)
+//!    (Partial) | e4 __  f4 __  XX XX  XX XX  |       col-pair (4, pad)
+//!              +-----------------------------+
+//!
+//!    __ = column padding    XX = row padding
+//!    padded_ncols = 6  (5 rounded up to next multiple of PACK)
+//!    Block Size   = padded_ncols / PACK = 3 physical rows per block
+//! ```
+//!
+//! # Constraints
+//!
+//! - `GROUP > 0`
+//! - `PACK > 0`
+//! - `GROUP % PACK == 0`
+//!
+//! # Alignment
+//!
+//! [`Owned`] stores `Copy` elements and aligns the base allocation to at least 64 bytes.
+//! [`Ref`] and [`Mut`] borrow already-packed data, including padding, and only require
+//! the natural alignment of the element type.
+//!
+//! ```
+//! use diskann_utils::views::{
+//!     block_transposed::{Owned, BlockTransposed, BlockTransposedMut},
+//!     rowmajor,
+//! };
+//!
+//! let input = rowmajor::Ref::row_vector(&[1, 2, 3]);
+//! let mut packed = Owned::<_, 2, 2>::try_from_rowmajor(input)?;
+//! assert_eq!(packed.as_slice(), &[1, 2, 0, 0, 3, 0, 0, 0]);
+//! packed.row_mut(0)[2] = 4;
+//! assert_eq!(packed[(0, 2)], 4);
+//! # Ok::<(), diskann_utils::views::block_transposed::LayoutError>(())
+//! ```
+
+use std::{
+    alloc::Layout as AllocLayout,
+    marker::PhantomData,
+    mem::{ManuallyDrop, MaybeUninit},
+    ptr::NonNull,
+};
+
+use thiserror::Error;
+
+pub mod iter;
+
+use crate::{
+    internal,
+    strided::Strided,
+    views::rowmajor::{self, MatrixMut},
+    Reborrow, ReborrowMut,
+};
+
+/// Minimum byte alignment guaranteed for [`Owned`] backing allocations.
+pub const ALIGNMENT: usize = 64;
+
+fn aligned_layout<T>(count: usize) -> Result<AllocLayout, std::alloc::LayoutError> {
+    AllocLayout::array::<T>(count)?.align_to(ALIGNMENT)
+}
+
+/// Linear element offset for logical `(row, col)` within the block-transposed backing buffer.
+#[inline]
+fn linear_index<const GROUP: usize, const PACK: usize>(
+    row: usize,
+    col: usize,
+    ncols: usize,
+) -> usize {
+    let block = row / GROUP;
+    let row_in_block = row % GROUP;
+    block * GROUP * ncols.next_multiple_of(PACK)
+        + row_in_block * PACK
+        + col_offset::<GROUP, PACK>(col)
+}
+
+/// Offset from a logical row's base pointer (at `col == 0`) to column `col`.
+#[inline]
+fn col_offset<const GROUP: usize, const PACK: usize>(col: usize) -> usize {
+    (col / PACK) * GROUP * PACK + (col % PACK)
+}
+
+/////////////////////
+// BlockTransposed //
+/////////////////////
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Shared read-only operations over a block-transposed matrix.
+///
+/// Implementations are sealed so the pointer and layout invariants used by
+/// the default methods can be checked together.
+///
+/// # Safety
+///
+/// For any shared reference `matrix: &Self`, the following must hold for the entire lifetime
+/// of that reference:
+///
+/// * Every call to `matrix.as_nonnull()` returns the same pointer.
+/// * Every call to `matrix.layout()` returns the same layout.
+/// * The pointer and layout describe the same valid initialized span throughout that
+///   lifetime:
+///
+///   ```text
+///   unsafe {
+///       std::slice::from_raw_parts(
+///           matrix.as_nonnull().as_ptr().cast_const(),
+///           matrix.layout().storage_len(),
+///       )
+///   }
+///   ```
+///
+///   In particular, `as_nonnull()` must be properly aligned for `Self::Element` (even when
+///   `storage_len() == 0`), the span must lie within a single allocation when non-empty and
+///   non-ZST, every element in the span (including padding slots) must be initialized, and
+///   the memory must not be mutated for the duration of the borrow except through an
+///   `UnsafeCell`.
+///
+/// All accessors must describe that same span: in particular, `as_slice()` must
+/// include exactly `layout().storage_len()` elements, including padding.
+pub unsafe trait BlockTransposed<const GROUP: usize, const PACK: usize = 1>:
+    sealed::Sealed
+{
+    /// The type of the element stored in the matrix.
+    type Element;
+
+    /// Return the base pointer for the backing block-transposed storage.
+    fn as_nonnull(&self) -> NonNull<Self::Element>;
+
+    /// Return the validated [`Layout`] for this matrix.
+    fn layout(&self) -> Layout<Self::Element, GROUP, PACK>;
+
+    //----------//
+    // Provided //
+    //----------//
+
+    /// Return the number of logical rows.
+    #[inline]
+    fn nrows(&self) -> usize {
+        self.layout().nrows()
+    }
+
+    /// Return the number of logical columns (dimensionality).
+    #[inline]
+    fn ncols(&self) -> usize {
+        self.layout().ncols()
+    }
+
+    /// Return the logical column count rounded up to a multiple of `PACK`.
+    /// The width of a physical row is `GROUP * PACK`.
+    #[inline]
+    fn padded_ncols(&self) -> usize {
+        self.layout().padded_ncols()
+    }
+
+    /// Return the total number of logical rows rounded up to the next multiple of `GROUP`.
+    #[inline]
+    fn padded_nrows(&self) -> usize {
+        self.layout().padded_nrows()
+    }
+
+    /// Return the number of completely full blocks.
+    #[inline]
+    fn full_blocks(&self) -> usize {
+        self.layout().full_blocks()
+    }
+
+    /// Return the total number of blocks, including any partially-filled tail block.
+    #[inline]
+    fn num_blocks(&self) -> usize {
+        self.layout().num_blocks()
+    }
+
+    /// Return the number of valid rows in the tail block, or `0` if all blocks are full.
+    #[inline]
+    fn remainder(&self) -> usize {
+        self.layout().remainder()
+    }
+
+    /// Return a raw pointer to the start of the backing data.
+    #[inline]
+    fn as_ptr(&self) -> *const Self::Element {
+        self.as_nonnull().as_ptr().cast_const()
+    }
+
+    /// Return the backing data as a shared slice (including all row and column padding).
+    #[inline]
+    fn as_slice(&self) -> &[Self::Element] {
+        self.as_view().into_slice()
+    }
+
+    /// Return a pointer to the start of physical block `block`.
+    ///
+    /// For any valid `block`, `[ptr, ptr + GROUP * padded_ncols)` points to initialized
+    /// memory (including padding for a remainder block).
+    ///
+    /// # Safety
+    ///
+    /// `block` must be strictly less than `self.num_blocks()`.
+    #[inline]
+    unsafe fn block_ptr_unchecked(&self, block: usize) -> *const Self::Element {
+        let first = self.layout().block_rows(block).start;
+        // SAFETY: The start of an in-bounds block lies in the validated physical span.
+        unsafe { self.as_ptr().add(first * (GROUP * PACK)) }
+    }
+
+    /// Return a row-major view over full physical block `block`.
+    ///
+    /// The returned view has `padded_ncols() / PACK` rows and `GROUP * PACK` columns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `block >= self.full_blocks()`.
+    fn block(&self, block: usize) -> rowmajor::Ref<'_, Self::Element> {
+        self.as_view().into_block(block)
+    }
+
+    /// Return a row-major view over the trailing partial block, or `None` if all blocks
+    /// are full.
+    fn remainder_block(&self) -> Option<rowmajor::Ref<'_, Self::Element>> {
+        self.as_view().into_remainder_block()
+    }
+
+    /// Return a reference to the element at logical `(row, col)` without bounds checking.
+    ///
+    /// # Safety
+    ///
+    /// - `row < self.nrows()`
+    /// - `col < self.ncols()`
+    #[inline]
+    unsafe fn element_unchecked(&self, row: usize, col: usize) -> &Self::Element {
+        let layout = self.layout();
+        debug_assert!(row < layout.nrows());
+        debug_assert!(col < layout.ncols());
+        let idx = linear_index::<GROUP, PACK>(row, col, layout.ncols());
+        // SAFETY: Caller guarantees `row < nrows` and `col < ncols`, so `idx < storage_len()`.
+        unsafe { &*self.as_nonnull().as_ptr().add(idx) }
+    }
+
+    /// Return a reference to the element at logical `(row, col)`, or `None` if out of bounds.
+    #[inline]
+    fn get_element(&self, row: usize, col: usize) -> Option<&Self::Element> {
+        self.get_row(row)?.get(col)
+    }
+
+    /// Return a reference to the element at logical `(row, col)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.nrows()` or `col >= self.ncols()`.
+    #[inline]
+    fn element(&self, row: usize, col: usize) -> &Self::Element {
+        assert!(
+            row < self.nrows(),
+            "row {row} out of bounds (nrows = {})",
+            self.nrows()
+        );
+        assert!(
+            col < self.ncols(),
+            "col {col} out of bounds (ncols = {})",
+            self.ncols()
+        );
+        // SAFETY: Bounds checked above.
+        unsafe { self.element_unchecked(row, col) }
+    }
+
+    /// Return an immutable view of logical row `row` without bounds checking.
+    ///
+    /// # Safety
+    ///
+    /// `row` must be strictly less than `self.nrows()`.
+    #[inline]
+    unsafe fn row_unchecked(&self, row: usize) -> Row<'_, Self::Element, GROUP, PACK> {
+        let layout = self.layout();
+        debug_assert!(row < layout.nrows());
+
+        // SAFETY: The caller guarantees an in-bounds row and self borrows the span.
+        unsafe { self.as_view().into_row_unchecked(row) }
+    }
+
+    /// Return an immutable view of logical row `row`, or `None` if `row >= self.nrows()`.
+    #[inline]
+    fn get_row(&self, row: usize) -> Option<Row<'_, Self::Element, GROUP, PACK>> {
+        self.as_view().into_row(row)
+    }
+
+    /// Return an immutable view of logical row `row`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.nrows()`.
+    #[inline]
+    fn row(&self, row: usize) -> Row<'_, Self::Element, GROUP, PACK> {
+        self.get_row(row)
+            .unwrap_or_else(|| panic!("row {row} out of bounds (nrows = {})", self.nrows()))
+    }
+
+    /// Return an iterator over all logical rows in order.
+    #[inline]
+    fn rows(&self) -> iter::Rows<'_, Self::Element, GROUP, PACK> {
+        iter::Rows::new(self.as_view())
+    }
+
+    /// Borrow as an immutable [`Ref`].
+    #[inline]
+    fn as_view(&self) -> Ref<'_, Self::Element, GROUP, PACK> {
+        Ref {
+            ptr: self.as_nonnull(),
+            layout: self.layout(),
+            _lifetime: PhantomData,
+        }
+    }
+
+    /// Clone into an [`Owned`] 64-byte aligned matrix with identical layout and contents
+    /// (including padding).
+    fn to_block_transposed_owned(&self) -> Owned<Self::Element, GROUP, PACK>
+    where
+        Self::Element: Copy,
+    {
+        let mut copy = Owned::new_uninit(self.layout());
+        copy.as_mut_slice().write_copy_of_slice(self.as_slice());
+        // SAFETY: write_copy_of_slice verifies equal lengths and initializes every slot.
+        unsafe { copy.assume_init() }
+    }
+}
+
+////////////////////////
+// BlockTransposedMut //
+////////////////////////
+
+/// Mutable operations over a block-transposed matrix.
+///
+/// See also: [`BlockTransposed`], [`Owned`], [`Mut`].
+///
+/// # Safety
+///
+/// In addition to the requirements of [`BlockTransposed`], for any mutable borrow
+/// `matrix: &mut Self`, it must be valid to construct:
+///
+/// ```text
+/// unsafe {
+///     std::slice::from_raw_parts_mut(
+///         matrix.as_nonnull_mut().as_ptr(),
+///         matrix.layout().storage_len(),
+///     )
+/// }
+/// ```
+///
+/// The returned pointer must have the same address as [`BlockTransposed::as_nonnull`] with
+/// provenance permitting exclusive mutable access over the entire span for the duration of
+/// the borrow.
+pub unsafe trait BlockTransposedMut<const GROUP: usize, const PACK: usize = 1>:
+    BlockTransposed<GROUP, PACK>
+{
+    /// Return a mutable base pointer for the backing storage.
+    ///
+    /// This must not change the pointer, layout, or contents. The pointer must permit
+    /// exclusive access to the entire span described by the pre-call layout.
+    fn as_nonnull_mut(&mut self) -> NonNull<Self::Element>;
+
+    //----------//
+    // Provided //
+    //----------//
+
+    /// Return a raw mutable pointer to the start of the backing data.
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut Self::Element {
+        self.as_nonnull_mut().as_ptr()
+    }
+
+    /// Return the backing data as a mutable slice (including all padding).
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [Self::Element] {
+        self.as_view_mut().into_mut_slice()
+    }
+
+    /// Return a mutable row-major view over full physical block `block`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `block >= self.full_blocks()`.
+    fn block_mut(&mut self, block: usize) -> rowmajor::Mut<'_, Self::Element> {
+        let rows = self.layout().full_block_rows(block);
+        self.as_view_mut()
+            .into_physical()
+            .into_subview(rows)
+            .expect("validated block")
+    }
+
+    /// Return a mutable row-major view over the trailing partial block, or `None` if all
+    /// blocks are full.
+    fn remainder_block_mut(&mut self) -> Option<rowmajor::Mut<'_, Self::Element>> {
+        let rows = self.layout().remainder_rows()?;
+        self.as_view_mut().into_physical().into_subview(rows)
+    }
+
+    /// Return a mutable reference to logical `(row, col)` without bounds checking.
+    ///
+    /// # Safety
+    ///
+    /// - `row < self.nrows()`
+    /// - `col < self.ncols()`
+    #[inline]
+    unsafe fn element_unchecked_mut(&mut self, row: usize, col: usize) -> &mut Self::Element {
+        let layout = self.layout();
+        debug_assert!(row < layout.nrows());
+        debug_assert!(col < layout.ncols());
+        let idx = linear_index::<GROUP, PACK>(row, col, layout.ncols());
+        // SAFETY: Caller guarantees `row < nrows` and `col < ncols`, so `idx < storage_len()`.
+        unsafe { &mut *self.as_nonnull_mut().as_ptr().add(idx) }
+    }
+
+    /// Return a mutable reference to logical `(row, col)`, or `None` if out of bounds.
+    #[inline]
+    fn get_element_mut(&mut self, row: usize, col: usize) -> Option<&mut Self::Element> {
+        if row >= self.nrows() || col >= self.ncols() {
+            None
+        } else {
+            // SAFETY: Bounds checked above.
+            Some(unsafe { self.element_unchecked_mut(row, col) })
+        }
+    }
+
+    /// Return a mutable reference to logical `(row, col)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.nrows()` or `col >= self.ncols()`.
+    #[inline]
+    fn element_mut(&mut self, row: usize, col: usize) -> &mut Self::Element {
+        assert!(
+            row < self.nrows(),
+            "row {row} out of bounds (nrows = {})",
+            self.nrows()
+        );
+        assert!(
+            col < self.ncols(),
+            "col {col} out of bounds (ncols = {})",
+            self.ncols()
+        );
+        // SAFETY: Bounds checked above.
+        unsafe { self.element_unchecked_mut(row, col) }
+    }
+
+    /// Return a mutable view of logical row `row` without bounds checking.
+    ///
+    /// # Safety
+    ///
+    /// `row` must be strictly less than `self.nrows()`.
+    #[inline]
+    unsafe fn row_unchecked_mut(&mut self, row: usize) -> RowMut<'_, Self::Element, GROUP, PACK> {
+        let layout = self.layout();
+        debug_assert!(row < layout.nrows());
+
+        // SAFETY: The caller guarantees an in-bounds row and self exclusively borrows it.
+        unsafe { RowMut::from_matrix(self.as_nonnull_mut(), layout, row) }
+    }
+
+    /// Return a mutable view of logical row `row`, or `None` if `row >= self.nrows()`.
+    #[inline]
+    fn get_row_mut(&mut self, row: usize) -> Option<RowMut<'_, Self::Element, GROUP, PACK>> {
+        if row < self.nrows() {
+            // SAFETY: Bounds checked above.
+            Some(unsafe { self.row_unchecked_mut(row) })
+        } else {
+            None
+        }
+    }
+
+    /// Return a mutable view of logical row `row`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.nrows()`.
+    #[inline]
+    fn row_mut(&mut self, row: usize) -> RowMut<'_, Self::Element, GROUP, PACK> {
+        let nrows = self.nrows();
+        self.get_row_mut(row)
+            .unwrap_or_else(|| panic!("row {row} out of bounds (nrows = {nrows})"))
+    }
+
+    /// Return an iterator over mutable views of all logical rows.
+    ///
+    /// Yielded [`RowMut`] handles reference strictly disjoint elements and may be mutated
+    /// concurrently across threads.
+    #[inline]
+    fn rows_mut(&mut self) -> iter::RowsMut<'_, Self::Element, GROUP, PACK> {
+        iter::RowsMut::new(self.as_view_mut())
+    }
+
+    /// Borrow as a mutable [`Mut`].
+    #[inline]
+    fn as_view_mut(&mut self) -> Mut<'_, Self::Element, GROUP, PACK> {
+        let layout = self.layout();
+        Mut {
+            ptr: self.as_nonnull_mut(),
+            layout,
+            _lifetime: PhantomData,
+        }
+    }
+}
+
+////////////
+// Layout //
+////////////
+
+/// A validated layout for a block-transposed matrix.
+///
+/// Construction guarantees:
+///
+/// * `GROUP > 0`, `PACK > 0`, and `GROUP % PACK == 0` (enforced at compile time).
+/// * `padded_nrows * padded_ncols` does not overflow `usize::MAX`.
+/// * The backing allocation layout aligned to [`ALIGNMENT`] (64 bytes) fits within
+///   `isize::MAX` bytes.
+pub struct Layout<T, const GROUP: usize, const PACK: usize = 1> {
+    nrows: usize,
+    ncols: usize,
+    _type: PhantomData<fn() -> T>,
+}
+
+impl<T, const GROUP: usize, const PACK: usize> Layout<T, GROUP, PACK> {
+    const _ASSERTIONS: () = {
+        assert!(GROUP > 0, "group size GROUP must be positive");
+        assert!(PACK > 0, "packing factor PACK must be positive");
+        assert!(
+            GROUP.is_multiple_of(PACK),
+            "GROUP must be divisible by PACK"
+        );
+    };
+
+    /// Validate dimensions and construct a new [`Layout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LayoutError`] if a physical dimension or padded element count overflows, or the
+    /// [`ALIGNMENT`]-aligned byte size exceeds `isize::MAX`.
+    pub fn new(nrows: usize, ncols: usize) -> Result<Self, LayoutError> {
+        let () = Self::_ASSERTIONS;
+        let overflow = LayoutError {
+            nrows,
+            ncols,
+            elsize: std::mem::size_of::<T>(),
+            group: GROUP,
+            pack: PACK,
+            kind: LayoutErrorKind::ElementCountOverflow,
+        };
+        // Even an empty physical view needs a representable row width.
+        GROUP.checked_mul(PACK).ok_or(overflow)?;
+        let padded_rows = nrows.checked_next_multiple_of(GROUP).ok_or(overflow)?;
+        let padded_cols = ncols.checked_next_multiple_of(PACK).ok_or(overflow)?;
+        let count = padded_rows.checked_mul(padded_cols).ok_or(overflow)?;
+        aligned_layout::<T>(count).map_err(|_| LayoutError {
+            kind: LayoutErrorKind::ByteSizeOverflow,
+            ..overflow
+        })?;
+        Ok(Self {
+            nrows,
+            ncols,
+            _type: PhantomData,
+        })
+    }
+
+    fn for_slice(data: &[T], nrows: usize, ncols: usize) -> Result<Self, TryFromErrorInner> {
+        let layout = Self::new(nrows, ncols)?;
+        let expected = layout.storage_len();
+        if data.len() != expected {
+            return Err(TryFromErrorInner::Mismatch {
+                nrows,
+                ncols,
+                expected,
+                len: data.len(),
+            });
+        }
+        Ok(layout)
+    }
+
+    /// Return the number of logical rows.
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    /// Return the number of logical columns.
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    /// Return the logical column count rounded up to a multiple of `PACK`.
+    /// The width of a physical row is `GROUP * PACK`.
+    #[inline]
+    pub fn padded_ncols(&self) -> usize {
+        self.ncols.next_multiple_of(PACK)
+    }
+
+    /// Return the number of completely full blocks.
+    #[inline]
+    pub fn full_blocks(&self) -> usize {
+        self.nrows / GROUP
+    }
+
+    /// Return the total number of blocks, including any partially-filled tail block.
+    #[inline]
+    pub fn num_blocks(&self) -> usize {
+        self.nrows.div_ceil(GROUP)
+    }
+
+    /// Return the number of valid rows in the last block, or `0` if all blocks are full.
+    #[inline]
+    pub fn remainder(&self) -> usize {
+        self.nrows % GROUP
+    }
+
+    /// Return the total number of logical rows rounded up to the next multiple of `GROUP`.
+    #[inline]
+    pub fn padded_nrows(&self) -> usize {
+        self.num_blocks() * GROUP
+    }
+
+    /// Return the total number of `T` elements in the backing storage (including padding).
+    #[inline]
+    pub fn storage_len(&self) -> usize {
+        self.padded_nrows() * self.padded_ncols()
+    }
+
+    // One physical row holds one pack from each of GROUP logical rows.
+    #[inline]
+    fn rows_per_block(&self) -> usize {
+        self.ncols.div_ceil(PACK)
+    }
+
+    #[inline]
+    fn physical_nrows(&self) -> usize {
+        self.num_blocks() * self.rows_per_block()
+    }
+
+    #[inline]
+    fn block_rows(&self, block: usize) -> std::ops::Range<usize> {
+        debug_assert!(block < self.num_blocks());
+        let height = self.rows_per_block();
+        let first = block * height;
+        first..first + height
+    }
+
+    fn full_block_rows(&self, block: usize) -> std::ops::Range<usize> {
+        assert!(
+            block < self.full_blocks(),
+            "block {block} out of bounds (full_blocks = {})",
+            self.full_blocks()
+        );
+        self.block_rows(block)
+    }
+
+    fn remainder_rows(&self) -> Option<std::ops::Range<usize>> {
+        (self.remainder() != 0).then(|| self.block_rows(self.full_blocks()))
+    }
+
+    #[inline]
+    fn row_offset(&self, row: usize) -> usize {
+        debug_assert!(row < self.nrows);
+        // An empty row has no column zero and must not advance a dangling pointer.
+        if self.ncols == 0 {
+            0
+        } else {
+            linear_index::<GROUP, PACK>(row, 0, self.ncols)
+        }
+    }
+
+    /// Return the validated [`std::alloc::Layout`] aligned to at least [`ALIGNMENT`].
+    #[inline]
+    fn alloc_layout(&self) -> AllocLayout {
+        aligned_layout::<T>(self.storage_len())
+            .expect("layout validated during block_transposed::Layout::new")
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> Clone for Layout<T, GROUP, PACK> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> Copy for Layout<T, GROUP, PACK> {}
+
+impl<T, const GROUP: usize, const PACK: usize> std::fmt::Debug for Layout<T, GROUP, PACK> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Layout")
+            .field("nrows", &self.nrows)
+            .field("ncols", &self.ncols)
+            .field("group", &GROUP)
+            .field("pack", &PACK)
+            .field("elsize", &std::mem::size_of::<T>())
+            .finish()
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> PartialEq for Layout<T, GROUP, PACK> {
+    fn eq(&self, other: &Self) -> bool {
+        self.nrows == other.nrows && self.ncols == other.ncols
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> Eq for Layout<T, GROUP, PACK> {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutErrorKind {
+    ElementCountOverflow,
+    ByteSizeOverflow,
+}
+
+/// Errors in the invariants guaranteed by [`Layout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutError {
+    nrows: usize,
+    ncols: usize,
+    elsize: usize,
+    group: usize,
+    pack: usize,
+    kind: LayoutErrorKind,
+}
+
+impl LayoutError {
+    /// Logical row count that failed validation.
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    /// Logical column count that failed validation.
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    /// Size in bytes of the element type.
+    pub fn elsize(&self) -> usize {
+        self.elsize
+    }
+
+    /// Group size (`GROUP`) of the rejected layout.
+    pub fn group(&self) -> usize {
+        self.group
+    }
+
+    /// Packing factor (`PACK`) of the rejected layout.
+    pub fn pack(&self) -> usize {
+        self.pack
+    }
+}
+
+impl std::fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            LayoutErrorKind::ElementCountOverflow => write!(
+                f,
+                "a block-transposed matrix of size {}x{} (group={}, pack={}) has a physical extent exceeding `usize::MAX`",
+                self.nrows, self.ncols, self.group, self.pack,
+            ),
+            LayoutErrorKind::ByteSizeOverflow => write!(
+                f,
+                "a block-transposed matrix of size {}x{} (group={}, pack={}) with element size {} exceeds `isize::MAX` bytes",
+                self.nrows, self.ncols, self.group, self.pack, self.elsize,
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+///////////
+// Rows  //
+///////////
+
+/// An immutable view of a single logical row in a block-transposed matrix.
+///
+/// Logical rows are strided across physical columns, so this type provides indexed access
+/// and iteration rather than a contiguous slice.
+pub struct Row<'a, T, const GROUP: usize, const PACK: usize = 1> {
+    base: NonNull<T>,
+    ncols: usize,
+    _lifetime: PhantomData<&'a [T]>,
+}
+
+// SAFETY: `Row<'_, T, ...>` has shared-reference (`&'a [T]`) semantics.
+unsafe impl<T, const GROUP: usize, const PACK: usize> Send for Row<'_, T, GROUP, PACK> where T: Sync {}
+
+// SAFETY: `Row<'_, T, ...>` exposes only shared access to `T`.
+unsafe impl<T, const GROUP: usize, const PACK: usize> Sync for Row<'_, T, GROUP, PACK> where T: Sync {}
+
+impl<T, const GROUP: usize, const PACK: usize> Clone for Row<'_, T, GROUP, PACK> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> Copy for Row<'_, T, GROUP, PACK> {}
+
+impl<T, const GROUP: usize, const PACK: usize> std::fmt::Debug for Row<'_, T, GROUP, PACK> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Row")
+            .field("base", &self.base)
+            .field("ncols", &self.ncols)
+            .finish()
+    }
+}
+
+impl<'a, T, const GROUP: usize, const PACK: usize> Row<'a, T, GROUP, PACK> {
+    /// Return the number of logical columns in this row.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ncols
+    }
+
+    /// Return whether this row has zero columns.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ncols == 0
+    }
+
+    /// Return a reference to the element at `col`, or `None` if `col >= self.len()`.
+    #[inline]
+    pub fn get(&self, col: usize) -> Option<&'a T> {
+        if col < self.ncols {
+            // SAFETY: `col < self.ncols`, so `base + col_offset(col)` points to an initialized
+            // element valid for `'a`.
+            Some(unsafe {
+                &*self
+                    .base
+                    .as_ptr()
+                    .cast_const()
+                    .add(col_offset::<GROUP, PACK>(col))
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Return an iterator over references to the elements of this row.
+    #[inline]
+    pub fn iter(&self) -> RowIter<'a, T, GROUP, PACK> {
+        RowIter { row: *self, col: 0 }
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> std::ops::Index<usize> for Row<'_, T, GROUP, PACK> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, col: usize) -> &Self::Output {
+        self.get(col)
+            .unwrap_or_else(|| panic!("column index {col} out of bounds (ncols = {})", self.ncols))
+    }
+}
+
+impl<'a, T, const GROUP: usize, const PACK: usize> IntoIterator for Row<'a, T, GROUP, PACK> {
+    type Item = &'a T;
+    type IntoIter = RowIter<'a, T, GROUP, PACK>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T, const GROUP: usize, const PACK: usize> IntoIterator for &Row<'a, T, GROUP, PACK> {
+    type Item = &'a T;
+    type IntoIter = RowIter<'a, T, GROUP, PACK>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over element references of a [`Row`].
+pub struct RowIter<'a, T, const GROUP: usize, const PACK: usize = 1> {
+    row: Row<'a, T, GROUP, PACK>,
+    col: usize,
+}
+
+impl<T, const GROUP: usize, const PACK: usize> Clone for RowIter<'_, T, GROUP, PACK> {
+    fn clone(&self) -> Self {
+        Self {
+            row: self.row,
+            col: self.col,
+        }
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> std::fmt::Debug for RowIter<'_, T, GROUP, PACK> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowIter")
+            .field("col", &self.col)
+            .field("ncols", &self.row.len())
+            .finish()
+    }
+}
+
+impl<'a, T, const GROUP: usize, const PACK: usize> Iterator for RowIter<'a, T, GROUP, PACK> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let value = self.row.get(self.col)?;
+        self.col += 1;
+        Some(value)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.row.len() - self.col;
+        (remaining, Some(remaining))
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> ExactSizeIterator for RowIter<'_, T, GROUP, PACK> {}
+impl<T, const GROUP: usize, const PACK: usize> std::iter::FusedIterator
+    for RowIter<'_, T, GROUP, PACK>
+{
+}
+
+/// A mutable view of a single logical row in a block-transposed matrix.
+pub struct RowMut<'a, T, const GROUP: usize, const PACK: usize = 1> {
+    base: NonNull<T>,
+    ncols: usize,
+    _lifetime: PhantomData<&'a mut T>,
+}
+
+// SAFETY: `RowMut<'_, T, ...>` has exclusive-reference (`&'a mut [T]`) semantics.
+unsafe impl<T, const GROUP: usize, const PACK: usize> Send for RowMut<'_, T, GROUP, PACK> where
+    T: Send
+{
+}
+
+// SAFETY: Shared access to `RowMut<'_, T, ...>` exposes only shared access to `T`.
+unsafe impl<T, const GROUP: usize, const PACK: usize> Sync for RowMut<'_, T, GROUP, PACK> where
+    T: Sync
+{
+}
+
+impl<T, const GROUP: usize, const PACK: usize> std::fmt::Debug for RowMut<'_, T, GROUP, PACK> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowMut")
+            .field("base", &self.base)
+            .field("ncols", &self.ncols)
+            .finish()
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> RowMut<'_, T, GROUP, PACK> {
+    /// # Safety
+    ///
+    /// `ptr` must describe a matrix with `layout`, `row` must be in bounds, and
+    /// its logical elements must be exclusively accessible for the returned lifetime.
+    #[inline]
+    unsafe fn from_matrix(ptr: NonNull<T>, layout: Layout<T, GROUP, PACK>, row: usize) -> Self {
+        Self {
+            // SAFETY: The offset is in the validated allocation, or zero for an empty row.
+            base: unsafe { ptr.add(layout.row_offset(row)) },
+            ncols: layout.ncols(),
+            _lifetime: PhantomData,
+        }
+    }
+
+    /// Return the number of logical columns in this row.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ncols
+    }
+
+    /// Return whether this row has zero columns.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ncols == 0
+    }
+
+    /// Return a shared reference to the element at `col`, or `None` if `col >= self.len()`.
+    #[inline]
+    pub fn get(&self, col: usize) -> Option<&T> {
+        if col < self.ncols {
+            // SAFETY: `col < self.ncols`, so this element lies within this row's exclusive
+            // span and is immutably borrowed for the duration of `&self`.
+            Some(unsafe {
+                &*self
+                    .base
+                    .as_ptr()
+                    .cast_const()
+                    .add(col_offset::<GROUP, PACK>(col))
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Return a mutable reference to the element at `col`, or `None` if `col >= self.len()`.
+    #[inline]
+    pub fn get_mut(&mut self, col: usize) -> Option<&mut T> {
+        if col < self.ncols {
+            // SAFETY: `col < self.ncols`, so this element lies within this row's exclusive
+            // span and is mutably borrowed for the duration of `&mut self`.
+            Some(unsafe { &mut *self.base.as_ptr().add(col_offset::<GROUP, PACK>(col)) })
+        } else {
+            None
+        }
+    }
+
+    /// Assign `value` to column `col`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `col >= self.len()`.
+    #[inline]
+    pub fn set(&mut self, col: usize, value: T) {
+        self[col] = value;
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> std::ops::Index<usize>
+    for RowMut<'_, T, GROUP, PACK>
+{
+    type Output = T;
+
+    #[inline]
+    fn index(&self, col: usize) -> &Self::Output {
+        self.get(col)
+            .unwrap_or_else(|| panic!("column index {col} out of bounds (ncols = {})", self.ncols))
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> std::ops::IndexMut<usize>
+    for RowMut<'_, T, GROUP, PACK>
+{
+    #[inline]
+    fn index_mut(&mut self, col: usize) -> &mut Self::Output {
+        let ncols = self.ncols;
+        self.get_mut(col)
+            .unwrap_or_else(|| panic!("column index {col} out of bounds (ncols = {ncols})"))
+    }
+}
+
+///////////
+// Owned //
+///////////
+
+/// An owning block-transposed matrix backed by a 64-byte aligned allocation.
+///
+/// See the [module-level documentation](self) for layout and alignment details, and
+/// [`Ref`] / [`Mut`] for borrowed views.
+#[derive(Debug)]
+pub struct Owned<T: Copy, const GROUP: usize, const PACK: usize = 1> {
+    ptr: NonNull<T>,
+    layout: Layout<T, GROUP, PACK>,
+}
+
+impl<T: Copy, const GROUP: usize, const PACK: usize> sealed::Sealed for Owned<T, GROUP, PACK> {}
+
+// SAFETY: `Owned<T, ...>` has unique ownership semantics analogous to `Box<[T]>`.
+unsafe impl<T: Copy + Send, const GROUP: usize, const PACK: usize> Send for Owned<T, GROUP, PACK> {}
+
+// SAFETY: Shared access to `Owned<T, ...>` exposes only shared access to `T`.
+unsafe impl<T: Copy + Sync, const GROUP: usize, const PACK: usize> Sync for Owned<T, GROUP, PACK> {}
+
+impl<T: Copy, const GROUP: usize, const PACK: usize> Owned<MaybeUninit<T>, GROUP, PACK> {
+    fn new_uninit(layout: Layout<T, GROUP, PACK>) -> Self {
+        let allocation = layout.alloc_layout();
+        let ptr = if allocation.size() == 0 {
+            allocation.dangling_ptr()
+        } else {
+            // SAFETY: The validated allocation has nonzero size and sufficient alignment.
+            NonNull::new(unsafe { std::alloc::alloc(allocation) })
+                .unwrap_or_else(|| std::alloc::handle_alloc_error(allocation))
+        };
+        // MaybeUninit<T> has the same size and alignment as T, and permits unwritten slots.
+        Self {
+            ptr: ptr.cast(),
+            layout: Layout {
+                nrows: layout.nrows,
+                ncols: layout.ncols,
+                _type: PhantomData,
+            },
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Every physical slot, including padding, must contain an initialized `T`.
+    unsafe fn assume_init(self) -> Owned<T, GROUP, PACK> {
+        let this = ManuallyDrop::new(self);
+        Owned {
+            ptr: this.ptr.cast(),
+            layout: Layout {
+                nrows: this.layout.nrows,
+                ncols: this.layout.ncols,
+                _type: PhantomData,
+            },
+        }
+    }
+}
+
+impl<T: Copy, const GROUP: usize, const PACK: usize> Owned<T, GROUP, PACK> {
+    /// Group size (`GROUP`) as an associated constant.
+    pub const GROUP: usize = GROUP;
+
+    /// Packing factor (`PACK`) as an associated constant.
+    pub const PACK: usize = PACK;
+
+    /// Construct a default-initialized block-transposed matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LayoutError`] if the padded dimensions exceed the allocation budget.
+    pub fn try_new(nrows: usize, ncols: usize) -> Result<Self, LayoutError>
+    where
+        T: Default,
+    {
+        let layout = Layout::<T, GROUP, PACK>::new(nrows, ncols)?;
+        Ok(Self::filled(layout, T::default()))
+    }
+
+    /// Fill every physical slot, including padding, with `element`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LayoutError`] if the padded dimensions exceed the allocation budget.
+    pub fn try_from_element(nrows: usize, ncols: usize, element: T) -> Result<Self, LayoutError> {
+        Ok(Self::filled(Layout::new(nrows, ncols)?, element))
+    }
+
+    fn filled(layout: Layout<T, GROUP, PACK>, element: T) -> Self {
+        let mut result = Owned::new_uninit(layout);
+        result.as_mut_slice().fill(MaybeUninit::new(element));
+        // SAFETY: fill initialized every physical slot.
+        unsafe { result.assume_init() }
+    }
+
+    /// Construct a block-transposed matrix by packing elements from a [`Strided`] view.
+    ///
+    /// Writes proceed sequentially in physical (block-transposed) order into a freshly
+    /// allocated 64-byte aligned buffer, filling row and column padding slots with
+    /// `T::default()` in a single pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LayoutError`] if the padded dimensions exceed the allocation budget.
+    pub fn try_from_strided(v: Strided<'_, T>) -> Result<Self, LayoutError>
+    where
+        T: Default,
+    {
+        let nrows = v.nrows();
+        let ncols = v.ncols();
+        let layout = Layout::<T, GROUP, PACK>::new(nrows, ncols)?;
+        let mut result = Owned::new_uninit(layout);
+        if nrows != 0 && ncols != 0 {
+            let padding = MaybeUninit::new(T::default());
+            let mut physical = result.as_view_mut().into_physical();
+            for block in 0..layout.num_blocks() {
+                let mut dst = physical
+                    .subview_mut(layout.block_rows(block))
+                    .expect("validated block");
+                let first = block * GROUP;
+                let rows = GROUP.min(nrows - first);
+                for (pack, band) in dst.rows_mut().enumerate() {
+                    let col = pack * PACK;
+                    // Splitting out the inactive rows pays off for wide panels. Keep
+                    // smaller tails on the fixed-trip loop so they can be unrolled.
+                    if col + PACK <= ncols && (rows == GROUP || GROUP >= 32) {
+                        let copy_pack = |(i, slot): (usize, &mut [MaybeUninit<T>])| {
+                            // SAFETY: Both loops visit only i < rows <= nrows - first,
+                            // and col + PACK <= ncols was checked above.
+                            let src = unsafe {
+                                v.row_unchecked(first + i).get_unchecked(col..col + PACK)
+                            };
+                            slot.write_copy_of_slice(src);
+                        };
+                        if rows == GROUP {
+                            band.chunks_exact_mut(PACK).enumerate().for_each(copy_pack);
+                        } else {
+                            let (active, tail) = band.split_at_mut(rows * PACK);
+                            active
+                                .chunks_exact_mut(PACK)
+                                .enumerate()
+                                .for_each(copy_pack);
+                            tail.fill(padding);
+                        }
+                    } else {
+                        for (i, slot) in band.chunks_exact_mut(PACK).enumerate() {
+                            if i < rows {
+                                let src = &v.row(first + i)[col..];
+                                for (lane, dst) in slot.iter_mut().enumerate() {
+                                    *dst = src.get(lane).copied().map_or(padding, MaybeUninit::new);
+                                }
+                            } else {
+                                slot.fill(padding);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: The padded extents are multiples of GROUP and PACK. Every band
+        // is filled by the active packs and their tail; empty shapes have no slots.
+        Ok(unsafe { result.assume_init() })
+    }
+
+    /// Construct a block-transposed matrix by packing elements from a [`rowmajor::Ref`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LayoutError`] if the padded dimensions exceed the allocation budget.
+    pub fn try_from_rowmajor(v: rowmajor::Ref<'_, T>) -> Result<Self, LayoutError>
+    where
+        T: Default,
+    {
+        Self::try_from_strided(v.into())
+    }
+}
+
+impl<T: Copy, const GROUP: usize, const PACK: usize> Drop for Owned<T, GROUP, PACK> {
+    fn drop(&mut self) {
+        let allocation = self.layout.alloc_layout();
+        if allocation.size() != 0 {
+            // SAFETY: new_uninit used this exact layout. Copy elements need no drop,
+            // including when unwinding during initialization.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr().cast(), allocation) };
+        }
+    }
+}
+
+impl<T: Copy, const GROUP: usize, const PACK: usize> Clone for Owned<T, GROUP, PACK> {
+    fn clone(&self) -> Self {
+        self.to_block_transposed_owned()
+    }
+}
+
+// SAFETY: `Owned` keeps a stable pointer and layout to its initialized aligned allocation.
+unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> BlockTransposed<GROUP, PACK>
+    for Owned<T, GROUP, PACK>
+{
+    type Element = T;
+
+    #[inline]
+    fn as_nonnull(&self) -> NonNull<T> {
+        self.ptr
+    }
+
+    #[inline]
+    fn layout(&self) -> Layout<T, GROUP, PACK> {
+        self.layout
+    }
+}
+
+// SAFETY: A mutable borrow of `Owned` has exclusive access to its allocation.
+unsafe impl<T: Copy, const GROUP: usize, const PACK: usize> BlockTransposedMut<GROUP, PACK>
+    for Owned<T, GROUP, PACK>
+{
+    #[inline]
+    fn as_nonnull_mut(&mut self) -> NonNull<T> {
+        self.ptr
+    }
+}
+
+impl<'a, T: Copy, const GROUP: usize, const PACK: usize> Reborrow<'a> for Owned<T, GROUP, PACK> {
+    type Target = Ref<'a, T, GROUP, PACK>;
+
+    #[inline]
+    fn reborrow(&'a self) -> Self::Target {
+        BlockTransposed::as_view(self)
+    }
+}
+
+impl<'a, T: Copy, const GROUP: usize, const PACK: usize> ReborrowMut<'a> for Owned<T, GROUP, PACK> {
+    type Target = Mut<'a, T, GROUP, PACK>;
+
+    #[inline]
+    fn reborrow_mut(&'a mut self) -> Self::Target {
+        BlockTransposedMut::as_view_mut(self)
+    }
+}
+
+impl<T: Copy, const GROUP: usize, const PACK: usize> std::ops::Index<(usize, usize)>
+    for Owned<T, GROUP, PACK>
+{
+    type Output = T;
+
+    #[inline]
+    fn index(&self, (row, col): (usize, usize)) -> &Self::Output {
+        self.element(row, col)
+    }
+}
+
+impl<T: Copy, const GROUP: usize, const PACK: usize> std::ops::IndexMut<(usize, usize)>
+    for Owned<T, GROUP, PACK>
+{
+    #[inline]
+    fn index_mut(&mut self, (row, col): (usize, usize)) -> &mut Self::Output {
+        self.element_mut(row, col)
+    }
+}
+
+/////////
+// Ref //
+/////////
+
+/// An immutable borrowed view of a block-transposed matrix.
+#[derive(Debug)]
+pub struct Ref<'a, T, const GROUP: usize, const PACK: usize = 1> {
+    ptr: NonNull<T>,
+    layout: Layout<T, GROUP, PACK>,
+    _lifetime: PhantomData<&'a [T]>,
+}
+
+impl<T, const GROUP: usize, const PACK: usize> sealed::Sealed for Ref<'_, T, GROUP, PACK> {}
+
+// SAFETY: `Ref<'_, T, ...>` has the ownership semantics of `&[T]`.
+unsafe impl<T, const GROUP: usize, const PACK: usize> Send for Ref<'_, T, GROUP, PACK> where T: Sync {}
+
+// SAFETY: `Ref<'_, T, ...>` exposes only shared access to `T`.
+unsafe impl<T, const GROUP: usize, const PACK: usize> Sync for Ref<'_, T, GROUP, PACK> where T: Sync {}
+
+impl<'a, T, const GROUP: usize, const PACK: usize> Ref<'a, T, GROUP, PACK> {
+    /// Group size (`GROUP`) as an associated constant.
+    pub const GROUP: usize = GROUP;
+
+    /// Packing factor (`PACK`) as an associated constant.
+    pub const PACK: usize = PACK;
+
+    /// Construct a shared block-transposed view over `data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryFromError`] if [`Layout::new`] fails or `data.len()` does not equal
+    /// `layout.storage_len()`.
+    pub fn try_from_data(
+        data: &'a [T],
+        nrows: usize,
+        ncols: usize,
+    ) -> Result<Self, TryFromError<&'a [T]>> {
+        let layout = match Layout::for_slice(data, nrows, ncols) {
+            Ok(layout) => layout,
+            Err(inner) => return Err(TryFromError { data, inner }),
+        };
+        Ok(Self {
+            ptr: internal::slice_to_nonnull(data),
+            layout,
+            _lifetime: PhantomData,
+        })
+    }
+
+    /// Return the underlying backing slice with the view's lifetime `'a`.
+    #[inline]
+    pub fn into_slice(self) -> &'a [T] {
+        // SAFETY: `Ref` represents a valid `&'a [T]` of length `self.layout.storage_len()`.
+        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.layout.storage_len()) }
+    }
+
+    fn into_physical(self) -> rowmajor::Ref<'a, T> {
+        let rows = self.layout.physical_nrows();
+        rowmajor::Ref::try_from_data(self.into_slice(), rows, GROUP * PACK)
+            .expect("validated physical layout")
+    }
+
+    /// Return a row-major view over full physical block `block` with lifetime `'a`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `block >= self.full_blocks()`.
+    pub fn into_block(self, block: usize) -> rowmajor::Ref<'a, T> {
+        let rows = self.layout.full_block_rows(block);
+        self.into_physical()
+            .into_subview(rows)
+            .expect("validated block")
+    }
+
+    /// Return a row-major view over the trailing partial block with lifetime `'a`, or
+    /// `None` if all blocks are full.
+    pub fn into_remainder_block(self) -> Option<rowmajor::Ref<'a, T>> {
+        let rows = self.layout.remainder_rows()?;
+        self.into_physical().into_subview(rows)
+    }
+
+    /// Return logical row `row` with lifetime `'a`, or `None` if `row >= self.nrows()`.
+    #[inline]
+    pub fn into_row(self, row: usize) -> Option<Row<'a, T, GROUP, PACK>> {
+        if row >= self.layout.nrows() {
+            return None;
+        }
+        // SAFETY: Checked above.
+        Some(unsafe { self.into_row_unchecked(row) })
+    }
+
+    /// # Safety
+    ///
+    /// `row` must be in bounds.
+    #[inline]
+    unsafe fn into_row_unchecked(self, row: usize) -> Row<'a, T, GROUP, PACK> {
+        Row {
+            // SAFETY: The offset is within the shared span, or zero for an empty row.
+            base: unsafe { self.ptr.add(self.layout.row_offset(row)) },
+            ncols: self.layout.ncols(),
+            _lifetime: PhantomData,
+        }
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> Clone for Ref<'_, T, GROUP, PACK> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> Copy for Ref<'_, T, GROUP, PACK> {}
+
+// SAFETY: `Ref` keeps a stable pointer and layout to the initialized slice it borrows.
+unsafe impl<T, const GROUP: usize, const PACK: usize> BlockTransposed<GROUP, PACK>
+    for Ref<'_, T, GROUP, PACK>
+{
+    type Element = T;
+
+    #[inline]
+    fn as_nonnull(&self) -> NonNull<T> {
+        self.ptr
+    }
+
+    #[inline]
+    fn layout(&self) -> Layout<T, GROUP, PACK> {
+        self.layout
+    }
+}
+
+impl<'a, T, const GROUP: usize, const PACK: usize> Reborrow<'a> for Ref<'_, T, GROUP, PACK> {
+    type Target = Ref<'a, T, GROUP, PACK>;
+
+    #[inline]
+    fn reborrow(&'a self) -> Self::Target {
+        BlockTransposed::as_view(self)
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> std::ops::Index<(usize, usize)>
+    for Ref<'_, T, GROUP, PACK>
+{
+    type Output = T;
+
+    #[inline]
+    fn index(&self, (row, col): (usize, usize)) -> &Self::Output {
+        self.element(row, col)
+    }
+}
+
+/////////
+// Mut //
+/////////
+
+/// A mutable borrowed view of a block-transposed matrix.
+#[derive(Debug)]
+pub struct Mut<'a, T, const GROUP: usize, const PACK: usize = 1> {
+    ptr: NonNull<T>,
+    layout: Layout<T, GROUP, PACK>,
+    _lifetime: PhantomData<&'a mut [T]>,
+}
+
+impl<T, const GROUP: usize, const PACK: usize> sealed::Sealed for Mut<'_, T, GROUP, PACK> {}
+
+// SAFETY: `Mut<'_, T, ...>` has the ownership semantics of `&mut [T]`.
+unsafe impl<T, const GROUP: usize, const PACK: usize> Send for Mut<'_, T, GROUP, PACK> where T: Send {}
+
+// SAFETY: Shared access to `Mut<'_, T, ...>` exposes only shared access to `T`.
+unsafe impl<T, const GROUP: usize, const PACK: usize> Sync for Mut<'_, T, GROUP, PACK> where T: Sync {}
+
+impl<'a, T, const GROUP: usize, const PACK: usize> Mut<'a, T, GROUP, PACK> {
+    /// Group size (`GROUP`) as an associated constant.
+    pub const GROUP: usize = GROUP;
+
+    /// Packing factor (`PACK`) as an associated constant.
+    pub const PACK: usize = PACK;
+
+    /// Construct a mutable block-transposed view over `data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryFromError`] if [`Layout::new`] fails or `data.len()` does not equal
+    /// `layout.storage_len()`.
+    pub fn try_from_data(
+        data: &'a mut [T],
+        nrows: usize,
+        ncols: usize,
+    ) -> Result<Self, TryFromError<&'a mut [T]>> {
+        let layout = match Layout::for_slice(data, nrows, ncols) {
+            Ok(layout) => layout,
+            Err(inner) => return Err(TryFromError { data, inner }),
+        };
+        Ok(Self {
+            ptr: internal::mut_slice_to_nonnull(data),
+            layout,
+            _lifetime: PhantomData,
+        })
+    }
+
+    /// Consume `self` and return the underlying backing slice with lifetime `'a`.
+    #[inline]
+    pub fn into_mut_slice(self) -> &'a mut [T] {
+        // SAFETY: `Mut` owns exclusive access to `self.layout.storage_len()` initialized
+        // elements for lifetime `'a`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.storage_len()) }
+    }
+
+    fn into_physical(self) -> rowmajor::Mut<'a, T> {
+        let rows = self.layout.physical_nrows();
+        rowmajor::Mut::try_from_data(self.into_mut_slice(), rows, GROUP * PACK)
+            .expect("validated physical layout")
+    }
+}
+
+// SAFETY: `Mut` keeps a stable pointer and layout to the initialized slice it borrows.
+unsafe impl<T, const GROUP: usize, const PACK: usize> BlockTransposed<GROUP, PACK>
+    for Mut<'_, T, GROUP, PACK>
+{
+    type Element = T;
+
+    #[inline]
+    fn as_nonnull(&self) -> NonNull<T> {
+        self.ptr
+    }
+
+    #[inline]
+    fn layout(&self) -> Layout<T, GROUP, PACK> {
+        self.layout
+    }
+}
+
+// SAFETY: A mutable borrow of `Mut` has exclusive access to its borrowed slice.
+unsafe impl<T, const GROUP: usize, const PACK: usize> BlockTransposedMut<GROUP, PACK>
+    for Mut<'_, T, GROUP, PACK>
+{
+    #[inline]
+    fn as_nonnull_mut(&mut self) -> NonNull<T> {
+        self.ptr
+    }
+}
+
+impl<'a, T, const GROUP: usize, const PACK: usize> Reborrow<'a> for Mut<'_, T, GROUP, PACK> {
+    type Target = Ref<'a, T, GROUP, PACK>;
+
+    #[inline]
+    fn reborrow(&'a self) -> Self::Target {
+        BlockTransposed::as_view(self)
+    }
+}
+
+impl<'a, T, const GROUP: usize, const PACK: usize> ReborrowMut<'a> for Mut<'_, T, GROUP, PACK> {
+    type Target = Mut<'a, T, GROUP, PACK>;
+
+    #[inline]
+    fn reborrow_mut(&'a mut self) -> Self::Target {
+        BlockTransposedMut::as_view_mut(self)
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> std::ops::Index<(usize, usize)>
+    for Mut<'_, T, GROUP, PACK>
+{
+    type Output = T;
+
+    #[inline]
+    fn index(&self, (row, col): (usize, usize)) -> &Self::Output {
+        self.element(row, col)
+    }
+}
+
+impl<T, const GROUP: usize, const PACK: usize> std::ops::IndexMut<(usize, usize)>
+    for Mut<'_, T, GROUP, PACK>
+{
+    #[inline]
+    fn index_mut(&mut self, (row, col): (usize, usize)) -> &mut Self::Output {
+        self.element_mut(row, col)
+    }
+}
+
+////////////
+// Errors //
+////////////
+
+/// Errors from [`Ref::try_from_data`] and [`Mut::try_from_data`].
+pub struct TryFromError<T> {
+    data: T,
+    inner: TryFromErrorInner,
+}
+
+impl<T> TryFromError<T> {
+    /// Consume the error and return the base data.
+    pub fn into_inner(self) -> T {
+        self.data
+    }
+
+    /// Return a `'static` version of this error without the rejected input data.
+    pub fn as_static(&self) -> TryFromErrorLight {
+        TryFromErrorLight(self.inner)
+    }
+}
+
+impl<T> std::fmt::Debug for TryFromError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TryFromError")
+            .field("data", &"<hidden>")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl<T> std::fmt::Display for TryFromError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl<T> std::error::Error for TryFromError<T> {}
+
+/// A guaranteed `'static` version of [`TryFromError`].
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct TryFromErrorLight(TryFromErrorInner);
+
+#[derive(Debug, Error, Clone, Copy)]
+enum TryFromErrorInner {
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    #[error(
+        "tried to construct a {}x{} block-transposed matrix (expected {} elements) over a span of length {}",
+        nrows,
+        ncols,
+        expected,
+        len
+    )]
+    Mismatch {
+        nrows: usize,
+        ncols: usize,
+        expected: usize,
+        len: usize,
+    },
+}
+
+///////////
+// Tests //
+///////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lazy_format, views::rowmajor::Matrix};
+
+    /// Compile-time covariance assertions matching `rowmajor::tests`.
+    fn _ref_is_covariant<'a, 'b>(m: Ref<'a, f32, 8>) -> Ref<'b, f32, 8>
+    where
+        'a: 'b,
+    {
+        m
+    }
+
+    fn _ref_is_covariant_in_t<'a, 'b, 'm>(m: Ref<'m, &'a f32, 8>) -> Ref<'m, &'b f32, 8>
+    where
+        'a: 'b,
+    {
+        m
+    }
+
+    fn _owned_is_covariant_in_t<'a, 'b, 'm>(m: &'m Owned<&'a f32, 8>) -> &'m Owned<&'b f32, 8>
+    where
+        'a: 'b,
+    {
+        m
+    }
+
+    #[test]
+    fn test_sizes() {
+        let expected = 3 * std::mem::size_of::<usize>();
+        assert_eq!(std::mem::size_of::<Owned<f32, 16, 2>>(), expected);
+        assert_eq!(std::mem::size_of::<Option<Owned<f32, 16, 2>>>(), expected);
+
+        assert_eq!(std::mem::size_of::<Ref<'_, String, 16, 2>>(), expected);
+        assert_eq!(
+            std::mem::size_of::<Option<Ref<'_, String, 16, 2>>>(),
+            expected
+        );
+
+        assert_eq!(std::mem::size_of::<Mut<'_, String, 16, 2>>(), expected);
+        assert_eq!(
+            std::mem::size_of::<Option<Mut<'_, String, 16, 2>>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+
+        assert_send::<Owned<f32, 16>>();
+        assert_sync::<Owned<f32, 16>>();
+        assert_send::<Ref<'_, f32, 16>>();
+        assert_sync::<Ref<'_, f32, 16>>();
+        assert_send::<Mut<'_, f32, 16>>();
+        assert_sync::<Mut<'_, f32, 16>>();
+
+        assert_send::<Row<'_, f32, 16>>();
+        assert_sync::<Row<'_, f32, 16>>();
+        assert_send::<Row<'_, u8, 8, 2>>();
+        assert_sync::<Row<'_, u8, 8, 2>>();
+
+        assert_send::<RowIter<'_, f32, 16>>();
+        assert_sync::<RowIter<'_, f32, 16>>();
+
+        assert_send::<RowMut<'_, f32, 16>>();
+        assert_sync::<RowMut<'_, f32, 16>>();
+        assert_send::<RowMut<'_, i32, 4, 4>>();
+        assert_sync::<RowMut<'_, i32, 4, 4>>();
+
+        assert_send::<iter::Rows<'_, f32, 16>>();
+        assert_sync::<iter::Rows<'_, f32, 16>>();
+        assert_send::<iter::RowsMut<'_, f32, 16>>();
+        assert_sync::<iter::RowsMut<'_, f32, 16>>();
+    }
+
+    fn gen_f32(i: usize) -> f32 {
+        (i + 1) as f32
+    }
+    fn gen_i32(i: usize) -> i32 {
+        (i + 1) as i32
+    }
+    fn gen_u8(i: usize) -> u8 {
+        ((i % 255) + 1) as u8
+    }
+
+    #[test]
+    fn clone_has_independent_aligned_backing_allocation() {
+        let mut data = rowmajor::Owned::from_element(5, 3, 0);
+        data.as_mut_slice()
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, value)| *value = (i + 1) as i32);
+        let mut original = Owned::<i32, 4, 2>::try_from_rowmajor(data.as_view()).unwrap();
+        let column_padding = linear_index::<4, 2>(0, 3, original.ncols());
+        let row_padding = linear_index::<4, 2>(5, 0, original.ncols());
+        let row_and_column_padding = linear_index::<4, 2>(5, 3, original.ncols());
+        original.as_mut_slice()[column_padding] = -10;
+        original.as_mut_slice()[row_padding] = -11;
+        original.as_mut_slice()[row_and_column_padding] = -12;
+
+        let mut cloned = original.clone();
+
+        assert_eq!(cloned.as_slice(), original.as_slice());
+        assert_eq!(cloned.as_slice()[column_padding], -10);
+        assert_eq!(cloned.as_slice()[row_padding], -11);
+        assert_eq!(cloned.as_slice()[row_and_column_padding], -12);
+        assert_ne!(cloned.as_ptr(), original.as_ptr());
+        assert_eq!(cloned.as_ptr().addr() % ALIGNMENT, 0);
+
+        cloned.get_row_mut(0).unwrap()[0] = -1;
+        assert_eq!(original[(0, 0)], 1);
+        assert_eq!(cloned[(0, 0)], -1);
+
+        let via_trait = original.as_view().to_block_transposed_owned();
+        assert_eq!(via_trait.as_slice(), original.as_slice());
+        assert_eq!(via_trait.as_ptr().addr() % ALIGNMENT, 0);
+    }
+
+    fn test_full_api<
+        T: Copy + Default + PartialEq + std::fmt::Debug,
+        const GROUP: usize,
+        const PACK: usize,
+    >(
+        nrows: usize,
+        ncols: usize,
+        gen_element: fn(usize) -> T,
+    ) {
+        let context = lazy_format!(
+            "T={}, GROUP={}, PACK={}, nrows={}, ncols={}",
+            std::any::type_name::<T>(),
+            GROUP,
+            PACK,
+            nrows,
+            ncols,
+        );
+
+        let mut data = rowmajor::Owned::from_element(nrows, ncols, T::default());
+        data.as_mut_slice()
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, d)| *d = gen_element(i));
+
+        let mut transpose =
+            Owned::<T, GROUP, PACK>::try_from_strided(data.as_view().into()).unwrap();
+
+        let expected_padded = ncols.next_multiple_of(PACK);
+        let expected_remainder = nrows % GROUP;
+        let storage_len = transpose.as_slice().len();
+
+        // Owned queries
+        assert_eq!(transpose.nrows(), nrows, "{context}");
+        assert_eq!(transpose.ncols(), ncols, "{context}");
+        assert_eq!(Owned::<T, GROUP, PACK>::GROUP, GROUP, "{context}");
+        assert_eq!(Owned::<T, GROUP, PACK>::PACK, PACK, "{context}");
+        assert_eq!(transpose.full_blocks(), nrows / GROUP, "{context}");
+        assert_eq!(transpose.num_blocks(), nrows.div_ceil(GROUP), "{context}");
+        assert_eq!(transpose.remainder(), expected_remainder, "{context}");
+        assert_eq!(transpose.padded_ncols(), expected_padded, "{context}");
+        assert_eq!(
+            transpose.padded_nrows(),
+            nrows.next_multiple_of(GROUP),
+            "{context}"
+        );
+
+        // Element access
+        for row in 0..nrows {
+            // SAFETY: `row` is in `0..nrows`, the logical row range of `transpose`.
+            let unchecked = unsafe { transpose.row_unchecked(row) };
+            assert!(unchecked.into_iter().eq(data.row(row)), "{context}");
+            for col in 0..ncols {
+                assert_eq!(*data.element(row, col), transpose[(row, col)], "{context}");
+                assert_eq!(
+                    data.element(row, col),
+                    transpose.element(row, col),
+                    "{context}"
+                );
+                assert_eq!(
+                    Some(data.element(row, col)),
+                    transpose.get_element(row, col),
+                    "{context}"
+                );
+            }
+        }
+        assert_eq!(transpose.get_element(nrows, 0), None, "{context}");
+        assert_eq!(transpose.get_element(0, ncols), None, "{context}");
+
+        // Row views & iterator
+        let view = transpose.as_view();
+        assert_eq!(view.rows().len(), nrows, "{context}");
+        for (row, row_view) in view.rows().enumerate() {
+            assert_eq!(row_view.len(), ncols, "{context}");
+            assert_eq!(row_view.is_empty(), ncols == 0, "{context}");
+            for col in 0..ncols {
+                assert_eq!(*data.element(row, col), row_view[col], "{context}");
+            }
+            if ncols > 0 {
+                assert_eq!(row_view.get(0), Some(data.element(row, 0)), "{context}");
+            }
+            assert_eq!(row_view.get(ncols), None, "{context}");
+
+            let iter = row_view.iter();
+            assert_eq!(iter.len(), ncols, "{context}");
+            assert_eq!(iter.size_hint(), (ncols, Some(ncols)), "{context}");
+            let collected: Vec<T> = row_view.iter().copied().collect();
+            assert_eq!(data.row(row), collected.as_slice(), "{context}");
+            let direct = view.get_row(row).unwrap();
+            assert_eq!(direct.len(), ncols, "{context}");
+            assert!(direct.into_iter().eq(data.row(row)), "{context}");
+        }
+        assert!(view.get_row(nrows).is_none(), "{context}");
+        assert!(transpose.get_row_mut(nrows).is_none(), "{context}");
+        assert!(transpose.get_element_mut(nrows, 0).is_none(), "{context}");
+        assert!(transpose.get_element_mut(0, ncols).is_none(), "{context}");
+        for i in 0..nrows {
+            let mut row = transpose.get_row_mut(i).unwrap();
+            assert_eq!(row.len(), ncols, "{context}");
+            assert_eq!(row.is_empty(), ncols == 0, "{context}");
+            assert_eq!(row.get(ncols), None, "{context}");
+            assert_eq!(row.get_mut(ncols), None, "{context}");
+            if ncols > 0 {
+                assert_eq!(
+                    row.get(ncols - 1),
+                    Some(data.element(i, ncols - 1)),
+                    "{context}"
+                );
+            }
+        }
+
+        // Reborrow / ReborrowMut
+        {
+            let rb: Ref<'_, T, GROUP, PACK> = transpose.reborrow();
+            assert_eq!(rb.as_ptr(), transpose.as_ptr(), "{context}");
+            let rb2: Ref<'_, T, GROUP, PACK> = rb.reborrow();
+            assert_eq!(rb2.as_ptr(), transpose.as_ptr(), "{context}");
+        }
+        {
+            let owner_ptr = transpose.as_mut_ptr();
+            assert_eq!(owner_ptr.cast_const(), transpose.as_ptr(), "{context}");
+            let mut rbm: Mut<'_, T, GROUP, PACK> = transpose.reborrow_mut();
+            assert_eq!(rbm.as_mut_ptr(), owner_ptr, "{context}");
+            let rb: Ref<'_, T, GROUP, PACK> = rbm.reborrow();
+            assert_eq!(rb.as_ptr(), rbm.as_ptr(), "{context}");
+            let rbm2: Mut<'_, T, GROUP, PACK> = rbm.reborrow_mut();
+            assert_eq!(rbm2.as_ptr(), owner_ptr.cast_const(), "{context}");
+        }
+
+        // Physical block views + block_ptr_unchecked
+        let expected_block_nrows = expected_padded / PACK;
+        let expected_block_ncols = GROUP * PACK;
+        for b in 0..transpose.full_blocks() {
+            let block = transpose.block(b);
+            assert_eq!(block.nrows(), expected_block_nrows, "{context}");
+            assert_eq!(block.ncols(), expected_block_ncols, "{context}");
+            // SAFETY: `b < full_blocks() <= num_blocks()`.
+            let ptr = unsafe { transpose.block_ptr_unchecked(b) };
+            assert_eq!(ptr, block.as_ptr(), "{context}");
+            assert_eq!(transpose.as_view().block(b).as_slice(), block.as_slice());
+            assert_eq!(
+                transpose.as_view().into_block(b).as_slice(),
+                block.as_slice()
+            );
+        }
+        if expected_remainder != 0 {
+            let rem = transpose.remainder_block().unwrap();
+            assert_eq!(rem.nrows(), expected_block_nrows, "{context}");
+            assert_eq!(rem.ncols(), expected_block_ncols, "{context}");
+            // SAFETY: `full_blocks() < num_blocks()` when `remainder != 0`.
+            let ptr = unsafe { transpose.block_ptr_unchecked(transpose.full_blocks()) };
+            assert_eq!(ptr, rem.as_ptr(), "{context}");
+            assert_eq!(
+                transpose
+                    .as_view()
+                    .into_remainder_block()
+                    .unwrap()
+                    .as_slice(),
+                rem.as_slice()
+            );
+        } else {
+            assert!(transpose.remainder_block().is_none(), "{context}");
+            assert!(
+                transpose.as_view().into_remainder_block().is_none(),
+                "{context}"
+            );
+        }
+
+        // Mutable access
+        if nrows > 0 && ncols > 0 {
+            let sentinel = gen_element(usize::MAX / 2);
+            let original = transpose[(0, 0)];
+            transpose[(0, 0)] = sentinel;
+            assert_eq!(transpose[(0, 0)], sentinel, "{context}");
+            transpose.row_mut(0).set(0, original);
+            assert_eq!(transpose[(0, 0)], original, "{context}");
+        }
+
+        // Zero out via block_mut / remainder_block_mut
+        for b in 0..transpose.full_blocks() {
+            transpose.block_mut(b).as_mut_slice().fill(T::default());
+        }
+        if transpose.remainder() != 0 {
+            transpose
+                .remainder_block_mut()
+                .unwrap()
+                .as_mut_slice()
+                .fill(T::default());
+        } else {
+            assert!(transpose.remainder_block_mut().is_none(), "{context}");
+        }
+        assert!(
+            transpose.as_slice().iter().all(|v| *v == T::default()),
+            "not fully zeroed -- {context}"
+        );
+
+        // Fresh construction + padding verification
+        let transpose = Owned::<T, GROUP, PACK>::try_from_rowmajor(data.as_view()).unwrap();
+        let raw = transpose.as_slice();
+        assert_eq!(raw.len(), storage_len, "{context}");
+
+        for row in 0..nrows {
+            for col in ncols..expected_padded {
+                let idx = linear_index::<GROUP, PACK>(row, col, ncols);
+                assert_eq!(
+                    raw[idx],
+                    T::default(),
+                    "col padding ({row},{col}) -- {context}"
+                );
+            }
+        }
+        for row in nrows..transpose.padded_nrows() {
+            for col in 0..expected_padded {
+                let idx = linear_index::<GROUP, PACK>(row, col, ncols);
+                assert_eq!(
+                    raw[idx],
+                    T::default(),
+                    "row padding ({row},{col}) -- {context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_api_pack1_group16() {
+        let rows: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 15, 16, 17, 33]
+        } else {
+            (0..64).collect()
+        };
+        let cols: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 2]
+        } else {
+            (0..5).collect()
+        };
+        for &nrows in &rows {
+            for &ncols in &cols {
+                test_full_api::<f32, 16, 1>(nrows, ncols, gen_f32);
+            }
+        }
+    }
+
+    #[test]
+    fn test_api_pack1_group8() {
+        let rows: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 7, 8, 9, 17]
+        } else {
+            (0..64).collect()
+        };
+        let cols: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 2]
+        } else {
+            (0..5).collect()
+        };
+        for &nrows in &rows {
+            for &ncols in &cols {
+                test_full_api::<f32, 8, 1>(nrows, ncols, gen_f32);
+            }
+        }
+    }
+
+    #[test]
+    fn test_api_pack2_and_pack4() {
+        let rows: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 3, 4, 5, 7, 8, 9]
+        } else {
+            (0..36).collect()
+        };
+        let cols: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 2, 3, 4, 5]
+        } else {
+            (0..9).collect()
+        };
+        for &nrows in &rows {
+            for &ncols in &cols {
+                test_full_api::<f32, 4, 2>(nrows, ncols, gen_f32);
+                test_full_api::<f32, 8, 2>(nrows, ncols, gen_f32);
+                test_full_api::<f32, 4, 4>(nrows, ncols, gen_f32);
+                test_full_api::<f32, 8, 4>(nrows, ncols, gen_f32);
+            }
+        }
+    }
+
+    #[test]
+    fn test_api_non_f32_and_zst() {
+        test_full_api::<i32, 4, 1>(10, 7, gen_i32);
+        test_full_api::<i32, 8, 2>(12, 5, gen_i32);
+        test_full_api::<u8, 4, 2>(12, 5, gen_u8);
+        test_full_api::<u8, 8, 1>(10, 7, gen_u8);
+        test_full_api::<(), 4, 2>(5, 3, |_| ());
+    }
+
+    #[test]
+    fn test_block_layout_pack1() {
+        let rows: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 7, 8, 9, 17]
+        } else {
+            (0..35).collect()
+        };
+        let cols: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 2]
+        } else {
+            (0..5).collect()
+        };
+        for &nrows in &rows {
+            for &ncols in &cols {
+                let mut data = rowmajor::Owned::from_element(nrows, ncols, 0.0f32);
+                data.as_mut_slice()
+                    .iter_mut()
+                    .enumerate()
+                    .for_each(|(i, d)| *d = gen_f32(i));
+
+                let transpose = Owned::<f32, 8, 1>::try_from_rowmajor(data.as_view()).unwrap();
+                for b in 0..transpose.full_blocks() {
+                    let block = transpose.block(b);
+                    for i in 0..block.nrows() {
+                        for j in 0..block.ncols() {
+                            assert_eq!(*block.element(i, j), *data.element(8 * b + j, i));
+                        }
+                    }
+                }
+                if transpose.remainder() != 0 {
+                    let fb = transpose.full_blocks();
+                    let block = transpose.remainder_block().unwrap();
+                    for i in 0..block.nrows() {
+                        for j in 0..transpose.remainder() {
+                            assert_eq!(*block.element(i, j), *data.element(8 * fb + j, i));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_from_data_and_into_views() {
+        let mat = Owned::<f32, 4, 2>::try_from_element(5, 3, 1.5).unwrap();
+        let raw = mat.as_slice();
+
+        let r = Ref::<f32, 4, 2>::try_from_data(raw, 5, 3).unwrap();
+        assert_eq!(r.nrows(), 5);
+        assert_eq!(r.ncols(), 3);
+        assert_eq!(r.into_slice().as_ptr(), raw.as_ptr());
+        assert_eq!(r.into_block(0).as_slice(), &raw[..16]);
+        assert_eq!(r.into_remainder_block().unwrap().as_slice(), &raw[16..]);
+        assert_eq!(r.into_row(4).unwrap()[2], 1.5);
+        assert!(r.into_row(5).is_none());
+
+        let mut buf = raw.to_vec();
+        {
+            let mut m = Mut::<f32, 4, 2>::try_from_data(&mut buf, 5, 3).unwrap();
+            m[(4, 2)] = 9.0;
+            let slice = m.into_mut_slice();
+            assert_eq!(slice.len(), raw.len());
+            slice[0] = 7.0;
+        }
+        assert_eq!(buf[0], 7.0);
+
+        // Wrong lengths return the input slice via `into_inner`.
+        let mut short = vec![123.25f32; 2];
+        let err = Ref::<f32, 4, 2>::try_from_data(&short, 5, 3).unwrap_err();
+        assert!(err.as_static().to_string().contains("expected 32 elements"));
+        assert!(!format!("{err:?}").contains("123.25"));
+        assert_eq!(err.into_inner().len(), 2);
+
+        let err = Mut::<f32, 4, 2>::try_from_data(&mut short, 5, 3).unwrap_err();
+        assert!(err.to_string().contains("span of length 2"));
+        assert_eq!(err.into_inner().len(), 2);
+        let mut long = vec![1.0_f32; raw.len() + 1];
+        assert!(Ref::<f32, 4, 2>::try_from_data(&long, 5, 3).is_err());
+        let err = Mut::<f32, 4, 2>::try_from_data(&mut long, 5, 3).unwrap_err();
+        assert_eq!(err.into_inner().len(), raw.len() + 1);
+
+        // Overflowing layout rejects through `TryFromError`.
+        let empty: &[f32] = &[];
+        let err = Ref::<f32, 8>::try_from_data(empty, usize::MAX, 0).unwrap_err();
+        assert!(err.to_string().contains("exceeding `usize::MAX`"));
+        let err = Mut::<f32, 8>::try_from_data(&mut buf, usize::MAX, 0).unwrap_err();
+        assert_eq!(err.into_inner()[0], 7.0);
+    }
+
+    #[test]
+    fn physical_rows_span_full_and_partial_blocks_without_copying() {
+        let mut raw = [-1; 48];
+        let mut packed = Mut::<_, 4, 2>::try_from_data(&mut raw, 9, 3).unwrap();
+        // The last pack of the second full block and the first pack of the tail.
+        let mut bands = packed
+            .as_view_mut()
+            .into_physical()
+            .into_subview(3..5)
+            .unwrap();
+        bands.row_mut(0).copy_from_slice(&[1, 0, 2, 0, 3, 0, 4, 0]);
+        bands.row_mut(1)[..2].copy_from_slice(&[5, 6]);
+        assert_eq!(packed[(7, 2)], 4);
+        assert_eq!(packed[(8, 1)], 6);
+        assert_eq!(packed.block(1).row(1), &[1, 0, 2, 0, 3, 0, 4, 0]);
+        assert_eq!(
+            packed.remainder_block().unwrap().row(0),
+            &[5, 6, -1, -1, -1, -1, -1, -1]
+        );
+
+        packed.block_mut(1).row_mut(1)[0] = 7;
+        packed.remainder_block_mut().unwrap().row_mut(0)[1] = 8;
+        let physical = packed.as_view().into_physical();
+        assert_eq!(physical.row(3)[0], 7);
+        assert_eq!(physical.row(4)[1], 8);
+        assert_eq!(&raw[..24], &[-1; 24]);
+        assert_eq!(&raw[34..], &[-1; 14]);
+    }
+
+    #[test]
+    fn wide_partial_block_pads_inactive_rows_and_incomplete_packs() {
+        const GROUP: usize = 32;
+        for nrows in [16, 24, 31, 32, 33] {
+            test_full_api::<f32, GROUP, 1>(nrows, 3, gen_f32);
+            test_full_api::<u8, GROUP, 4>(nrows, 7, gen_u8);
+        }
+
+        // The skipped stride elements must not leak into the final pack.
+        let data = [1u8, 2, 3, 4, 5, 255, 255, 6, 7, 8, 9, 10];
+        let src = Strided::try_from_data(&data, 2, 5, 7).unwrap();
+        let packed = Owned::<_, GROUP, 4>::try_from_strided(src).unwrap();
+        let (first, last) = packed.as_slice().split_at(GROUP * 4);
+        assert_eq!(&first[..8], &[1, 2, 3, 4, 6, 7, 8, 9]);
+        assert_eq!(&last[..8], &[5, 0, 0, 0, 10, 0, 0, 0]);
+        assert!(first[8..].iter().chain(&last[8..]).all(|&x| x == 0));
+    }
+
+    #[test]
+    fn test_from_strided_nonunit_stride() {
+        const GROUP: usize = 4;
+        const PACK: usize = 2;
+        let nrows = 5;
+        let ncols = 3;
+        let cstride = 8;
+
+        let mut flat = vec![0.0_f32; (nrows - 1) * cstride + ncols];
+        for row in 0..nrows {
+            for col in 0..ncols {
+                flat[row * cstride + col] = (row * 100 + col + 1) as f32;
+            }
+        }
+
+        let strided = Strided::try_from_data(&flat, nrows, ncols, cstride).unwrap();
+        let transpose = Owned::<f32, GROUP, PACK>::try_from_strided(strided).unwrap();
+
+        for row in 0..nrows {
+            for col in 0..ncols {
+                assert_eq!(transpose[(row, col)], (row * 100 + col + 1) as f32);
+            }
+        }
+
+        let raw = transpose.as_slice();
+        for row in 0..nrows {
+            for col in ncols..ncols.next_multiple_of(PACK) {
+                assert_eq!(raw[linear_index::<GROUP, PACK>(row, col, ncols)], 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn fallible_packing_rejects_padded_extent_overflow() {
+        let view = rowmajor::Ref::try_from_data(&[] as &[f32], usize::MAX, 0).unwrap();
+        assert!(Owned::<f32, 8>::try_from_rowmajor(view).is_err());
+        assert!(Owned::<f32, 8>::try_from_strided(view.into()).is_err());
+
+        const GROUP: usize = 1 << (usize::BITS - 2);
+        let one = rowmajor::Ref::row_vector(&[1.0f32]);
+        assert!(Owned::<f32, GROUP>::try_from_rowmajor(one).is_err());
+
+        // Distinguish overflow of the physical element count from overflow of its byte span.
+        let err = Layout::<(), 2>::new(2, usize::MAX).unwrap_err();
+        assert_eq!(err.kind, LayoutErrorKind::ElementCountOverflow);
+        let err = Layout::<u16, 2>::new(2, isize::MAX as usize).unwrap_err();
+        assert_eq!(err.kind, LayoutErrorKind::ByteSizeOverflow);
+        assert!(Layout::<u8, 2, 2>::new(0, usize::MAX).is_err());
+
+        // Byte count within `isize::MAX` that overflows once rounded to 64-byte alignment.
+        let err = Layout::<u8, 1, 1>::new(1, isize::MAX as usize).unwrap_err();
+        assert_eq!(err.nrows(), 1);
+        assert_eq!(err.ncols(), isize::MAX as usize);
+        assert_eq!(err.elsize(), 1);
+        assert_eq!(err.group(), 1);
+        assert_eq!(err.pack(), 1);
+        assert!(err.to_string().contains("exceeds `isize::MAX` bytes"));
+    }
+
+    #[test]
+    fn owned_allocations_are_64_byte_aligned() {
+        for (nrows, ncols) in [(0, 0), (4, 0), (1, 1), (17, 13), (32, 128)] {
+            let mat = Owned::<f32, 32>::try_new(nrows, ncols).unwrap();
+            assert_eq!(mat.as_ptr().addr() % ALIGNMENT, 0);
+
+            let cloned = mat.clone();
+            assert_eq!(cloned.as_ptr().addr() % ALIGNMENT, 0);
+        }
+
+        let src = rowmajor::Owned::from_element(19, 13, 1.0f32);
+        let packed = Owned::<f32, 16>::try_from_rowmajor(src.as_view()).unwrap();
+        assert_eq!(packed.as_ptr().addr() % ALIGNMENT, 0);
+
+        let bytes = Owned::<u8, 4>::try_new(3, 5).unwrap();
+        assert_eq!(bytes.as_ptr().addr() % ALIGNMENT, 0);
+
+        // Types with alignment stricter than 64 bytes preserve their own alignment.
+        #[repr(align(128))]
+        #[derive(Clone, Copy, Default)]
+        struct OverAligned(u8);
+        let over = Owned::<OverAligned, 4>::try_new(3, 2).unwrap();
+        assert_eq!(over.as_ptr().addr() % 128, 0);
+        assert_eq!(over[(0, 0)].0, 0);
+    }
+
+    #[test]
+    fn empty_shapes_do_not_visit_hypothetical_blocks() {
+        let wide = rowmajor::Ref::<u8>::try_from_data(&[], 0, usize::MAX).unwrap();
+        let packed = Owned::<u8, 2>::try_from_rowmajor(wide).unwrap();
+        assert_eq!(packed.ncols(), usize::MAX);
+        assert!(packed.as_slice().is_empty());
+        assert!(packed.remainder_block().is_none());
+
+        let tall = rowmajor::Ref::<u8>::try_from_data(&[], usize::MAX - 1, 0).unwrap();
+        let mut packed = Owned::<u8, 2>::try_from_rowmajor(tall).unwrap();
+        assert!(packed.get_row(usize::MAX - 2).unwrap().is_empty());
+        assert!(packed.get_row_mut(usize::MAX - 2).unwrap().is_empty());
+        assert_eq!(packed.block(packed.full_blocks() - 1).nrows(), 0);
+
+        const HUGE: usize = 1 << (usize::BITS - 1);
+        assert!(Layout::<u8, HUGE, 2>::new(1, 0).is_err());
+    }
+
+    #[test]
+    fn mutable_rows_do_not_expose_or_overwrite_padding() {
+        let mut raw = [-1; 32];
+        let mut view = Mut::<i32, 4, 2>::try_from_data(&mut raw, 5, 3).unwrap();
+        let mut rows = view.rows_mut();
+        let mut a = rows.next().unwrap();
+        let mut b = rows.next().unwrap();
+        assert_eq!(rows.len(), 3);
+        a[2] = 12;
+        *b.get_mut(2).unwrap() = 22;
+        assert_eq!(a[2], 12);
+        assert_eq!(b.get(3), None);
+        *view.get_element_mut(4, 2).unwrap() = 52;
+        assert_eq!(view[(4, 2)], 52);
+        assert_eq!(&view.as_slice()[8..12], &[12, -1, 22, -1]);
+        assert_eq!(&view.as_slice()[24..], &[52, -1, -1, -1, -1, -1, -1, -1]);
+    }
+
+    #[test]
+    fn packing_uses_the_element_default_for_both_tails() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct Value(u8);
+        impl Default for Value {
+            fn default() -> Self {
+                Self(255)
+            }
+        }
+        let src = [Value(1), Value(2), Value(3)];
+        let packed = Owned::<_, 2, 2>::try_from_rowmajor(rowmajor::Ref::row_vector(&src)).unwrap();
+        let pad = Value::default();
+        assert_eq!(
+            packed.as_slice(),
+            &[src[0], src[1], pad, pad, src[2], pad, pad, pad]
+        );
+    }
+
+    #[test]
+    fn borrowed_views_can_mutate_non_copy_elements_without_owning_them() {
+        let mut raw = [String::from("a"), String::from("b")];
+        let mut view = Mut::<_, 2>::try_from_data(&mut raw, 2, 1).unwrap();
+        view.row_mut(0)[0].push('!');
+        let shared = view.as_view();
+        assert_eq!(shared[(0, 0)], "a!");
+        assert_eq!((&shared.row(1)).into_iter().next().unwrap(), "b");
+        assert_eq!(view.into_mut_slice()[0], "a!");
+    }
+
+    #[test]
+    fn test_concurrent_row_mutation() {
+        const GROUP: usize = 8;
+        const PACK: usize = 2;
+
+        // Under Miri, nrows == GROUP == 8 with 2 threads specifically exercises concurrent
+        // mutation of disjoint rows inside the SAME physical block.
+        let (nrows, ncols, num_threads) = if cfg!(miri) { (8, 4, 2) } else { (64, 16, 4) };
+
+        let mut mat = Owned::<f32, GROUP, PACK>::try_new(nrows, ncols).unwrap();
+        let mut rows: Box<[RowMut<'_, f32, GROUP, PACK>]> = mat.rows_mut().collect();
+        let rows_per_thread = nrows / num_threads;
+
+        std::thread::scope(|s| {
+            let mut remaining = &mut rows[..];
+            for thread_id in 0..num_threads {
+                let chunk_len = if thread_id == num_threads - 1 {
+                    remaining.len()
+                } else {
+                    rows_per_thread
+                };
+                let (chunk, rest) = remaining.split_at_mut(chunk_len);
+                remaining = rest;
+                let start_row = thread_id * rows_per_thread;
+
+                s.spawn(move || {
+                    for (offset, row_view) in chunk.iter_mut().enumerate() {
+                        let row = start_row + offset;
+                        for col in 0..ncols {
+                            let value = (thread_id * 10000 + row * 100 + col) as f32;
+                            row_view.set(col, value);
+                        }
+                    }
+                });
+            }
+        });
+
+        for row in 0..nrows {
+            let thread_id = (row / rows_per_thread).min(num_threads - 1);
+            for col in 0..ncols {
+                let expected = (thread_id * 10000 + row * 100 + col) as f32;
+                assert_eq!(mat[(row, col)], expected);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "column index 3 out of bounds")]
+    fn test_row_index_oob() {
+        let mat = Owned::<f32, 4>::try_new(4, 3).unwrap();
+        let _ = mat.row(0)[3];
+    }
+
+    #[test]
+    #[should_panic(expected = "column index 3 out of bounds")]
+    fn test_row_mut_index_mut_oob() {
+        let mut mat = Owned::<f32, 4>::try_new(4, 3).unwrap();
+        mat.row_mut(0)[3] = 1.0;
+    }
+
+    #[test]
+    #[should_panic(expected = "column index 3 out of bounds")]
+    fn test_row_mut_set_oob() {
+        let mut mat = Owned::<f32, 4>::try_new(4, 3).unwrap();
+        mat.row_mut(0).set(3, 1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "row 4 out of bounds")]
+    fn test_element_row_oob() {
+        let mat = Owned::<f32, 4>::try_new(4, 3).unwrap();
+        let _ = mat.element(4, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "col 3 out of bounds")]
+    fn test_element_col_oob() {
+        let mat = Owned::<f32, 4>::try_new(4, 3).unwrap();
+        let _ = mat.element(0, 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "block 1 out of bounds")]
+    fn test_block_oob() {
+        let mat = Owned::<f32, 4>::try_new(5, 3).unwrap();
+        assert!(mat.remainder_block().is_some());
+        let _ = mat.block(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "block 1 out of bounds")]
+    fn test_block_mut_oob() {
+        let mut mat = Owned::<f32, 4>::try_new(5, 3).unwrap();
+        assert!(mat.remainder_block_mut().is_some());
+        let _ = mat.block_mut(1);
+    }
+}
