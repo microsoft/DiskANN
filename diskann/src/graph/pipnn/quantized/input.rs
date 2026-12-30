@@ -6,7 +6,7 @@
 //! Checked canonical records for integer PiPNN builds.
 
 use diskann_quantization::{
-    integer::{CodeMatrix, GemmError, MAX_K},
+    integer::{CodeMatrix, GemmError, MAX_K, OwnedCodeMatrix},
     minmax::{MetaParseError, MinMaxCompensation},
     spherical::{DataMeta, SphericalQuantizer},
 };
@@ -24,9 +24,29 @@ const MINMAX_HEADER: usize = size_of::<MinMaxCompensation>();
 /// followed by dense unsigned codes. The build ignores extra bytes after the last code.
 /// The bit width and the quantization space are not tagged in the records.
 /// Use the same width and quantizer for all rows.
+///
+/// Pass a reference to [`build_graph`](crate::graph::pipnn::build_graph) to
+/// rank in code space, including final pruning. The input can borrow existing
+/// records, or own a one-time encoding. Reusing it never trains a quantizer.
+///
+/// ```
+/// use diskann::graph::pipnn::{self, Config, QuantizedRows, Rows};
+/// use diskann_utils::views::rowmajor;
+/// use diskann_vector::distance::Metric;
+/// use std::num::NonZeroUsize;
+///
+/// let values = [0.0_f32, 1., 2., 3., 1., 0., 5., -1.];
+/// let matrix = rowmajor::Ref::try_from_data(&values[..], 4, 2).unwrap();
+/// let source = Rows::new(matrix, Metric::L2);
+/// let codes = QuantizedRows::encode_minmax::<4>(&source)?;
+/// let config = Config::builder(NonZeroUsize::new(2).unwrap()).build()?;
+/// let graph = pipnn::build_graph(&codes, &config)?;
+/// assert_eq!(graph.len(), 4);
+/// # Ok::<(), diskann::ANNError>(())
+/// ```
 #[derive(Debug)]
 pub struct QuantizedRows<'a> {
-    pub(super) codes: CodeMatrix<'a>,
+    pub(super) codes: Codes<'a>,
     pub(super) scoring: Scoring,
 }
 
@@ -50,11 +70,7 @@ impl<'a> QuantizedRows<'a> {
     ) -> ANNResult<Self> {
         let dim = minmax_dim(&records, B)?;
         let codes = CodeMatrix::new(records, MINMAX_HEADER, dim, B).map_err(code_error)?;
-        let scorer = MinMax::new(metric, codes.bits(), codes.dim(), metadata(&codes)?)?;
-        Ok(Self {
-            codes,
-            scoring: Scoring::MinMax(scorer),
-        })
+        Self::minmax(Codes::Borrowed(codes), metric)
     }
 
     /// Borrow spherical data records, not query records.
@@ -80,7 +96,7 @@ impl<'a> QuantizedRows<'a> {
             CodeMatrix::new(records, header, quantizer.output_dim(), B).map_err(code_error)?;
         let scorer = Spherical::new(quantizer, codes.bits(), metadata(&codes)?)?;
         Ok(Self {
-            codes,
+            codes: Codes::Borrowed(codes),
             scoring: Scoring::Spherical(scorer),
         })
     }
@@ -92,12 +108,12 @@ impl<'a> QuantizedRows<'a> {
 
     /// Number of points.
     pub fn nrows(&self) -> usize {
-        self.codes.nrows()
+        self.codes.matrix().nrows()
     }
 
     /// Dimension after the quantizer transform, before integer kernel padding.
     pub fn dimensions(&self) -> usize {
-        self.codes.dim()
+        self.codes.matrix().dim()
     }
 
     /// A spherical transform can change the dimension. Source validation
@@ -107,6 +123,64 @@ impl<'a> QuantizedRows<'a> {
             Scoring::Spherical(s) => s.input_dim,
             Scoring::MinMax(_) => self.dimensions(),
         }
+    }
+
+    fn minmax(codes: Codes<'a>, metric: Metric) -> ANNResult<Self> {
+        let matrix = codes.matrix();
+        let scorer = MinMax::new(metric, matrix.bits(), matrix.dim(), metadata(&matrix)?)?;
+        Ok(Self {
+            codes,
+            scoring: Scoring::MinMax(scorer),
+        })
+    }
+}
+
+impl QuantizedRows<'static> {
+    pub(super) fn from_owned_minmax<const B: usize>(
+        records: rowmajor::Owned<u8>,
+        metric: Metric,
+    ) -> ANNResult<Self> {
+        let dim = minmax_dim(&records, B)?;
+        let codes = OwnedCodeMatrix::new(records, MINMAX_HEADER, dim, B).map_err(code_error)?;
+        Self::minmax(Codes::Owned(codes), metric)
+    }
+
+    /// The owned encoder writes one payload and one correction per point.
+    /// No headers or alignment gaps separate the payloads.
+    pub(super) fn from_dense_spherical<const B: usize>(
+        payloads: rowmajor::Owned<u8>,
+        dim: usize,
+        scoring: Spherical,
+    ) -> ANNResult<Self> {
+        let codes = OwnedCodeMatrix::new(payloads, 0, dim, B).map_err(code_error)?;
+        Ok(Self {
+            codes: Codes::Owned(codes),
+            scoring: Scoring::Spherical(scoring),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Codes<'a> {
+    Borrowed(CodeMatrix<'a>),
+    Owned(OwnedCodeMatrix),
+}
+
+impl Codes<'_> {
+    pub(super) fn matrix(&self) -> CodeMatrix<'_> {
+        match self {
+            Self::Borrowed(codes) => *codes,
+            Self::Owned(codes) => codes.as_view(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn row(&self, id: u32) -> &[u8] {
+        let record = match self {
+            Self::Borrowed(codes) => codes.records().nth(id as usize),
+            Self::Owned(codes) => codes.records().nth(id as usize),
+        };
+        record.unwrap().1
     }
 }
 
@@ -229,20 +303,24 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_minmax_keeps_the_original_payload_only() {
+    fn borrowed_and_owned_minmax_keep_the_original_payload_only() {
         let records = minmax_records(minmax_header());
         let payload = &records.row(1)[20..22];
         let address = payload.as_ptr();
         let rows = QuantizedRows::from_minmax::<4>(records.as_view(), Metric::L2).unwrap();
         assert_eq!(
-            (rows.nrows(), rows.dimensions(), rows.codes.bits()),
+            (rows.nrows(), rows.dimensions(), rows.codes.matrix().bits()),
             (2, 3, 4)
         );
         assert_eq!(rows.metric(), Metric::L2);
         assert_eq!(rows.source_dimensions(), 3);
-        let (_, borrowed) = rows.codes.records().nth(1).unwrap();
-        assert_eq!(borrowed, payload);
-        assert_eq!(borrowed.as_ptr(), address);
+        assert_eq!(rows.codes.row(1), payload);
+        assert_eq!(rows.codes.row(1).as_ptr(), address);
+
+        let owned = QuantizedRows::from_owned_minmax::<4>(records, Metric::InnerProduct).unwrap();
+        assert_eq!(owned.codes.row(1), &[0x21, 0xf3]);
+        assert_eq!(owned.codes.row(1).as_ptr(), address);
+        assert_eq!(owned.metric(), Metric::InnerProduct);
     }
 
     #[test]
@@ -336,6 +414,23 @@ mod tests {
     }
 
     #[test]
+    fn owned_spherical_has_no_per_record_header_or_stride_gaps() {
+        use crate::graph::pipnn::Rows;
+
+        let points = [[1.0_f32, 2.0, 3.0], [3.0, 2.0, 1.0]];
+        let data = rowmajor::Ref::try_from_data(points.as_flattened(), 2, 3).unwrap();
+        let dense = QuantizedRows::encode_spherical::<4>(&Rows::new(data, Metric::L2), 42).unwrap();
+        let codes = dense.codes.matrix();
+        let mut records = codes.records();
+        assert_eq!(records.len(), 2);
+        let (header, first) = records.next().unwrap();
+        let (_, second) = records.next().unwrap();
+        assert!(header.is_empty());
+        assert_eq!(first.len(), 2);
+        assert_eq!(first.as_ptr_range().end, second.as_ptr());
+    }
+
+    #[test]
     fn spherical_uses_output_dimension_and_ignores_extra_bytes() {
         let mut records = rowmajor::Owned::from_element(1, 13, 0xfe);
         let header = DataMeta::new(0.25, -0.5, 10).unwrap();
@@ -348,9 +443,8 @@ mod tests {
             (1, 4, Metric::Cosine)
         );
         assert_eq!(view.source_dimensions(), 3);
-        let (_, payload) = view.codes.records().next().unwrap();
-        assert_eq!(payload, &[1, 2, 3, 4]);
-        assert_eq!(payload.as_ptr(), records.row(0)[6..].as_ptr());
+        assert_eq!(view.codes.row(0), &[1, 2, 3, 4]);
+        assert_eq!(view.codes.row(0).as_ptr(), records.row(0)[6..].as_ptr());
     }
 
     #[rstest]

@@ -138,6 +138,109 @@ fn symmetric_selection_uses_leaf_positions_and_clears_tails(#[case] k: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn fused_top_two_matches_the_buffered_scan_before_merge() {
+    // Reuse each point at different positions. A leader or a graph ID cannot
+    // replace the leaf position in a tie. Odd dimensions need a padded quad.
+    let values = rowmajor::Owned::from_fn(71, 17, |p| {
+        ((p.row * 19 + p.col * 31 + p.row * p.col) % 101) as f32 / 16.0 - 3.0
+    });
+    let source = Rows::new(values.as_view(), Metric::InnerProduct);
+    for rows in [
+        QuantizedRows::encode_minmax::<4>(&source).unwrap(),
+        QuantizedRows::encode_spherical::<4>(&source, 16).unwrap(),
+    ] {
+        match &rows.scoring {
+            Scoring::MinMax(scoring) => compare(&rows, scoring),
+            Scoring::Spherical(scoring) => compare(&rows, scoring),
+        }
+    }
+
+    fn compare<E: score::Compensation>(rows: &QuantizedRows<'_>, scoring: &E) {
+        let kernels = rows.kernels();
+
+        let mut pairs = product::PairBuffers::new();
+        let mut trackers = fused::Top2::default();
+        let mut rank = kernels.leaf_ranker();
+        for n in [129, 1, 6, 7, 15, 16, 17, 63, 64, 65, 67, 68] {
+            let ids: Vec<_> = (0..n).map(|i| (i * 11 % 71) as u32).collect();
+            let mut select = |k| {
+                let mut scores = rowmajor::Owned::from_element(n, k, Candidate::EMPTY);
+                rank(&ids, scores.as_view_mut()).unwrap();
+                scores
+            };
+            // Emulate the register traversal even when dispatch uses the buffered path.
+            let product = pairs
+                .pack(rows.codes.matrix(), scoring, &ids, &ids)
+                .unwrap();
+            let mut emulated = rowmajor::Owned::from_element(n, 2, Candidate::EMPTY);
+            fused::select(
+                Scalar::new(),
+                &product,
+                emulated.as_view_mut(),
+                &mut trackers,
+            );
+            let buffered = select(3);
+            for actual in [emulated, select(2)] {
+                for (two, three) in actual.rows().zip(buffered.rows()) {
+                    for (actual, expected) in two.iter().zip(three) {
+                        assert_eq!(actual.local_idx, expected.local_idx, "n={n}");
+                        assert_eq!(
+                            actual.distance.to_bits(),
+                            expected.distance.to_bits(),
+                            "n={n}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rounded_negative_l2_between_duplicates_still_occludes_one_copy() {
+    // The two copies of (1, 0) map to (15, 0). With a four-bit grid,
+    // (1/15)^2 * 225 rounds above one. The L2 estimate is then negative.
+    // A negative denominator would let both copies displace (0, 2).
+    let values = [[0.0_f32, 0.0], [1.0, 0.0], [1.0, 0.0], [0.0, 2.0]];
+    let view = rowmajor::Ref::try_from_data(values.as_flattened(), 4, 2).unwrap();
+    let rows = QuantizedRows::encode_minmax::<4>(&Rows::new(view, Metric::L2)).unwrap();
+    let config = Config::builder(nz(2))
+        .leaf_k(nz(3))
+        .alpha(1.0)
+        .build()
+        .unwrap();
+    let graph = build_graph(&rows, &config).unwrap();
+    assert!(matches!(&*graph[0], [1 | 2, 3]), "{:?}", graph[0]);
+}
+
+#[rstest]
+#[case::zero(0.0)]
+#[case::underflow(1.0e-24)]
+fn cosine_keeps_points_with_negligible_reconstructed_norms(#[case] small: f32) {
+    let values = [small, 1.0];
+    let source = Rows::new(rowmajor::Ref::column_vector(&values), Metric::Cosine);
+    let rows = &QuantizedRows::encode_minmax::<4>(&source).unwrap();
+    let kernels = rows.kernels();
+    let mut neighbors = rowmajor::Owned::from_element(2, 1, Candidate::EMPTY);
+    let mut rank = kernels.leaf_ranker();
+    rank(&[0, 1], neighbors.as_view_mut()).unwrap();
+    assert_eq!(
+        neighbors.as_slice(),
+        &[Candidate::new(1, 1.), Candidate::new(0, 1.)]
+    );
+}
+
+#[test]
+fn finite_minmax_rows_that_can_overflow_l2_require_rescaling() {
+    // Each norm fits f32, but -2 * (1.2e19 * 1.5e19) would be negative
+    // infinity. The distant point would rank ahead of the exact duplicate.
+    let values = [1.2e19_f32, 1.5e19, 1.2e19];
+    let source = Rows::new(rowmajor::Ref::column_vector(&values), Metric::L2);
+    assert!(QuantizedRows::encode_minmax::<4>(&source).is_err());
+}
+
 #[test]
 fn candidate_matrix_and_large_list_lookup_use_sorted_positions() {
     let data = records(515);
@@ -147,7 +250,7 @@ fn candidate_matrix_and_large_list_lookup_use_sorted_positions() {
     };
     let mut work = pruning::Pruner::new(
         Scalar::new(),
-        rows.codes,
+        rows.codes.matrix(),
         scoring,
         PruneKind::TriangleInequality,
     );
@@ -173,6 +276,44 @@ fn candidate_matrix_and_large_list_lookup_use_sorted_positions() {
             }
         }
     }
+}
+
+#[test]
+fn spherical_codes_serve_multiple_builds_after_the_source_is_dropped() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        // Repeated rows exercise tied scores across splits and partial panels.
+        let rows = {
+            let values = rowmajor::Owned::from_fn(137, 9, |index| {
+                (((index.row + 3) * (index.col + 7)) % 31 + 1) as f32 / 32.
+            });
+            let source = Rows::new(values.as_view(), Metric::L2);
+            QuantizedRows::encode_spherical::<4>(&source, 42).unwrap()
+        };
+        for k in [2, 4] {
+            let config = Config::builder(nz(5))
+                .c_max(nz(32))
+                .leaf_k(nz(k))
+                .fanout(vec![nz(2), nz(1)])
+                .p_samp(0.08)
+                .seed(15)
+                .build()
+                .unwrap();
+            let graph = build_graph(&rows, &config).unwrap();
+            assert_eq!(graph.len(), 137);
+            for (id, row) in graph.iter().enumerate() {
+                let mut seen = std::collections::BTreeSet::new();
+                assert!(!row.is_empty() && row.len() <= 5);
+                assert!(
+                    row.iter()
+                        .all(|&v| (v as usize) < graph.len() && v as usize != id && seen.insert(v))
+                );
+            }
+        }
+    });
 }
 
 #[test]

@@ -35,6 +35,8 @@ use diskann_vector::{PureDistanceFunction, distance::Metric};
 
 use super::inmem_builder;
 use crate::error::{ErrorKind, diskann_error};
+#[cfg(feature = "pipnn-quantized")]
+use {super::build::DiskIndexBuilder, crate::data_model::GraphDataType};
 
 /// Element types supported by the disk PiPNN builder.
 ///
@@ -250,46 +252,98 @@ where
     }
 }
 
+#[cfg(feature = "pipnn-quantized")]
+impl<Data, StorageProvider> DiskIndexBuilder<'_, Data, StorageProvider, pipnn::Config>
+where
+    Data: GraphDataType<VectorIdType = u32, VectorDataType: PipnnBuildElement>,
+    StorageProvider: StorageReadProvider<Reader: Send> + StorageWriteProvider + 'static,
+{
+    /// Builds a disk index with quantized PiPNN ranking over scalar input.
+    ///
+    /// The builder calls `prepare` once on its Rayon pool. Pass
+    /// `pipnn::QuantizedRows::encode_minmax::<4>` or
+    /// `|src| pipnn::QuantizedRows::encode_spherical::<4>(src, 42)` to encode
+    /// the source. Use `move |_| Ok(rows)` for existing rows. The codes can
+    /// borrow caller-owned storage, but not the temporary source.
+    ///
+    /// Row ID `i` is the zero-based position in the input file. Quantized row
+    /// `i` must encode that same point. The builder checks the row count, input
+    /// dimension, and metric, but cannot detect a permutation of the rows.
+    /// Search-PQ, the start ID, and disk vectors use the original input.
+    /// The builder releases the scalar buffer before partitioning.
+    ///
+    /// # Errors
+    /// Returns preparation, row validation, graph, compression, or storage errors.
+    /// The search-PQ files may already exist when preparation fails.
+    pub fn build_quantized<'q>(
+        &mut self,
+        prepare: impl FnOnce(&dyn pipnn::Dataset) -> ANNResult<pipnn::QuantizedRows<'q>> + Send,
+    ) -> ANNResult<()>
+    where
+        Data::VectorDataType: pipnn::Element,
+    {
+        self.build_pipnn_with(|data, metric, config| {
+            let source = pipnn::Rows::new(data.as_view(), metric);
+            let rows = prepare(&source)?;
+            rows.validate_source(&source)?;
+            // The prepared rows cannot borrow this temporary matrix.
+            // Release it before the graph workspaces are allocated.
+            drop(data);
+            pipnn::build_graph(&rows, config)
+        })
+    }
+
+    /// Builds a disk index by ranking the MinMax codes already in the input.
+    ///
+    /// Each `MinMaxElement<B>` row must start with a canonical MinMax record
+    /// for the same full dimension. Row IDs are zero-based file positions.
+    /// PiPNN ranks the stored codes without decoding or requantizing them.
+    /// Search-PQ, medoid selection, and the disk layout use the original input.
+    ///
+    /// # Errors
+    /// Returns errors from MinMax validation, graph construction, compression,
+    /// or storage.
+    pub fn build_minmax<const B: usize>(&mut self) -> ANNResult<()>
+    where
+        Data: GraphDataType<VectorDataType = MinMaxElement<B>>,
+    {
+        self.build_pipnn_with(|data, metric, config| {
+            // MinMaxElement wraps one byte. Preserve the file stride so padding
+            // after a canonical record cannot shift the next row's header.
+            let records = rowmajor::Ref::try_from_data(
+                bytemuck::must_cast_slice(data.as_slice()),
+                data.nrows(),
+                data.ncols(),
+            )?;
+            let rows = pipnn::QuantizedRows::from_minmax::<B>(records, metric)?;
+            pipnn::build_graph(&rows, config)
+        })
+    }
+}
+
 /// Build the PiPNN graph of the dataset at `data_path` and write it to
 /// `save_path` as an in-memory index file.
 ///
 /// The caller's `start_id` is recorded in the graph header.
 pub(super) fn build_inmem_index<T, StorageProvider>(
-    metric: Metric,
     start_id: u32,
-    config: &pipnn::Config,
     data_path: &str,
     save_path: &str,
     storage_provider: &StorageProvider,
     pool: RayonThreadPoolRef<'_>,
+    build_graph: impl FnOnce(rowmajor::Owned<T>) -> ANNResult<Vec<AdjacencyList<u32>>> + Send,
 ) -> ANNResult<()>
 where
     T: PipnnBuildElement,
     StorageProvider: StorageReadProvider + StorageWriteProvider,
 {
-    let graph = build_graph::<T, _>(metric, config, data_path, storage_provider, pool)?;
+    let data = read_bin::<T>(&mut storage_provider.open_reader(data_path)?)?;
+    // The graph step owns the input so it can release it after encoding.
+    // Join the preparation and ranking jobs before opening the graph writer.
+    let graph = pool.install(|| build_graph(data))?;
     let writer = storage_provider.create_for_write(save_path)?;
     inmem_builder::write_graph(graph.iter().map(|row| Ok(&**row)), writer, start_id)?;
     Ok(())
-}
-
-/// Read the dataset at `data_path` and build its PiPNN graph on `pool`.
-///
-/// The dataset is dropped on return, so only the graph stays in memory while
-/// it is written.
-fn build_graph<T, StorageProvider>(
-    metric: Metric,
-    config: &pipnn::Config,
-    data_path: &str,
-    storage_provider: &StorageProvider,
-    pool: RayonThreadPoolRef<'_>,
-) -> ANNResult<Vec<AdjacencyList<u32>>>
-where
-    T: PipnnBuildElement,
-    StorageProvider: StorageReadProvider,
-{
-    let data = read_bin::<T>(&mut storage_provider.open_reader(data_path)?)?;
-    pool.install(|| T::build_graph(data.as_view(), metric, config))
 }
 
 #[cfg(test)]
@@ -337,15 +391,9 @@ mod tests {
 
     fn build(storage: &VirtualStorageProvider<MemoryFS>, start_id: u32) -> ANNResult<()> {
         let pool = create_thread_pool(1)?;
-        build_inmem_index::<f32, _>(
-            Metric::L2,
-            start_id,
-            &pipnn_config(),
-            DATA,
-            GRAPH,
-            storage,
-            pool.as_ref(),
-        )
+        build_inmem_index::<f32, _>(start_id, DATA, GRAPH, storage, pool.as_ref(), |data| {
+            f32::build_graph(data.as_view(), Metric::L2, &pipnn_config())
+        })
     }
 
     fn compress_minmax_rows<const NBITS: usize>(
@@ -404,6 +452,165 @@ mod tests {
         assert!(observed_max_degree > 0);
         assert_eq!(header_max_degree, observed_max_degree);
         assert_eq!(4 * index, file.len());
+    }
+
+    #[cfg(feature = "pipnn-quantized")]
+    mod quantized_build_tests {
+        use std::io::Read;
+
+        use byteorder::{LittleEndian, ReadBytesExt};
+        use diskann_providers::{
+            storage::{get_compressed_pq_file, get_disk_index_file, get_mem_index_file},
+            utils::find_medoid_from_file,
+        };
+
+        use super::*;
+        use crate::{
+            build::{
+                builder::core::disk_index_builder_tests::node_data_offset,
+                configuration::{DiskIndexBuildConfig, NumPQChunks},
+            },
+            data_model::{AdHoc, GraphHeader},
+            storage::DiskIndexWriter,
+        };
+
+        // Give search-PQ one training point per centroid. A single leaf keeps
+        // the graph comparison independent of parallel partition ordering.
+        const POINTS: usize = 256;
+        const DIM: usize = 8;
+        const CHUNKS: usize = 2;
+        type Storage = VirtualStorageProvider<MemoryFS>;
+
+        fn builder<T: VectorRepr>(
+            storage: &Storage,
+            graph: pipnn::Config,
+        ) -> ANNResult<DiskIndexBuilder<'_, AdHoc<T>, Storage, pipnn::Config>> {
+            let config = DiskIndexBuildConfig::new(
+                Metric::L2,
+                1,
+                NumPQChunks::new_with(CHUNKS, DIM)?,
+                graph,
+            )
+            .with_seed(SEED);
+            let writer = DiskIndexWriter::new(DATA.into(), GRAPH.into(), None, 4096)?;
+            Ok(DiskIndexBuilder::new(storage, config, writer))
+        }
+
+        fn assert_disk_graph<T: VectorRepr>(
+            storage: &Storage,
+            expected: &[AdjacencyList<u32>],
+        ) -> ANNResult<()> {
+            let input = read_bin::<T>(&mut storage.open_reader(DATA)?)?;
+            let pq = read_bin::<u8>(&mut storage.open_reader(&get_compressed_pq_file(GRAPH))?)?;
+            assert_eq!((pq.nrows(), pq.ncols()), (POINTS, CHUNKS));
+            assert!(!storage.exists(&get_mem_index_file(GRAPH)));
+
+            let mut disk = Vec::new();
+            storage
+                .open_reader(&get_disk_index_file(GRAPH))?
+                .read_to_end(&mut disk)?;
+            let header = GraphHeader::try_from(&disk[8..])?;
+            let meta = header.metadata();
+            let (_, medoid) = find_medoid_from_file::<T, _>(DATA, storage)?;
+            assert_eq!(meta.medoid, medoid as u64);
+            assert_eq!(meta.dims, input.ncols());
+            assert_eq!(meta.num_pts as usize, POINTS);
+            assert_eq!(expected.len(), POINTS);
+
+            // Each record must pair the original vector with the neighbor IDs
+            // from a direct quantized graph build in the same row order.
+            for (id, row) in expected.iter().enumerate() {
+                let offset = node_data_offset(
+                    id,
+                    meta.node_len as usize,
+                    meta.num_nodes_per_block as usize,
+                    header.block_size() as usize,
+                );
+                let vector = bytemuck::must_cast_slice::<T, u8>(input.row(id));
+                let (stored, mut neighbors) = disk[offset..].split_at(vector.len());
+                assert_eq!(stored, vector, "vector {id}");
+                assert_eq!(
+                    neighbors.read_u32::<LittleEndian>()? as usize,
+                    row.len(),
+                    "degree {id}"
+                );
+                for &neighbor in row.iter() {
+                    assert_eq!(
+                        neighbors.read_u32::<LittleEndian>()?,
+                        neighbor,
+                        "neighbor of {id}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn scalar_disk_rows_keep_their_ids_and_spherical_neighbors() -> ANNResult<()> {
+            let graph = pipnn_config();
+            let storage = storage_with_data(POINTS, DIM);
+            let input = read_bin::<f32>(&mut storage.open_reader(DATA)?)?;
+            let source = pipnn::Rows::new(input.as_view(), Metric::L2);
+            let expected = create_thread_pool(1)?.install(|| {
+                let rows = pipnn::QuantizedRows::encode_spherical::<4>(&source, SEED)?;
+                pipnn::build_graph(&rows, &graph)
+            })?;
+
+            builder::<f32>(&storage, graph)?.build_quantized(|source| {
+                assert!(rayon::current_thread_index().is_some());
+                assert_eq!(rayon::current_num_threads(), 1);
+                pipnn::QuantizedRows::encode_spherical::<4>(source, SEED)
+            })?;
+
+            assert_disk_graph::<f32>(&storage, &expected)
+        }
+
+        #[test]
+        fn minmax_disk_rows_keep_padding_but_rank_only_canonical_codes() -> ANNResult<()> {
+            let graph = pipnn_config();
+            let vectors: Vec<Vec<f32>> = (0..POINTS)
+                .map(|row| (0..DIM).map(|col| (row + col) as f32).collect())
+                .collect();
+            let (codes, width) = compress_minmax_rows::<4>(&vectors);
+            let input = rowmajor::Ref::try_from_data(&codes, POINTS, width)?;
+            let expected = create_thread_pool(1)?.install(|| {
+                let bytes =
+                    rowmajor::Ref::try_from_data(bytemuck::must_cast_slice(&codes), POINTS, width)?;
+                let rows = pipnn::QuantizedRows::from_minmax::<4>(bytes, Metric::L2)?;
+                pipnn::build_graph(&rows, &graph)
+            })?;
+            let storage = Storage::new_memory();
+            let mut padded = rowmajor::Owned::from_fn(POINTS, width + 4, |_| 0xa5_u8);
+            for (src, dst) in input.rows().zip(padded.rows_mut()) {
+                dst[..width].copy_from_slice(bytemuck::must_cast_slice(src));
+            }
+            write_bin(padded.as_view(), &mut storage.create_for_write(DATA)?)?;
+
+            builder::<MinMaxElement<4>>(&storage, graph)?.build_minmax::<4>()?;
+
+            assert_disk_graph::<MinMaxElement<4>>(&storage, &expected)
+        }
+
+        #[test]
+        fn borrowed_codes_with_missing_rows_fail_before_graph_output() -> ANNResult<()> {
+            let storage = storage_with_data(POINTS, DIM);
+            let input = read_bin::<f32>(&mut storage.open_reader(DATA)?)?;
+            let (codes, width) = compress_minmax_rows::<4>(&[input.row(0).to_vec()]);
+            let bytes = rowmajor::Ref::try_from_data(bytemuck::must_cast_slice(&codes), 1, width)?;
+            let rows = pipnn::QuantizedRows::from_minmax::<4>(bytes, Metric::L2)?;
+            let mut supplied = false;
+
+            let result = builder::<f32>(&storage, pipnn_config())?.build_quantized(|_| {
+                supplied = true;
+                Ok(rows)
+            });
+
+            assert!(supplied);
+            result.unwrap_err();
+            assert!(!storage.exists(&get_mem_index_file(GRAPH)));
+            assert!(!storage.exists(&get_disk_index_file(GRAPH)));
+            Ok(())
+        }
     }
 
     fn verify_minmax_dataset_matches_vector_repr<const NBITS: usize>()

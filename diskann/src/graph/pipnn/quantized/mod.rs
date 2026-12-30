@@ -7,6 +7,9 @@
 //! Only this module knows which distance estimator belongs to the codes.
 //! All backends use the same split, leaf merge and RobustPrune policies.
 
+mod encode;
+#[cfg(target_arch = "x86_64")]
+mod fused;
 mod input;
 mod product;
 mod pruning;
@@ -95,7 +98,7 @@ struct Select<'a>(&'a QuantizedRows<'a>);
 impl<'a, A: TileArch> Target<A, Box<dyn Kernels + 'a>> for Select<'a> {
     fn run(self, arch: A) -> Box<dyn Kernels + 'a> {
         let kind = PruneKind::from_metric(self.0.metric());
-        let codes = self.0.codes;
+        let codes = self.0.codes.matrix();
         match &self.0.scoring {
             Scoring::MinMax(terms) => Box::new(Integer::new(arch, codes, terms, kind)),
             Scoring::Spherical(terms) => Box::new(Integer::new(arch, codes, terms, kind)),
