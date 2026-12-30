@@ -18,9 +18,9 @@ use diskann_disk::{
             disk_provider::DiskIndexSearcher,
             disk_vertex_provider_factory::DiskVertexProviderFactory,
         },
+        quantized::QuantizedVectors,
         search_mode::SearchMode,
     },
-    storage::disk_index_reader::DiskIndexReader,
     utils::{instrumentation::PerfLogger, statistics, QueryStatistics},
 };
 use diskann_providers::storage::StorageReadProvider;
@@ -211,7 +211,7 @@ where
     let pq_data_path = get_compressed_pq_file(&index_load.load_path);
     let disk_index_path = get_disk_index_file(&index_load.load_path);
 
-    let index_reader = DiskIndexReader::new(pivot_path, pq_data_path, &FileStorageProvider)?;
+    let quantized = QuantizedVectors::load_pq(&pivot_path, &pq_data_path, &FileStorageProvider)?;
 
     let caching_strategy = if let Some(num_nodes) = search_params.num_nodes_to_cache {
         CachingStrategy::StaticCacheWithBfsNodes(num_nodes)
@@ -224,7 +224,7 @@ where
 
     let searcher = &DiskIndexSearcher::<AdHoc<T>, _>::new(
         search_params.search_io_limit.unwrap_or(usize::MAX),
-        &index_reader,
+        quantized,
         vertex_provider_factory,
         search_params.distance.into(),
     )?;

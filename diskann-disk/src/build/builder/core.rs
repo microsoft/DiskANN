@@ -563,11 +563,13 @@ pub(crate) mod disk_index_builder_tests {
         },
         data_model::{CachingStrategy, GraphHeader},
         disk_index_build_parameter::{MemoryBudget, NumPQChunks},
-        search::provider::{
-            aligned_file_reader::VirtualAlignedReaderFactory, disk_provider::DiskIndexSearcher,
-            disk_vertex_provider_factory::DiskVertexProviderFactory,
+        search::{
+            provider::{
+                aligned_file_reader::VirtualAlignedReaderFactory, disk_provider::DiskIndexSearcher,
+                disk_vertex_provider_factory::DiskVertexProviderFactory,
+            },
+            quantized::QuantizedVectors,
         },
-        storage::disk_index_reader::DiskIndexReader,
     };
     const DEFAULT_DISK_SECTOR_LEN: usize = 4096;
     pub const TEST_DATA_FILE: &str = "/sift/siftsmall_learn_256pts.fbin";
@@ -959,8 +961,11 @@ pub(crate) mod disk_index_builder_tests {
         let pq_compressed_path = get_compressed_pq_file(&params.index_path_prefix);
         let index_file_path = get_disk_index_file(&params.index_path_prefix);
 
-        let index_reader =
-            DiskIndexReader::new(pq_pivot_path, pq_compressed_path, storage_provider.as_ref())?;
+        let quantized = QuantizedVectors::load_pq(
+            &pq_pivot_path,
+            &pq_compressed_path,
+            storage_provider.as_ref(),
+        )?;
 
         let vertex_provider_factory = DiskVertexProviderFactory::new(
             VirtualAlignedReaderFactory::new(index_file_path, Arc::clone(storage_provider)),
@@ -969,7 +974,7 @@ pub(crate) mod disk_index_builder_tests {
 
         let search_engine = DiskIndexSearcher::<G, DiskVertexProviderFactory<G, _>>::new(
             u32::MAX as usize,
-            &index_reader,
+            quantized,
             vertex_provider_factory,
             params.metric,
         )?;

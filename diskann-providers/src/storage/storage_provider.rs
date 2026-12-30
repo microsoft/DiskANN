@@ -14,8 +14,6 @@ use std::io::{Read, Result, Seek, Write};
 ///
 /// The method is defined in a way that it can work with both file system and BigStorageShim.
 ///
-/// Implementations of this trait will be used by DiskIndexReader to access the storage system.
-///
 /// The internal Reader associated type of the `StorageReadProvider` trait is defined by the `StorageReader` trait.
 pub trait StorageReadProvider: Sync {
     type Reader: Read + Seek;

@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Instant};
+use std::{collections::HashMap, num::NonZeroUsize, time::Instant};
 
 use crate::data_model::GraphDataType;
 use diskann::{
@@ -20,17 +20,14 @@ use diskann::{
     neighbor::{self, BackInserter, Neighbor},
     utils::{IntoUsize, VectorRepr},
 };
-use diskann_providers::model::{
-    compute_pq_distance,
-    graph::provider::{DeterminantDiversityParams, determinant_diversity},
+use diskann_providers::model::graph::provider::{
+    DeterminantDiversityParams, determinant_diversity,
 };
 use diskann_utils::{
     future::SendFuture,
     object_pool::{ObjectPool, PooledRef, TryAsPooled},
-    views::rowmajor::{self, Matrix, MatrixMut},
+    views::rowmajor::{self, MatrixMut},
 };
-
-use crate::search::pq::{PQData, PQScratch};
 use diskann_vector::{DistanceFunction, distance::Metric};
 
 use crate::{
@@ -41,10 +38,10 @@ use crate::{
             aligned_file_reader::AlignedFileReaderFactory,
             disk_vertex_provider_factory::DiskVertexProviderFactory,
         },
+        quantized::{QuantizedVectors, QueryDistance},
         search_mode::SearchMode,
         traits::{VertexProvider, VertexProviderFactory},
     },
-    storage::disk_index_reader::DiskIndexReader,
     utils::QueryStatistics,
 };
 
@@ -286,20 +283,10 @@ where
 {
     distance_cache:
         HashMap<u32, DistanceCacheEntry<Data::AssociatedDataType, Data::VectorDataType>>,
-    pq_scratch: PQScratch,
     vertex_provider: VP,
 }
 
-struct DiskSearchScratchArgs<'a, ProviderFactory> {
-    graph_degree: usize,
-    pq_dim: usize,
-    num_pq_chunks: usize,
-    num_pq_centers: usize,
-    vertex_factory: &'a ProviderFactory,
-    graph_header: &'a GraphHeader,
-}
-
-impl<Data, ProviderFactory> TryAsPooled<&DiskSearchScratchArgs<'_, ProviderFactory>>
+impl<Data, ProviderFactory> TryAsPooled<&DiskIndexSearcher<Data, ProviderFactory>>
     for DiskSearchScratch<Data, ProviderFactory::VertexProviderType>
 where
     Data: GraphDataType<VectorIdType = u32>,
@@ -307,30 +294,22 @@ where
 {
     type Error = ANNError;
 
-    fn try_create(args: &DiskSearchScratchArgs<ProviderFactory>) -> Result<Self, Self::Error> {
-        let pq_scratch = PQScratch::new(
-            args.graph_degree,
-            args.pq_dim,
-            args.num_pq_chunks,
-            args.num_pq_centers,
-        )?;
-
+    fn try_create(searcher: &DiskIndexSearcher<Data, ProviderFactory>) -> ANNResult<Self> {
         const DEFAULT_BEAM_WIDTH: usize = 0; // Setting as 0 to avoid preallocation of memory.
-        let vertex_provider = args
-            .vertex_factory
-            .create_vertex_provider(DEFAULT_BEAM_WIDTH, args.graph_header)?;
+        let vertex_provider = searcher
+            .vertex_provider_factory
+            .create_vertex_provider(DEFAULT_BEAM_WIDTH, &searcher.graph_header)?;
 
         Ok(Self {
             distance_cache: HashMap::new(),
-            pq_scratch,
             vertex_provider,
         })
     }
 
     fn try_modify(
         &mut self,
-        _args: &DiskSearchScratchArgs<ProviderFactory>,
-    ) -> Result<(), Self::Error> {
+        _searcher: &DiskIndexSearcher<Data, ProviderFactory>,
+    ) -> ANNResult<()> {
         self.distance_cache.clear();
         self.vertex_provider.clear();
         Ok(())
@@ -343,6 +322,7 @@ where
     ProviderFactory: VertexProviderFactory<Data>,
 {
     searcher: &'a DiskIndexSearcher<Data, ProviderFactory>,
+    query_distance: QueryDistance<'a>,
     scratch: PooledRef<'a, DiskSearchScratch<Data, ProviderFactory::VertexProviderType>>,
     query: &'a [Data::VectorDataType],
     io_time_us: u64,
@@ -350,36 +330,6 @@ where
     io_count: usize,
     cache_indexed_vectors: bool,
     flat_scan_filter: Option<IdFilter<'a>>,
-}
-
-impl<Data, ProviderFactory> DiskAccessor<'_, Data, ProviderFactory>
-where
-    Data: GraphDataType<VectorIdType = u32>,
-    ProviderFactory: VertexProviderFactory<Data>,
-{
-    // Compute the PQ distance between each ID in `ids` and the distance table stored in
-    // `self`, invoking the callback with the results of each computation in order.
-    fn pq_distances<F>(&mut self, ids: &[u32], mut f: F) -> ANNResult<()>
-    where
-        F: FnMut(f32, u32),
-    {
-        let pq_scratch = &mut self.scratch.pq_scratch;
-        compute_pq_distance(
-            ids,
-            self.searcher.pq_data.get_num_chunks(),
-            &pq_scratch.aligned_pqtable_dist_scratch,
-            self.searcher.pq_data.pq_compressed_data().as_slice(),
-            &mut pq_scratch.aligned_pq_coord_scratch,
-            &mut pq_scratch.aligned_dist_scratch,
-        )?;
-
-        for (i, id) in ids.iter().enumerate() {
-            let distance = self.scratch.pq_scratch.aligned_dist_scratch[i];
-            f(distance, *id);
-        }
-
-        Ok(())
-    }
 }
 
 impl<Data, ProviderFactory> HasId for DiskAccessor<'_, Data, ProviderFactory>
@@ -397,35 +347,15 @@ where
 {
     type Error = ANNError;
 
-    fn distances_unordered<F>(&mut self, mut f: F) -> impl SendFuture<Result<(), Self::Error>>
+    fn distances_unordered<F>(&mut self, f: F) -> impl SendFuture<Result<(), Self::Error>>
     where
         F: Send + FnMut(Self::Id, f32),
     {
         async move {
-            let batch_size = self.scratch.pq_scratch.max_vectors();
-            if batch_size == 0 {
-                return Err(diskann_error!(
-                    ErrorKind::IndexError,
-                    "pq scratch must support at least one vector",
-                ));
-            }
-
-            let mut ids = Vec::with_capacity(batch_size);
             let filter = self.flat_scan_filter;
-            let mut remaining = (0..self.searcher.num_points as u32)
+            let ids = (0..self.searcher.quantized.num_points() as u32)
                 .filter(|id| filter.is_none_or(|filter| filter(id)));
-
-            loop {
-                ids.clear();
-                ids.extend(remaining.by_ref().take(batch_size));
-                if ids.is_empty() {
-                    break;
-                }
-
-                self.pq_distances(&ids, |distance, id| f(id, distance))?;
-            }
-
-            Ok(())
+            self.query_distance.eval_all(ids, f)
         }
     }
 }
@@ -440,12 +370,12 @@ where
         Ok(vec![start_vertex_id])
     }
 
-    async fn start_point_distances<F>(&mut self, mut f: F) -> ANNResult<()>
+    async fn start_point_distances<F>(&mut self, f: F) -> ANNResult<()>
     where
         F: FnMut(Self::Id, f32) + Send,
     {
         let start_vertex_id = self.searcher.graph_header.metadata().medoid as u32;
-        self.pq_distances(&[start_vertex_id], |dist, id| f(id, dist))
+        self.query_distance.eval_all([start_vertex_id], f)
     }
 
     fn expand_beam<Itr, P, F>(
@@ -464,19 +394,10 @@ where
             let load_ids: Box<[_]> = ids.take(io_limit).collect();
 
             self.ensure_loaded(&load_ids)?;
-            let mut ids = Vec::new();
             for i in load_ids {
-                ids.clear();
-                ids.extend(
-                    self.scratch
-                        .vertex_provider
-                        .get_adjacency_list(&i)?
-                        .iter()
-                        .copied()
-                        .filter(|id| pred.eval_mut(id)),
-                );
-
-                self.pq_distances(&ids, &mut |dist, id| f(id, dist))?;
+                let adj = self.scratch.vertex_provider.get_adjacency_list(&i)?;
+                self.query_distance
+                    .eval_all(adj.iter().copied().filter(|id| pred.eval_mut(id)), &mut f)?;
             }
 
             Ok(())
@@ -500,17 +421,18 @@ where
         query: &'a [Data::VectorDataType],
         cache_indexed_vectors: bool,
     ) -> ANNResult<Self> {
-        let mut scratch = searcher.acquire_scratch()?;
-
         let timer = Instant::now();
         let query_f32 = Data::VectorDataType::as_f32(query).into_ann_result()?;
-        scratch
-            .pq_scratch
-            .prepare_query(&searcher.pq_data, searcher.metric, &query_f32)?;
+        let query_distance = searcher
+            .quantized
+            .query_distance(&query_f32, searcher.metric)?;
         let preprocess_time_us = timer.elapsed().as_micros() as u64;
+
+        let scratch = searcher.scratch_pool.try_get_ref(searcher)?;
 
         Ok(Self {
             searcher,
+            query_distance,
             scratch,
             query,
             io_time_us: 0,
@@ -597,17 +519,10 @@ pub struct DiskIndexSearcher<
     /// Holds the graph header information that contains metadata about disk-index file.
     graph_header: GraphHeader,
 
-    /// Maximum graph degree derived from `graph_header`.
-    max_degree: usize,
-
     // Full precision distance comparer used in post_process to reorder results.
     distance_comparer: <Data::VectorDataType as VectorRepr>::Distance,
 
-    /// The PQ data used for quantization.
-    pq_data: Arc<PQData>,
-
-    /// The number of points in the graph.
-    num_points: usize,
+    quantized: QuantizedVectors,
 
     /// Metric used for distance computation.
     metric: Metric,
@@ -676,55 +591,41 @@ where
     ///
     /// # Arguments
     /// * `search_io_limit` - I/O operation limit.
-    /// * `disk_index_reader` - The disk index reader.
+    /// * `quantized` - In-memory vectors in graph vertex order.
     /// * `vertex_provider_factory` - The vertex provider factory.
     /// * `metric` - Distance metric used for vector similarity calculations.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid graph header or a point count mismatch.
     pub fn new(
         search_io_limit: usize,
-        disk_index_reader: &DiskIndexReader,
+        quantized: QuantizedVectors,
         vertex_provider_factory: ProviderFactory,
         metric: Metric,
     ) -> ANNResult<Self> {
         let graph_header = vertex_provider_factory.get_header()?;
         let metadata = graph_header.metadata();
         let num_points = metadata.num_pts.into_usize();
-        let pq_data = disk_index_reader.get_pq_data();
-
-        let pq_points = pq_data.pq_compressed_data().nrows();
-        if pq_points != num_points {
+        if quantized.num_points() != num_points {
             return Err(diskann_error!(
                 ErrorKind::IndexError,
-                "PQ data contains {pq_points} points, expected {num_points}",
+                "Quantized data contains {} points, expected {num_points}",
+                quantized.num_points()
             ));
         }
 
-        let max_degree = graph_header.max_degree::<Data::VectorDataType>()?;
+        // Validate the graph layout even though scoring no longer depends on its degree.
+        graph_header.max_degree::<Data::VectorDataType>()?;
         let distance_comparer = Data::VectorDataType::distance(metric, Some(metadata.dims));
 
         Ok(Self {
             graph_header,
-            max_degree,
             distance_comparer,
-            pq_data,
-            num_points,
+            quantized,
             metric,
             search_io_limit,
             vertex_provider_factory,
             scratch_pool: ObjectPool::with_capacity(None),
-        })
-    }
-
-    fn acquire_scratch(
-        &self,
-    ) -> ANNResult<PooledRef<'_, DiskSearchScratch<Data, ProviderFactory::VertexProviderType>>>
-    {
-        self.scratch_pool.try_get_ref(&DiskSearchScratchArgs {
-            graph_degree: self.max_degree,
-            pq_dim: self.pq_data.get_dim(),
-            num_pq_chunks: self.pq_data.get_num_chunks(),
-            num_pq_centers: self.pq_data.get_num_centers(),
-            vertex_factory: &self.vertex_provider_factory,
-            graph_header: &self.graph_header,
         })
     }
 
@@ -953,7 +854,7 @@ fn ensure_vertex_loaded<Data: GraphDataType, V: VertexProvider<Data>>(
 
 #[cfg(test)]
 mod disk_provider_tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, atomic::AtomicUsize};
 
     use crate::test_utils::{GraphDataF32VectorU32Data, GraphDataF32VectorUnitData};
     use diskann::{
@@ -1218,9 +1119,9 @@ mod disk_provider_tests {
     {
         assert!(params.io_limit > 0);
 
-        let disk_index_reader = DiskIndexReader::new(
-            params.pq_pivot_file_path.to_string(),
-            params.pq_compressed_file_path.to_string(),
+        let quantized = QuantizedVectors::load_pq(
+            params.pq_pivot_file_path,
+            params.pq_compressed_file_path,
             storage_provider.as_ref(),
         )
         .unwrap();
@@ -1237,7 +1138,7 @@ mod disk_provider_tests {
 
         DiskIndexSearcher::<Data, DiskVertexProviderFactory<Data, _>>::new(
             params.io_limit,
-            &disk_index_reader,
+            quantized,
             vertex_provider_factory,
             Metric::L2,
         )
@@ -2474,5 +2375,44 @@ mod disk_provider_tests {
         //Verify the recall is above 60%. The threshold her eis arbitrary, just to make sure when
         // search hits io_limit that it doesn't break and the recall degrades gracefully
         assert!(recall >= 60.0, "Match percentage is below 60%: {}", recall);
+    }
+
+    #[tokio::test]
+    async fn test_shared_quantized_vectors_across_per_request_searchers() {
+        let storage_provider = Arc::new(VirtualStorageProvider::new_overlay(test_data_root()));
+        let quantized = QuantizedVectors::load_pq(
+            TEST_PQ_PIVOT_128DIM,
+            TEST_PQ_COMPRESSED_128DIM,
+            storage_provider.as_ref(),
+        )
+        .unwrap();
+
+        let make_searcher = |q: QuantizedVectors| {
+            let aligned_reader_factory = VirtualAlignedReaderFactory::new(
+                get_disk_index_file(TEST_INDEX_PREFIX_128DIM),
+                Arc::clone(&storage_provider),
+            );
+            let vertex_provider_factory =
+                DiskVertexProviderFactory::<GraphDataF32VectorUnitData, _>::new(
+                    aligned_reader_factory,
+                    CachingStrategy::None,
+                )
+                .unwrap();
+            DiskIndexSearcher::new(usize::MAX, q, vertex_provider_factory, Metric::L2).unwrap()
+        };
+
+        let query = [0.1f32; 128];
+        let first = make_searcher(quantized.clone())
+            .search(&query, 10, 10, None, SearchMode::graph())
+            .await
+            .unwrap();
+        let second = make_searcher(quantized)
+            .search(&query, 10, 10, None, SearchMode::graph())
+            .await
+            .unwrap();
+
+        let first_ids: Vec<u32> = first.results.iter().map(|r| r.vertex_id).collect();
+        let second_ids: Vec<u32> = second.results.iter().map(|r| r.vertex_id).collect();
+        assert_eq!(first_ids, second_ids);
     }
 }
