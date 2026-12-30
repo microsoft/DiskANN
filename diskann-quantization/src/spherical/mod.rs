@@ -16,7 +16,8 @@ pub mod __codegen;
 /////////////
 
 pub use quantizer::{
-    CentroidDistanceError, CompressionError, PreScale, SphericalQuantizer, TrainError,
+    CentroidDistanceError, CompressionError, PreScale, ScaledMetric, SphericalQuantizer,
+    TrainError, UnsupportedPreScale,
 };
 #[cfg(feature = "flatbuffers")]
 pub use vectors::InvalidMetric;

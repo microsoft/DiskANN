@@ -20,7 +20,7 @@ use diskann_quantization::{
     algorithms::transforms::{TargetDim, TransformKind},
     alloc::GlobalAllocator,
     scalar::train::ScalarQuantizationParameters,
-    spherical::{PreScale, SphericalQuantizer, SupportedMetric},
+    spherical::{ScaledMetric, SphericalQuantizer, SupportedMetric},
 };
 use diskann_utils::views::rowmajor;
 use tracing::info;
@@ -389,8 +389,7 @@ where
                 TransformKind::DoubleHadamard {
                     target_dim: TargetDim::Natural,
                 },
-                metric,
-                PreScale::ReciprocalMeanNorm,
+                ScaledMetric::reciprocal_mean_norm(metric),
                 &mut rnd,
                 GlobalAllocator,
             )

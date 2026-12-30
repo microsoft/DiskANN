@@ -156,8 +156,7 @@ mod tests {
         spherical::SphericalQuantizer::train(
             data.as_view(),
             transforms::TransformKind::Null,
-            metric,
-            spherical::PreScale::None,
+            spherical::ScaledMetric::unscaled(metric),
             &mut StdRng::seed_from_u64(0x019823745),
             GlobalAllocator,
         )

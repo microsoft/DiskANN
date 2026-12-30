@@ -143,7 +143,7 @@ use diskann_providers::storage::{LoadWith, SaveWith, StorageReadProvider, Storag
 /// use diskann_quantization::{
 ///     alloc::{GlobalAllocator},
 ///     algorithms::TransformKind,
-///     spherical::{SphericalQuantizer, SupportedMetric, PreScale},
+///     spherical::{PreScale, ScaledMetric, SphericalQuantizer},
 /// };
 /// use diskann_utils::views::rowmajor::{Owned, Matrix};
 /// use diskann_bftree::{Index, IndexParameters};
@@ -158,7 +158,7 @@ use diskann_providers::storage::{LoadWith, SaveWith, StorageReadProvider, Storag
 /// let mut rng = StdRng::seed_from_u64(42);
 /// let quantizer = SphericalQuantizer::train(
 ///     data.as_view(), TransformKind::Null,
-///     SupportedMetric::SquaredL2, PreScale::None,
+///     ScaledMetric::SquaredL2(PreScale::None),
 ///     &mut rng, GlobalAllocator,
 /// )
 /// .unwrap()

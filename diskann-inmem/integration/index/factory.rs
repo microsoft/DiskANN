@@ -103,7 +103,7 @@ fn create_spherical(
     use diskann_quantization::{
         algorithms::transforms,
         alloc::GlobalAllocator,
-        spherical::{PreScale, SphericalQuantizer},
+        spherical::{ScaledMetric, SphericalQuantizer},
     };
     use rand::SeedableRng;
 
@@ -117,10 +117,9 @@ fn create_spherical(
         transforms::TransformKind::DoubleHadamard {
             target_dim: transforms::TargetDim::Same,
         },
-        metric.try_into().map_err(|_| {
+        ScaledMetric::reciprocal_mean_norm(metric.try_into().map_err(|_| {
             anyhow::anyhow!("metric {} not supported for spherical quantization", metric)
-        })?,
-        PreScale::ReciprocalMeanNorm,
+        })?),
         &mut rand::rngs::StdRng::seed_from_u64(0xc0ff33),
         GlobalAllocator,
     )?;
