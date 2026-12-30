@@ -1127,7 +1127,7 @@ mod disk_provider_tests {
         };
         let fixture = IndexBuildFixture::new(storage_provider, params).unwrap();
         // Build the index with the associated data
-        fixture.build::<GraphDataF32VectorU32Data>().unwrap();
+        fixture.build::<f32>().unwrap();
         {
             let search_engine = create_disk_index_searcher::<GraphDataF32VectorU32Data>(
                 CreateDiskIndexSearcherParams {

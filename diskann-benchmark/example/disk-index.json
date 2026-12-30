@@ -18,7 +18,7 @@
           "num_threads": 1,
           "build_ram_limit_gb": 2.0,
           "num_pq_chunks": 128,
-          "quantization_type": "FP",
+          "quantization_type": null,
           "save_path": "siftsmall_index_full"
         },
         "search_phase": {

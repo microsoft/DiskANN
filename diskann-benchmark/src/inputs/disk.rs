@@ -13,9 +13,9 @@ use std::collections::HashSet;
 use diskann::graph;
 use diskann_benchmark_runner::{files::InputFile, utils::datatype::DataType, Checker};
 #[cfg(feature = "disk-index")]
-use diskann_disk::search::search_mode::SearchMode;
+use diskann_disk::build::Quantization;
 #[cfg(feature = "disk-index")]
-use diskann_disk::QuantizationType;
+use diskann_disk::search::search_mode::SearchMode;
 use diskann_providers::storage::{get_compressed_pq_file, get_disk_index_file, get_pq_pivot_file};
 use serde::{Deserialize, Serialize};
 
@@ -65,7 +65,8 @@ pub(crate) struct DiskIndexBuild {
     pub(crate) build_ram_limit_gb: f64,
     pub(crate) num_pq_chunks: NonZeroUsize,
     #[cfg(feature = "disk-index")]
-    pub(crate) quantization_type: QuantizationType,
+    #[serde(default)]
+    pub(crate) quantization_type: Option<Quantization>,
     pub(crate) save_path: String,
 }
 
@@ -365,7 +366,9 @@ impl Example for DiskIndexOperation {
             build_ram_limit_gb: 16.0,
             num_pq_chunks: NonZeroUsize::new(16).unwrap(),
             #[cfg(feature = "disk-index")]
-            quantization_type: QuantizationType::PQ { num_chunks: 16 },
+            quantization_type: Some(Quantization::PQ {
+                num_chunks: NonZeroUsize::new(16).unwrap(),
+            }),
             save_path: "sample_index_l50_r32".to_string(),
         };
 
@@ -450,14 +453,14 @@ impl DiskIndexBuild {
         write_field!(f, "PQ Chunks", self.num_pq_chunks)?;
         #[cfg(feature = "disk-index")]
         match &self.quantization_type {
-            QuantizationType::FP => write_field!(f, "Quantization", "full precision")?,
-            QuantizationType::PQ { num_chunks } => {
+            None => write_field!(f, "Quantization", "full precision")?,
+            Some(Quantization::PQ { num_chunks }) => {
                 write_field!(f, "Quantization", format!("pq, chunks {num_chunks}"))?
             }
-            QuantizationType::SQ {
+            Some(Quantization::SQ {
                 nbits,
                 standard_deviation,
-            } => {
+            }) => {
                 if let Some(sd) = standard_deviation {
                     write_field!(
                         f,
@@ -468,7 +471,7 @@ impl DiskIndexBuild {
                     write_field!(f, "Quantization", format!("sq, nbits {nbits}"))?
                 }
             }
-            QuantizationType::Spherical(bits) => write_field!(
+            Some(Quantization::Spherical(bits)) => write_field!(
                 f,
                 "Quantization",
                 format!("spherical, nbits {}", bits.as_usize())
