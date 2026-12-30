@@ -11,6 +11,7 @@ edition = "2024"
 bytemuck = { workspace = true, features = ["derive"] }
 cfg-if = { workspace = true }
 rand = { workspace = true }
+num-traits.workspace = true
 thiserror = { workspace = true }
 diskann-vector = { workspace = true }
 diskann-wide = { workspace = true }
