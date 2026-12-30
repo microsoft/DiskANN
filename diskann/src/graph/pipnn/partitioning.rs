@@ -177,12 +177,16 @@ fn split_cluster(
         vec![cluster.point_ids]
     } else {
         let leaders = sample_leaders(&cluster.point_ids, leader_count, &mut rng);
+        let replacement =
+            (config.random_leader_replacement > 0.0 && fanout > 1 && leader_count > fanout)
+                .then(|| (config.random_leader_replacement, rng.random()));
         assign_to_leaders(
             data,
             kernels,
             &cluster.point_ids,
             &leaders,
             fanout,
+            replacement,
             stripe_buffers,
         )?
     };
@@ -237,6 +241,7 @@ fn assign_to_leaders(
     point_ids: &[u32],
     leader_ids: &[u32],
     fanout: usize,
+    replacement: Option<(f64, u64)>,
     stripe_buffers: &StripeBufferPool,
 ) -> ANNResult<Vec<Vec<u32>>> {
     let mut leader_values =
@@ -263,11 +268,43 @@ fn assign_to_leaders(
             )
         })?;
 
+    if let Some((probability, seed)) = replacement {
+        replace_last_leader_randomly(assignments.as_view_mut(), leader_count, probability, seed);
+    }
+
     Ok(group_by_leader(
         point_ids,
         assignments.as_view(),
         leader_count,
     ))
+}
+
+/// With probability `probability`, replaces each point's last (farthest)
+/// assigned leader with a distinct random leader drawn from `0..leader_count`.
+fn replace_last_leader_randomly(
+    mut assignments: rowmajor::Mut<'_, u32>,
+    leader_count: usize,
+    probability: f64,
+    seed: u64,
+) {
+    let fanout = assignments.ncols();
+    if fanout <= 1 || leader_count <= fanout || probability <= 0.0 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(seed);
+    let lc = leader_count as u32;
+    for row in assignments.rows_mut() {
+        if row[fanout - 1] == UNASSIGNED {
+            continue;
+        }
+        if rng.random::<f64>() < probability {
+            let mut candidate = rng.random_range(0..lc);
+            while row.contains(&candidate) {
+                candidate = rng.random_range(0..lc);
+            }
+            row[fanout - 1] = candidate;
+        }
+    }
 }
 
 /// Gather one stripe of points as `f32` and write the leader columns of the
@@ -355,6 +392,7 @@ mod tests {
             .max_leaders(nz(1000))
             .fanout(vec![nz(2)])
             .max_depth(nz(10))
+            .random_leader_replacement(0.0)
             .seed(1290)
     }
 
@@ -377,6 +415,7 @@ mod tests {
             ids,
             leaders,
             fanout,
+            None,
             &buffers,
         )
         .unwrap()
@@ -721,5 +760,43 @@ mod tests {
 
             assert_eq!(sorted_leaves(&actual), [vec![0, 1, 2]], "c_max {c_max}");
         }
+    }
+
+    #[test]
+    fn random_leader_replacement_replaces_only_last_slot_with_distinct_leader() {
+        let leader_count = 10;
+        let fanout = 3;
+        let mut raw = vec![
+            0u32, 1, 2, // normal row
+            3, 4, 5, // normal row
+            6, 7, UNASSIGNED, // trailing UNASSIGNED slot must stay UNASSIGNED
+        ];
+        let original = raw.clone();
+
+        // Probability 0.0 must leave assignments untouched.
+        replace_last_leader_randomly(
+            rowmajor::Mut::try_from_data(raw.as_mut_slice(), 3, fanout).unwrap(),
+            leader_count,
+            0.0,
+            42,
+        );
+        assert_eq!(raw, original);
+
+        // Probability 1.0 preserves prefix slots, picks a distinct valid leader for the
+        // last slot, and leaves UNASSIGNED slots untouched.
+        replace_last_leader_randomly(
+            rowmajor::Mut::try_from_data(raw.as_mut_slice(), 3, fanout).unwrap(),
+            leader_count,
+            1.0,
+            42,
+        );
+        for row_idx in 0..2 {
+            let base = row_idx * fanout;
+            assert_eq!(&raw[base..base + 2], &original[base..base + 2]);
+            let last = raw[base + 2];
+            assert!((last as usize) < leader_count);
+            assert!(!original[base..base + fanout].contains(&last));
+        }
+        assert_eq!(raw[6..9], [6, 7, UNASSIGNED]);
     }
 }
