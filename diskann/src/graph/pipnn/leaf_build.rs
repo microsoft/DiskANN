@@ -6,11 +6,9 @@
 //! Leaf construction: select the nearest neighbors inside each leaf and merge
 //! them into one candidate list per data point.
 //!
-//! A leaf job gathers the vectors of its points as `f32`. The leaf kernel then
-//! selects the `k` nearest leaf points of each point, and the job adds each
-//! selected pair in both directions. Leaves overlap and their jobs can run in
-//! parallel, so each data point has a locked candidate list. A job groups its
-//! edges by point first and then locks each list once.
+//! The kernel selects neighbors by leaf position. A job converts each pair
+//! to global IDs and adds both directions. Leaves can overlap, so a job
+//! groups its edges by point before it locks each candidate list once.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -19,7 +17,8 @@ use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
 use rayon::prelude::*;
 
 use super::{
-    dataset::inner::Dataset, kernels::Kernels, leaf_kernel::LeafKernelWorkspace, topk::Candidate,
+    kernels::{Kernels, LeafRanker},
+    topk::Candidate,
 };
 
 /// Scratch for one leaf job.
@@ -28,22 +27,14 @@ use super::{
 /// the shape of the current leaf.
 #[derive(Default)]
 struct LeafBuffers {
-    points: rowmajor::Resizable<f32>,
     neighbors: rowmajor::Resizable<Candidate>,
     local_adjacency: Vec<Vec<u32>>,
-    kernel_workspace: LeafKernelWorkspace,
 }
 
 impl LeafBuffers {
     /// Shape the buffers for a leaf of `point_count` points that selects
     /// `leaf_k` neighbors each, and clear the edge lists of those points.
-    fn prepare(
-        &mut self,
-        point_count: usize,
-        dimension_count: usize,
-        leaf_k: usize,
-    ) -> ANNResult<()> {
-        self.points.resize(point_count, dimension_count)?;
+    fn prepare(&mut self, point_count: usize, leaf_k: usize) -> ANNResult<()> {
         self.neighbors.resize(point_count, leaf_k)?;
         if self.local_adjacency.len() < point_count {
             self.local_adjacency.resize_with(point_count, Vec::new);
@@ -63,19 +54,20 @@ impl LeafBuffers {
 /// unsorted: final pruning ranks candidates by distance, and a graph search reads
 /// all neighbors of a point, so the order only breaks distance ties.
 pub(super) fn build_leaf_candidates(
-    data: &dyn Dataset,
+    point_count: usize,
     kernels: &dyn Kernels,
     leaves: Vec<Vec<u32>>,
     requested_k: usize,
 ) -> ANNResult<Vec<AdjacencyList<u32>>> {
-    let candidates: Vec<_> = (0..data.nrows())
+    let candidates: Vec<_> = (0..point_count)
         .map(|_| Mutex::new(AdjacencyList::new()))
         .collect();
-    leaves
-        .into_par_iter()
-        .try_for_each_init(LeafBuffers::default, |buffers, point_ids| {
-            add_leaf_candidates(data, kernels, &point_ids, requested_k, buffers, &candidates)
-        })?;
+    leaves.into_par_iter().try_for_each_init(
+        || (kernels.leaf_ranker(), LeafBuffers::default()),
+        |(rank, buffers), point_ids| {
+            add_leaf_candidates(rank.as_mut(), &point_ids, requested_k, buffers, &candidates)
+        },
+    )?;
     Ok(candidates
         .into_iter()
         .map(|list| list.into_inner().unwrap_or_else(PoisonError::into_inner))
@@ -83,12 +75,8 @@ pub(super) fn build_leaf_candidates(
 }
 
 /// Add the selected pairs of one leaf to the candidate lists.
-///
-/// The IDs of a leaf are distinct dataset rows, so `points x dimensions` is not
-/// larger than the dataset.
 fn add_leaf_candidates(
-    data: &dyn Dataset,
-    kernels: &dyn Kernels,
+    rank: &mut LeafRanker<'_>,
     point_ids: &[u32],
     requested_k: usize,
     buffers: &mut LeafBuffers,
@@ -102,13 +90,8 @@ fn add_leaf_candidates(
         return Ok(());
     }
 
-    buffers.prepare(point_count, data.dimensions(), leaf_k)?;
-    data.gather(point_ids, buffers.points.as_view_mut())?;
-    kernels.select_leaf_neighbors(
-        buffers.points.as_view(),
-        buffers.neighbors.as_view_mut(),
-        &mut buffers.kernel_workspace,
-    )?;
+    buffers.prepare(point_count, leaf_k)?;
+    rank(point_ids, buffers.neighbors.as_view_mut())?;
 
     add_symmetric_neighbors(
         point_ids,
@@ -151,9 +134,7 @@ fn add_symmetric_neighbors(
 mod tests {
     use super::*;
     use crate::graph::pipnn::{
-        Dataset as _,
-        dataset::Rows,
-        kernels,
+        Rows, kernels,
         test_support::{both_directions, edges},
     };
     use diskann_vector::distance::Metric;
@@ -164,13 +145,9 @@ mod tests {
     fn build_1d(x: &[f32], leaves: Vec<Vec<u32>>, k: usize) -> Vec<Vec<u32>> {
         let dimensions = 1;
         let data = rowmajor::Ref::try_from_data(x, x.len(), dimensions).unwrap();
-        let candidates = build_leaf_candidates(
-            Rows::new(data, Metric::L2).backend().dataset(),
-            &*kernels::select(Metric::L2),
-            leaves,
-            k,
-        )
-        .unwrap();
+        let rows = Rows::new(data, Metric::L2);
+        let candidates =
+            build_leaf_candidates(data.nrows(), &*kernels::select(&rows), leaves, k).unwrap();
         candidates.into_iter().map(Vec::from).collect()
     }
 
@@ -278,13 +255,9 @@ mod tests {
             "the oracle must select a pair in two different leaves"
         );
 
-        let actual = build_leaf_candidates(
-            Rows::new(data, Metric::L2).backend().dataset(),
-            &*kernels::select(Metric::L2),
-            leaves,
-            k,
-        )
-        .unwrap();
+        let rows = Rows::new(data, Metric::L2);
+        let actual =
+            build_leaf_candidates(data.nrows(), &*kernels::select(&rows), leaves, k).unwrap();
 
         let actual: Vec<Vec<u32>> = actual.into_iter().map(Vec::from).collect();
         assert_eq!(edges(&actual), expected, "seed {seed}");
@@ -345,24 +318,19 @@ mod tests {
         assert_eq!(edges(&actual), expected);
     }
 
-    /// Run `add_leaf_candidates` for one leaf of one-dimensional points `x` with
-    /// the given buffers, and return the candidate list of each point.
-    fn add_one_leaf(x: &[f32], leaf: &[u32], k: usize, buffers: &mut LeafBuffers) -> Vec<Vec<u32>> {
-        let dimensions = 1;
-        let data = rowmajor::Ref::try_from_data(x, x.len(), dimensions).unwrap();
-        let candidates: Vec<_> = (0..x.len())
+    /// Merge one leaf into fresh lists while reusing the ranking and edge buffers.
+    fn add_one_leaf(
+        rank: &mut LeafRanker<'_>,
+        count: usize,
+        leaf: &[u32],
+        k: usize,
+        buffers: &mut LeafBuffers,
+    ) -> Vec<Vec<u32>> {
+        let candidates: Vec<_> = (0..count)
             .map(|_| Mutex::new(AdjacencyList::new()))
             .collect();
 
-        add_leaf_candidates(
-            Rows::new(data, Metric::L2).backend().dataset(),
-            &*kernels::select(Metric::L2),
-            leaf,
-            k,
-            buffers,
-            &candidates,
-        )
-        .unwrap();
+        add_leaf_candidates(rank, leaf, k, buffers, &candidates).unwrap();
 
         candidates
             .into_iter()
@@ -375,7 +343,10 @@ mod tests {
         // x[i] = i² is the one-dimensional vector of point i, so its nearest
         // neighbors are its index neighbors.
         let x = [0.0, 1.0, 4.0, 9.0, 16.0, 25.0, 36.0];
+        let rows = Rows::new(rowmajor::Ref::column_vector(&x), Metric::L2);
+        let kernels = kernels::select(&rows);
         let mut buffers = LeafBuffers::default();
+        let mut rank = kernels.leaf_ranker();
 
         // One thread runs a leaf, a smaller leaf with k above its size, then a
         // third leaf with a larger k. Each call must see only its own points.
@@ -391,7 +362,7 @@ mod tests {
             // k = 2 selects both other points of this leaf.
             (vec![1, 3, 5], 2, both_directions([(1, 3), (1, 5), (3, 5)])),
         ] {
-            let actual = add_one_leaf(&x, &leaf, k, &mut buffers);
+            let actual = add_one_leaf(rank.as_mut(), x.len(), &leaf, k, &mut buffers);
 
             assert_eq!(edges(&actual), expected, "leaf {leaf:?}, k={k}");
         }

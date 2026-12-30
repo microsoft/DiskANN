@@ -222,7 +222,7 @@ fn scan_pairs<A, Nearest>(
 /// before `source` are read. For each point `p`, `kth_distances[p]` must be the
 /// k-th distance of `neighborhoods[p]`. This function keeps that true.
 #[inline]
-fn offer_pairs<A, Nearest>(
+pub(super) fn offer_pairs<A, Nearest>(
     arch: A,
     source: usize,
     row: &[f32],

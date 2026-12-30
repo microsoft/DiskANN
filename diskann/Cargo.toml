@@ -32,6 +32,7 @@ diskann-wide = { workspace = true }
 # Optional Dependencies
 dashmap = { workspace = true, optional = true }
 diskann-linalg = { workspace = true, optional = true }
+diskann-quantization = { workspace = true, optional = true }
 
 [dev-dependencies]
 diskann-utils = { workspace = true, features = ["testing"] }
@@ -63,6 +64,9 @@ default = ["tracing"]
 
 # Enable PiPNN batch graph construction.
 pipnn = ["dep:diskann-linalg", "dep:rayon", "diskann-utils/rayon"]
+
+# Rank encoded vectors with integer products.
+pipnn-quantized = ["pipnn", "dep:diskann-quantization"]
 
 # Enable "tracing" diagnostics.
 tracing = ["dep:tracing"]

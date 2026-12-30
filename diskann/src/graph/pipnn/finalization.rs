@@ -10,25 +10,72 @@
 //! which owns occlusion and the alpha rounds. The selected IDs overwrite the list
 //! in place.
 //!
-//! Distances come from the [`Dataset`] object, so this step compiles once for
-//! every element type.
+//! A job scores the source against its candidates before sorting. It prepares
+//! pair distances only for the retained prefix, in sorted position order.
 
 use crate::{
+    ANNResult,
     graph::{
         AdjacencyList,
+        config::PruneKind,
         internal::{SortedNeighbors, prune},
     },
     neighbor::Neighbor,
 };
 use rayon::prelude::*;
 
-use super::{PruneConfig, dataset::inner::Dataset};
+use super::{Dataset, PruneConfig};
+
+/// One job can score a whole list at once. Its pair scorer takes positions
+/// in the sorted prefix, not dataset IDs. This lets a backend reuse a local
+/// matrix while the floating-point path can still score pairs on demand.
+pub(super) trait Distances {
+    fn source_distances(
+        &mut self,
+        source: u32,
+        ids: &[u32],
+        output: &mut Vec<Neighbor<u32>>,
+    ) -> ANNResult<()>;
+
+    fn pairs<'a>(
+        &'a mut self,
+        sorted: SortedNeighbors<'a, u32>,
+    ) -> ANNResult<impl Fn(usize, usize) -> f32 + 'a>;
+
+    fn prune_kind(&self) -> PruneKind;
+}
+
+impl Distances for &dyn Dataset {
+    fn source_distances(
+        &mut self,
+        source: u32,
+        ids: &[u32],
+        output: &mut Vec<Neighbor<u32>>,
+    ) -> ANNResult<()> {
+        output.extend(
+            ids.iter()
+                .map(|&id| Neighbor::new(id, self.distance(source, id))),
+        );
+        Ok(())
+    }
+
+    fn pairs<'a>(
+        &'a mut self,
+        sorted: SortedNeighbors<'a, u32>,
+    ) -> ANNResult<impl Fn(usize, usize) -> f32 + 'a> {
+        Ok(move |i: usize, j: usize| self.distance(*sorted[i].id(), *sorted[j].id()))
+    }
+
+    fn prune_kind(&self) -> PruneKind {
+        PruneKind::from_metric(self.metric())
+    }
+}
 
 /// RobustPrune scratch for one prune job.
 #[derive(Default)]
 struct PruneWorkspace {
     candidates: Vec<Neighbor<u32>>,
-    mapped_candidates: Vec<Neighbor<Option<u32>>>,
+    mapped_candidates: Vec<Neighbor<Option<u16>>>,
     states: Vec<prune::State>,
 }
 
@@ -37,33 +84,30 @@ impl PruneWorkspace {
     fn prune(
         &mut self,
         source: u32,
-        mut source_candidates: AdjacencyList<u32>,
+        source_candidates: &mut AdjacencyList<u32>,
         config: &PruneConfig,
-        data: &dyn Dataset,
-    ) -> AdjacencyList<u32> {
+        data: &mut impl Distances,
+    ) -> ANNResult<()> {
         let degree = config.degree.get();
         if source_candidates.len() <= degree {
-            return source_candidates;
+            return Ok(());
         }
 
         self.candidates.clear();
-        self.candidates.extend(
-            source_candidates
-                .iter()
-                .map(|&candidate| Neighbor::new(candidate, data.distance(source, candidate))),
-        );
-        // Like Vamana, prune only the `max_occlusion_size` nearest candidates. The
-        // configuration keeps this size within the `u16` positions of RobustPrune.
-        //
+        data.source_distances(source, source_candidates, &mut self.candidates)?;
         // Sort before mapping: changing the element type can change the unstable
         // sort's order for equal distances, and therefore RobustPrune's choices.
         let sorted = SortedNeighbors::new(
             &mut self.candidates,
             usize::from(config.max_occlusion_size.get()),
         );
-        // RobustPrune skips `None` candidates. PiPNN has none to skip: leaf build
-        // never pairs a point with itself, and every vector is in memory.
-        let mapped = sorted.map_in(&mut self.mapped_candidates, |&candidate| Some(candidate));
+        // The prefix contains at most max_occlusion_size entries. Give each
+        // entry its position so pair scoring and RobustPrune use the same order.
+        // Translate positions to graph IDs only when writing the result.
+        let kind = data.prune_kind();
+        let distance = data.pairs(sorted)?;
+        let mut positions = 0..config.max_occlusion_size.get();
+        let mapped = sorted.map_in(&mut self.mapped_candidates, |_| positions.next());
         self.states.clear();
         self.states.resize(sorted.len(), prune::State::default());
         let selected = prune::robust_prune(
@@ -71,8 +115,8 @@ impl PruneWorkspace {
             &mut self.states,
             degree,
             config.alpha,
-            data.prune_kind(),
-            |&left, &right| data.distance(left, right),
+            kind,
+            |&left, &right| distance(usize::from(left), usize::from(right)),
         );
 
         let mut output = source_candidates.resize(selected);
@@ -80,37 +124,31 @@ impl PruneWorkspace {
             *destination = *sorted[state.neighbor as usize].id();
         }
         output.finish(selected);
-        source_candidates
+        Ok(())
     }
 }
 
-/// Prune each candidate list that is longer than the graph degree.
-///
-/// `candidates` holds one list of dataset IDs for each row of `data`.
-pub(super) fn prune_overfull(
-    candidates: Vec<AdjacencyList<u32>>,
-    data: &dyn Dataset,
+/// Each job reuses its distance buffers across independent source lists.
+pub(super) fn prune_with<D: Distances>(
+    mut candidates: Vec<AdjacencyList<u32>>,
     config: &PruneConfig,
-) -> Vec<AdjacencyList<u32>> {
-    candidates
-        .into_par_iter()
-        .enumerate()
-        .map_init(
-            PruneWorkspace::default,
-            |workspace, (source, candidates)| {
-                workspace.prune(source as u32, candidates, config, data)
-            },
-        )
-        .collect()
+    init: impl Fn() -> D + Sync + Send,
+) -> ANNResult<Vec<AdjacencyList<u32>>> {
+    // Each job owns its output rows. Reuse the row table instead of collecting
+    // another table. On error, drop the entire graph, including completed rows.
+    candidates.par_iter_mut().enumerate().try_for_each_init(
+        || (PruneWorkspace::default(), init()),
+        |(workspace, distances), (source, row)| {
+            workspace.prune(source as u32, row, config, distances)
+        },
+    )?;
+    Ok(candidates)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ANNResult,
-        graph::pipnn::{Config, Dataset as _, test_support::nz},
-    };
+    use crate::graph::pipnn::{Config, test_support::nz};
     use diskann_utils::views::rowmajor;
     use diskann_vector::distance::Metric;
     use std::collections::BTreeSet;
@@ -119,7 +157,7 @@ mod tests {
     #[derive(Debug)]
     struct Line<'a>(&'a [f32]);
 
-    impl crate::graph::pipnn::Dataset for Line<'_> {
+    impl Dataset for Line<'_> {
         fn nrows(&self) -> usize {
             self.0.len()
         }
@@ -165,12 +203,11 @@ mod tests {
 
     /// Prune the candidates of `source` in one-dimensional L2 points `x`.
     fn prune_1d(x: &[f32], source: u32, candidates: &[u32], config: &PruneConfig) -> Vec<u32> {
-        let pruned = PruneWorkspace::default().prune(
-            source,
-            candidates_in_order(candidates),
-            config,
-            Line(x).backend().dataset(),
-        );
+        let mut pruned = candidates_in_order(candidates);
+        let mut data: &dyn Dataset = &Line(x);
+        PruneWorkspace::default()
+            .prune(source, &mut pruned, config, &mut data)
+            .unwrap();
         pruned.to_vec()
     }
 
@@ -206,6 +243,19 @@ mod tests {
     }
 
     #[test]
+    fn occlusion_compares_only_the_nearest_prefix_and_returns_global_ids() {
+        // The nearest prefix is [4, 3]. Point 4 occludes point 3.
+        // Without truncation the point on the opposite side (2) would survive.
+        let x = [0.0, 8.0, -3.0, 2.0, 1.0];
+        let mut config = pruning_config(2);
+        config.max_occlusion_size = std::num::NonZeroU16::new(2).unwrap();
+
+        let actual = prune_1d(&x, 0, &[1, 2, 3, 4], &config);
+
+        assert_eq!(actual, [4]);
+    }
+
+    #[test]
     fn a_reused_workspace_does_not_carry_state_between_sources() {
         // x[i] is the one-dimensional vector of point i.
         let x = [0.0, 1.0, 3.0, -2.0, 9.0];
@@ -213,6 +263,7 @@ mod tests {
         let config = pruning_config(degree);
         let mut workspace = PruneWorkspace::default();
 
+        let mut data: &dyn Dataset = &Line(&x);
         // One workspace prunes a long list, a shorter list, then a long list again.
         for (source, candidates, expected) in [
             // Points 1 and 3 are nearest, and point 1 does not occlude point 3.
@@ -222,19 +273,17 @@ mod tests {
             // Points 0 and 2 are nearest, and point 0 does not occlude point 2.
             (1, vec![4, 3, 2, 0], vec![0, 2]),
         ] {
-            let actual = workspace.prune(
-                source,
-                candidates_in_order(&candidates),
-                &config,
-                Line(&x).backend().dataset(),
-            );
+            let mut actual = candidates_in_order(&candidates);
+            workspace
+                .prune(source, &mut actual, &config, &mut data)
+                .unwrap();
 
             assert_eq!(as_set(&actual), as_set(&expected), "source {source}");
         }
     }
 
     #[test]
-    fn prune_overfull_keeps_each_result_with_its_source() {
+    fn pruning_keeps_each_result_with_its_source() {
         // x[i] is the one-dimensional vector of point i.
         // Overfull, within-degree and empty lists must retain their source rows.
         let x = [0.0, 1.0, 2.0, -3.0];
@@ -254,7 +303,8 @@ mod tests {
             BTreeSet::new(),
         ];
 
-        let actual = prune_overfull(candidates, Line(&x).backend().dataset(), &config);
+        let data: &dyn Dataset = &Line(&x);
+        let actual = prune_with(candidates, &config, || data).unwrap();
 
         let actual: Vec<BTreeSet<u32>> = actual.into_iter().map(|row| as_set(&row)).collect();
         assert_eq!(actual, expected);
