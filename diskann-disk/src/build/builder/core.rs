@@ -543,7 +543,7 @@ pub(crate) mod disk_index_builder_tests {
 
     use super::*;
     use crate::{
-        build::{BuildConfig, DiskIndexBuilder, FullPrecision, MemoryBudget, VamanaRepresentation},
+        build::{BuildConfig, DiskIndexBuilder, FullPrecision, MemoryBudget, Quantization},
         data_model::{CachingStrategy, GraphDataType, GraphHeader},
         search::provider::{
             aligned_file_reader::VirtualAlignedReaderFactory, disk_provider::DiskIndexSearcher,
@@ -561,7 +561,7 @@ pub(crate) mod disk_index_builder_tests {
         pub dim: usize,
         pub max_degree: u32,
         pub num_pq_chunks: usize,
-        pub build_quantization_type: VamanaRepresentation,
+        pub build_quantization: Option<Quantization>,
         pub l_build: u32,
         pub data_path: String,
         pub index_path_prefix: String,
@@ -579,7 +579,7 @@ pub(crate) mod disk_index_builder_tests {
                 dim: 128,      // D
                 max_degree: 4, // R
                 num_pq_chunks: 128,
-                build_quantization_type: VamanaRepresentation::Full,
+                build_quantization: None,
                 l_build: 50,
                 data_path: TEST_DATA_FILE.to_string(),
                 index_path_prefix: INDEX_PATH_PREFIX.to_string(),
@@ -687,11 +687,11 @@ pub(crate) mod disk_index_builder_tests {
                 load_metadata_from_file(self.storage_provider.as_ref(), &self.params.data_path)
                     .unwrap();
             assert_eq!(self.params.dim, metadata.ndims());
-            let quantization = match &self.params.build_quantization_type {
-                VamanaRepresentation::Full => None,
-                VamanaRepresentation::Quantized(q) => Some(q),
-            };
-            determine_build_strategy::<T>(metadata, &vamana, quantization)
+            determine_build_strategy::<T>(
+                metadata,
+                &vamana,
+                self.params.build_quantization.as_ref(),
+            )
         }
 
         pub fn build<T>(&self) -> ANNResult<()>
@@ -702,7 +702,7 @@ pub(crate) mod disk_index_builder_tests {
             self.builder::<T>().build_vamana(
                 self.storage_provider.as_ref(),
                 &self.vamana(),
-                self.params.build_quantization_type,
+                self.params.build_quantization,
             )
         }
 
@@ -902,7 +902,7 @@ pub(crate) mod disk_index_builder_tests {
     #[test]
     fn unsupported_sq_width_fails_before_search_pq() {
         let params = TestParams {
-            build_quantization_type: "SQ_2".parse().unwrap(),
+            build_quantization: Some("SQ_2".parse().unwrap()),
             index_path_prefix: "/unsupported_sq".into(),
             ..TestParams::default()
         };

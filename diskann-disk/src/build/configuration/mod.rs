@@ -11,4 +11,4 @@ pub mod disk_index_build_parameter;
 pub use disk_index_build_parameter::{DISK_SECTOR_LEN, InvalidMemBudget, MemoryBudget};
 
 pub mod quantization_types;
-pub use quantization_types::{Quantization, SphericalBits, VamanaRepresentation};
+pub use quantization_types::{Quantization, SphericalBits};

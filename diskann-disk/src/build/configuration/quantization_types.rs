@@ -12,7 +12,7 @@ use serde::{
 };
 use thiserror::Error;
 
-const EXPECTED_QUANTIZATION_TEMPLATE: &str = "Expected 'FP', 'PQ_N', 'SQ_NBITS'(STDDEV=2.0 by default), 'SQ_NBITS_STDDEV', or 'SPHERICAL_NBITS', got: ";
+const EXPECTED_QUANTIZATION_TEMPLATE: &str = "Expected 'PQ_N', 'SQ_NBITS'(STDDEV=2.0 by default), 'SQ_NBITS_STDDEV', or 'SPHERICAL_NBITS', got: ";
 
 /// Quantization used during Vamana graph construction, not disk search.
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -33,14 +33,6 @@ pub enum Quantization {
     },
     /// Spherical quantization.
     Spherical(SphericalBits),
-}
-
-/// Select a Vamana representation at runtime, for example from a configuration file.
-#[derive(Debug, Copy, Clone, Default, PartialEq)]
-pub enum VamanaRepresentation {
-    #[default]
-    Full,
-    Quantized(Quantization),
 }
 
 #[derive(Debug, Error)]
@@ -117,18 +109,6 @@ impl FromStr for Quantization {
     }
 }
 
-impl FromStr for VamanaRepresentation {
-    type Err = QuantizationTypeParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.trim().eq_ignore_ascii_case("fp") {
-            Ok(Self::Full)
-        } else {
-            s.parse().map(Self::Quantized)
-        }
-    }
-}
-
 impl Display for Quantization {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -145,25 +125,16 @@ impl Display for Quantization {
     }
 }
 
-impl Display for VamanaRepresentation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Full => f.write_str("FP"),
-            Self::Quantized(quantization) => quantization.fmt(f),
-        }
-    }
-}
+struct QuantizationVisitor;
 
-struct ParseString<T>(std::marker::PhantomData<T>);
-
-impl<T: FromStr<Err = QuantizationTypeParseError>> Visitor<'_> for ParseString<T> {
-    type Value = T;
+impl Visitor<'_> for QuantizationVisitor {
+    type Value = Quantization;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("a quantization string like \"PQ_192\"")
     }
 
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<T, E> {
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Quantization, E> {
         value.parse().map_err(E::custom)
     }
 }
@@ -176,19 +147,7 @@ impl Serialize for Quantization {
 
 impl<'de> Deserialize<'de> for Quantization {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_str(ParseString(std::marker::PhantomData))
-    }
-}
-
-impl Serialize for VamanaRepresentation {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
-impl<'de> Deserialize<'de> for VamanaRepresentation {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_str(ParseString(std::marker::PhantomData))
+        deserializer.deserialize_str(QuantizationVisitor)
     }
 }
 
@@ -197,57 +156,45 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use VamanaRepresentation::{Full, Quantized};
 
     #[rstest]
-    #[case(" fP ", Full, "FP")]
-    #[case("pq_64", Quantized(Quantization::PQ { num_chunks: NonZeroUsize::new(64).unwrap() }), "PQ_64")]
-    #[case("SQ_1", Quantized(Quantization::SQ { nbits: 1, standard_deviation: None }), "SQ_1")]
-    #[case("SQ_1_2.0", Quantized(Quantization::SQ {
+    #[case("pq_64", Quantization::PQ { num_chunks: NonZeroUsize::new(64).unwrap() }, "PQ_64")]
+    #[case("SQ_1", Quantization::SQ { nbits: 1, standard_deviation: None }, "SQ_1")]
+    #[case("SQ_1_2.0", Quantization::SQ {
         nbits: 1,
         standard_deviation: Some(Positive::new(2.0).unwrap())
-    }), "SQ_1_2")]
-    #[case(" sq_8_2.98 ", Quantized(Quantization::SQ {
+    }, "SQ_1_2")]
+    #[case(" sq_8_2.98 ", Quantization::SQ {
         nbits: 8,
         standard_deviation: Some(Positive::new(2.98).unwrap())
-    }), "SQ_8_2.98")]
+    }, "SQ_8_2.98")]
     #[case(
         "Spherical_1",
-        Quantized(Quantization::Spherical(SphericalBits::One)),
+        Quantization::Spherical(SphericalBits::One),
         "SPHERICAL_1"
     )]
     fn legacy_wire_format(
         #[case] input: &str,
-        #[case] expected: VamanaRepresentation,
+        #[case] expected: Quantization,
         #[case] canonical: &str,
     ) {
         let old_bytes = bincode::serialize(canonical).unwrap();
         let input_bytes = bincode::serialize(input).unwrap();
-        assert_eq!(input.parse::<VamanaRepresentation>().unwrap(), expected);
+        assert_eq!(input.parse::<Quantization>().unwrap(), expected);
         assert_eq!(expected.to_string(), canonical);
         assert_eq!(bincode::serialize(&expected).unwrap(), old_bytes);
         assert_eq!(
-            bincode::deserialize::<VamanaRepresentation>(&input_bytes).unwrap(),
+            bincode::deserialize::<Quantization>(&input_bytes).unwrap(),
             expected
         );
-        match expected {
-            Full => assert!(input.parse::<Quantization>().is_err()),
-            Quantized(q) => {
-                assert_eq!(input.parse::<Quantization>().unwrap(), q);
-                assert_eq!(q.to_string(), canonical);
-                assert_eq!(bincode::serialize(&q).unwrap(), old_bytes);
-                assert_eq!(
-                    bincode::deserialize::<Quantization>(&input_bytes).unwrap(),
-                    q
-                );
-            }
-        }
     }
 
     #[test]
     fn invalid_quantization() {
         for input in [
             "",
+            "FP",
+            " fP ",
             "FP_1",
             "invalid",
             "PQ_abc",
@@ -264,7 +211,6 @@ mod tests {
             "SPHERICAL_abc",
         ] {
             assert!(input.parse::<Quantization>().is_err(), "{input}");
-            assert!(input.parse::<VamanaRepresentation>().is_err(), "{input}");
         }
     }
 }

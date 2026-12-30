@@ -17,6 +17,6 @@ pub use builder::DiskIndexBuilder;
 pub use builder::pipnn::PipnnBuildElement;
 pub use configuration::{
     BuildConfig, DISK_SECTOR_LEN, InvalidMemBudget, MemoryBudget, Quantization, SphericalBits,
-    VamanaBuildConfig, VamanaRepresentation, disk_index_build_parameter,
+    VamanaBuildConfig, disk_index_build_parameter,
 };
 pub use diskann_inmem::repr::FullPrecision;

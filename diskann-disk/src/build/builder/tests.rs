@@ -36,7 +36,7 @@ mod disk_index_build_tests {
                 IndexBuildFixture, TestParams, new_vfs, verify_search_result_with_ground_truth,
             },
         },
-        build::{FullPrecision, Quantization, SphericalBits, VamanaRepresentation},
+        build::{FullPrecision, Quantization, SphericalBits},
     };
 
     #[derive(PartialEq)]
@@ -136,9 +136,7 @@ mod disk_index_build_tests {
             max_degree: 16,
             index_path_prefix,
             data_compression_chunk_vector_count: Some(10),
-            build_quantization_type: VamanaRepresentation::Quantized(Quantization::Spherical(
-                SphericalBits::One,
-            )),
+            build_quantization: Some(Quantization::Spherical(SphericalBits::One)),
             metric,
             ..TestParams::default()
         };
@@ -165,7 +163,7 @@ mod disk_index_build_tests {
             BuildType::AsyncFP => {
                 run_test(
                     index_path_prefix,
-                    VamanaRepresentation::Full,
+                    None,
                     use_sharded_build,
                     10, // top_k
                     32, // search_l
@@ -174,7 +172,7 @@ mod disk_index_build_tests {
             BuildType::AsyncSQ1Bit => {
                 run_test(
                     index_path_prefix,
-                    VamanaRepresentation::Quantized(Quantization::SQ {
+                    Some(Quantization::SQ {
                         nbits: 1,
                         standard_deviation: None,
                     }),
@@ -186,7 +184,7 @@ mod disk_index_build_tests {
             BuildType::AsyncSpherical1Bit => {
                 run_test(
                     index_path_prefix,
-                    VamanaRepresentation::Quantized(Quantization::Spherical(SphericalBits::One)),
+                    Some(Quantization::Spherical(SphericalBits::One)),
                     use_sharded_build,
                     8,   // top_k
                     130, // search_l
@@ -195,7 +193,7 @@ mod disk_index_build_tests {
             BuildType::AsyncPQ => {
                 run_test(
                     index_path_prefix,
-                    VamanaRepresentation::Quantized(Quantization::PQ {
+                    Some(Quantization::PQ {
                         num_chunks: NonZeroUsize::new(32).unwrap(),
                     }),
                     use_sharded_build,
@@ -208,7 +206,7 @@ mod disk_index_build_tests {
 
     fn run_test(
         index_path_prefix: String,
-        build_quantization_type: VamanaRepresentation,
+        build_quantization: Option<Quantization>,
         use_sharded_build: bool,
         top_k: usize,
         search_l: u32,
@@ -217,9 +215,10 @@ mod disk_index_build_tests {
         let l_build = 64;
         let max_degree = 16;
 
+        let quant_label = build_quantization.map_or_else(|| "FP".to_string(), |q| q.to_string());
         let index_path_prefix = format!(
             "{}_sharded{}_async_{}",
-            index_path_prefix, use_sharded_build, build_quantization_type
+            index_path_prefix, use_sharded_build, quant_label
         );
         let params = TestParams {
             l_build,
@@ -227,7 +226,7 @@ mod disk_index_build_tests {
             index_path_prefix: index_path_prefix.clone(),
             index_build_ram_gb: get_index_build_ram_gb(use_sharded_build),
             data_compression_chunk_vector_count: Some(10),
-            build_quantization_type,
+            build_quantization,
             ..TestParams::default()
         };
 
@@ -385,7 +384,7 @@ mod disk_index_build_tests {
             max_degree,
             index_path_prefix: index_path_prefix.clone(),
             index_build_ram_gb: get_index_build_ram_gb(use_sharded_build),
-            build_quantization_type: VamanaRepresentation::Quantized(Quantization::SQ {
+            build_quantization: Some(Quantization::SQ {
                 nbits: 1,
                 standard_deviation: None,
             }),

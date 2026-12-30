@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use diskann::graph;
 use diskann_benchmark_runner::{files::InputFile, utils::datatype::DataType, Checker};
 #[cfg(feature = "disk-index")]
-use diskann_disk::build::{Quantization, VamanaRepresentation};
+use diskann_disk::build::Quantization;
 #[cfg(feature = "disk-index")]
 use diskann_disk::search::search_mode::SearchMode;
 use diskann_providers::storage::{get_compressed_pq_file, get_disk_index_file, get_pq_pivot_file};
@@ -65,7 +65,8 @@ pub(crate) struct DiskIndexBuild {
     pub(crate) build_ram_limit_gb: f64,
     pub(crate) num_pq_chunks: NonZeroUsize,
     #[cfg(feature = "disk-index")]
-    pub(crate) quantization_type: VamanaRepresentation,
+    #[serde(default)]
+    pub(crate) quantization_type: Option<Quantization>,
     pub(crate) save_path: String,
 }
 
@@ -365,7 +366,7 @@ impl Example for DiskIndexOperation {
             build_ram_limit_gb: 16.0,
             num_pq_chunks: NonZeroUsize::new(16).unwrap(),
             #[cfg(feature = "disk-index")]
-            quantization_type: VamanaRepresentation::Quantized(Quantization::PQ {
+            quantization_type: Some(Quantization::PQ {
                 num_chunks: NonZeroUsize::new(16).unwrap(),
             }),
             save_path: "sample_index_l50_r32".to_string(),
@@ -452,11 +453,11 @@ impl DiskIndexBuild {
         write_field!(f, "PQ Chunks", self.num_pq_chunks)?;
         #[cfg(feature = "disk-index")]
         match &self.quantization_type {
-            VamanaRepresentation::Full => write_field!(f, "Quantization", "full precision")?,
-            VamanaRepresentation::Quantized(Quantization::PQ { num_chunks }) => {
+            None => write_field!(f, "Quantization", "full precision")?,
+            Some(Quantization::PQ { num_chunks }) => {
                 write_field!(f, "Quantization", format!("pq, chunks {num_chunks}"))?
             }
-            VamanaRepresentation::Quantized(Quantization::SQ {
+            Some(Quantization::SQ {
                 nbits,
                 standard_deviation,
             }) => {
@@ -470,7 +471,7 @@ impl DiskIndexBuild {
                     write_field!(f, "Quantization", format!("sq, nbits {nbits}"))?
                 }
             }
-            VamanaRepresentation::Quantized(Quantization::Spherical(bits)) => write_field!(
+            Some(Quantization::Spherical(bits)) => write_field!(
                 f,
                 "Quantization",
                 format!("spherical, nbits {}", bits.as_usize())

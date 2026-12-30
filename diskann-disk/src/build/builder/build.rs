@@ -26,7 +26,7 @@ use tracing::info;
 use super::pipnn;
 use super::{backend, core, inmem_builder::InmemRunner};
 use crate::{
-    build::{BuildConfig, FullPrecision, Quantization, VamanaBuildConfig, VamanaRepresentation},
+    build::{BuildConfig, FullPrecision, Quantization, VamanaBuildConfig},
     storage::{
         DiskIndexWriter,
         quant::{
@@ -222,19 +222,19 @@ impl<T: VectorRepr + FullPrecision> DiskIndexBuilder<T> {
         })
     }
 
-    /// Select the Vamana graph representation at runtime.
+    /// Construct a Vamana graph, optionally using build-time quantization.
     pub fn build_vamana<P>(
         self,
         storage: &P,
         vamana: &VamanaBuildConfig,
-        representation: VamanaRepresentation,
+        quantization: Option<Quantization>,
     ) -> ANNResult<()>
     where
         P: StorageReadProvider<Reader: Send> + StorageWriteProvider,
     {
-        match representation {
-            VamanaRepresentation::Full => self.build_vamana_full(storage, vamana),
-            VamanaRepresentation::Quantized(q) => self.build_vamana_quantized(storage, vamana, q),
+        match quantization {
+            None => self.build_vamana_full(storage, vamana),
+            Some(quantization) => self.build_vamana_quantized(storage, vamana, quantization),
         }
     }
 }
