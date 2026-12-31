@@ -11,9 +11,13 @@
 //!
 //! 1. The dataset is split into overlapping leaves.
 //! 2. Each point selects its `leaf_k` nearest neighbors inside each of its
-//!    leaves. The selected pairs form one candidate list per point.
+//!    leaves. The selected pairs form one candidate list per point. With
+//!    [`HashPruneConfig`], they go into one bounded reservoir per point
+//!    instead, which keeps at most `l_max` candidates and at most one for each
+//!    direction hash.
 //! 3. Each list that is longer than the graph degree is pruned with Vamana
-//!    RobustPrune.
+//!    RobustPrune. Without `final_prune`, a HashPrune build keeps the nearest
+//!    reservoir entries instead.
 //!
 //! Describe the rows with [`Rows`] or your own [`Dataset`], set the parameters
 //! with [`Config::builder`], and call [`build_graph`]:
@@ -45,15 +49,17 @@
 // `Backend`, and the partition and leaf kernels through the `Kernels` trait
 // object that the backend selects once for the metric and the running CPU. The
 // element type, architecture and metric stay behind these objects, so the steps
-// compile once. Each step takes ownership of the previous output and frees it
-// when it returns.
+// compile once. A leaf job consumes the IDs of its leaf. Candidate extraction
+// starts after all the leaf jobs finish and releases each group as it goes.
 
 mod dataset;
 mod finalization;
+mod hash_prune;
 mod kernels;
 mod leaf_build;
 mod leaf_kernel;
 mod leaf_metric;
+mod lsh;
 mod partition_kernel;
 mod partition_metric;
 mod partitioning;
@@ -200,9 +206,71 @@ pub enum ConfigError {
     },
     #[error("max_leaders ({0}) must be at least 2")]
     MaxLeaders(usize),
+    #[error("num_hash_planes ({0}) must be in [1, {max}]", max = lsh::MAX_PLANES)]
+    HashPlanes(usize),
+    #[error("l_max ({0}) must be in [1, {max}]", max = hash_prune::MAX_RESERVOIR_LEN)]
+    ReservoirLength(usize),
+    #[error(
+        "HashPrune capacity min(l_max={l_max}, hash buckets={hash_buckets}) must be at least \
+         the graph degree ({degree})"
+    )]
+    HashPruneCapacity {
+        l_max: usize,
+        hash_buckets: usize,
+        degree: usize,
+    },
 }
 
 crate::convert_error!(ConfigError);
+
+/// Options for merging PiPNN candidates by direction instead of by neighbor ID.
+///
+/// A reservoir keeps at most `l_max` candidates, at most one for each
+/// direction hash of `num_hash_planes` random hyperplanes, and keeps the
+/// nearer candidate of a hash collision. Distances truncate to bfloat16. A tie
+/// keeps the earlier edge, so parallel builds can select different neighbors.
+/// [`Dataset::gather`] must return the same vector each time a point appears
+/// in a leaf. Otherwise the same edge can receive different hashes.
+///
+/// With `final_prune`, RobustPrune ranks overfull lists by dataset distance.
+/// Without it, each point keeps its nearest entries by truncated distance,
+/// breaking ties by neighbor ID. [`Builder::build`] checks that the graph
+/// degree does not exceed `l_max` or the number of possible hashes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HashPruneConfig {
+    /// Number of random hyperplanes in the direction hash, in `[1, 16]`.
+    pub num_hash_planes: usize,
+    /// Maximum number of candidates in a reservoir, in `[1, 255]`.
+    pub l_max: usize,
+    /// Run RobustPrune on the reservoirs. Without it, each point keeps its
+    /// nearest reservoir entries up to the degree.
+    pub final_prune: bool,
+}
+
+impl HashPruneConfig {
+    /// A reservoir cannot hold more candidates than it has distinct hashes.
+    fn capacity(&self) -> usize {
+        self.l_max.min(1 << self.num_hash_planes)
+    }
+
+    /// Check that a reservoir can hold the requested graph degree.
+    fn validate(&self, degree: usize) -> Result<(), ConfigError> {
+        if !(1..=lsh::MAX_PLANES).contains(&self.num_hash_planes) {
+            return Err(ConfigError::HashPlanes(self.num_hash_planes));
+        }
+        if !(1..=hash_prune::MAX_RESERVOIR_LEN).contains(&self.l_max) {
+            return Err(ConfigError::ReservoirLength(self.l_max));
+        }
+        if self.capacity() < degree {
+            return Err(ConfigError::HashPruneCapacity {
+                l_max: self.l_max,
+                hash_buckets: 1 << self.num_hash_planes,
+                degree,
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Error for a dataset that a build cannot start from.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -231,6 +299,7 @@ crate::convert_error!(DatasetError);
 pub struct Config {
     partition: PartitionConfig,
     leaf_k: NonZeroUsize,
+    hash_prune: Option<HashPruneConfig>,
     prune: PruneConfig,
 }
 
@@ -295,6 +364,11 @@ impl Config {
         self.leaf_k
     }
 
+    /// HashPrune policy, or `None` for the direct merge of the leaf pairs.
+    pub fn hash_prune(&self) -> Option<&HashPruneConfig> {
+        self.hash_prune.as_ref()
+    }
+
     /// Number of neighbors that final pruning keeps for each point.
     pub fn degree(&self) -> NonZeroUsize {
         self.prune.degree
@@ -340,6 +414,7 @@ pub struct Builder {
     max_depth: NonZeroUsize,
     leaf_k: NonZeroUsize,
     seed: Option<u64>,
+    hash_prune: Option<HashPruneConfig>,
     alpha: f32,
     max_occlusion_size: NonZeroU16,
 }
@@ -356,6 +431,7 @@ impl Builder {
             max_depth: defaults::MAX_DEPTH,
             leaf_k: defaults::LEAF_K,
             seed: None,
+            hash_prune: None,
             alpha: config::defaults::ALPHA,
             max_occlusion_size: config::defaults::MAX_OCCLUSION_SIZE,
         }
@@ -434,6 +510,13 @@ impl Builder {
         self
     }
 
+    /// Merge the leaf pairs into bounded HashPrune reservoirs instead of
+    /// unbounded candidate lists. See [`HashPruneConfig`].
+    pub fn hash_prune(mut self, config: HashPruneConfig) -> Self {
+        self.hash_prune = Some(config);
+        self
+    }
+
     /// RobustPrune alpha of final pruning. A larger alpha occludes fewer
     /// candidates and keeps longer edges.
     pub fn alpha(mut self, alpha: f32) -> Self {
@@ -466,6 +549,9 @@ impl Builder {
         if self.max_leaders.get() < 2 {
             return Err(ConfigError::MaxLeaders(self.max_leaders.get()));
         }
+        if let Some(hash_prune) = &self.hash_prune {
+            hash_prune.validate(self.degree.get())?;
+        }
         Ok(Config {
             partition: PartitionConfig {
                 c_max: self.c_max,
@@ -476,6 +562,7 @@ impl Builder {
                 seed: self.seed.unwrap_or_else(rand::random),
             },
             leaf_k: self.leaf_k,
+            hash_prune: self.hash_prune,
             prune: PruneConfig {
                 degree: self.degree,
                 alpha: self.alpha,
@@ -519,18 +606,24 @@ fn build(backend: Backend<'_>, config: &Config) -> ANNResult<Vec<AdjacencyList<u
     }
     let kernels = data.kernels();
     let start = Instant::now();
-    let leaves = partitioning::partition(data, &*kernels, &config.partition)?;
-    tracked_debug!(
-        "PiPNN partition: {} leaves in {:.2?}",
-        leaves.len(),
-        start.elapsed()
-    );
-    // The leaf step takes the leaves by value, so their memory is free before
-    // final pruning starts.
-    let start = Instant::now();
-    let candidates =
-        leaf_build::build_leaf_candidates(data, &*kernels, leaves, config.leaf_k.get())?;
-    tracked_debug!("PiPNN leaf build in {:.2?}", start.elapsed());
+    let merge = match config.hash_prune() {
+        None => leaf_build::Merge::direct(data.nrows()),
+        Some(policy) => leaf_build::Merge::HashPrune(hash_prune::HashPrune::new(data, policy)?),
+    };
+    let buffers = leaf_build::LeafBufferPool::new((), 0, None);
+    partitioning::partition(data, &*kernels, &config.partition, |leaves| {
+        merge.add_leaves(data, &*kernels, leaves, config.leaf_k.get(), &buffers)
+    })?;
+    drop(buffers);
+    tracked_debug!("PiPNN partition and leaf build in {:.2?}", start.elapsed());
+
+    if config
+        .hash_prune()
+        .is_some_and(|policy| !policy.final_prune)
+    {
+        return Ok(merge.into_lists(Some(config.degree().get())));
+    }
+    let candidates = merge.into_lists(None);
     // Final pruning cuts each candidate list in place.
     let start = Instant::now();
     let graph = finalization::prune_overfull(candidates, data, &config.prune);
@@ -753,7 +846,7 @@ mod construction_tests {
     use diskann_vector::distance::{DistanceProvider, Metric};
     use half::f16;
     use std::fs::File;
-    use test_support::nz;
+    use test_support::{both_directions, edges, nz};
 
     const SIFT: &str = "sift/siftsmall_learn_256pts.fbin";
     const SIFT_NORMALIZED: &str = "sift/siftsmall_learn_256pts_normalized.fbin";
@@ -944,6 +1037,156 @@ mod construction_tests {
 
         assert_eq!(given.seed(), seed);
         assert_ne!(drawn.seed(), drawn_again.seed());
+    }
+
+    #[test]
+    fn hash_prune_parameters_must_hold_the_graph_degree() {
+        for (num_hash_planes, l_max, degree, expected) in [
+            (0, 64, 2, Err(ConfigError::HashPlanes(0))),
+            (17, 64, 2, Err(ConfigError::HashPlanes(17))),
+            (8, 0, 2, Err(ConfigError::ReservoirLength(0))),
+            (8, 256, 2, Err(ConfigError::ReservoirLength(256))),
+            (16, 255, 2, Ok(())),
+            (8, 64, 64, Ok(())),
+            (
+                8,
+                63,
+                64,
+                Err(ConfigError::HashPruneCapacity {
+                    l_max: 63,
+                    hash_buckets: 256,
+                    degree: 64,
+                }),
+            ),
+            (1, 64, 2, Ok(())),
+            (
+                1,
+                64,
+                3,
+                Err(ConfigError::HashPruneCapacity {
+                    l_max: 64,
+                    hash_buckets: 2,
+                    degree: 3,
+                }),
+            ),
+        ] {
+            let config = HashPruneConfig {
+                num_hash_planes,
+                l_max,
+                final_prune: true,
+            };
+
+            let actual = Config::builder(nz(degree))
+                .hash_prune(config)
+                .build()
+                .map(|_| ());
+
+            assert_eq!(
+                actual, expected,
+                "planes={num_hash_planes}, l_max={l_max}, degree={degree}"
+            );
+        }
+    }
+
+    #[test]
+    fn hash_prune_keeps_the_nearest_neighbor_in_each_direction() {
+        // On a line, the two directions from a point have complementary hashes,
+        // so each reservoir keeps the nearest point on each side. Degree two
+        // keeps both.
+        let values = [-3.0_f32, 0.0, 1.0];
+        let dimensions = 1;
+        let data = rowmajor::Ref::try_from_data(&values[..], values.len(), dimensions).unwrap();
+        let degree = 2;
+        for (n_threads, final_prune) in [(1, true), (4, true), (4, false)] {
+            let config = Config::builder(nz(degree))
+                .c_max(nz(3))
+                .p_samp(1.0)
+                .fanout(vec![nz(1)])
+                .max_depth(nz(10))
+                .leaf_k(nz(2))
+                .seed(1290)
+                .alpha(1.0)
+                .hash_prune(HashPruneConfig {
+                    num_hash_planes: 8,
+                    l_max: 16,
+                    final_prune,
+                })
+                .build()
+                .unwrap();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n_threads)
+                .build()
+                .unwrap();
+
+            let actual = pool
+                .install(|| build_graph(&Rows::new(data, Metric::L2), &config))
+                .unwrap();
+
+            let actual: Vec<Vec<u32>> = actual.into_iter().map(Vec::from).collect();
+            assert_eq!(
+                edges(&actual),
+                both_directions([(0, 1), (1, 2)]),
+                "{n_threads} threads, final_prune={final_prune}"
+            );
+        }
+    }
+
+    #[test]
+    fn hash_prune_ranks_a_shared_direction_by_the_leaf_metric() {
+        fn closest<T: Element>(points: &[T], metric: Metric) -> u32 {
+            let data = rowmajor::Ref::try_from_data(points, 3, 2).unwrap();
+            let config = Config::builder(nz(1))
+                .leaf_k(nz(2))
+                .hash_prune(HashPruneConfig {
+                    num_hash_planes: 8,
+                    l_max: 2,
+                    final_prune: false,
+                })
+                .build()
+                .unwrap();
+
+            let graph = build_graph(&Rows::new(data, metric), &config).unwrap();
+
+            graph[0][0]
+        }
+
+        // From (1, 0) the two displacements are (1, 1) and (2, 2).
+        // Point 1 is closer in L2 and angle. Point 2 has the larger dot
+        // product, so it wins under inner product with a negative score.
+        let points = [1_u8, 0, 2, 1, 3, 2];
+        assert_eq!(closest(&points, Metric::L2), 1);
+        assert_eq!(closest(&points.map(|x| x as i8), Metric::InnerProduct), 2);
+        assert_eq!(
+            closest(&points.map(|x| f16::from_f32(x as f32)), Metric::Cosine),
+            1
+        );
+
+        // Unit vectors: point 1 is opposite to point 0, point 2 is orthogonal.
+        let unit = [1.0_f32, 0.0, -1.0, 0.0, 0.0, 1.0];
+        assert_eq!(closest(&unit, Metric::CosineNormalized), 2);
+    }
+
+    #[test]
+    fn final_pruning_recomputes_distances_instead_of_ranking_the_truncated_keys() {
+        // Point 0 sees points 1 and 2 in opposite directions. Both squared
+        // distances truncate to 1 in bfloat16, but point 2 is strictly closer.
+        let values = [0.0_f32, -1.001, 1.0];
+        let data = rowmajor::Ref::try_from_data(&values[..], values.len(), 1).unwrap();
+        let rows = Rows::new(data, Metric::L2);
+        for (final_prune, expected) in [(false, 1), (true, 2)] {
+            let config = Config::builder(nz(1))
+                .hash_prune(HashPruneConfig {
+                    num_hash_planes: 8,
+                    l_max: 2,
+                    final_prune,
+                })
+                .build()
+                .unwrap();
+
+            let graph = build_graph(&rows, &config).unwrap();
+
+            assert_eq!(&*graph[0], &[expected], "final_prune={final_prune}");
+        }
     }
 
     #[test]

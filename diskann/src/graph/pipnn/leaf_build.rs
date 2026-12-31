@@ -7,19 +7,22 @@
 //! them into one candidate list per data point.
 //!
 //! A leaf job gathers the vectors of its points as `f32`. The leaf kernel then
-//! selects the `k` nearest leaf points of each point, and the job adds each
-//! selected pair in both directions. Leaves overlap and their jobs can run in
-//! parallel, so each data point has a locked candidate list. A job groups its
-//! edges by point first and then locks each list once.
+//! selects the `k` nearest leaf points of each point. The job groups the selected
+//! pairs by source in both directions. It holds one lock per source update,
+//! since overlapping leaves can add edges to the same point in parallel.
 
 use std::sync::{Mutex, PoisonError};
 
 use crate::{ANNResult, graph::AdjacencyList};
-use diskann_utils::views::rowmajor::{self, Matrix, MatrixMut};
+use diskann_utils::{
+    object_pool::{AsPooled, ObjectPool},
+    views::rowmajor::{self, Matrix, MatrixMut},
+};
 use rayon::prelude::*;
 
 use super::{
-    dataset::inner::Dataset, kernels::Kernels, leaf_kernel::LeafKernelWorkspace, topk::Candidate,
+    dataset::inner::Dataset, hash_prune::HashPrune, kernels::Kernels,
+    leaf_kernel::LeafKernelWorkspace, lsh::Sketch, topk::Candidate,
 };
 
 /// Scratch for one leaf job.
@@ -27,12 +30,27 @@ use super::{
 /// Each buffer keeps the largest allocation that the job needed, and takes
 /// the shape of the current leaf.
 #[derive(Default)]
-struct LeafBuffers {
+pub(super) struct LeafBuffers {
     points: rowmajor::Resizable<f32>,
     neighbors: rowmajor::Resizable<Candidate>,
-    local_adjacency: Vec<Vec<u32>>,
+    local_adjacency: Vec<Vec<Candidate>>,
     kernel_workspace: LeafKernelWorkspace,
+    sketches: Vec<Sketch>,
 }
+
+impl AsPooled<()> for LeafBuffers {
+    fn create(_: ()) -> Self {
+        Self::default()
+    }
+
+    fn modify(&mut self, _: ()) {
+        // Each leaf sets the active shape before it reads any scratch.
+    }
+}
+
+/// Share scratch across subtrees. A new set per batch makes the allocator
+/// retain many leaf distance matrices after the corresponding leaves are gone.
+pub(super) type LeafBufferPool = ObjectPool<LeafBuffers>;
 
 impl LeafBuffers {
     /// Shape the buffers for a leaf of `point_count` points that selects
@@ -55,31 +73,50 @@ impl LeafBuffers {
     }
 }
 
-/// Build one candidate list per data point from the nearest neighbors in all
-/// leaves.
-///
-/// Each selected pair adds both directions. A list holds global IDs without
-/// duplicates, in the order in which the leaf jobs add them. The lists stay
-/// unsorted: final pruning ranks candidates by distance, and a graph search reads
-/// all neighbors of a point, so the order only breaks distance ties.
-pub(super) fn build_leaf_candidates(
-    data: &dyn Dataset,
-    kernels: &dyn Kernels,
-    leaves: Vec<Vec<u32>>,
-    requested_k: usize,
-) -> ANNResult<Vec<AdjacencyList<u32>>> {
-    let candidates: Vec<_> = (0..data.nrows())
-        .map(|_| Mutex::new(AdjacencyList::new()))
-        .collect();
-    leaves
-        .into_par_iter()
-        .try_for_each_init(LeafBuffers::default, |buffers, point_ids| {
-            add_leaf_candidates(data, kernels, &point_ids, requested_k, buffers, &candidates)
-        })?;
-    Ok(candidates
-        .into_iter()
-        .map(|list| list.into_inner().unwrap_or_else(PoisonError::into_inner))
-        .collect())
+/// Direct merge keeps each distinct neighbor ID. HashPrune keeps the nearest
+/// neighbor of each direction, up to the reservoir capacity.
+pub(super) enum Merge {
+    Direct(Vec<Mutex<AdjacencyList<u32>>>),
+    HashPrune(HashPrune),
+}
+
+impl Merge {
+    pub(super) fn direct(point_count: usize) -> Self {
+        Self::Direct(
+            (0..point_count)
+                .map(|_| Mutex::new(AdjacencyList::new()))
+                .collect(),
+        )
+    }
+
+    /// Each job releases the point IDs of its leaf after adding its edges.
+    pub(super) fn add_leaves(
+        &self,
+        data: &dyn Dataset,
+        kernels: &dyn Kernels,
+        leaves: Vec<Vec<u32>>,
+        requested_k: usize,
+        buffers: &LeafBufferPool,
+    ) -> ANNResult<()> {
+        leaves.into_par_iter().try_for_each_init(
+            || buffers.get_ref(()),
+            |buffers, point_ids| {
+                add_leaf_candidates(data, kernels, &point_ids, requested_k, buffers, self)
+            },
+        )
+    }
+
+    /// Direct merge passes all distinct IDs to RobustPrune in insertion order.
+    /// Only a HashPrune build without RobustPrune requests the nearest IDs.
+    pub(super) fn into_lists(self, nearest: Option<usize>) -> Vec<AdjacencyList<u32>> {
+        match self {
+            Self::Direct(lists) => lists
+                .into_iter()
+                .map(|list| list.into_inner().unwrap_or_else(PoisonError::into_inner))
+                .collect(),
+            Self::HashPrune(reservoirs) => reservoirs.into_lists(nearest),
+        }
+    }
 }
 
 /// Add the selected pairs of one leaf to the candidate lists.
@@ -92,7 +129,7 @@ fn add_leaf_candidates(
     point_ids: &[u32],
     requested_k: usize,
     buffers: &mut LeafBuffers,
-    candidates: &[Mutex<AdjacencyList<u32>>],
+    merge: &Merge,
 ) -> ANNResult<()> {
     let point_count = point_ids.len();
     // A point has at most `point_count - 1` other points in its leaf. Wider rows
@@ -110,39 +147,46 @@ fn add_leaf_candidates(
         &mut buffers.kernel_workspace,
     )?;
 
-    add_symmetric_neighbors(
-        point_ids,
-        buffers.neighbors.as_view(),
-        &mut buffers.local_adjacency[..point_count],
-    );
-    for (&point_id, additions) in point_ids.iter().zip(&buffers.local_adjacency) {
-        candidates[point_id as usize]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(additions);
+    let edges = &mut buffers.local_adjacency[..point_count];
+    add_symmetric_neighbors(buffers.neighbors.as_view(), edges);
+    match merge {
+        Merge::Direct(candidates) => {
+            for (&point_id, additions) in point_ids.iter().zip(edges) {
+                let mut list = candidates[point_id as usize]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for neighbor in additions {
+                    list.push(point_ids[neighbor.local_idx as usize]);
+                }
+            }
+        }
+        Merge::HashPrune(reservoirs) => reservoirs.add_leaf(
+            point_ids,
+            buffers.points.as_view(),
+            edges,
+            &mut buffers.sketches,
+        ),
     }
     Ok(())
 }
 
-/// Convert each selected pair from leaf positions to global IDs and add it to
-/// the edge lists of both points.
+/// Group edges by leaf position. Both merges discard repeated edges, including
+/// a pair that both endpoints selected with the same distance.
 fn add_symmetric_neighbors(
-    point_ids: &[u32],
     neighbors: rowmajor::Ref<'_, Candidate>,
-    local_adjacency: &mut [Vec<u32>],
+    local_adjacency: &mut [Vec<Candidate>],
 ) {
     for (source, source_neighbors) in neighbors.rows().enumerate() {
-        for neighbor in source_neighbors {
-            // Skip the empty slots that the kernel leaves for NaN and infinite
-            // distances.
+        for &neighbor in source_neighbors {
+            // The kernel leaves empty slots for unrankable pairs.
             if !neighbor.is_assigned() {
                 continue;
             }
             let target = neighbor.local_idx as usize;
             // The kernel never selects a point for itself, and the IDs of a leaf
             // are unique, so no list gets a self edge.
-            local_adjacency[source].push(point_ids[target]);
-            local_adjacency[target].push(point_ids[source]);
+            local_adjacency[source].push(neighbor);
+            local_adjacency[target].push(Candidate::new(source as u32, neighbor.distance));
         }
     }
 }
@@ -159,6 +203,18 @@ mod tests {
     use diskann_vector::distance::Metric;
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use std::collections::BTreeSet;
+
+    fn build_leaf_candidates(
+        data: &dyn Dataset,
+        kernels: &dyn Kernels,
+        leaves: Vec<Vec<u32>>,
+        requested_k: usize,
+    ) -> ANNResult<Vec<AdjacencyList<u32>>> {
+        let merge = Merge::direct(data.nrows());
+        let buffers = LeafBufferPool::new((), 0, None);
+        merge.add_leaves(data, kernels, leaves, requested_k, &buffers)?;
+        Ok(merge.into_lists(None))
+    }
 
     /// Build L2 candidates from one-dimensional points.
     fn build_1d(x: &[f32], leaves: Vec<Vec<u32>>, k: usize) -> Vec<Vec<u32>> {
@@ -350,9 +406,7 @@ mod tests {
     fn add_one_leaf(x: &[f32], leaf: &[u32], k: usize, buffers: &mut LeafBuffers) -> Vec<Vec<u32>> {
         let dimensions = 1;
         let data = rowmajor::Ref::try_from_data(x, x.len(), dimensions).unwrap();
-        let candidates: Vec<_> = (0..x.len())
-            .map(|_| Mutex::new(AdjacencyList::new()))
-            .collect();
+        let candidates = Merge::direct(x.len());
 
         add_leaf_candidates(
             Rows::new(data, Metric::L2).backend().dataset(),
@@ -365,9 +419,91 @@ mod tests {
         .unwrap();
 
         candidates
+            .into_lists(None)
             .into_iter()
-            .map(|row| Vec::from(row.into_inner().unwrap_or_else(PoisonError::into_inner)))
+            .map(Vec::from)
             .collect()
+    }
+
+    #[test]
+    fn overlapping_leaves_keep_the_closest_point_in_a_shared_direction() {
+        // Each leaf pairs point 0 with one positive point. All pairs from
+        // point 0 have the same direction, but only point 1 is nearest.
+        let values: Vec<_> = (0..=64).map(|i| i as f32).collect();
+        let data = rowmajor::Ref::try_from_data(&values[..], values.len(), 1).unwrap();
+        let rows = Rows::new(data, Metric::L2);
+        let policy = crate::graph::pipnn::HashPruneConfig {
+            num_hash_planes: 1,
+            l_max: 1,
+            final_prune: false,
+        };
+        let mut expected = vec![vec![0]; values.len()];
+        expected[0] = vec![1];
+        for threads in [1, 4] {
+            let leaves = (1..=64).rev().map(|i| vec![0, i]).collect();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let merge =
+                Merge::HashPrune(HashPrune::new(rows.backend().dataset(), &policy).unwrap());
+            let buffers = LeafBufferPool::new((), 0, None);
+
+            let graph = pool.install(|| {
+                merge
+                    .add_leaves(
+                        rows.backend().dataset(),
+                        &*kernels::select(Metric::L2),
+                        leaves,
+                        1,
+                        &buffers,
+                    )
+                    .unwrap();
+                merge.into_lists(Some(1))
+            });
+
+            let actual: Vec<_> = graph.into_iter().map(Vec::from).collect();
+            assert_eq!(actual, expected, "threads={threads}");
+        }
+    }
+
+    #[test]
+    fn hash_prune_maps_leaf_positions_across_groups_and_reuses_scratch() {
+        use crate::graph::pipnn::{HashPruneConfig, hash_prune::GROUP_SIZE};
+
+        // Place three points on a line. Point 2 has one neighbor on each
+        // side, in different groups. The NaN rows must add no edges.
+        let last = GROUP_SIZE as u32;
+        let mut values = vec![f32::NAN; GROUP_SIZE + 1];
+        values[1] = -1.0;
+        values[2] = 0.0;
+        values[GROUP_SIZE] = 3.0;
+        let data = rowmajor::Ref::try_from_data(&values[..], values.len(), 1).unwrap();
+        let rows = Rows::new(data, Metric::L2);
+        let policy = HashPruneConfig {
+            num_hash_planes: 8,
+            l_max: 2,
+            final_prune: true,
+        };
+        let merge = Merge::HashPrune(HashPrune::new(rows.backend().dataset(), &policy).unwrap());
+        let mut buffers = LeafBuffers::default();
+        let kernels = kernels::select(Metric::L2);
+        let expected = both_directions([(1, 2), (2, last)]);
+
+        for leaf in [&[2, 0, 1, 3, last][..], &[2, 1], &[last, 0, 2]] {
+            add_leaf_candidates(
+                rows.backend().dataset(),
+                &*kernels,
+                leaf,
+                3,
+                &mut buffers,
+                &merge,
+            )
+            .unwrap();
+        }
+
+        let graph: Vec<_> = merge.into_lists(None).into_iter().map(Vec::from).collect();
+        assert_eq!(edges(&graph), expected);
     }
 
     #[test]
