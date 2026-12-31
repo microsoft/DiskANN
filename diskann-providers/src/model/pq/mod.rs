@@ -10,7 +10,7 @@ pub use fixed_chunk_pq_table::{
 mod pq_construction;
 pub use pq_construction::{
     MAX_PQ_TRAINING_SET_SIZE, NUM_KMEANS_REPS_PQ, NUM_PQ_CENTROIDS, accum_row_inplace,
-    generate_pq_data_from_pivots, generate_pq_pivots, move_train_data_by_centroid, train_pq,
+    generate_pq_data_from_pivots, generate_pq_pivots, move_train_data_by_centroid,
 };
 
 /// all metadata of individual sub-component files is written in first 4KB for unified files

@@ -26,17 +26,14 @@ use diskann_utils::{
     io::Metadata,
     views::rowmajor::{self, Matrix, MatrixMut},
 };
-use rand::{Rng, distr::Distribution};
+use rand::Rng;
 use rayon::prelude::*;
 use tracing::info;
 
 use crate::{
-    model::{FixedChunkPQTable, GeneratePivotArguments},
+    model::GeneratePivotArguments,
     storage::PQStorage,
-    utils::{
-        BridgeErr, ParallelIteratorInPool, RandomProvider, RayonThreadPoolRef,
-        create_rnd_provider_from_seed,
-    },
+    utils::{BridgeErr, ParallelIteratorInPool, RandomProvider, RayonThreadPoolRef},
 };
 
 /// Max size of PQ training set
@@ -57,47 +54,6 @@ where
     fn build_rng(&self, chunk_index: usize) -> Self::Rng {
         self.create_rnd_from_seed(chunk_index as u64)
     }
-}
-
-pub fn train_pq(
-    data: rowmajor::Ref<f32>,
-    num_pq_chunks: usize,
-    rng: &mut dyn rand::RngCore,
-    pool: crate::utils::RayonThreadPoolRef<'_>,
-) -> ANNResult<FixedChunkPQTable> {
-    let parameters = GeneratePivotArguments::new(
-        data.nrows(),
-        data.ncols(),
-        NUM_PQ_CENTROIDS,
-        num_pq_chunks,
-        5,
-    )?;
-
-    let dim = NonZeroUsize::new(parameters.dim())
-        .ok_or_else(|| ANNError::message("dim must be non-zero"))?;
-    let num_chunks = NonZeroUsize::new(parameters.num_pq_chunks())
-        .ok_or_else(|| ANNError::message("num_pq_chunks must be non-zero"))?;
-    let chunk_offsets = ChunkOffsets::partition(dim, num_chunks).bridge_err()?;
-
-    let trainer = diskann_quantization::product::train::LightPQTrainingParameters::new(
-        parameters.num_centers(),
-        parameters.max_k_means_reps(),
-    );
-
-    let rng_builder = create_rnd_provider_from_seed(rand::distr::StandardUniform {}.sample(rng));
-    let basic_table = pool.install(|| -> Result<_, ANNError> {
-        trainer
-            .train(
-                data,
-                chunk_offsets.as_view(),
-                diskann_quantization::Parallelism::Rayon,
-                &rng_builder,
-                &diskann_quantization::cancel::DontCancel,
-            )
-            .map_err(ANNError::new)
-    })?;
-
-    FixedChunkPQTable::try_from(basic_table)
 }
 
 /// given training data in train_data of dimensions num_train * dim, generate
@@ -391,18 +347,11 @@ where
 
 #[cfg(test)]
 mod pq_test {
-    use std::{
-        f32,
-        io::{Read, Write},
-    };
+    use std::io::{Read, Write};
 
     use crate::storage::VirtualStorageProvider;
-    #[cfg(not(coverage))]
-    use approx::assert_relative_eq;
     use diskann::utils::IntoUsize;
     use diskann_utils::test_data_root;
-    #[cfg(not(coverage))]
-    use rand_distr::{Distribution, Uniform};
     use rstest::rstest;
     #[cfg(not(coverage))]
     use vfs::OverlayFS;
@@ -834,78 +783,6 @@ mod pq_test {
         );
     }
 
-    enum RandGenStrategy {
-        HundredMaxMin,
-        ZeroToHundred,
-        UnitSphere,
-        RandDivByRand,
-    }
-
-    #[rstest]
-    #[case(16, 8)]
-    #[case(8, 3)]
-    #[case(7, 5)]
-    #[case(10, 5)]
-    #[case(20, 2)]
-    #[case(3, 3)]
-    fn check_pq_api_for_membuf_runs_with_rand_f32_data(
-        #[values(
-            RandGenStrategy::HundredMaxMin,
-            RandGenStrategy::ZeroToHundred,
-            RandGenStrategy::UnitSphere,
-            RandGenStrategy::RandDivByRand
-        )]
-        rand_strategy: RandGenStrategy,
-        #[values(256)] npts: usize,
-        #[case] dim: usize,
-        #[case] num_pq_chunks: usize,
-    ) {
-        let mut rng = crate::utils::create_rnd_provider_from_seed(42).create_rnd();
-        let full_data_vector: Vec<f32> = match rand_strategy {
-            RandGenStrategy::HundredMaxMin => (0..npts * dim)
-                .map(|_| rng.random_range(-100.0..100.0))
-                .collect(),
-            RandGenStrategy::ZeroToHundred => (0..npts * dim)
-                .map(|_| rng.random_range(0.0..100.0))
-                .collect(),
-            RandGenStrategy::UnitSphere => {
-                let mut data: Vec<f32> = (0..npts * dim)
-                    .map(|_| rng.random_range(-100.0..100.0))
-                    .collect();
-                let norms: Vec<f32> = data
-                    .chunks(dim)
-                    .map(|v| v.iter().map(|x| x * x).sum::<f32>().sqrt())
-                    .collect();
-                for (slice, norm) in data.chunks_mut(dim).zip(norms) {
-                    for iter in slice.iter_mut() {
-                        *iter /= norm;
-                    }
-                }
-                data
-            }
-            RandGenStrategy::RandDivByRand => (0..npts * dim)
-                .map(|_| rng.random_range(0.0..100.0) / rng.random_range(f32::EPSILON..100.0))
-                .collect(),
-        };
-
-        // Train PQ table and compress
-        let pool = create_thread_pool_for_test();
-        let table = train_pq(
-            rowmajor::Ref::try_from_data(&full_data_vector, npts, dim).unwrap(),
-            num_pq_chunks,
-            &mut crate::utils::create_rnd_in_tests(),
-            pool.as_ref(),
-        )
-        .unwrap();
-
-        let mut pq_code: Vec<u8> = vec![0; num_pq_chunks];
-        for i in 0..npts {
-            let result =
-                table.compress_into(&full_data_vector[(dim * i)..(dim * (i + 1))], &mut pq_code);
-            assert!(result.is_ok());
-        }
-    }
-
     #[test]
     fn pq_end_to_end_validation_with_codebook_test() {
         // Creates a new filesystem using a read/write MemoryFS with PhysicalFS as a fall-back read-only filesystem.
@@ -987,178 +864,5 @@ mod pq_test {
         // 0.0, 0.1, 0.2 are the first chunk of the first vector
         // 1.0, 1.1, 1.2 are the first chunk of the second vector
         assert_eq!(result, vec!(0.3, 0.4, 0.5, 1.3, 1.4, 1.5));
-    }
-
-    #[cfg(not(coverage))]
-    #[rstest]
-    #[case("l2", 31)]
-    #[case("l2", 32)]
-    #[case("inner_product", 31)]
-    fn rerankingtest_with_membuf_pq_functions(
-        #[case] distance_function: String,
-        #[case] num_pq_chunks: usize,
-    ) {
-        // Creates a new filesystem using a read/write MemoryFS with PhysicalFS as a fall-back read-only filesystem.
-        let storage_provider = VirtualStorageProvider::new_overlay(test_data_root());
-
-        let data_file = "/sift/siftsmall_learn.bin";
-        let pq_pivots_path = "/pq_pivots_validation.bin";
-        let pq_compressed_vectors_path = "/pq_validation.bin";
-        let pq_storage: PQStorage =
-            PQStorage::new(pq_pivots_path, pq_compressed_vectors_path, Some(data_file));
-        let num_runs = 1;
-        let num_closest_pq_vectors = 100;
-        let num_closest_gt_vectors = 10;
-        let p_val = 0.1;
-
-        let (train_data_vector, train_size, train_dim) = pq_storage
-            .get_random_train_data_slice::<f32, VirtualStorageProvider<OverlayFS>>(
-                p_val,
-                &storage_provider,
-                &mut crate::utils::create_rnd_in_tests(),
-            )
-            .unwrap();
-
-        // Train PQ table in memory
-        let pool = create_thread_pool_for_test();
-        let fixed_chunk_pq_table = train_pq(
-            rowmajor::Ref::try_from_data(&train_data_vector, train_size, train_dim).unwrap(),
-            num_pq_chunks,
-            &mut crate::utils::create_rnd_in_tests(),
-            pool.as_ref(),
-        )
-        .unwrap();
-
-        let (mut full_data_vector, train_size, train_dim) = pq_storage
-            .get_random_train_data_slice::<f32, VirtualStorageProvider<OverlayFS>>(
-                1.0,
-                &storage_provider,
-                &mut crate::utils::create_rnd_in_tests(),
-            )
-            .unwrap();
-
-        let mut pq_data: Vec<u8> = vec![0; num_pq_chunks * train_size];
-        pq_data
-            .par_chunks_mut(num_pq_chunks)
-            .zip(full_data_vector.par_chunks(train_dim))
-            .for_each_in_pool(pool.as_ref(), |(pq_slice, vector)| {
-                fixed_chunk_pq_table
-                    .compress_into(vector, pq_slice)
-                    .unwrap();
-            });
-
-        // Hook into here to test pairwise distances.
-        let pairs = [(0, 1), (1, 0), (10, 10), (23, 42)];
-        for (a, b) in pairs {
-            let left = &pq_data[a * num_pq_chunks..(a + 1) * num_pq_chunks];
-            let right = &pq_data[b * num_pq_chunks..(b + 1) * num_pq_chunks];
-
-            let self_l2 = fixed_chunk_pq_table.qq_l2_distance(left, right);
-
-            let inflated = fixed_chunk_pq_table.inflate_vector(left);
-            let from_inflated = fixed_chunk_pq_table.l2_distance(&inflated, right);
-            assert_relative_eq!(self_l2, from_inflated, max_relative = 1e-6);
-        }
-
-        let mut rng = crate::utils::create_rnd_in_tests();
-        let int_distribution = Uniform::try_from(0..train_size).unwrap();
-
-        let mut counter_sum = vec![0; num_runs];
-
-        // Average over num_runs runs
-        for item in counter_sum.iter_mut().take(num_runs) {
-            let query_index = int_distribution.sample(&mut rng);
-
-            let mut query_vec =
-                full_data_vector[train_dim * query_index..train_dim * (query_index + 1)].to_vec();
-            let query = query_vec.as_mut_slice();
-
-            let mut distance_map: Vec<(f32, usize)> = Vec::new();
-
-            // Calculate the PQ distance with the PQ-compressed vectors
-            for i in 0..train_size {
-                if i == query_index {
-                    continue;
-                }
-                let compressed_data = pq_data[i * num_pq_chunks..(i + 1) * num_pq_chunks].to_vec();
-                match distance_function.as_str() {
-                    "l2" => {
-                        let distance = fixed_chunk_pq_table.l2_distance(query, &compressed_data);
-                        distance_map.push((distance, i));
-                    }
-                    "inner_product" => {
-                        let distance = fixed_chunk_pq_table.inner_product(query, &compressed_data);
-                        distance_map.push((distance, i));
-                    }
-                    _ => panic!("Invalid distance function"),
-                }
-            }
-
-            // Find the closest num_closest_pq_vectors vectors
-            distance_map.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-            let closest_pq_vectors: Vec<usize> = distance_map
-                .into_iter()
-                .take(num_closest_pq_vectors)
-                .map(|(_, value)| value)
-                .collect();
-
-            // Calculate the ground truth distance with the original data vectors
-            let mut gt_map: Vec<(f32, usize)> = Vec::new();
-            for i in 0..train_size {
-                if i == query_index {
-                    continue;
-                }
-
-                let data_vector = &mut full_data_vector[i * train_dim..(i + 1) * train_dim];
-                let mut distance = 0.0;
-                match distance_function.as_str() {
-                    "l2" => {
-                        for j in 0..train_dim {
-                            let diff = query[j] - data_vector[j];
-                            distance += diff * diff;
-                        }
-                        gt_map.push((distance, i));
-                    }
-                    "inner_product" => {
-                        for j in 0..train_dim {
-                            distance += query[j] * data_vector[j];
-                        }
-                        gt_map.push((-distance, i));
-                    }
-                    _ => panic!("Invalid distance function"),
-                }
-            }
-
-            // Find the closest 10 vectors
-            gt_map.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-            let closest_gt_vectors: Vec<usize> = gt_map
-                .into_iter()
-                .take(num_closest_gt_vectors)
-                .map(|(_, value)| value)
-                .collect();
-
-            // Find the closest 10 vectors that are also in the closest 100 PQ vectors
-            let counter = closest_gt_vectors
-                .iter()
-                .filter(|&point| closest_pq_vectors.contains(point))
-                .count();
-
-            //counter_sum += counter;
-            *item = counter;
-        }
-
-        // Calculate the average (over num_runs) recall as a percentage
-        let recall_percentage: f32 = ((counter_sum.iter().sum::<usize>() as f32 / num_runs as f32)
-            / num_closest_gt_vectors as f32)
-            * 100.0;
-        println!(
-            "\n\nOriginal data dimension: {}, Number of PQ chunks: {}",
-            train_dim, num_pq_chunks
-        );
-        println!(
-            "Data file: {}, Distance function: {}, Recall: {}",
-            data_file, distance_function, recall_percentage
-        );
-        assert!(recall_percentage > 90.0);
     }
 }

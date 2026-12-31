@@ -11,17 +11,26 @@ use diskann::{ANNError, ANNResult, utils::VectorRepr};
 use diskann_inmem::{self as di, repr::quantized};
 use diskann_providers::{
     common::MinMaxElement,
-    model::{MAX_PQ_TRAINING_SET_SIZE, pq::train_pq},
+    model::{MAX_PQ_TRAINING_SET_SIZE, NUM_PQ_CENTROIDS},
     storage::StorageReadProvider,
-    utils::{BridgeErr, create_thread_pool, gen_random_slice},
+    utils::{BridgeErr, create_rnd_from_optional_seed, create_thread_pool, gen_random_slice},
 };
 use diskann_quantization::{
+    Parallelism,
     algorithms::transforms::{TargetDim, TransformKind},
     alloc::GlobalAllocator,
+    cancel::DontCancel,
+    product::{
+        BasicTable,
+        train::{LightPQTrainingParameters, TrainQuantizer},
+    },
+    random::StdRngBuilder,
     scalar::train::ScalarQuantizationParameters,
     spherical::{PreScale, SphericalQuantizer, SupportedMetric},
+    views::ChunkOffsets,
 };
-use diskann_utils::views::rowmajor;
+use diskann_utils::views::rowmajor::{self, Matrix};
+use rand::Rng;
 
 use crate::{
     QuantizationType, SphericalBits,
@@ -278,27 +287,14 @@ where
     match *quantization {
         QuantizationType::FP => Ok(None),
         QuantizationType::PQ { num_chunks } => {
-            let table = {
-                //generate pq pivots.
-                let mut rnd =
-                    diskann_providers::utils::create_rnd_provider_from_optional_seed(config.seed)
-                        .create_rnd();
-                let (train_data, train_size, train_dim) =
-                    gen_random_slice::<T, _>(data_path, p_val, storage_provider, &mut rnd)?;
-                train_pq(
-                    rowmajor::Ref::try_from_data(&train_data, train_size, train_dim)
-                        .bridge_err()?,
-                    num_chunks,
-                    &mut rnd,
-                    create_thread_pool(config.num_threads)?.as_ref(),
-                )?
-            };
-
-            let quantizer =
-                quantized::product::Product::new(table.into_table(), config.metric.into(), None)?;
-
+            let mut rnd = create_rnd_from_optional_seed(config.seed);
+            let (train_data, train_size, train_dim) =
+                gen_random_slice::<T, _>(data_path, p_val, storage_provider, &mut rnd)?;
+            let train_data =
+                rowmajor::Ref::try_from_data(&train_data, train_size, train_dim).bridge_err()?;
+            let table = train_pq(train_data, num_chunks, config.num_threads, rnd.random())?;
+            let quantizer = quantized::product::Product::new(table, config.metric.into(), None)?;
             let backend = Product::new(quantizer, NonZeroUsize::new(config.num_threads));
-
             Ok(Some(Backend::from_factory(inmem_builder::Quantized::new(
                 backend,
             ))))
@@ -368,4 +364,39 @@ where
             ))))
         }
     }
+}
+
+fn train_pq(
+    data: rowmajor::Ref<'_, f32>,
+    num_chunks: usize,
+    num_threads: usize,
+    seed: u64,
+) -> ANNResult<BasicTable> {
+    let dim = NonZeroUsize::new(data.ncols()).ok_or_else(|| {
+        diskann_error!(
+            ErrorKind::IndexConfigError("quantization"),
+            "vector dimension must be non-zero",
+        )
+    })?;
+    let num_chunks = NonZeroUsize::new(num_chunks).ok_or_else(|| {
+        diskann_error!(
+            ErrorKind::IndexConfigError("quantization"),
+            "PQ chunk count must be non-zero",
+        )
+    })?;
+    let offsets = ChunkOffsets::partition(dim, num_chunks).map_err(ANNError::new)?;
+    let trainer = LightPQTrainingParameters::new(NUM_PQ_CENTROIDS, 5);
+    let rng_builder = StdRngBuilder::new(seed);
+
+    create_thread_pool(num_threads)?.install(|| {
+        trainer
+            .train(
+                data,
+                offsets.as_view(),
+                Parallelism::Rayon,
+                &rng_builder,
+                &DontCancel,
+            )
+            .map_err(ANNError::new)
+    })
 }
