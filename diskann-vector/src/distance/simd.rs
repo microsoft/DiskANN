@@ -2070,6 +2070,37 @@ impl SIMDSchema<i8, i8, Scalar> for IP {
     }
 }
 
+/// Inner product with an already widened left operand. The caller must keep
+/// the partial sums and final reduction within the signed 32-bit range.
+impl<A: Architecture> SIMDSchema<i16, u8, A> for IP {
+    type SIMDWidth = Const<16>;
+    type Accumulator = A::i32x8;
+    type Left = A::i16x16;
+    type Right = A::u8x16;
+    type Return = f32;
+    type Main = Strategy4x1;
+
+    #[inline(always)]
+    fn init(&self, arch: A) -> Self::Accumulator {
+        Self::Accumulator::default(arch)
+    }
+
+    #[inline(always)]
+    fn accumulate(
+        &self,
+        x: Self::Left,
+        y: Self::Right,
+        acc: Self::Accumulator,
+    ) -> Self::Accumulator {
+        acc.dot_simd(x, A::i16x16::from(y))
+    }
+
+    #[inline(always)]
+    fn reduce(&self, x: Self::Accumulator) -> Self::Return {
+        x.sum_tree().as_f32_lossy()
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 impl SIMDSchema<u8, u8, V4> for IP {
     type SIMDWidth = Const<32>;
@@ -4458,6 +4489,35 @@ mod tests {
         320,
         { Neon::new_checked() }
     );
+
+    #[test]
+    fn test_ip_i16_u8() {
+        fn check(arch: impl Architecture) {
+            let x: [i16; 129] = std::array::from_fn(|i| [255, -128, 0, 1, 128][i % 5]);
+            let y: [u8; 129] = std::array::from_fn(|i| [255, 128, 0, 127][i % 4]);
+            for dim in [0, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 128, 129] {
+                let expected: i32 = x[..dim]
+                    .iter()
+                    .zip(&y[..dim])
+                    .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                    .sum();
+                assert_eq!(simd_op(&IP, arch, &x[..dim], &y[..dim]), expected as f32);
+            }
+        }
+        check(Scalar);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(arch) = V3::new_checked() {
+            check(arch);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(arch) = V4::new_checked_miri() {
+            check(arch);
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(arch) = Neon::new_checked() {
+            check(arch);
+        }
+    }
 
     int_test!(
         test_ip_u8_current,
