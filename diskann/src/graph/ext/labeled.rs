@@ -38,6 +38,11 @@ use crate::{
 pub trait QueryLabelProvider<I>: std::fmt::Debug + Send + Sync {
     /// Return `true` if `i` should be accepted. Otherwise, return `false`.
     fn is_match(&self, i: I) -> bool;
+
+    /// Return the exact number of matching IDs, when known before search.
+    fn match_count(&self) -> Option<usize> {
+        None
+    }
 }
 
 // Move this external to the `QueryLabelProvider` call so the indirect call has a slightly
@@ -95,6 +100,10 @@ impl<'a, A> glue::FilteredAccessor for FilteredAccessor<'a, A>
 where
     A: glue::SearchAccessor,
 {
+    fn match_count(&self) -> Option<usize> {
+        self.labels.match_count()
+    }
+
     async fn start_point_distances<F>(&mut self, mut f: F) -> ANNResult<()>
     where
         F: FnMut(Decision<Self::Id>, f32) + Send,

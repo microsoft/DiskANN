@@ -512,6 +512,11 @@ pub trait FilteredAccessor: HasId + Send {
         None
     }
 
+    /// Return the exact number of matching IDs, when known before search.
+    fn match_count(&self) -> Option<usize> {
+        None
+    }
+
     /// Indicate that search should terminate as soon as possible.
     ///
     /// The provided implementation always returns `false`.
