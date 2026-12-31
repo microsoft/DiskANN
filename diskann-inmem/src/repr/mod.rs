@@ -22,14 +22,38 @@ mod internal_docs {
     //! With the start points located at the beginning, a serialized graph can be reloaded
     //! at any size and the internal edges to not need any processing to handle start point
     //! relocation.
+    //!
+    //! # ID Translation
+    //!
+    //! The indexes in this crate operate in one of two modes: a standard concurrent mode
+    //! that dynamically assigns and reuses slots and a static build where users assign
+    //! data to slots directly.
+    //!
+    //! Whether or not ID translation is enabled in the backend is controlled by [`Options`].
+    //!
+    //! This configuration has implications for [`private::Insert`] data assignment functions.
+    //!
+    //! * [`private::Insert::set`]: The dynamic assignment function. Here, it is expected
+    //!   that ID translation is used and an ID is provided. [`Representation`]s must honor
+    //!   the ID translation or fail if this function is called when ID translation is disabled.
+    //!
+    //! * [`private::Insert::set_at`]: The static assignment function. Here, there is no
+    //!   ID translation. [`Representation`]s should fail if this method is called when
+    //!   translation is enabled. [`store::ids::Exclusive`] will panic anyway if an ID
+    //!   is not assigned for publishing, so this is largely forced.
+
+    #[expect(unused_imports)]
+    use super::*;
 }
 
 use diskann::{ANNResult, neighbor::Neighbor};
+use thiserror::Error;
 
 use crate::{
     counters::LocalCounters,
     epoch,
     num::{Capacity, IdLimit, MaxDegree},
+    store,
 };
 
 // Reexport
@@ -69,7 +93,14 @@ pub trait RepresentationConfig {
     type Representation: Representation;
 
     /// Build the target [`Representation`].
-    fn build(self) -> ANNResult<Self::Representation>;
+    fn build(self, options: Options) -> ANNResult<Self::Representation>;
+}
+
+/// Opaque options for [`RepresentationConfig`].
+#[derive(Debug)]
+pub struct Options {
+    /// Request internal to external ID translation.
+    pub(crate) ids: Option<store::ids::Config>,
 }
 
 /// Configurable data representation for [`crate::Index`].
@@ -119,6 +150,32 @@ pub(crate) trait Guard {
     fn publish(self);
 }
 
+/// Errors when trying to retrieve internal to external ID translation.
+///
+/// Returned by [`private::Representation::try_ids`].
+#[derive(Debug, Error)]
+pub(crate) enum IdError {
+    #[error("id translation is unavailable")]
+    NotConfigured,
+    #[error("id translation is available but the wrong type was requested")]
+    WrongType,
+}
+
+diskann::convert_error!(IdError);
+
+// common errors for ID state.
+#[track_caller]
+#[cold]
+fn cannot_use_set_at_with_ids() -> diskann::ANNError {
+    diskann::ANNError::message("INTERNAL ERROR: cannot use `set_at` when ID translation is enabled")
+}
+
+#[track_caller]
+#[cold]
+fn cannot_use_set_without_ids() -> diskann::ANNError {
+    diskann::ANNError::message("INTERNAL ERROR: ID translation is not configured")
+}
+
 pub(crate) mod private {
     use super::*;
 
@@ -158,6 +215,11 @@ pub(crate) mod private {
 
         /// Return a snapshot of the current adjacency list.
         fn inspect_neighbors(&mut self) -> NeighborSnapshot<'_>;
+
+        /// Return the stored IDs if they exist and have the requested type.
+        fn try_ids<I>(&self) -> Result<store::ids::Ids<I>, IdError>
+        where
+            I: Send + Sync + 'static;
     }
 
     pub(crate) trait Search<'a, T>: 'static {
@@ -177,16 +239,24 @@ pub(crate) mod private {
     pub(crate) trait Insert<'a, T>: Search<'a, T> {
         type Guard: Guard;
 
-        /// Attempt to write the data in `element` into the [`Representation`].
+        /// Attempt to write the data in `element` and `id` into the [`Representation`].
+        ///
+        /// The `id` is an external ID to associate with the slot for `element`. If ID
+        /// translation is disabled in `self`, this function must fail since there will be
+        /// no way to retrieve the stored data.
         ///
         /// Returns [`Self::Guard`] to retrieve the allocated internal ID for `element` and to
         /// defer commitment of the write until external code is ready.
         ///
         /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
-        fn set(&'a self, element: T) -> ANNResult<Self::Guard>;
+        fn set<I>(&'a self, element: T, id: I) -> ANNResult<Self::Guard>
+        where
+            I: Send + 'static;
 
         /// Attempt to write the data in `element` into the [`Representation`] at the specified
         /// slot.
+        ///
+        /// This function may only be used when ID translation is disabled.
         ///
         /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
         fn set_at(&'a self, element: T, slot: u32) -> ANNResult<Self::Guard>;

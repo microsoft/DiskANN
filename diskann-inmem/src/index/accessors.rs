@@ -142,7 +142,7 @@ impl<'a> Search<'a> {
 
     pub(super) fn post_process_as<M, I, B>(
         &mut self,
-        translate: crate::index::Translate<'_, M>,
+        translate: &crate::store::ids::Reader<'_, M>,
         candidates: I,
         output: &mut B,
     ) -> ANNResult<usize>
@@ -151,12 +151,11 @@ impl<'a> Search<'a> {
         I: IntoIterator<Item = Neighbor<u32>>,
         B: SearchOutputBuffer<M> + ?Sized,
     {
-        let mapping = translate.0;
         let initial = output.current_len();
         let push = |neighbor: Neighbor<u32>| -> bool {
-            if let Some(ext) = mapping.to_external(*neighbor.id()) {
+            if let Some(ext) = translate.read(*neighbor.id()) {
                 output
-                    .push(Neighbor::new(ext, *neighbor.distance()))
+                    .push(Neighbor::new(ext.clone(), *neighbor.distance()))
                     .is_available()
             } else {
                 true

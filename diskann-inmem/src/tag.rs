@@ -75,9 +75,15 @@ use crate::num::IdLimit;
 ///   [`Registry::enqueue_retired`](super::epoch::Registry::enqueue_retired) for final
 ///   reclamation.
 ///
-/// * [`Tag::RETIRING`] -> [`Tag::AVAILABLE`]: May only be done if the corresponding slot is
-///   retrieved from a [`Drain`](super::epoch::Drain). Writes may occur to associated data
-///   and if so, this transition must be made with [`Ordering::Release`].
+/// * [`Tag::RETIRING`] -> [`Tag::OWNED`] -> [`Tag::AVAILABLE`]: May only be done if the
+///   corresponding slot is retrieved from a [`Drain`](super::epoch::Drain). The slot is
+///   marked `OWNED` while its associated data is reclaimed. Writes may occur to associated
+///   data and if so, the final transition to `AVAILABLE` must be made with
+///   [`Ordering::Release`].
+///
+///   If reclamation panics, the slot is permanently leaked in the `OWNED` state. Code that
+///   cleans up associated data based on tags (e.g., in `Drop`) must therefore never treat
+///   `OWNED` slots as initialized.
 ///
 /// # Reading
 ///
@@ -127,8 +133,8 @@ impl Tag {
     }
 
     /// Return `true` if `self` is in a state where it is legal to access tagged data.
-    #[cfg(any(test, feature = "quantization", feature = "integration-test"))]
     #[must_use = "this function has no side-effects"]
+    #[cfg(any(test, feature = "integration-test", feature = "quantization"))]
     pub(crate) fn can_read(self) -> bool {
         // Tags are split into `high` (readable) and `low` (non-readable) values so this
         // check reduces to a single comparison.
@@ -163,6 +169,35 @@ impl std::fmt::Display for Tag {
             f.write_str("Tag(PUBLISHED)")
         } else {
             write!(f, "Tag({})", me.value())
+        }
+    }
+}
+
+/// An exhaustive classification of [`Tag`] states.
+///
+/// This is useful for situations where an exhaustive match of named states is desired to
+/// keep such code up-to-date as new states get added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exhaustive {
+    Frozen,
+    Published,
+    Available,
+    Owned,
+    Retiring,
+    Invalid(u8),
+}
+
+impl Exhaustive {
+    /// Classify `tag`.
+    #[inline]
+    pub(crate) const fn new(tag: Tag) -> Self {
+        match tag {
+            Tag::FROZEN => Self::Frozen,
+            Tag::PUBLISHED => Self::Published,
+            Tag::AVAILABLE => Self::Available,
+            Tag::OWNED => Self::Owned,
+            Tag::RETIRING => Self::Retiring,
+            Tag(unnamed) => Self::Invalid(unnamed),
         }
     }
 }
@@ -235,6 +270,13 @@ impl AtomicTag {
     pub(crate) fn store(&self, val: Tag, ordering: Ordering) {
         self.0.store(val.value(), ordering)
     }
+
+    /// Perform an atomic swap with the provided ordering.
+    ///
+    /// See: [`AtomicU8::swap`].
+    pub(crate) fn swap(&self, val: Tag, ordering: Ordering) -> Tag {
+        Tag::new(self.0.swap(val.value(), ordering))
+    }
 }
 
 //-------------//
@@ -266,7 +308,6 @@ impl Authoritative {
     }
 
     /// Return a [`ReadOnly`], which can check the state of the tags but cannot modify it.
-    #[cfg(any(test, feature = "quantization", feature = "integration-test"))]
     pub(crate) fn read_only(&self) -> ReadOnly {
         ReadOnly::new(self.tags.clone())
     }
@@ -280,13 +321,11 @@ impl std::ops::Deref for Authoritative {
 }
 
 /// A read-only handle to [`Authoritative`].
-#[cfg(any(test, feature = "quantization", feature = "integration-test"))]
 #[derive(Debug, Clone)]
 pub(crate) struct ReadOnly {
     tags: Arc<[AtomicTag]>,
 }
 
-#[cfg(any(test, feature = "quantization", feature = "integration-test"))]
 impl ReadOnly {
     fn new(tags: Arc<[AtomicTag]>) -> Self {
         Self { tags }
@@ -297,6 +336,18 @@ impl ReadOnly {
         IdLimit::new(self.tags.len() as u32)
     }
 
+    /// Return the state of tag `i`.
+    ///
+    /// If `i` exceeds [`Self::id_limit`], this returns `None`.
+    ///
+    /// # Synchronization
+    ///
+    /// This method synchronizes the check with [`Ordering::Acquire`] semantics.
+    #[must_use]
+    pub(crate) fn get_acquire(&self, i: usize) -> Option<Tag> {
+        self.tags.get(i).map(|tag| tag.load(Ordering::Acquire))
+    }
+
     /// Return whether or not tag `i` is readable according to [`Tag::can_read`].
     ///
     /// If `i` exceeds [`Self::id_limit`], this always returns `false`.
@@ -305,6 +356,7 @@ impl ReadOnly {
     ///
     /// This method synchronizes the check with [`Ordering::Acquire`] semantics.
     #[must_use]
+    #[cfg(any(test, feature = "integration-test", feature = "quantization"))]
     pub(crate) fn can_read(&self, i: usize) -> bool {
         self.tags
             .get(i)

@@ -4,10 +4,10 @@
  */
 
 macro_rules! representation {
-    ($T:ty) => {
-        $crate::repr::internal::macros::representation!({} $T where);
+    ($T:ty { ids = $ids:tt }) => {
+        $crate::repr::internal::macros::representation!({} $T { ids = $ids } where);
     };
-    ({ $($generics:ident),* $(,)? } $T:ty where $($where:tt)*) => {
+    ({ $($generics:ident),* $(,)? } $T:ty { ids = $ids:tt } where $($where:tt)*) => {
         impl<$($generics),*> $crate::repr::Representation for $T
         where
             $($where)*
@@ -54,6 +54,18 @@ macro_rules! representation {
             fn inspect_neighbors(&mut self) -> $crate::repr::NeighborSnapshot<'_> {
                 self.store.neighbors_mut().snapshot()
             }
+
+            fn try_ids<I>(&self) -> Result<$crate::store::ids::Ids<I>, $crate::repr::IdError>
+            where
+                I: Send + Sync + 'static {
+                match self.store.slots().$ids.slots() {
+                    Some(untyped) => match untyped.typed::<I>() {
+                        Some(ids) => Ok(ids),
+                        None => Err($crate::repr::IdError::WrongType),
+                    },
+                    None => Err($crate::repr::IdError::NotConfigured),
+                }
+            }
         }
     };
 }
@@ -63,11 +75,11 @@ macro_rules! set_guard {
         $(#[$doc])*
         #[derive(Debug)]
         pub(crate) struct Guard<'a> {
-            slot: $crate::store::Exclusive<'a, $slots>,
+            slot: $crate::store::StagedPublish<'a, $slots>,
         }
 
         impl<'a> Guard<'a> {
-            fn new(slot: $crate::store::Exclusive<'a, $slots>) -> Self {
+            fn new(slot: $crate::store::StagedPublish<'a, $slots>) -> Self {
                 Self { slot }
             }
         }

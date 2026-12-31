@@ -20,8 +20,7 @@ use crate::{
     num::{Bytes, Capacity, IdLimit, MaxDegree, Range},
     repr,
     store::{
-        self, Store,
-        cons::{self, Cons},
+        self, Store, ids,
         intrusive::{self, Intrusive},
         optional::Optional,
         simple::{self, Simple},
@@ -334,16 +333,17 @@ impl Config {
     }
 
     /// Build the [`Quantized`] from `self`.
-    pub fn build(self) -> ANNResult<Quantized> {
-        Quantized::new(self)
+    pub fn build(self, options: repr::Options) -> ANNResult<Quantized> {
+        let repr::Options { ids } = options;
+        Quantized::new(self, ids)
     }
 }
 
 impl repr::RepresentationConfig for Config {
     type Representation = Quantized;
 
-    fn build(self) -> ANNResult<Quantized> {
-        <Config>::build(self)
+    fn build(self, options: repr::Options) -> ANNResult<Quantized> {
+        <Config>::build(self, options)
     }
 }
 
@@ -483,10 +483,29 @@ const DEFAULT_LOOKAHEAD: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 // Quantized //
 ///////////////
 
+type Exclusive<'a> = (
+    intrusive::Exclusive<'a>,
+    Option<simple::Exclusive<'a>>,
+    Option<ids::Exclusive<'a>>,
+);
+
+fn set_id<I>(exclusive: Option<&mut ids::Exclusive<'_>>, id: I) -> ANNResult<()>
+where
+    I: Send + 'static,
+{
+    match exclusive {
+        Some(ids) => {
+            ids.write(id).context("INTERNAL ERROR")?;
+            Ok(())
+        }
+        None => Err(repr::cannot_use_set_without_ids()),
+    }
+}
+
 /// A generic quantized data store.
 #[derive(Debug)]
 pub struct Quantized {
-    store: Store<Cons<Intrusive, Optional<Simple>>>,
+    store: Store<(Intrusive, Optional<Simple>, Optional<ids::Untyped>)>,
     capacity: Capacity,
     start_point_ids: Range,
     quantizer: inner::Quantizer,
@@ -515,7 +534,7 @@ impl Quantized {
         Config::new(quantizer, capacity, max_degree, start_points, rerank)
     }
 
-    fn new(config: Config) -> ANNResult<Self> {
+    fn new(config: Config, ids: Option<ids::Config>) -> ANNResult<Self> {
         use repr::internal::quantization::{Rerank as IRerank, Reranker};
 
         let Config {
@@ -538,7 +557,7 @@ impl Quantized {
             )?,
         };
 
-        let slots = cons::Config::new(Intrusive::config(quantizer.bytes()), rerank_config);
+        let slots = (Intrusive::config(quantizer.bytes()), rerank_config, ids);
 
         let store = Store::new(layout, store, slots)?;
         let this = Self {
@@ -579,16 +598,17 @@ impl Quantized {
         self.quantizer.dim()
     }
 
-    /// * Attempt to compress `v` into the [`cons::Exclusive::first`] position.
-    /// * If [`cons::Exclusive::second`] is occupied, use `self.reranker` to store data
-    ///   into that slot.
-    fn set(
-        &self,
-        v: &[f32],
-        slot: &mut cons::Exclusive<intrusive::Exclusive<'_>, Option<simple::Exclusive<'_>>>,
-    ) -> ANNResult<()> {
-        self.quantizer.quantize(slot.first().as_mut_slice(), v)?;
-        self.reranker.store(v, slot.second());
+    #[must_use]
+    fn has_ids(&self) -> bool {
+        let ids: Option<&ids::Untyped> = self.store.slots().2.slots();
+        ids.is_some()
+    }
+
+    /// * Compress `v` into the intrusive slot (`slot.0`).
+    /// * If the rerank slot (`slot.1`) is present, use `self.reranker` to store `v` there.
+    fn set(&self, v: &[f32], slot: &mut Exclusive<'_>) -> ANNResult<()> {
+        self.quantizer.quantize(slot.0.as_mut_slice(), v)?;
+        self.reranker.store(v, &mut slot.1);
         Ok(())
     }
 
@@ -628,7 +648,7 @@ impl Quantized {
         let post_process = rerank_if_enabled
             .then(|| {
                 self.reranker
-                    .post_process(query, &guard, cons.second(), &counters)
+                    .post_process(query, &guard, &cons.1, &counters)
             })
             .flatten();
 
@@ -640,7 +660,7 @@ impl Quantized {
 
         let expand_beam =
             self.quantizer
-                .expand_beam(query, cons.first().reader(guard), self.lookahead, kind)?;
+                .expand_beam(query, cons.0.reader(guard), self.lookahead, kind)?;
 
         Ok(crate::index::accessors::Search::new(
             self.store.neighbors(),
@@ -657,11 +677,11 @@ struct AccessorArgs {
     insert: bool,
 }
 
-repr::internal::macros::representation!(Quantized);
+repr::internal::macros::representation!(Quantized { ids = 2 });
 
 repr::internal::macros::set_guard!(
     /// A [`repr::Guard`] for [`Quantized`].
-    Cons<Intrusive, Optional<Simple>>
+    (Intrusive, Optional<Simple>, Optional<ids::Untyped>)
 );
 
 impl<'a> repr::private::Search<'a, &'a [f32]> for Quantized {
@@ -682,7 +702,10 @@ impl repr::Search for Quantized {
 impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
     type Guard = Guard<'a>;
 
-    fn set(&self, v: &[f32]) -> ANNResult<Guard<'_>> {
+    fn set<I>(&'a self, v: &'a [f32], id: I) -> ANNResult<Self::Guard>
+    where
+        I: Send + 'static,
+    {
         // Easy check to reject invalid vectors before acquiring an epoch guard.
         let vlen = v.len();
         let dim = self.dim();
@@ -695,16 +718,22 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
             )));
         }
 
-        let mut slot = self
+        let mut exclusive = self
             .store
             .acquire()
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
-        self.set(v, slot.data())?;
-        Ok(Guard::new(slot))
+        self.set(v, exclusive.data())?;
+        set_id(exclusive.data().2.as_mut(), id)?;
+
+        Ok(Guard::new(exclusive.stage_publish()))
     }
 
     fn set_at(&self, v: &[f32], id: u32) -> ANNResult<Guard<'_>> {
+        if self.has_ids() {
+            return Err(repr::cannot_use_set_at_with_ids());
+        }
+
         // Easy check to reject invalid vectors before acquiring an epoch guard.
         let vlen = v.len();
         let dim = self.dim();
@@ -717,13 +746,13 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
             )));
         }
 
-        let mut slot = self
+        let mut exclusive = self
             .store
             .slot(id)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
-        self.set(v, slot.data())?;
-        Ok(Guard::new(slot))
+        self.set(v, exclusive.data())?;
+        Ok(Guard::new(exclusive.stage_publish()))
     }
 
     fn insert_search_accessor(
@@ -745,11 +774,7 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> crate::index::accessors::Prune<'a> {
-        let reader = self
-            .store
-            .slots()
-            .first()
-            .reader(guard.read_guard().share());
+        let reader = self.store.slots().0.reader(guard.read_guard().share());
 
         let prune = self.quantizer.prune(reader);
 
@@ -1158,6 +1183,8 @@ mod tests {
     /// See the description in [`make_test_repr`].
     const TEST_LIMIT: IdLimit = IdLimit::new(11);
 
+    const IDS: ids::Config = ids::Config::new::<usize>();
+
     #[test]
     fn test_locate_start_point_ids_at() {
         let mut start_points = rowmajor::Owned::from_element(2, 2, -2.0f32);
@@ -1199,11 +1226,11 @@ mod tests {
             let quantized = make_config()
                 .locate_start_point_ids_at(at)
                 .unwrap()
-                .build()
+                .build(repr::Options { ids: None })
                 .unwrap();
             let reader = quantized
                 .store
-                .with_read_guard(|slots, guard| slots.first().reader(guard))
+                .with_read_guard(|slots, guard| slots.0.reader(guard))
                 .unwrap();
             for (id, point) in std::iter::zip(at, start_points.rows()) {
                 let mut expected = [0u8; 2];
@@ -1253,7 +1280,8 @@ mod tests {
         )
         .unwrap();
 
-        let quantized = config.build().unwrap();
+        let options = repr::Options { ids: Some(IDS) };
+        let quantized = config.build(options).unwrap();
 
         assert_eq!(
             repr::private::Representation::id_limit(&quantized),
@@ -1269,7 +1297,7 @@ mod tests {
 
         if fill {
             for (i, row) in data.rows().enumerate() {
-                let guard = repr::private::Insert::set(&quantized, row).unwrap();
+                let guard = repr::private::Insert::set(&quantized, row, i).unwrap();
                 let id = repr::Guard::id(&guard);
 
                 reference.insert(LogicalId(i), SlotId(id), row);
@@ -1605,7 +1633,9 @@ mod tests {
         )
         .unwrap();
 
-        let err = repr::RepresentationConfig::build(config).unwrap_err();
+        let options = repr::Options { ids: Some(IDS) };
+
+        let err = repr::RepresentationConfig::build(config, options).unwrap_err();
         let msg = err.to_string();
         assert_contains!(
             msg,
@@ -1624,7 +1654,7 @@ mod tests {
     fn test_set_capacity_exhaustion() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, true);
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0]).unwrap_err();
+        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 1000usize).unwrap_err();
         assert_contains!(err.to_string(), "could not allocate a new slot",);
     }
 
@@ -1632,10 +1662,71 @@ mod tests {
     fn test_set_dim_mismatch() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0, 3.0]).unwrap_err();
+        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0, 3.0], 1000usize).unwrap_err();
         assert_contains!(
             err.to_string(),
             "vector dim 3 does not match quantizer dim 2",
+        );
+    }
+
+    #[test]
+    fn test_set_without_ids() {
+        let start_points = rowmajor::Owned::from_element(1, 2, 0.0f32);
+        let quantized = Quantized::config(
+            Round::new(2, Metric::SquaredL2),
+            Capacity::new(1),
+            MaxDegree::new(0),
+            start_points,
+            Rerank::None,
+        )
+        .unwrap()
+        .build(repr::Options { ids: None })
+        .unwrap();
+
+        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 0usize).unwrap_err();
+        assert_contains!(err.to_string(), "ID translation is not configured");
+
+        // The only slot must have been released - otherwise this fails to allocate.
+        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 0usize).unwrap_err();
+        assert_contains!(err.to_string(), "ID translation is not configured");
+    }
+
+    #[test]
+    fn test_set_at_with_ids() {
+        let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
+
+        let err = repr::private::Insert::set_at(&quantized, &[1.0, 2.0], 0).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "cannot use `set_at` when ID translation is enabled"
+        );
+    }
+
+    #[test]
+    fn test_try_ids() {
+        use repr::private::Representation;
+
+        let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
+        assert!(quantized.try_ids::<usize>().is_ok());
+        assert_matches!(
+            quantized.try_ids::<u32>().err(),
+            Some(repr::IdError::WrongType)
+        );
+
+        let start_points = rowmajor::Owned::from_element(1, 2, 0.0f32);
+        let quantized = Quantized::config(
+            Round::new(2, Metric::SquaredL2),
+            Capacity::new(1),
+            MaxDegree::new(0),
+            start_points,
+            Rerank::None,
+        )
+        .unwrap()
+        .build(repr::Options { ids: None })
+        .unwrap();
+        assert_matches!(
+            quantized.try_ids::<usize>().err(),
+            Some(repr::IdError::NotConfigured)
         );
     }
 
@@ -1679,11 +1770,12 @@ mod tests {
 
         // Insert something that is incompressible.
         let err =
-            repr::private::Insert::set(&quantized, &[f32::INFINITY, f32::INFINITY]).unwrap_err();
+            repr::private::Insert::set(&quantized, &[f32::INFINITY, f32::INFINITY], 1000usize)
+                .unwrap_err();
         assert_contains!(err.to_string(), "infinity");
 
         // If we insert again, this should succeed.
-        let guard = repr::private::Insert::set(&quantized, &[1.0, 2.0]).unwrap();
+        let guard = repr::private::Insert::set(&quantized, &[1.0, 2.0], 1000usize).unwrap();
         assert_eq!(repr::Guard::id(&guard), slot);
     }
 }

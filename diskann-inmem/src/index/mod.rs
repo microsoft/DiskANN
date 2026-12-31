@@ -132,15 +132,15 @@
 //!   same external ID. There is a straight-forward path to fixing this and it should be
 //!   addressed shortly.
 //!
-//! * Translation from internal IDs to external IDs is currently slower than it needs to be.
-//!
 //! * The nature of index operation configuration (e.g. [`diskann::graph::Config`]) is in
 //!   flux, including how it is used to build an [`Index`].
 
 use std::num::NonZeroUsize;
 
+use dashmap::{DashMap, mapref::entry::Entry};
 use diskann::{
     ANNError, ANNResult,
+    error::ErrorContext,
     graph::{SearchOutputBuffer, glue},
     neighbor::Neighbor,
 };
@@ -153,9 +153,9 @@ use crate::{
     bitvector::BitVector,
     counters::{Counters, LocalCounters},
     epoch,
-    ids::IdMap,
     num::{Capacity, IdLimit, MaxDegree},
     repr,
+    store::ids,
 };
 
 //------------//
@@ -195,8 +195,13 @@ where
 {
     // Data representation and storage
     representation: R,
-    // ID translation.
-    mapping: IdMap<M>,
+
+    // External to internal ID translation.
+    to_internal: DashMap<M, u32>,
+
+    // Internal to external ID translation.
+    to_external: ids::Ids<M>,
+
     // The graph configuration.
     graph: diskann::graph::Config,
 
@@ -215,12 +220,21 @@ where
     where
         C: repr::RepresentationConfig<Representation = R>,
     {
+        let options = repr::Options {
+            ids: Some(ids::Config::new::<M>()),
+        };
+
         // TODO: Reconcile graph and representation configuration, including degree limits.
-        let representation = <_ as repr::RepresentationConfig>::build(config)?;
-        let mapping = IdMap::new(representation.id_limit());
+        let representation = <_ as repr::RepresentationConfig>::build(config, options)?;
+
+        // Get the epoch protected ID map.
+        let to_external = <_ as repr::private::Representation>::try_ids::<M>(&representation)
+            .context("INTERNAL ERROR: misconfigured representation")?;
+
         Ok(Self {
             representation,
-            mapping,
+            to_internal: DashMap::new(),
+            to_external,
             graph,
             counters: Counters::new(),
         })
@@ -294,22 +308,20 @@ where
         // we know it's also safe to retire the internal slot.
         //
         // This ensures both either succeed or are aborted.
-        let entry = match self.mapping().occupied_entry(id.clone()) {
-            None => {
-                return Err(ANNError::message("id already deleted"));
-            }
-            Some(e) => e,
+        let entry = match self.to_internal.entry(id.clone()) {
+            Entry::Occupied(occupied) => occupied,
+            Entry::Vacant(_) => return Err(ANNError::message("id already deleted")),
         };
 
         // The internal ID.
-        let internal = entry.internal();
+        let internal = *entry.get();
 
         // An early return here will cause `entry` to be dropped, which will *not* cause
         // the delete to commit.
         repr::private::Representation::retire(&self.representation, guard, internal)?;
 
         // Successfully retired the internal slot. We can safely release the ID mapping.
-        entry.delete();
+        entry.remove();
         Ok(internal)
     }
 
@@ -366,10 +378,6 @@ where
     fn local_counters(&self) -> LocalCounters<'_> {
         self.counters.local()
     }
-
-    fn mapping(&self) -> &IdMap<M> {
-        &self.mapping
-    }
 }
 
 /// A read-only view over [`Index`].
@@ -408,6 +416,8 @@ where
         R: repr::Search,
         O: SearchOutputBuffer<M> + Send + ?Sized,
     {
+        let translator = self.index.to_external.reader(self.guard.share());
+
         let mut accessor = repr::private::Search::search_accessor(
             &self.index.representation,
             query,
@@ -418,7 +428,7 @@ where
         let fut = <_ as diskann::graph::search::Search<u32>>::search(
             knn,
             &mut accessor,
-            Translate(self.index.mapping()),
+            &translator,
             output,
         );
 
@@ -447,6 +457,8 @@ where
         R: repr::Search,
         F: FnMut(&M) -> bool,
     {
+        let translator = self.index.to_external.reader(self.guard.share());
+
         // FIXME: Make this infallible?
         let search = repr::private::Search::search_accessor(
             &self.index.representation,
@@ -455,10 +467,10 @@ where
             self.index.local_counters(),
         )?;
 
-        let filter = self.evaluate(predicate);
+        let filter = self.evaluate(&translator, predicate);
         Ok(Filtered {
             accessor: accessors::Filtered::new(search, filter),
-            translate: Translate(self.index.mapping()),
+            translator,
         })
     }
 
@@ -466,27 +478,15 @@ where
     ///
     /// Return a [`BitVector`] of length [`Index::id_limit`] with entries set to 1 if and
     /// only if the associated external-id satisfies `predicate`.
-    fn evaluate<F>(&self, mut predicate: F) -> BitVector
+    fn evaluate<F>(&self, ids: &ids::Reader<'_, M>, mut predicate: F) -> BitVector
     where
         R: repr::Representation,
         F: FnMut(&M) -> bool,
     {
-        let mut bitvec = BitVector::new(repr::private::Representation::id_limit(
-            &self.index.representation,
-        ));
-
-        // We need to protect against the case where a predicate also tries to insert and
-        // delete items, which would acquire the ID translation locks.
-        //
-        // If we were holding these locks when that happened, this would deadlock.
-        //
-        // Instead, we acquire and release locks for each item.
-        //
-        // FIXME: This is slow and can be fixed by moving internal-to-external ID translation
-        // behind the epoch boundary, then we can read through it without locks.
+        let mut bitvec = BitVector::new(self.index.id_limit());
         for internal in 0..self.index.id_limit().value() {
-            if let Some(external) = self.index.mapping().to_external(internal)
-                && predicate(&external)
+            if let Some(external) = ids.read(internal)
+                && predicate(external)
             {
                 bitvec.set_true(internal);
             }
@@ -500,18 +500,7 @@ where
 // Id translation //
 //----------------//
 
-#[derive(Debug)]
-struct Translate<'a, M: Id>(&'a IdMap<M>);
-
-impl<M: Id> Clone for Translate<'_, M> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<M: Id> Copy for Translate<'_, M> {}
-
-impl<M> glue::SearchPostProcess<accessors::Search<'_>, M> for Translate<'_, M>
+impl<M> glue::SearchPostProcess<accessors::Search<'_>, M> for &ids::Reader<'_, M>
 where
     M: Id,
 {
@@ -527,11 +516,11 @@ where
         I: Iterator<Item = Neighbor<u32>> + Send,
         B: SearchOutputBuffer<M> + Send + ?Sized,
     {
-        ready(|| accessor.post_process_as(*self, candidates, output))
+        ready(|| accessor.post_process_as(self, candidates, output))
     }
 }
 
-impl<M> glue::SearchPostProcess<accessors::Filtered<'_>, M> for Translate<'_, M>
+impl<M> glue::SearchPostProcess<accessors::Filtered<'_>, M> for &ids::Reader<'_, M>
 where
     M: Id,
 {
@@ -547,9 +536,13 @@ where
         I: Iterator<Item = Neighbor<u32>> + Send,
         B: SearchOutputBuffer<M> + Send + ?Sized,
     {
-        ready(|| accessor.search().post_process_as(*self, candidates, output))
+        ready(|| accessor.search().post_process_as(self, candidates, output))
     }
 }
+
+//----------//
+// Filtered //
+//----------//
 
 /// A scoped view of an [`Index`] with a pre-evaluated query and filter predicate.
 ///
@@ -560,7 +553,7 @@ where
     M: Id,
 {
     accessor: accessors::Filtered<'a>,
-    translate: Translate<'a, M>,
+    translator: ids::Reader<'a, M>,
 }
 
 impl<M> Filtered<'_, M>
@@ -580,7 +573,7 @@ where
         let fut = <_ as diskann::graph::search::FilteredSearch<u32>>::filtered_search(
             params,
             &mut self.accessor,
-            self.translate,
+            &self.translator,
             output,
         );
 
@@ -600,7 +593,7 @@ where
         let fut = <_ as diskann::graph::search::FilteredSearch<u32>>::filtered_search(
             params,
             &mut self.accessor,
-            self.translate,
+            &self.translator,
             output,
         );
 
@@ -634,6 +627,11 @@ where
     M: Id,
 {
     // FIXME: Add a proper roll-back guard.
+    //
+    // Also, pre-check external to internal ID translation before attempting to acquire a
+    // slot and reserve said translation within the DashMap without blocking.
+    //
+    // This goes hand-in-hand with proper roll-back.
     fn set<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<u32>
     where
         R: repr::Insert,
@@ -644,9 +642,14 @@ where
         //
         // The internal `Guard` is sufficient for local rollback, but not after
         // `set_element` returns.
-        let guard = repr::private::Insert::set(&self.index.representation, vector)?;
+        let guard = repr::private::Insert::set(&self.index.representation, vector, id.clone())?;
         let internal = <_ as repr::Guard>::id(&guard);
-        self.index.mapping().insert(id.clone(), internal)?;
+
+        // Set external to internal mapping.
+        match self.index.to_internal.entry(id) {
+            Entry::Occupied(_) => return Err(ANNError::message("external ID already exists")),
+            Entry::Vacant(vacant) => vacant.insert(internal),
+        };
 
         // Now that insert has succeeded - publish the slot. This method cannot fail, so
         // we do not need to worry about potentially unwinding the ID mapping.
@@ -759,6 +762,8 @@ where
 mod tests {
     use super::*;
 
+    use std::sync::Arc;
+
     use diskann::{
         graph::{
             search::{
@@ -776,6 +781,25 @@ mod tests {
     use diskann_vector::distance::Metric;
 
     use crate::num::Capacity;
+
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+    struct ArcId {
+        id: Arc<usize>,
+    }
+
+    impl ArcId {
+        fn new(id: usize) -> Self {
+            Self { id: Arc::new(id) }
+        }
+
+        fn value(&self) -> usize {
+            *self.id
+        }
+    }
+
+    fn inspect(neighbor: &Neighbor<ArcId>) -> (usize, f32) {
+        (neighbor.id().value(), *neighbor.distance())
+    }
 
     /// The true tests live in the integration tests for this repo.
     ///
@@ -795,6 +819,8 @@ mod tests {
     ///   11 61 111 161 211
     ///    1 51 101 151 201
     ///
+    /// The IDs used are `ArcId` to model an ID that requires non-trivial `Drop` logic and
+    /// allows us to inspect the number of live clones.
     #[test]
     fn smoke() {
         let grid = Grid::Two;
@@ -820,30 +846,30 @@ mod tests {
         .build()
         .unwrap();
 
-        let index = Index::<_, u64>::new(config, graph).unwrap();
+        let index = Index::<_, ArcId>::new(config, graph).unwrap();
         assert_eq!(index.max_degree(), MaxDegree::new(degree));
         assert_eq!(index.capacity(), Capacity::new(grid.num_points(size)));
 
         {
             let write = index.write().unwrap();
             for (i, data) in data.rows().enumerate() {
-                write.insert(data, (10 * i + 1) as u64).unwrap();
+                write.insert(data, ArcId::new(10 * i + 1)).unwrap();
             }
         }
 
         // Searches should return something reasonable.
         let knn = Knn::new(10, None).unwrap();
-        let mut neighbors = Vec::<Neighbor<u64>>::new();
+        let mut neighbors = Vec::<Neighbor<ArcId>>::new();
         index
             .read()
             .unwrap()
             .search(&[0.0, 0.0], knn, &mut neighbors)
             .unwrap();
 
-        assert_eq!(neighbors[0].as_tuple(), (1, 0.0));
-        assert_eq!(neighbors[1].as_tuple(), (11, 1.0)); // this can be swapped with 2
-        assert_eq!(neighbors[2].as_tuple(), (51, 1.0));
-        assert_eq!(neighbors[3].as_tuple(), (61, 2.0));
+        assert_eq!(inspect(&neighbors[0]), (1, 0.0));
+        assert_eq!(inspect(&neighbors[1]), (11, 1.0)); // this can be swapped with 2
+        assert_eq!(inspect(&neighbors[2]), (51, 1.0));
+        assert_eq!(inspect(&neighbors[3]), (61, 2.0));
 
         // Filtered searches work.
         //
@@ -855,21 +881,21 @@ mod tests {
         // The filter excludes IDs where the 10s digit is odd.
         let read = index.read().unwrap();
         let mut filtered = read
-            .filtered(&[0.0, 0.0], |i| (*i / 10).is_multiple_of(2))
+            .filtered(&[0.0, 0.0], |i| (i.value() / 10).is_multiple_of(2))
             .unwrap();
 
         {
-            let mut neighbors = Vec::<Neighbor<u64>>::new();
+            let mut neighbors = Vec::<Neighbor<ArcId>>::new();
             let ifs = InlineFilterSearch::new(knn, None);
             filtered
                 .inline_filtered(ifs.clone(), &mut neighbors)
                 .unwrap();
 
             // We should not observe entries with odd 10s digits.
-            assert_eq!(neighbors[0].as_tuple(), (1, 0.0));
-            assert_eq!(neighbors[1].as_tuple(), (61, 2.0));
-            assert_eq!(neighbors[2].as_tuple(), (21, 4.0)); // This can be swapped with 3
-            assert_eq!(neighbors[3].as_tuple(), (101, 4.0));
+            assert_eq!(inspect(&neighbors[0]), (1, 0.0));
+            assert_eq!(inspect(&neighbors[1]), (61, 2.0));
+            assert_eq!(inspect(&neighbors[2]), (21, 4.0)); // This can be swapped with 3
+            assert_eq!(inspect(&neighbors[3]), (101, 4.0));
 
             // This is a bit sneaky.
             //
@@ -886,26 +912,26 @@ mod tests {
             filtered.multihop_filtered(mfs, &mut neighbors).unwrap();
 
             // We should not observe entries with odd 10s digits.
-            assert_eq!(neighbors[0].as_tuple(), (1, 0.0));
-            assert_eq!(neighbors[1].as_tuple(), (61, 2.0));
-            assert_eq!(neighbors[2].as_tuple(), (21, 4.0)); // This can be swapped with 3
-            assert_eq!(neighbors[3].as_tuple(), (101, 4.0));
+            assert_eq!(inspect(&neighbors[0]), (1, 0.0));
+            assert_eq!(inspect(&neighbors[1]), (61, 2.0));
+            assert_eq!(inspect(&neighbors[2]), (21, 4.0)); // This can be swapped with 3
+            assert_eq!(inspect(&neighbors[3]), (101, 4.0));
         }
 
         // If we run inplace delete on point 61, it longer be present.
-        index.write().unwrap().delete(&61).unwrap();
+        index.write().unwrap().delete(&ArcId::new(61)).unwrap();
 
         // We can't delete the same thing twice.
-        assert!(index.write().unwrap().delete(&61).is_err());
+        assert!(index.write().unwrap().delete(&ArcId::new(61)).is_err());
 
         // Rerun search - the point 61 should now be gone.
-        let mut neighbors = Vec::<Neighbor<u64>>::new();
+        let mut neighbors = Vec::<Neighbor<ArcId>>::new();
         read.search(&[0.0, 0.0], knn, &mut neighbors).unwrap();
 
-        assert_eq!(neighbors[0].as_tuple(), (1, 0.0));
-        assert_eq!(neighbors[1].as_tuple(), (11, 1.0)); // this can be swapped with 2
-        assert_eq!(neighbors[2].as_tuple(), (51, 1.0));
-        assert_eq!(neighbors[3].as_tuple(), (101, 4.0)); // we can also accept "21"
+        assert_eq!(inspect(&neighbors[0]), (1, 0.0));
+        assert_eq!(inspect(&neighbors[1]), (11, 1.0)); // this can be swapped with 2
+        assert_eq!(inspect(&neighbors[2]), (51, 1.0));
+        assert_eq!(inspect(&neighbors[3]), (101, 4.0)); // we can also accept "21"
 
         // This insert fails because even though there is an empty slot, it cannot be
         // reclaimed until the `scoped` is dropped.
@@ -915,7 +941,7 @@ mod tests {
             index
                 .write()
                 .unwrap()
-                .insert(&[10.0, 10.0], 1)
+                .insert(&[10.0, 10.0], ArcId::new(1))
                 .unwrap_err()
                 .to_string(),
             "could not allocate a new slot",
@@ -931,15 +957,18 @@ mod tests {
 
         // We can't insert an existing ID.
         assert_contains!(
-            write.insert(&[10.0, 10.0], 1).unwrap_err().to_string(),
-            "external id is already mapped",
+            write
+                .insert(&[10.0, 10.0], ArcId::new(1))
+                .unwrap_err()
+                .to_string(),
+            "external ID already exists",
         );
 
         // If we insert a new ID but the query vector is too long - make sure we leave the
         // provider untouched.
         assert_contains!(
             write
-                .insert(&[10.0, 10.0, 10.0], 2)
+                .insert(&[10.0, 10.0, 10.0], ArcId::new(2))
                 .unwrap_err()
                 .to_string(),
             "expected slice of length 2",
@@ -947,30 +976,29 @@ mod tests {
 
         // Check that we can reinsert the same point with a different ID and have it be
         // returned from search.
-        write.insert(&[1.0, 1.0], 62).unwrap();
+        write.insert(&[1.0, 1.0], ArcId::new(62)).unwrap();
 
         // We can't insert an ID - but this time it's because we don't have any more internal
         // slots.
-        assert!(write.insert(&[0.0, 0.0], 62).is_err());
-
+        assert!(write.insert(&[0.0, 0.0], ArcId::new(62)).is_err());
         let read = index.read().unwrap();
 
         // Rerun search - the point 62 should be present.
-        let mut neighbors = Vec::<Neighbor<u64>>::new();
+        let mut neighbors = Vec::<Neighbor<ArcId>>::new();
         read.search(&[0.0, 0.0], knn, &mut neighbors).unwrap();
 
-        assert_eq!(neighbors[0].as_tuple(), (1, 0.0));
+        assert_eq!(inspect(&neighbors[0]), (1, 0.0));
 
         // These two can be swapped. Accept either ordering.
-        if *neighbors[1].id() == 11 {
-            assert_eq!(neighbors[1].as_tuple(), (11, 1.0));
-            assert_eq!(neighbors[2].as_tuple(), (51, 1.0));
+        if neighbors[1].id().value() == 11 {
+            assert_eq!(inspect(&neighbors[1]), (11, 1.0));
+            assert_eq!(inspect(&neighbors[2]), (51, 1.0));
         } else {
-            assert_eq!(neighbors[1].as_tuple(), (51, 1.0));
-            assert_eq!(neighbors[2].as_tuple(), (11, 1.0));
+            assert_eq!(inspect(&neighbors[1]), (51, 1.0));
+            assert_eq!(inspect(&neighbors[2]), (11, 1.0));
         }
 
-        assert_eq!(neighbors[3].as_tuple(), (62, 2.0));
+        assert_eq!(inspect(&neighbors[3]), (62, 2.0));
 
         // Finally - test that we can create a crazy predicate for filtering that deletes
         // all the external IDs as they are evaluated.
@@ -978,5 +1006,74 @@ mod tests {
             write.delete(i).unwrap();
             true
         });
+    }
+
+    // Here, we test the following:
+    //
+    // * If an Id is inserted, deleted, and reinserted with a different value without an
+    //   epoch reclamation, the new value is returned.
+    //
+    // * Duplicate inserts are rejected.
+    #[test]
+    fn id_handling() {
+        let grid = Grid::Two;
+        let size = 2;
+        let start = grid.start_point(size);
+        let degree = 6;
+
+        let config = repr::full::Config::new(
+            Capacity::new(grid.num_points(size)),
+            MaxDegree::new(degree),
+            Metric::L2,
+            rowmajor::Owned::row_vector(start.into()),
+        )
+        .unwrap();
+
+        let graph = diskann::graph::config::Builder::new(
+            2 * (grid.dim() as usize),
+            diskann::graph::config::MaxDegree::new(degree),
+            10,
+            (Metric::L2).into(),
+        )
+        .build()
+        .unwrap();
+
+        let index = Index::<_, ArcId>::new(config, graph).unwrap();
+        assert_eq!(index.max_degree(), MaxDegree::new(degree));
+        assert_eq!(index.capacity(), Capacity::new(grid.num_points(size)));
+
+        // Insert ID 0 with data [0, 0]
+        let write = index.write().unwrap();
+        write.insert(&[0.0, 0.0], ArcId::new(0)).unwrap();
+        write.delete(&ArcId::new(0)).unwrap();
+
+        // No neighbors should be returned.
+        {
+            let knn = Knn::new(10, None).unwrap();
+            let mut neighbors = Vec::<Neighbor<ArcId>>::new();
+            index
+                .read()
+                .unwrap()
+                .search(&[0.0, 0.0], knn, &mut neighbors)
+                .unwrap();
+
+            assert!(neighbors.is_empty());
+        }
+
+        // Reinsert ID with data [1, 1]
+        write.insert(&[1.0, 1.0], ArcId::new(0)).unwrap();
+
+        {
+            let knn = Knn::new(10, None).unwrap();
+            let mut neighbors = Vec::<Neighbor<ArcId>>::new();
+            index
+                .read()
+                .unwrap()
+                .search(&[0.0, 0.0], knn, &mut neighbors)
+                .unwrap();
+
+            assert_eq!(neighbors.len(), 1);
+            assert_eq!(inspect(&neighbors[0]), (0, 2.0));
+        }
     }
 }

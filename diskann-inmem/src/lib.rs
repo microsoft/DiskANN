@@ -14,10 +14,10 @@ mod buffer;
 mod counters;
 mod epoch;
 mod freelist;
-mod ids;
 mod neighbors;
 mod prefetch;
 mod tag;
+mod tuple;
 
 pub mod index;
 
