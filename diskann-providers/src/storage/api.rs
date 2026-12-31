@@ -3,12 +3,9 @@
  * Licensed under the MIT license.
  */
 
-use std::{future::Future, num::NonZeroUsize};
+use std::future::Future;
 
 use super::{StorageReadProvider, StorageWriteProvider};
-use diskann_vector::distance::Metric;
-
-use super::get_mem_index_data_file;
 
 /// A general trait for saving `self` to disk.
 ///
@@ -57,73 +54,4 @@ pub trait LoadWith<T>: Sized {
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send
     where
         P: StorageReadProvider;
-}
-
-/// The file-path prefix for saving and loading an async index.
-///
-/// An auxiliary type for [`SaveWith`] and [`LoadWith`] to indicate that the object being
-/// saved or loaded is part of an async in-memory index.
-///
-/// This mainly controls how file-paths are generated.
-///
-/// For example, graph data is located at the raw-prefix, while the full-precision data
-/// is saved using the `.data` suffix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AsyncIndexMetadata {
-    prefix: String,
-}
-
-impl AsyncIndexMetadata {
-    /// Construct a new `AsyncIndexPrefix` from `pathlike`.
-    pub fn new<T>(pathlike: T) -> Self
-    where
-        String: From<T>,
-    {
-        Self {
-            prefix: pathlike.into(),
-        }
-    }
-
-    /// Return the file path contained in `self` as a `&str`.
-    pub fn prefix(&self) -> &str {
-        &self.prefix
-    }
-
-    /// Obtain the file path for full-precision data using `self` as the file path prefix.
-    pub fn data_path(&self) -> String {
-        get_mem_index_data_file(&self.prefix)
-    }
-
-    /// Obtain the file path for additional points file
-    pub fn additional_points_id_path(&self) -> String {
-        format!("{}.additional_points_id", self.prefix)
-    }
-}
-
-/// Indicates that the canonical layout for a Quant index is expected for deserialization.
-///
-/// For a file-path prefix `prefix`, this layout includes the following files:
-///
-/// **Common:**
-/// * `prefix`: The file that contains the saved graph.
-/// * `prefix.data`: The serialized full-precision data in `.bin` form.
-///
-/// Depending on the quantization method used, one of the following sets of files will also be present:
-///
-/// **If Product Quantization (PQ) is used:**
-/// * `prefix_build_pq_pivots.bin`: The saved PQ pivot table.
-/// * `prefix_build_pq_compressed.bin`: The saved PQ codes.
-///
-/// **If Scalar Quantization (SQ) is used:**
-/// * `prefix_sq_compressed.bin`: The saved scalar quantized codes.
-/// * `prefix_scalar_quantizer_proto.bin`: The saved scalar quantizer metadata.
-pub struct AsyncQuantLoadContext {
-    /// The file path prefix of the index.
-    pub metadata: AsyncIndexMetadata,
-    /// The number of frozen points stored in the datasets.
-    pub num_frozen_points: NonZeroUsize,
-    /// The metric to use for this index.
-    pub metric: Metric,
-    /// The number of iterations to prefetch when performing bulk-retrievals.
-    pub prefetch_lookahead: Option<usize>,
 }

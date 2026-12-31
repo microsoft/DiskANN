@@ -14,7 +14,7 @@ use diskann::{
 use diskann_providers::storage::{StorageReadProvider, StorageWriteProvider};
 use diskann_providers::{
     model::{MAX_PQ_TRAINING_SET_SIZE, NUM_KMEANS_REPS_PQ, NUM_PQ_CENTROIDS},
-    storage::PQStorage,
+    storage::{PQStorage, get_compressed_pq_file, get_pq_pivot_file},
     utils::{
         MAX_MEDOID_SAMPLE_SIZE, ParallelIteratorInPool, RayonThreadPoolRef, VectorDataIterator,
         create_thread_pool, find_medoid_with_sampling, load_metadata_from_file,
@@ -68,9 +68,10 @@ where
         config: DiskIndexBuildConfig<GraphConfig>,
         index_writer: DiskIndexWriter,
     ) -> Self {
+        let prefix = index_writer.get_index_path_prefix();
         let pq_storage = PQStorage::new(
-            &(index_writer.get_index_path_prefix() + "_pq_pivots.bin"),
-            &(index_writer.get_index_path_prefix() + "_pq_compressed.bin"),
+            &get_pq_pivot_file(&prefix),
+            &get_compressed_pq_file(&prefix),
             Some(&index_writer.get_dataset_file()),
         );
         Self {
@@ -165,7 +166,6 @@ where
             &self.config.common,
             metadata.npoints(),
             &data_path,
-            &self.index_writer.get_index_path_prefix(),
             self.storage_provider,
         )?;
         info!(

@@ -14,7 +14,7 @@ mod virtual_storage_provider;
 pub use virtual_storage_provider::VirtualStorageProvider;
 
 mod api;
-pub use api::{AsyncIndexMetadata, AsyncQuantLoadContext, LoadWith, SaveWith};
+pub use api::{LoadWith, SaveWith};
 
 pub(crate) mod file_storage_provider;
 // Use VirtualStorageProvider in tests to avoid filesystem side-effects
@@ -31,6 +31,5 @@ pub mod protos;
 
 pub mod path_utility;
 pub use path_utility::{
-    get_compressed_pq_file, get_disk_index_compressed_pq_file, get_disk_index_file,
-    get_disk_index_pq_pivot_file, get_mem_index_data_file, get_mem_index_file, get_pq_pivot_file,
+    get_compressed_pq_file, get_disk_index_file, get_mem_index_file, get_pq_pivot_file,
 };

@@ -10,14 +10,19 @@ use diskann_providers::{
     model::{
         GeneratePivotArguments, MAX_PQ_TRAINING_SET_SIZE, NUM_KMEANS_REPS_PQ, NUM_PQ_CENTROIDS,
     },
-    storage::{
-        get_disk_index_compressed_pq_file, get_disk_index_pq_pivot_file, FileStorageProvider,
-        PQStorage, StorageReadProvider,
-    },
+    storage::{FileStorageProvider, PQStorage, StorageReadProvider},
     utils::{create_thread_pool, load_metadata_from_file},
 };
 use diskann_vector::distance::Metric;
 use tracing::info;
+
+fn get_disk_index_pq_pivot_file(index_path_prefix: &str) -> String {
+    format!("{index_path_prefix}_disk.index_pq_pivots.bin")
+}
+
+fn get_disk_index_compressed_pq_file(index_path_prefix: &str) -> String {
+    format!("{index_path_prefix}_disk.index_pq_compressed.bin")
+}
 
 pub struct BuildPQParameters<'a> {
     pub metric: Metric,
@@ -85,7 +90,7 @@ pub fn build_pq<T: VectorRepr>(
         pool.as_ref(),
     )?;
 
-    diskann_providers::model::pq::generate_pq_data_from_pivots::<f32, _>(
+    diskann_providers::model::pq::generate_pq_data_from_pivots::<T, _>(
         NUM_PQ_CENTROIDS,
         num_pq_chunks,
         &mut pq_storage,

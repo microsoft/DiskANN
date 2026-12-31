@@ -961,9 +961,10 @@ mod disk_provider_tests {
         utils::IntoUsize,
     };
     use diskann_providers::storage::{
-        DynWriteProvider, StorageReadProvider, VirtualStorageProvider, get_disk_index_file,
+        DynWriteProvider, StorageReadProvider, VirtualStorageProvider, get_compressed_pq_file,
+        get_disk_index_file, get_pq_pivot_file,
     };
-    use diskann_providers::utils::{PQPathNames, ParallelIteratorInPool, create_thread_pool};
+    use diskann_providers::utils::{ParallelIteratorInPool, create_thread_pool};
     use diskann_utils::{
         io::read_bin,
         test_data_root,
@@ -1489,13 +1490,14 @@ mod disk_provider_tests {
             ..Default::default()
         };
 
-        let paths = PQPathNames::for_disk_index(TEST_INDEX_PREFIX_128DIM);
         assert_eq!(
-            paths.pivots, params.pq_pivot_file_path,
+            get_pq_pivot_file(TEST_INDEX_PREFIX_128DIM),
+            params.pq_pivot_file_path,
             "pq_pivot_file_path is not correct"
         );
         assert_eq!(
-            paths.compressed_data, params.pq_compressed_file_path,
+            get_compressed_pq_file(TEST_INDEX_PREFIX_128DIM),
+            params.pq_compressed_file_path,
             "pq_compressed_file_path is not correct"
         );
         assert_eq!(
