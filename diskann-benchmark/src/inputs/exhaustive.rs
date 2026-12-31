@@ -397,6 +397,14 @@ impl PreScale {
         }
         Ok(())
     }
+
+    /// Cosine normalizes every vector, so it does not accept a pre-scaling.
+    fn check_distance(self, distance: SimilarityMeasure) -> anyhow::Result<()> {
+        if matches!(distance, SimilarityMeasure::Cosine) && !matches!(self, Self::None) {
+            anyhow::bail!("cosine does not support pre-scaling: use \"pre_scale\": \"none\"");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -437,6 +445,7 @@ impl Spherical {
         }
 
         self.pre_scale.validate(checker)?;
+        self.pre_scale.check_distance(self.distance)?;
         Ok(())
     }
 }
@@ -570,5 +579,28 @@ impl std::fmt::Display for MinMax {
         write_field!(f, "seed", self.seed)?;
         write_field!(f, "scale", self.scale)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cosine_rejects_pre_scaling() {
+        let cosine = SimilarityMeasure::Cosine;
+        assert!(PreScale::None.check_distance(cosine).is_ok());
+        assert!(PreScale::Some(1.0).check_distance(cosine).is_err());
+        assert!(PreScale::ReciprocalMeanNorm.check_distance(cosine).is_err());
+
+        for distance in [
+            SimilarityMeasure::SquaredL2,
+            SimilarityMeasure::InnerProduct,
+        ] {
+            assert!(PreScale::Some(0.5).check_distance(distance).is_ok());
+            assert!(PreScale::ReciprocalMeanNorm
+                .check_distance(distance)
+                .is_ok());
+        }
     }
 }

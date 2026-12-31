@@ -14,7 +14,7 @@ use diskann_quantization::{
     minmax::{self, MinMaxQuantizer},
     num::POSITIVE_ONE_F32,
     spherical::{
-        self, Data, PreScale, SphericalQuantizer, SupportedMetric,
+        self, Data, ScaledMetric, SphericalQuantizer, SupportedMetric,
         iface::{self, Opaque, OpaqueMut, Quantizer},
     },
 };
@@ -133,9 +133,10 @@ where
             TransformKind::DoubleHadamard {
                 target_dim: diskann_quantization::algorithms::transforms::TargetDim::Same,
             },
-            SupportedMetric::try_from(metric_type)
-                .map_err(|e| GarnetQuantizerError::Training(Box::new(e)))?,
-            PreScale::ReciprocalMeanNorm,
+            ScaledMetric::reciprocal_mean_norm(
+                SupportedMetric::try_from(metric_type)
+                    .map_err(|e| GarnetQuantizerError::Training(Box::new(e)))?,
+            ),
             &mut rng,
             GlobalAllocator,
         )

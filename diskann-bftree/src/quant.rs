@@ -235,7 +235,7 @@ impl QuantVectorProvider {
 pub(crate) fn create_test_quantizer(dim: usize) -> Poly<dyn Quantizer> {
     use diskann_quantization::{
         algorithms::TransformKind,
-        spherical::{PreScale, SphericalQuantizer, SupportedMetric},
+        spherical::{PreScale, ScaledMetric, SphericalQuantizer},
     };
     use diskann_utils::views::rowmajor::{self, Matrix};
     use rand::{rngs::StdRng, SeedableRng};
@@ -252,8 +252,7 @@ pub(crate) fn create_test_quantizer(dim: usize) -> Poly<dyn Quantizer> {
     SphericalQuantizer::train(
         data.as_view(),
         TransformKind::Null,
-        SupportedMetric::SquaredL2,
-        PreScale::None,
+        ScaledMetric::SquaredL2(PreScale::None),
         &mut rng,
         GlobalAllocator,
     )

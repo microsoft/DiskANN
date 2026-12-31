@@ -37,7 +37,7 @@
 //! use diskann_quantization::{
 //!     alloc::{Poly, ScopedAllocator, AlignedAllocator, GlobalAllocator},
 //!     algorithms::TransformKind,
-//!     spherical::{iface, SupportedMetric, SphericalQuantizer, PreScale},
+//!     spherical::{iface, PreScale, ScaledMetric, SphericalQuantizer},
 //!     num::PowerOfTwo,
 //! };
 //! use diskann_utils::views::rowmajor::{self, Matrix};
@@ -47,8 +47,7 @@
 //! let quantizer = SphericalQuantizer::train(
 //!     data.as_view(),
 //!     TransformKind::Null,
-//!     SupportedMetric::SquaredL2,
-//!     PreScale::None,
+//!     ScaledMetric::SquaredL2(PreScale::None),
 //!     &mut rand::rng(),
 //!     GlobalAllocator
 //! )
@@ -2116,11 +2115,13 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
+    #[cfg(feature = "flatbuffers")]
+    use crate::spherical::PreScale;
     use crate::{
         algorithms::{TransformKind, transforms::TargetDim},
         alloc::{AlignedAllocator, GlobalAllocator, Poly},
         num::PowerOfTwo,
-        spherical::PreScale,
+        spherical::ScaledMetric,
     };
 
     ////////////////////
@@ -2413,8 +2414,7 @@ mod tests {
             TransformKind::PaddingHadamard {
                 target_dim: TargetDim::Natural,
             },
-            metric,
-            PreScale::None,
+            ScaledMetric::unscaled(metric),
             &mut rng,
             GlobalAllocator,
         )
@@ -3568,8 +3568,7 @@ mod tests {
             let quantizer = SphericalQuantizer::train(
                 data.as_view(),
                 transform.to_transform_kind(),
-                metric,
-                pre_scale.to_prescale(),
+                ScaledMetric::try_new(metric, pre_scale.to_prescale()).unwrap(),
                 &mut rng,
                 GlobalAllocator,
             )

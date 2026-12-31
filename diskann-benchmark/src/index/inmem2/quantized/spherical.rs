@@ -107,8 +107,7 @@ impl inmem2::quantized::Quantizer for Spherical {
             dq::algorithms::transforms::TransformKind::DoubleHadamard {
                 target_dim: dq::algorithms::transforms::TargetDim::Same,
             },
-            *metric,
-            dq::spherical::PreScale::ReciprocalMeanNorm,
+            dq::spherical::ScaledMetric::reciprocal_mean_norm(*metric),
             &mut rng,
             dq::alloc::GlobalAllocator,
         )?;

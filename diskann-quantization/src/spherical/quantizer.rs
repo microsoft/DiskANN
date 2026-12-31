@@ -149,10 +149,14 @@ where
         self.mean_norm
     }
 
-    /// Return the pre-scaling parameter for data. Non-cosine metrics multiply every
-    /// compressed vector by this value to adjust its dynamic range. Cosine ignores it.
+    /// Return the pre-scaling parameter for data. Squared L2 and inner product multiply
+    /// every compressed vector by this value to adjust its dynamic range.
     ///
     /// A value of 1.0 means that no scaling is occurring.
+    ///
+    /// Cosine does not use pre-scaling and newly constructed cosine quantizers report 1.0.
+    /// A cosine quantizer serialized by an earlier version may report another value,
+    /// which has no effect.
     pub fn pre_scale(&self) -> Positive<f32> {
         self.pre_scale
     }
@@ -223,11 +227,16 @@ where
         mut centroid: Poly<[f32], A>,
         mean_norm: f32,
         transform: TransformKind,
-        metric: SupportedMetric,
-        pre_scale: Option<f32>,
+        metric: ScaledMetric<Option<f32>>,
         rng: &mut dyn RngCore,
         allocator: A,
     ) -> Result<Self, TrainError> {
+        let pre_scale = match metric {
+            ScaledMetric::SquaredL2(pre_scale) | ScaledMetric::InnerProduct(pre_scale) => pre_scale,
+            ScaledMetric::Cosine => None,
+        };
+        let metric = metric.metric();
+
         let pre_scale = match pre_scale {
             Some(v) => Positive::new(v).map_err(|_| TrainError::PrescaleNotPositive)?,
             None => crate::num::POSITIVE_ONE_F32,
@@ -251,13 +260,10 @@ where
             }
         };
 
-        // Cosine preprocessing normalizes each vector, so pre-scaling does not affect
-        // cosine vectors or their centroid.
-        if metric != SupportedMetric::Cosine {
-            centroid
-                .iter_mut()
-                .for_each(|v| *v *= pre_scale.into_inner());
-        }
+        // The scale is always 1.0 for cosine.
+        centroid
+            .iter_mut()
+            .for_each(|v| *v *= pre_scale.into_inner());
 
         Ok(SphericalQuantizer {
             shift: centroid,
@@ -285,14 +291,13 @@ where
     /// Additionally, vectors compressed when using the [`SupportedMetric::Cosine`] distance
     /// will be implicitly normalized before being compressed to enable better compression.
     ///
-    /// If argument `pre_scale` is given, non-cosine vectors compressed by this quantizer
-    /// will first be scaled by this value. Cosine ignores `pre_scale`. Note that if given,
-    /// `pre_scale` **must** be positive.
+    /// The metric also selects the pre-scaling: vectors compressed by a squared L2 or
+    /// inner product quantizer are first multiplied by the scale described by their
+    /// [`PreScale`]. [`ScaledMetric::Cosine`] takes no pre-scaling.
     pub fn train<T, R>(
         data: rowmajor::Ref<T>,
         transform: TransformKind,
-        metric: SupportedMetric,
-        pre_scale: PreScale,
+        metric: ScaledMetric,
         rng: &mut R,
         allocator: A,
     ) -> Result<Self, TrainError>
@@ -306,8 +311,7 @@ where
         fn train<T, A>(
             data: rowmajor::Ref<T>,
             transform: TransformKind,
-            metric: SupportedMetric,
-            pre_scale: PreScale,
+            metric: ScaledMetric,
             rng: &mut dyn RngCore,
             allocator: A,
         ) -> Result<SphericalQuantizer<A>, TrainError>
@@ -322,10 +326,10 @@ where
             }
 
             let (centroid, mean_norm) = match metric {
-                SupportedMetric::SquaredL2 | SupportedMetric::InnerProduct => {
+                ScaledMetric::SquaredL2(_) | ScaledMetric::InnerProduct(_) => {
                     compute_means_and_average_norm(data)
                 }
-                SupportedMetric::Cosine => (
+                ScaledMetric::Cosine => (
                     compute_normalized_means(data)
                         .map_err(|_: CannotBeEmpty| TrainError::DataCannotBeEmpty)?,
                     1.0,
@@ -343,45 +347,46 @@ where
             }
 
             // Determining if (and how) the pre-scaling term will be calculated.
-            let pre_scale: Positive<f32> = match pre_scale {
-                PreScale::None => crate::num::POSITIVE_ONE_F32,
-                PreScale::Some(v) => v,
-                PreScale::ReciprocalMeanNorm => {
-                    // We've checked that `mean_norm` is both positive and finite.
-                    //
-                    // It's possible that when converted to `f32`,
-                    //
-                    // Taking the reciprocal is well defined. However, since the norms
-                    // and scales in `compute_means_and_average_norm` are done using `f64`,
-                    // it's possible that the computed `mean_norm` is subnormal, leading
-                    // to the reciprocal being infinity.
-                    let pre_scale = Positive::new(1.0 / mean_norm)
-                        .map_err(|_| TrainError::ReciprocalNormNotFinite)?;
+            let resolve = |pre_scale: PreScale| -> Result<Option<f32>, TrainError> {
+                let pre_scale: Positive<f32> = match pre_scale {
+                    PreScale::None => crate::num::POSITIVE_ONE_F32,
+                    PreScale::Some(v) => v,
+                    PreScale::ReciprocalMeanNorm => {
+                        // We've checked that `mean_norm` is both positive and finite.
+                        //
+                        // It's possible that when converted to `f32`,
+                        //
+                        // Taking the reciprocal is well defined. However, since the norms
+                        // and scales in `compute_means_and_average_norm` are done using `f64`,
+                        // it's possible that the computed `mean_norm` is subnormal, leading
+                        // to the reciprocal being infinity.
+                        let pre_scale = Positive::new(1.0 / mean_norm)
+                            .map_err(|_| TrainError::ReciprocalNormNotFinite)?;
 
-                    if !pre_scale.into_inner().is_finite() {
-                        return Err(TrainError::ReciprocalNormNotFinite);
+                        if !pre_scale.into_inner().is_finite() {
+                            return Err(TrainError::ReciprocalNormNotFinite);
+                        }
+
+                        pre_scale
                     }
+                };
+                Ok(Some(pre_scale.into_inner()))
+            };
 
-                    pre_scale
-                }
+            let metric = match metric {
+                ScaledMetric::SquaredL2(s) => ScaledMetric::SquaredL2(resolve(s)?),
+                ScaledMetric::InnerProduct(s) => ScaledMetric::InnerProduct(resolve(s)?),
+                ScaledMetric::Cosine => ScaledMetric::Cosine,
             };
 
             // Allow the pre-scaling to take place inside `Self::generate`.
             let centroid =
                 Poly::from_iter(centroid.into_iter().map(|i| i as f32), allocator.clone())?;
 
-            SphericalQuantizer::generate(
-                centroid,
-                mean_norm,
-                transform,
-                metric,
-                Some(pre_scale.into_inner()),
-                rng,
-                allocator,
-            )
+            SphericalQuantizer::generate(centroid, mean_norm, transform, metric, rng, allocator)
         }
 
-        train(data, transform, metric, pre_scale, rng, allocator)
+        train(data, transform, metric, rng, allocator)
     }
 
     /// Rescale the argument `v` to be in the rough dynamic range of the training dataset.
@@ -480,6 +485,88 @@ pub enum PreScale {
     /// mean norm. This will nearly normalize in-distribution vectors.
     ReciprocalMeanNorm,
 }
+
+/// The metric of a [`SphericalQuantizer`] together with its pre-scaling.
+///
+/// Only squared L2 and inner product carry a pre-scaling value `S`. Cosine normalizes
+/// every vector, so there is no pre-scaling to request for it.
+///
+/// ```
+/// use diskann_quantization::spherical::{PreScale, ScaledMetric};
+///
+/// let l2 = ScaledMetric::SquaredL2(PreScale::ReciprocalMeanNorm);
+/// let cosine: ScaledMetric = ScaledMetric::Cosine;
+/// ```
+///
+/// ```compile_fail
+/// use diskann_quantization::spherical::{PreScale, ScaledMetric};
+///
+/// let cosine = ScaledMetric::Cosine(PreScale::None);
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub enum ScaledMetric<S = PreScale> {
+    /// Squared Euclidean distance.
+    SquaredL2(S),
+    /// Inner product.
+    InnerProduct(S),
+    /// Cosine similarity.
+    Cosine,
+}
+
+impl<S> ScaledMetric<S> {
+    /// Return the metric without its pre-scaling.
+    pub fn metric(&self) -> SupportedMetric {
+        match self {
+            Self::SquaredL2(_) => SupportedMetric::SquaredL2,
+            Self::InnerProduct(_) => SupportedMetric::InnerProduct,
+            Self::Cosine => SupportedMetric::Cosine,
+        }
+    }
+}
+
+impl ScaledMetric {
+    /// Combine a metric and a pre-scaling that are only known at runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedPreScale`] if `metric` is [`SupportedMetric::Cosine`] and
+    /// `pre_scale` is not [`PreScale::None`].
+    pub fn try_new(
+        metric: SupportedMetric,
+        pre_scale: PreScale,
+    ) -> Result<Self, UnsupportedPreScale> {
+        match (metric, pre_scale) {
+            (SupportedMetric::SquaredL2, s) => Ok(Self::SquaredL2(s)),
+            (SupportedMetric::InnerProduct, s) => Ok(Self::InnerProduct(s)),
+            (SupportedMetric::Cosine, PreScale::None) => Ok(Self::Cosine),
+            (SupportedMetric::Cosine, _) => Err(UnsupportedPreScale),
+        }
+    }
+
+    /// Use `metric` without pre-scaling.
+    pub fn unscaled(metric: SupportedMetric) -> Self {
+        match metric {
+            SupportedMetric::SquaredL2 => Self::SquaredL2(PreScale::None),
+            SupportedMetric::InnerProduct => Self::InnerProduct(PreScale::None),
+            SupportedMetric::Cosine => Self::Cosine,
+        }
+    }
+
+    /// Use [`PreScale::ReciprocalMeanNorm`] for squared L2 and inner product. Cosine
+    /// takes no pre-scaling because it already normalizes every vector.
+    pub fn reciprocal_mean_norm(metric: SupportedMetric) -> Self {
+        match metric {
+            SupportedMetric::SquaredL2 => Self::SquaredL2(PreScale::ReciprocalMeanNorm),
+            SupportedMetric::InnerProduct => Self::InnerProduct(PreScale::ReciprocalMeanNorm),
+            SupportedMetric::Cosine => Self::Cosine,
+        }
+    }
+}
+
+/// A pre-scaling was requested for a metric that does not support it.
+#[derive(Debug, Clone, Copy, Error, PartialEq)]
+#[error("cosine does not support pre-scaling")]
+pub struct UnsupportedPreScale;
 
 #[cfg(feature = "flatbuffers")]
 #[cfg_attr(docsrs, doc(cfg(feature = "flatbuffers")))]
@@ -1558,8 +1645,7 @@ mod tests {
         let quantizer = SphericalQuantizer::train(
             problem.data.as_view(),
             setup.transform,
-            SupportedMetric::SquaredL2,
-            pre_scale,
+            ScaledMetric::SquaredL2(pre_scale),
             rng,
             GlobalAllocator,
         )
@@ -1801,8 +1887,7 @@ mod tests {
         let quantizer = SphericalQuantizer::train(
             problem.data.as_view(),
             setup.transform,
-            SupportedMetric::InnerProduct,
-            pre_scale,
+            ScaledMetric::InnerProduct(pre_scale),
             rng,
             GlobalAllocator,
         )
@@ -2023,7 +2108,6 @@ mod tests {
     fn test_cosine<const Q: usize, const D: usize, Perm>(
         setup: &Setup,
         problem: &test_util::TestProblem,
-        pre_scale: PreScale,
         rng: &mut StdRng,
     ) where
         Unsigned: Representation<Q>,
@@ -2042,8 +2126,7 @@ mod tests {
         let quantizer = SphericalQuantizer::train(
             problem.data.as_view(),
             setup.transform,
-            SupportedMetric::Cosine,
-            pre_scale,
+            ScaledMetric::Cosine,
             rng,
             GlobalAllocator,
         )
@@ -2329,8 +2412,7 @@ mod tests {
         let quantizer = SphericalQuantizer::train(
             problem.data.as_view(),
             setup.transform,
-            SupportedMetric::SquaredL2,
-            pre_scale,
+            ScaledMetric::SquaredL2(pre_scale),
             rng,
             GlobalAllocator,
         )
@@ -2387,8 +2469,10 @@ mod tests {
 
             test_l2::<Q, D, Perm>(setup, &problem, &computed_means_f32, scale, rng);
             test_ip::<Q, D, Perm>(setup, &problem, &computed_means_f32, scale, rng, ctx);
-            test_cosine::<Q, D, Perm>(setup, &problem, scale, rng);
         }
+
+        // Cosine takes no pre-scaling, so it runs once per problem.
+        test_cosine::<Q, D, Perm>(setup, &problem, rng);
 
         test_oom_resiliance::<Q, D, Perm>(setup, &problem, PreScale::ReciprocalMeanNorm, rng);
     }
@@ -2441,8 +2525,7 @@ mod tests {
             TransformKind::DoubleHadamard {
                 target_dim: TargetDim::Same,
             },
-            SupportedMetric::SquaredL2,
-            PreScale::None,
+            ScaledMetric::SquaredL2(PreScale::None),
             &mut rng,
             GlobalAllocator,
         )
@@ -2459,8 +2542,7 @@ mod tests {
             TransformKind::DoubleHadamard {
                 target_dim: TargetDim::Same,
             },
-            SupportedMetric::SquaredL2,
-            PreScale::None,
+            ScaledMetric::SquaredL2(PreScale::None),
             &mut rng,
             GlobalAllocator,
         )
@@ -2479,8 +2561,7 @@ mod tests {
             TransformKind::DoubleHadamard {
                 target_dim: TargetDim::Same,
             },
-            SupportedMetric::SquaredL2,
-            PreScale::None,
+            ScaledMetric::SquaredL2(PreScale::None),
             &mut rng,
             GlobalAllocator,
         )
@@ -2499,8 +2580,7 @@ mod tests {
             TransformKind::DoubleHadamard {
                 target_dim: TargetDim::Same,
             },
-            SupportedMetric::SquaredL2,
-            PreScale::ReciprocalMeanNorm,
+            ScaledMetric::SquaredL2(PreScale::ReciprocalMeanNorm),
             &mut rng,
             GlobalAllocator,
         )
@@ -2518,8 +2598,7 @@ mod tests {
             TransformKind::DoubleHadamard {
                 target_dim: TargetDim::Same,
             },
-            SupportedMetric::SquaredL2,
-            None,
+            ScaledMetric::SquaredL2(None),
             &mut rng,
             GlobalAllocator,
         )
@@ -2537,8 +2616,7 @@ mod tests {
             TransformKind::DoubleHadamard {
                 target_dim: TargetDim::Same,
             },
-            SupportedMetric::SquaredL2,
-            Some(0.0),
+            ScaledMetric::SquaredL2(Some(0.0)),
             &mut rng,
             GlobalAllocator,
         )
@@ -2556,8 +2634,7 @@ mod tests {
             TransformKind::PaddingHadamard {
                 target_dim: TargetDim::Same,
             },
-            SupportedMetric::SquaredL2,
-            PreScale::None,
+            ScaledMetric::SquaredL2(PreScale::None),
             &mut rng,
             GlobalAllocator,
         )
@@ -2681,8 +2758,7 @@ mod tests {
             centroid,
             mean_norm,
             TransformKind::Null,
-            SupportedMetric::InnerProduct,
-            Some(pre_scale),
+            ScaledMetric::InnerProduct(Some(pre_scale)),
             &mut StdRng::seed_from_u64(10),
             GlobalAllocator,
         )
@@ -2699,13 +2775,76 @@ mod tests {
     }
 
     #[test]
+    fn cosine_rejects_pre_scaling() {
+        for pre_scale in [
+            PreScale::Some(Positive::new(1.0).unwrap()),
+            PreScale::Some(Positive::new(0.5).unwrap()),
+            PreScale::ReciprocalMeanNorm,
+        ] {
+            assert_eq!(
+                ScaledMetric::try_new(SupportedMetric::Cosine, pre_scale).unwrap_err(),
+                UnsupportedPreScale,
+            );
+        }
+
+        assert!(matches!(
+            ScaledMetric::try_new(SupportedMetric::Cosine, PreScale::None),
+            Ok(ScaledMetric::Cosine)
+        ));
+    }
+
+    #[test]
+    fn runtime_metric_constructors_keep_the_metric() {
+        for metric in [
+            SupportedMetric::SquaredL2,
+            SupportedMetric::InnerProduct,
+            SupportedMetric::Cosine,
+        ] {
+            assert_eq!(ScaledMetric::unscaled(metric).metric(), metric);
+            assert_eq!(ScaledMetric::reciprocal_mean_norm(metric).metric(), metric);
+        }
+        assert!(matches!(
+            ScaledMetric::reciprocal_mean_norm(SupportedMetric::SquaredL2),
+            ScaledMetric::SquaredL2(PreScale::ReciprocalMeanNorm)
+        ));
+        assert!(matches!(
+            ScaledMetric::reciprocal_mean_norm(SupportedMetric::InnerProduct),
+            ScaledMetric::InnerProduct(PreScale::ReciprocalMeanNorm)
+        ));
+    }
+
+    #[test]
+    fn train_records_the_requested_pre_scale() {
+        let mut rng = StdRng::seed_from_u64(0x5ca1ed);
+        let data = rowmajor::Owned::<f32>::from_fn(16, 8, |_| StandardNormal {}.sample(&mut rng));
+        let half = PreScale::Some(Positive::new(0.5).unwrap());
+
+        for (metric, expected) in [
+            (ScaledMetric::SquaredL2(half), 0.5),
+            (ScaledMetric::InnerProduct(half), 0.5),
+            (ScaledMetric::Cosine, 1.0),
+        ] {
+            let quantizer = SphericalQuantizer::train(
+                data.as_view(),
+                TransformKind::Null,
+                metric,
+                &mut rng,
+                GlobalAllocator,
+            )
+            .unwrap();
+
+            assert_eq!(quantizer.metric(), metric.metric());
+            assert_eq!(quantizer.pre_scale().into_inner(), expected);
+        }
+    }
+
+    #[test]
     fn centroid_squared_distance_validates_input() {
         let quantizer = SphericalQuantizer::generate(
             Poly::from_iter([2.0f32, 4.0].into_iter(), GlobalAllocator).unwrap(),
             1.0,
             TransformKind::Null,
-            SupportedMetric::SquaredL2,
-            Some(1.0),
+            ScaledMetric::SquaredL2(Some(1.0)),
             &mut StdRng::seed_from_u64(10),
             GlobalAllocator,
         )
@@ -2726,18 +2865,19 @@ mod tests {
     }
 
     #[test]
-    fn cosine_centroid_squared_distance_ignores_pre_scale() {
+    fn cosine_centroid_is_not_scaled() {
         let quantizer = SphericalQuantizer::generate(
             Poly::from_iter([0.5f32, 0.5].into_iter(), GlobalAllocator).unwrap(),
             1.0,
             TransformKind::Null,
-            SupportedMetric::Cosine,
-            Some(2.0),
+            ScaledMetric::Cosine,
             &mut StdRng::seed_from_u64(10),
             GlobalAllocator,
         )
         .unwrap();
 
+        assert_eq!(quantizer.metric(), SupportedMetric::Cosine);
+        assert_eq!(quantizer.pre_scale().into_inner(), 1.0);
         assert_eq!(quantizer.shift(), &[0.5, 0.5]);
 
         let actual = quantizer.centroid_squared_distance(&[0.6, 0.4]).unwrap();
@@ -2747,13 +2887,15 @@ mod tests {
 
     #[test]
     fn non_cosine_centroid_squared_distance_removes_pre_scale() {
-        for metric in [SupportedMetric::SquaredL2, SupportedMetric::InnerProduct] {
+        for metric in [
+            ScaledMetric::SquaredL2(Some(2.0)),
+            ScaledMetric::InnerProduct(Some(2.0)),
+        ] {
             let quantizer = SphericalQuantizer::generate(
                 Poly::from_iter([0.5f32, 0.5].into_iter(), GlobalAllocator).unwrap(),
                 1.0,
                 TransformKind::Null,
                 metric,
-                Some(2.0),
                 &mut StdRng::seed_from_u64(10),
                 GlobalAllocator,
             )
@@ -2848,11 +2990,14 @@ mod test_serialization {
         for kind in kinds.into_iter() {
             for metric in SupportedMetric::all() {
                 for pre_scale in pre_scales {
+                    // Cosine rejects every pre-scaling except `None`.
+                    let Ok(metric) = ScaledMetric::try_new(metric, pre_scale) else {
+                        continue;
+                    };
                     let quantizer = SphericalQuantizer::train(
                         problem.data.as_view(),
                         kind,
                         metric,
-                        pre_scale,
                         &mut rng,
                         alloc,
                     )
@@ -2882,8 +3027,7 @@ mod test_serialization {
             SphericalQuantizer::train(
                 problem.data.as_view(),
                 transform,
-                SupportedMetric::SquaredL2,
-                PreScale::None,
+                ScaledMetric::SquaredL2(PreScale::None),
                 &mut rng,
                 alloc,
             )
