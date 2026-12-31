@@ -765,9 +765,9 @@ where
     }
 }
 
-//-------//
-// Clear //
-//-------//
+//----------//
+// Reserved //
+//----------//
 
 struct Reserved<'a, M>
 where
@@ -787,7 +787,10 @@ where
             Entry::Occupied(_) => Err(ANNError::message("external ID already exists")),
             Entry::Vacant(vacant) => {
                 vacant.insert(IdLimit::SENTINEL.value());
-                Ok(Self { ids, id: ManuallyDrop::new(id) })
+                Ok(Self {
+                    ids,
+                    id: ManuallyDrop::new(id),
+                })
             }
         }
     }

@@ -3,6 +3,11 @@
  * Licensed under the MIT license.
  */
 
+#![expect(
+    clippy::panic,
+    reason = "injecting panics is the point of this testing module"
+)]
+
 //! ```text
 //!          .-""""-.
 //!         /  o  o  \
@@ -24,15 +29,21 @@
 //! This code is dedicated to testing! Nothing in this module should be considered stable!
 //! Use at your own risk!
 
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{
+    any::Any,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use diskann::{ANNError, ANNResult, error::ErrorContext, utils::IntoUsize};
 use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::distance::{Distance as VDistance, Metric};
-use thiserror::Error;
 
 use crate::{
-    counters::{Countdown, LocalCounters},
+    counters::LocalCounters,
     epoch,
     index::accessors,
     num::{Bytes, Capacity, IdLimit, MaxDegree, Range},
@@ -46,13 +57,121 @@ use crate::{
     },
 };
 
+//-------//
+// Panic //
+//-------//
+
+/// All injected panics in this module will generate a panicking paylod with this type.
+///
+/// Use [`Self::site`] to get the source location of the panic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Panic {
+    site: Site,
+}
+
+impl Panic {
+    /// Generate a panic tagged with `site`.
+    #[track_caller]
+    fn yeet(site: Site) -> ! {
+        std::panic::panic_any(Self { site });
+    }
+
+    /// Return the [`Site`] if `payload` came from a [`Kind::Panic`] haunt.
+    pub(crate) fn site(payload: &(dyn std::any::Any + Send)) -> Option<Site> {
+        payload.downcast_ref::<Self>().map(|p| p.site)
+    }
+}
+
+//-------//
+// Error //
+//-------//
+
+/// Error type yielded by [`Kind::Error`] haunts. The resulting [`ANNError`] should downcast
+/// to this type.
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+#[error("operation failed at {:?}", self.site)]
+pub(crate) struct Error {
+    site: Site,
+}
+
+diskann::convert_error!(Error);
+
+impl Error {
+    pub(crate) fn new(site: Site) -> Self {
+        Self { site }
+    }
+
+    pub(crate) fn site(&self) -> Site {
+        self.site
+    }
+}
+
+//------//
+// Site //
+//------//
+
+/// Where an error originated from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Site {
+    QueryDistance,
+    PruneDistance,
+    IdClone,
+}
+
+//---------//
+// Outcome //
+//---------//
+
+/// The result of an operation that may error or panic.
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    Ok,
+    Err(ANNError),
+    Panic(Box<dyn Any + Send>),
+}
+
+impl Outcome {
+    /// Run `f`, capturing both errors and panics.
+    pub(crate) fn run(f: impl FnOnce() -> ANNResult<()>) -> Self {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(Ok(())) => Self::Ok,
+            Ok(Err(err)) => Self::Err(err),
+            Err(payload) => Self::Panic(payload),
+        }
+    }
+
+    pub(crate) fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    /// Assert that this outcome is the result of a [`Haunt`] with `kind` firing at `site`.
+    #[track_caller]
+    pub(crate) fn assert_fault(&self, site: Site, kind: Kind, remark: std::fmt::Arguments<'_>) {
+        match (self, kind) {
+            (Self::Err(err), Kind::Error) => assert_eq!(
+                err.downcast_ref::<Error>(),
+                Some(&Error::new(site)),
+                "expected a `Boom` error, got: {err} -- {remark}",
+            ),
+            (Self::Panic(payload), Kind::Panic) => assert_eq!(
+                Panic::site(payload.as_ref()),
+                Some(site),
+                "unexpected panic payload: {payload:?} -- {remark}",
+            ),
+            (other, kind) => {
+                panic!("expected a {kind:?} fault at {site:?}, got {other:?} -- {remark}")
+            }
+        }
+    }
+}
+
 //----//
 // Id //
 //----//
 
 /// An ID that can panic in annoying places.
 #[derive(Debug)]
-pub struct Id {
+pub(crate) struct Id {
     // The actual ID value.
     value: Arc<str>,
 
@@ -62,7 +181,7 @@ pub struct Id {
 
 impl Id {
     /// Create a new [`Id`] with `value`.
-    pub fn new(value: &str) -> Self {
+    pub(crate) fn new(value: &str) -> Self {
         Self {
             value: value.into(),
             panic_on_clone: None,
@@ -71,37 +190,25 @@ impl Id {
 
     /// Create a new ID.
     ///
-    /// Once this ID has been cloned `clones` times, it will panic. The panic message can be
-    /// verified with [`Self::is_panic_on_clone`].
+    /// Once this ID has been cloned `clones` times, it will panic with a [`Panic`] with
+    /// [`Site::IdClone`].
     ///
-    /// Providing `None` will never panic.
-    pub fn panic_on_clone(value: &str, clones: NonZeroUsize) -> Self {
-        Self {
-            value: value.into(),
-            panic_on_clone: Some(Arc::new(Countdown::new(clones.get()))),
-        }
-    }
+    /// This ID and all its clones can be unhaunted using the returned [`Exorcism`].
+    pub(crate) fn haunted(value: &str, clones: NonZeroUsize) -> (Self, Exorcism) {
+        let countdown = Arc::new(Countdown::new(clones));
 
-    /// Disable the clone panic for `self` and all clones.
-    ///
-    /// This is useful once the operation under test has finished to avoid panics during
-    /// later verification.
-    pub fn disarm(&self) {
-        if let Some(panic_on_clone) = self.panic_on_clone.as_ref() {
-            panic_on_clone.disable()
-        }
+        let exorcism = Exorcism { countdown };
+        let this = Self {
+            value: value.into(),
+            panic_on_clone: Some(exorcism.countdown.clone()),
+        };
+
+        (this, exorcism)
     }
 
     /// Return the ID.
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.value
-    }
-
-    /// Return `true` if `payload` came from an [`Id`] panicking on clone.
-    pub fn is_panic_on_clone(payload: &(dyn std::any::Any + Send)) -> bool {
-        payload
-            .downcast_ref::<String>()
-            .is_some_and(|message| message.ends_with("panicking on clone"))
     }
 }
 
@@ -110,7 +217,7 @@ impl Clone for Id {
         if let Some(panic_on_clone) = self.panic_on_clone.as_ref()
             && panic_on_clone.decrement()
         {
-            panic!("id \"{}\" panicking on clone", self.value);
+            Panic::yeet(Site::IdClone);
         }
 
         Self {
@@ -137,12 +244,23 @@ impl std::hash::Hash for Id {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Exorcism {
+    countdown: Arc<Countdown>,
+}
+
+impl Exorcism {
+    pub(crate) fn exorcise(self) {
+        self.countdown.disable()
+    }
+}
+
 //--------//
 // Config //
 //--------//
 
 #[derive(Debug)]
-pub struct Config {
+pub(crate) struct Config {
     layout: store::Layout,
     capacity: Capacity,
     metric: Metric,
@@ -152,7 +270,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn new(
+    pub(crate) fn new(
         capacity: Capacity,
         max_degree: MaxDegree,
         metric: Metric,
@@ -200,7 +318,7 @@ impl repr::RepresentationConfig for Config {
 type SpectreStore = Store<(Packed, Checked, Optional<ids::Untyped>)>;
 
 #[derive(Debug)]
-pub struct Spectre {
+pub(crate) struct Spectre {
     store: SpectreStore,
     start_point_ids: Range,
     capacity: Capacity,
@@ -209,7 +327,7 @@ pub struct Spectre {
 
 impl Spectre {
     /// Construct a new [`Config`].
-    pub fn config(
+    pub(crate) fn config(
         capacity: Capacity,
         max_degree: MaxDegree,
         metric: Metric,
@@ -281,11 +399,11 @@ impl Spectre {
 
     fn make_prune_accessor<'a>(
         &'a self,
-        fault: Option<Fault>,
+        haunt: Option<Haunt>,
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> accessors::Prune<'a> {
-        let distance = Distance::new(self.metric, fault, Site::PruneDistance);
+        let distance = Distance::new(self.metric, haunt, Site::PruneDistance);
 
         let prune =
             repr::internal::packed::Prune::new(self.reader(guard.read_guard().share()), distance);
@@ -316,49 +434,47 @@ impl Spectre {
     }
 }
 
-/// A query or insert vector for [`Spectre`], optionally carrying a [`Fault`].
+/// A query or insert vector for [`Spectre`], optionally carrying a [`Haunt`].
 ///
-/// Faults are scoped to the operation using this vector. Concurrent operations using
+/// Haunt are scoped to the operation using this vector. Concurrent operations using
 /// clean vectors are unaffected.
 #[derive(Debug, Clone, Copy)]
-pub struct Vector<'a> {
+pub(crate) struct Vector<'a> {
     data: &'a [f32],
-    fault: Option<Fault>,
+    haunt: Option<Haunt>,
 }
 
 impl<'a> Vector<'a> {
     /// A vector that will not intentionally fail.
-    pub fn new(data: &'a [f32]) -> Self {
-        Self { data, fault: None }
+    pub(crate) fn new(data: &'a [f32]) -> Self {
+        Self { data, haunt: None }
     }
 
-    /// A vector that will trigger `fault` during the operation it is used in.
-    pub fn with_fault(data: &'a [f32], fault: Fault) -> Self {
+    /// A vector that will trigger `haunt` during the operation it is used in.
+    pub(crate) fn haunted(data: &'a [f32], haunt: Haunt) -> Self {
         Self {
             data,
-            fault: Some(fault),
+            haunt: Some(haunt),
         }
     }
 
     /// Return the vector data.
-    pub fn data(&self) -> &'a [f32] {
+    pub(crate) fn data(&self) -> &'a [f32] {
         self.data
     }
 }
 
-/// A fault to inject into an operation.
+/// A haunt to inject into an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fault {
+pub(crate) enum Haunt {
     /// Trigger on the `after`-th distance computed by the search accessor.
     ///
     /// For inserts, this fires during the initial candidate search, before any edges
     /// are formed.
-    QueryDistance { after: NonZeroUsize, kind: Kind },
+    FaultQueryDistance { after: NonZeroUsize, kind: Kind },
 
     /// Trigger on the `after`-th distance computed by the prune accessor.
-    ///
-    /// Only active for inserts (see [`repr::private::Insert::insert_accessors`]).
-    PruneDistance { after: NonZeroUsize, kind: Kind },
+    FaultPruneDistance { after: NonZeroUsize, kind: Kind },
 
     /// Panic while committing the slot data in `set`. This leaks the slot in the `OWNED`
     /// state by design.
@@ -366,21 +482,21 @@ pub enum Fault {
     CommitPanic,
 }
 
-impl Fault {
-    /// Convenience constructor for [`Fault::QueryDistance`].
-    pub fn query_distance(after: NonZeroUsize, kind: Kind) -> Self {
-        Self::QueryDistance { after, kind }
+impl Haunt {
+    /// Convenience constructor for [`Haunt::FaultQueryDistance`].
+    pub(crate) fn fault_query_distance(after: NonZeroUsize, kind: Kind) -> Self {
+        Self::FaultQueryDistance { after, kind }
     }
 
-    /// Convenience constructor for [`Fault::PruneDistance`].
-    pub fn prune_distance(after: NonZeroUsize, kind: Kind) -> Self {
-        Self::PruneDistance { after, kind }
+    /// Convenience constructor for [`Haunt::PruneDistance`].
+    pub(crate) fn fault_prune_distance(after: NonZeroUsize, kind: Kind) -> Self {
+        Self::FaultPruneDistance { after, kind }
     }
 
     fn trigger(self, site: Site) -> Option<Trigger> {
         match (self, site) {
-            (Self::QueryDistance { after, kind }, Site::QueryDistance)
-            | (Self::PruneDistance { after, kind }, Site::PruneDistance) => {
+            (Self::FaultQueryDistance { after, kind }, Site::QueryDistance)
+            | (Self::FaultPruneDistance { after, kind }, Site::PruneDistance) => {
                 Some(Trigger::new(after, kind, site))
             }
             _ => None,
@@ -388,36 +504,22 @@ impl Fault {
     }
 }
 
-/// How a [`Fault`] manifests.
+/// How a [`Haunt`] manifests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// Return an error that converts to an [`ANNError`] downcastable to [`Boom`].
+pub(crate) enum Kind {
+    /// Return an error that converts to an [`ANNError`] downcastable to [`Error`].
     Error,
-    /// Panic with a [`SpectrePanic`] payload.
+    /// Panic with a [`Panic`] payload.
     Panic,
 }
 
-/// Where a distance-based [`Fault`] fired.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Site {
-    QueryDistance,
-    PruneDistance,
-}
-
-/// The panic payload used by [`Kind::Panic`] faults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpectrePanic {
-    pub site: Site,
-}
-
-impl SpectrePanic {
-    /// Return the [`Site`] if `payload` came from a [`Kind::Panic`] fault.
-    pub fn site(payload: &(dyn std::any::Any + Send)) -> Option<Site> {
-        payload.downcast_ref::<Self>().map(|p| p.site)
+impl Kind {
+    pub(crate) const fn all() -> [Self; 2] {
+        [Self::Error, Self::Panic]
     }
 }
 
-/// An armed countdown for a single [`Fault`].
+/// An armed countdown for a single [`Haunt`].
 #[derive(Debug)]
 struct Trigger {
     countdown: Countdown,
@@ -428,21 +530,17 @@ struct Trigger {
 impl Trigger {
     fn new(after: NonZeroUsize, kind: Kind, site: Site) -> Self {
         Self {
-            countdown: Countdown::new(after.get()),
+            countdown: Countdown::new(after),
             kind,
             site,
         }
     }
 
-    fn check(&self) -> Result<(), Boom> {
+    fn check(&self) -> Result<(), Error> {
         if self.countdown.decrement() {
             match self.kind {
-                Kind::Error => Err(Boom),
-                #[expect(
-                    clippy::panic,
-                    reason = "injecting panics is the point of `Kind::Panic`"
-                )]
-                Kind::Panic => std::panic::panic_any(SpectrePanic { site: self.site }),
+                Kind::Error => Err(Error::new(self.site)),
+                Kind::Panic => Panic::yeet(self.site),
             }
         } else {
             Ok(())
@@ -464,17 +562,17 @@ struct Distance {
 }
 
 impl Distance {
-    /// A distance computation that fires `fault` if it targets `site`.
-    fn new(metric: Metric, fault: Option<Fault>, site: Site) -> Self {
+    /// A distance computation that fires `haunt` if it targets `site`.
+    fn new(metric: Metric, haunt: Option<Haunt>, site: Site) -> Self {
         Self {
             distance: VDistance::new(metric, None),
-            trigger: fault.and_then(|f| f.trigger(site)),
+            trigger: haunt.and_then(|f| f.trigger(site)),
         }
     }
 }
 
 impl repr::internal::RawDistance for Distance {
-    type Error = Boom;
+    type Error = Error;
 
     #[inline(always)]
     fn eval(&self, x: &[u8], y: &[u8]) -> Result<f32, Self::Error> {
@@ -499,13 +597,13 @@ impl<'a> QueryDistance<'a> {
     fn new(query: Vector<'a>, metric: Metric) -> Self {
         Self {
             query: query.data,
-            distance: Distance::new(metric, query.fault, Site::QueryDistance),
+            distance: Distance::new(metric, query.haunt, Site::QueryDistance),
         }
     }
 }
 
 impl repr::internal::RawQueryDistance for QueryDistance<'_> {
-    type Error = Boom;
+    type Error = Error;
 
     #[inline(always)]
     fn eval(&self, x: &[u8]) -> Result<f32, Self::Error> {
@@ -515,14 +613,6 @@ impl repr::internal::RawQueryDistance for QueryDistance<'_> {
             .eval(bytemuck::must_cast_slice::<f32, u8>(self.query), x)
     }
 }
-
-/// Error type yielded by [`Kind::Error`] faults. The resulting [`ANNError`] should downcast
-/// to this type.
-#[derive(Debug, Error)]
-#[error("distance calculation failed")]
-pub struct Boom;
-
-diskann::convert_error!(Boom);
 
 impl<'a> repr::private::Search<'a, Vector<'a>> for Spectre {
     fn search_accessor(
@@ -557,10 +647,6 @@ impl repr::Search for Spectre {
     type Query<'a> = Vector<'a>;
 }
 
-impl repr::Insert for Spectre {
-    type Vector<'a> = Vector<'a>;
-}
-
 impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
     type Protected = Protected<'a>;
 
@@ -592,7 +678,7 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
         data.1.set(slot.into());
 
         #[cfg(test)]
-        if v.fault == Some(Fault::CommitPanic) {
+        if v.haunt == Some(Haunt::CommitPanic) {
             data.1.panic_on_commit();
         }
 
@@ -648,7 +734,7 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
             counters.fork(),
         )?;
 
-        let prune = self.make_prune_accessor(vector.fault, guard, counters);
+        let prune = self.make_prune_accessor(vector.haunt, guard, counters);
         Ok((search, prune))
     }
 
@@ -660,5 +746,53 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
         // With just the raw `prune_accessor` interface, we don't have a great local way
         // of injecting errors, so we don't.
         self.make_prune_accessor(None, guard, counters)
+    }
+}
+
+impl repr::Insert for Spectre {
+    type Vector<'a> = Vector<'a>;
+}
+
+//-----------//
+// Countdown //
+//-----------//
+
+/// An atomic countdown that notifies the caller once when it hits zero and then remains
+/// disabled.
+#[derive(Debug)]
+pub(crate) struct Countdown(AtomicUsize);
+
+impl Countdown {
+    /// Create a countdown that will trigger once `count` decrements have been triggered.
+    pub(crate) fn new(count: NonZeroUsize) -> Self {
+        Self(AtomicUsize::new(count.get()))
+    }
+
+    /// Permanently disable the countdown.
+    pub(crate) fn disable(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    /// Decrement the countdown.
+    ///
+    /// Returns `true` only if this decrement causes the countdown to hit 0.
+    #[must_use = "countdowns are meant to trigger an error deep in call stack"]
+    pub(crate) fn decrement(&self) -> bool {
+        let mut current = self.0.load(Ordering::Relaxed);
+        loop {
+            if current == 0 {
+                return false;
+            }
+
+            match self.0.compare_exchange(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return current == 1,
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
