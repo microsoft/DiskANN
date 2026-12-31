@@ -469,17 +469,16 @@ mod tests {
         // Now, acquire a slot and drop it without publishing.
         //
         // Everything should remain unreadable.
-        let exclusive = store.slot(0).unwrap();
+        let exclusive = store.slot(&guard, 0).unwrap();
         drop(exclusive);
 
         assert_all_unreadable();
 
-        // ToPublish::drop
-        let mut exclusive = store.slot(0).unwrap();
+        let mut exclusive = store.slot(&guard, 0).unwrap();
         exclusive.data().0.set(10);
         exclusive.data().1.set(20);
         exclusive.data().2.set(30);
-        drop(exclusive.stage_publish());
+        drop(exclusive);
 
         assert_all_unreadable();
 
@@ -487,7 +486,7 @@ mod tests {
         //
         // First for freeze - we write the first slot but not the second slot.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
+            let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().0.set(10);
 
             exclusive.freeze();
@@ -499,7 +498,7 @@ mod tests {
 
         // Later stages should be cleared if an earlier one panics.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
+            let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().0.set(10);
             exclusive.data().2.set(30);
 
@@ -512,7 +511,7 @@ mod tests {
 
         // Now - set data into the second slot.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
+            let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().1.set(20);
 
             exclusive.freeze();
@@ -524,7 +523,7 @@ mod tests {
 
         // Finally, write to the last slot.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
+            let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().2.set(30);
 
             exclusive.freeze();
@@ -536,10 +535,10 @@ mod tests {
 
         // Now try publish - skip the `second`.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
+            let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().0.set(10);
             exclusive.data().2.set(30);
-            let _ = exclusive.stage_publish();
+            let _ = exclusive.protect();
         }))
         .unwrap_err();
 
@@ -548,9 +547,9 @@ mod tests {
 
         // Skip `first`.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
+            let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().1.set(20);
-            let _ = exclusive.stage_publish();
+            let _ = exclusive.protect();
         }))
         .unwrap_err();
 
@@ -559,9 +558,9 @@ mod tests {
 
         // Skip the `third`.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
+            let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().2.set(30);
-            let _ = exclusive.stage_publish();
+            let _ = exclusive.protect();
         }))
         .unwrap_err();
 
@@ -569,11 +568,11 @@ mod tests {
         assert_all_unreadable();
 
         // After all this, the slot should still be usable.
-        let mut exclusive = store.slot(0).unwrap();
+        let mut exclusive = store.slot(&guard, 0).unwrap();
         exclusive.data().0.set(10);
         exclusive.data().1.set(20);
         exclusive.data().2.set(30);
-        exclusive.stage_publish().publish();
+        exclusive.protect().publish();
 
         assert_eq!(first.read(0).unwrap().get(), 10);
         assert_eq!(second.read(0).unwrap().get(), 20);
@@ -599,7 +598,7 @@ mod tests {
         // Panic during `freeze` //
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
+            let mut exclusive = store.slot(&guard, 0).unwrap();
             let data = exclusive.data();
             data.0.set(10);
             data.1.set(20);
@@ -632,18 +631,21 @@ mod tests {
         // We cannot reacquire this slot.
         //
         // This persists across reclamations.
-        assert!(store.slot(0).is_none(), "slot should be effectively leaked");
+        assert!(
+            store.slot(&guard, 0).is_none(),
+            "slot should be effectively leaked"
+        );
 
         // Panic during `publish` //
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(1).unwrap();
+            let mut exclusive = store.slot(&guard, 1).unwrap();
             let data = exclusive.data();
             data.0.set(10);
             data.1.set(20);
             data.2.set(30);
             data.1.panic_on_commit();
-            let _ = exclusive.stage_publish().publish();
+            let _ = exclusive.protect().publish();
         }))
         .unwrap_err();
 
@@ -661,7 +663,10 @@ mod tests {
         assert!(store.slots().2.is_available(1), "third slot was aborted",);
 
         assert_eq!(store.tag_for(1), Tag::OWNED);
-        assert!(store.slot(1).is_none(), "slot should be effectively leaked");
+        assert!(
+            store.slot(&guard, 1).is_none(),
+            "slot should be effectively leaked"
+        );
 
         // We also check that this leaked state persists across epoch reclamations.
         //
@@ -689,5 +694,54 @@ mod tests {
         assert_eq!(store.tag_for(0), Tag::OWNED);
         assert_eq!(store.tag_for(1), Tag::OWNED);
         assert_eq!(store.tag_for(2), Tag::AVAILABLE);
+    }
+
+    // Dropping a `Protected` must retire every component of a composite store, and each
+    // component must be reclaimable afterwards.
+    #[test]
+    fn cons_protected_drop_retires() {
+        let store = cons_store();
+
+        {
+            let guard = store.write_guard().unwrap();
+            let first = store.slots().0.reader(guard.read_guard().share());
+            let second = store.slots().1.reader(guard.read_guard().share());
+            let third = store.slots().2.reader(guard.read_guard().share());
+
+            let mut exclusive = store.slot(&guard, 0).unwrap();
+            exclusive.data().0.set(10);
+            exclusive.data().1.set(20);
+            exclusive.data().2.set(30);
+            let protected = exclusive.protect();
+
+            // All components are readable while protected.
+            assert_eq!(store.tag_for(0), Tag::PROTECTED);
+            assert_eq!(first.read(0).unwrap().get(), 10);
+            assert_eq!(second.read(0).unwrap().get(), 20);
+            assert_eq!(third.read(0).unwrap().get(), 30);
+
+            drop(protected);
+
+            // All components are retired.
+            assert_eq!(store.tag_for(0), Tag::RETIRING);
+            assert!(first.read(0).is_none());
+            assert!(second.read(0).is_none());
+            assert!(third.read(0).is_none());
+        }
+
+        assert_eq!(store.drain_all(), 1);
+        assert_eq!(store.tag_for(0), Tag::AVAILABLE);
+        assert!(store.slots().0.is_available(0));
+        assert!(store.slots().1.is_available(0));
+        assert!(store.slots().2.is_available(0));
+
+        // The slot can be reused. `Checked` verifies the full lifecycle on acquisition.
+        let guard = store.write_guard().unwrap();
+        let mut exclusive = store.slot(&guard, 0).unwrap();
+        exclusive.data().0.set(11);
+        exclusive.data().1.set(21);
+        exclusive.data().2.set(31);
+        exclusive.protect().publish();
+        assert_eq!(store.tag_for(0), Tag::PUBLISHED);
     }
 }

@@ -342,12 +342,14 @@ mod tests {
             Config::new(Bytes::new(entry_bytes)),
         )?;
 
+        let write_guard = store.write_guard().unwrap();
         for (base, id) in (entries..(entries + frozen)).enumerate() {
-            let mut slot = store.slot(id.try_into().unwrap()).unwrap();
+            let mut slot = store.slot(&write_guard, id.try_into().unwrap()).unwrap();
             slot.data().as_mut_slice().fill(base as u8);
             slot.freeze();
         }
 
+        drop(write_guard);
         Ok(store)
     }
 
@@ -391,7 +393,10 @@ mod tests {
             .expect("reader guard available");
 
         let idx = {
-            let mut slot = s.acquire().expect("a fresh store has free slots");
+            let write_guard = s.write_guard().unwrap();
+            let mut slot = s
+                .acquire(&write_guard)
+                .expect("a fresh store has free slots");
             let idx = slot.slot() as usize;
             slot.data()
                 .as_mut_slice()
@@ -400,7 +405,7 @@ mod tests {
             // Before the slot is dropped - we should not be able to read it.
             assert!(reader.read(idx).is_none());
             assert!(!s.can_read_approximate(idx).unwrap());
-            slot.stage_publish().publish();
+            slot.protect().publish();
             idx
         };
 
@@ -417,7 +422,10 @@ mod tests {
             .expect("reader guard available");
 
         let idx = {
-            let mut slot = s.acquire().expect("a fresh store has free slots");
+            let write_guard = s.write_guard().unwrap();
+            let mut slot = s
+                .acquire(&write_guard)
+                .expect("a fresh store has free slots");
             let idx = slot.slot() as usize;
             slot.data()
                 .as_mut_slice()
@@ -438,12 +446,13 @@ mod tests {
     #[test]
     fn acquire_exhausts_then_reports_none() {
         let s = store(2, 8, 1).unwrap();
+        let write_guard = s.write_guard().unwrap();
         // Hold the guards so the slots stay owned.
-        let _a = s.acquire().expect("first writable slot");
-        let _b = s.acquire().expect("second writable slot");
+        let _a = s.acquire(&write_guard).expect("first writable slot");
+        let _b = s.acquire(&write_guard).expect("second writable slot");
         assert!(
-            s.acquire().is_none(),
-            "all writable slots are owned, so acquire must fail"
+            s.acquire(&write_guard).is_none(),
+            "all writa&write_guardble slots are owned, so acquire must fail"
         );
     }
 
@@ -474,7 +483,7 @@ mod tests {
             Err(store::RetireError::SlotIsReserved { .. })
         );
         // An owned slot is not retirable.
-        let slot = s.acquire().unwrap();
+        let slot = s.acquire(&guard).unwrap();
         assert_matches!(
             s.retire(&guard, slot.slot() as usize),
             Err(store::RetireError::SlotIsReserved { .. })
@@ -485,12 +494,12 @@ mod tests {
     fn retire_published_slot_then_unreadable() {
         let s = store(4, 8, 1).unwrap();
 
+        let guard = s.write_guard().unwrap();
         let idx = {
-            let slot = s.acquire().unwrap();
-            slot.stage_publish().publish() as usize
+            let slot = s.acquire(&guard).unwrap();
+            slot.protect().publish() as usize
         };
 
-        let guard = s.write_guard().unwrap();
         assert!(s.retire(&guard, idx).is_ok());
 
         // A reader opened after retirement must not observe the retired slot.
@@ -519,9 +528,12 @@ mod tests {
 
         // Claim all slots.
         let mut count = 0;
-        while let Some(slot) = s.acquire() {
-            slot.stage_publish().publish();
-            count += 1;
+        {
+            let guard = s.write_guard().unwrap();
+            while let Some(slot) = s.acquire(&guard) {
+                slot.protect().publish();
+                count += 1;
+            }
         }
 
         assert_eq!(count, entries);
@@ -534,11 +546,16 @@ mod tests {
             }
         }
 
+        assert_eq!(s.drain_all(), entries);
+
         // Verify that we can claim all slots again.
         let mut count = 0;
-        while let Some(slot) = s.acquire() {
-            slot.stage_publish().publish();
-            count += 1;
+        {
+            let guard = s.write_guard().unwrap();
+            while let Some(slot) = s.acquire(&guard) {
+                slot.protect().publish();
+                count += 1;
+            }
         }
 
         assert_eq!(count, entries);

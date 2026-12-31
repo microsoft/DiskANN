@@ -17,6 +17,7 @@ use thiserror::Error;
 use crate::{
     counters::LocalCounters,
     epoch,
+    index::accessors,
     num::{Bytes, Capacity, IdLimit, MaxDegree, Range},
     repr,
     store::{
@@ -571,23 +572,29 @@ impl Quantized {
 
         // Initialize start points.
         let num_start_points = start_points.nrows();
-        for (i, (slot_index, row)) in
-            std::iter::zip(start_point_ids, start_points.rows()).enumerate()
         {
-            #[expect(
-                clippy::expect_used,
-                reason = "failing this is an internal, unrecoverable bug"
-            )]
-            let mut slot = this
+            let write_guard = this
                 .store
-                .slot(slot_index)
-                .expect("internal store should leave frozen points available for writing");
+                .write_guard()
+                .expect("stores have at least one guard slot");
+            for (i, (slot_index, row)) in
+                std::iter::zip(start_point_ids, start_points.rows()).enumerate()
+            {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "failing this is an internal, unrecoverable bug"
+                )]
+                let mut slot = this
+                    .store
+                    .slot(&write_guard, slot_index)
+                    .expect("internal store should leave frozen points available for writing");
 
-            this.set(row, slot.data()).with_context(|| {
-                lazy_format!(move, "on start point {} of {}", i + 1, num_start_points)
-            })?;
+                this.set(row, slot.data()).with_context(|| {
+                    lazy_format!(move, "on start point {} of {}", i + 1, num_start_points)
+                })?;
 
-            slot.freeze();
+                slot.freeze();
+            }
         }
 
         Ok(this)
@@ -680,7 +687,7 @@ struct AccessorArgs {
 repr::internal::macros::representation!(Quantized { ids = 2 });
 
 repr::internal::macros::set_guard!(
-    /// A [`repr::Guard`] for [`Quantized`].
+    /// A [`repr::Protected`] for [`Quantized`].
     (Intrusive, Optional<Simple>, Optional<ids::Untyped>)
 );
 
@@ -700,9 +707,14 @@ impl repr::Search for Quantized {
 }
 
 impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
-    type Guard = Guard<'a>;
+    type Protected = Protected<'a>;
 
-    fn set<I>(&'a self, v: &'a [f32], id: I) -> ANNResult<Self::Guard>
+    fn set<I>(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        v: &'a [f32],
+        id: I,
+    ) -> ANNResult<Self::Protected>
     where
         I: Send + 'static,
     {
@@ -720,16 +732,21 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
 
         let mut exclusive = self
             .store
-            .acquire()
+            .acquire(guard)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, exclusive.data())?;
         set_id(exclusive.data().2.as_mut(), id)?;
 
-        Ok(Guard::new(exclusive.stage_publish()))
+        Ok(Protected::new(exclusive.protect()))
     }
 
-    fn set_at(&self, v: &[f32], id: u32) -> ANNResult<Guard<'_>> {
+    fn set_at(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        v: &[f32],
+        id: u32,
+    ) -> ANNResult<Self::Protected> {
         if self.has_ids() {
             return Err(repr::cannot_use_set_at_with_ids());
         }
@@ -748,25 +765,28 @@ impl<'a> repr::private::Insert<'a, &'a [f32]> for Quantized {
 
         let mut exclusive = self
             .store
-            .slot(id)
+            .slot(guard, id)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         self.set(v, exclusive.data())?;
-        Ok(Guard::new(exclusive.stage_publish()))
+        Ok(Protected::new(exclusive.protect()))
     }
 
-    fn insert_search_accessor(
+    fn insert_accessors(
         &'a self,
         query: &'a [f32],
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
-    ) -> ANNResult<crate::index::accessors::Search<'a>> {
-        self.create_accessor(
+    ) -> ANNResult<(accessors::Search<'a>, accessors::Prune<'a>)> {
+        let search = self.create_accessor(
             query,
             guard.read_guard().share(),
-            counters,
+            counters.fork(),
             AccessorArgs { insert: true },
-        )
+        )?;
+
+        let prune = self.prune_accessor(guard, counters);
+        Ok((search, prune))
     }
 
     fn prune_accessor(
@@ -1296,12 +1316,14 @@ mod tests {
         let mut reference = Reference::new(grid.dim().into());
 
         if fill {
+            let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
             for (i, row) in data.rows().enumerate() {
-                let guard = repr::private::Insert::set(&quantized, row, i).unwrap();
-                let id = repr::Guard::id(&guard);
+                let protected =
+                    repr::private::Insert::set(&quantized, &write_guard, row, i).unwrap();
+                let id = repr::Protected::id(&protected);
 
                 reference.insert(LogicalId(i), SlotId(id), row);
-                repr::Guard::publish(guard);
+                repr::Protected::publish(protected);
             }
         }
 
@@ -1389,18 +1411,44 @@ mod tests {
         // Distances between the un-shifted query vector and the dataset vectors.
         let query_distances = insert_distances.clone();
 
-        // THe true distances between the shifted query vector and the dataset vectors.
+        // The true distances between the shifted query vector and the dataset vectors.
         let true_query_distances = HashMap::from_iter([
             (s0, f.call(&query_vector, v0)),
             (s1, f.call(&query_vector, v1)),
             (s2, f.call(&query_vector, v2)),
         ]);
 
+        let prune_distances = {
+            let v00 = f.call(v0, v0);
+            let v01 = f.call(v0, v1);
+            let v02 = f.call(v0, v2);
+
+            let v10 = v01;
+            let v11 = f.call(v1, v1);
+            let v12 = f.call(v1, v2);
+
+            let v20 = v02;
+            let v21 = v12;
+            let v22 = f.call(v2, v2);
+
+            HashMap::from_iter([
+                ((s0, s0), v00),
+                ((s0, s1), v01),
+                ((s0, s2), v02),
+                ((s1, s0), v10),
+                ((s1, s1), v11),
+                ((s1, s2), v12),
+                ((s2, s0), v20),
+                ((s2, s1), v21),
+                ((s2, s2), v22),
+            ])
+        };
+
         // Insert
         {
             let counters = Counters::new();
             let guard = repr::private::Representation::write_guard(quantized).unwrap();
-            let mut sa = repr::private::Insert::insert_search_accessor(
+            let (mut sa, mut pa) = repr::private::Insert::insert_accessors(
                 quantized,
                 insert_vector.as_slice(),
                 &guard,
@@ -1418,6 +1466,13 @@ mod tests {
                 sa.get_expand_beam(),
                 TEST_LIMIT,
                 insert_distances,
+                &[s0, s1, s3_deleted, s2, s4_deleted],
+                ctx,
+            );
+
+            test_prune(
+                pa.get_prune(),
+                prune_distances.clone(),
                 &[s0, s1, s3_deleted, s2, s4_deleted],
                 ctx,
             );
@@ -1465,37 +1520,13 @@ mod tests {
 
         // Prune
         {
-            let v00 = f.call(v0, v0);
-            let v01 = f.call(v0, v1);
-            let v02 = f.call(v0, v2);
-
-            let v10 = v01;
-            let v11 = f.call(v1, v1);
-            let v12 = f.call(v1, v2);
-
-            let v20 = v02;
-            let v21 = v12;
-            let v22 = f.call(v2, v2);
-
-            let distances = HashMap::from_iter([
-                ((s0, s0), v00),
-                ((s0, s1), v01),
-                ((s0, s2), v02),
-                ((s1, s0), v10),
-                ((s1, s1), v11),
-                ((s1, s2), v12),
-                ((s2, s0), v20),
-                ((s2, s1), v21),
-                ((s2, s2), v22),
-            ]);
-
             let guard = repr::private::Representation::write_guard(quantized).unwrap();
             let counters = Counters::new();
             let mut pa = repr::private::Insert::prune_accessor(quantized, &guard, counters.local());
 
             test_prune(
                 pa.get_prune(),
-                distances,
+                prune_distances,
                 &[s0, s1, s3_deleted, s2, s4_deleted],
                 ctx,
             );
@@ -1653,16 +1684,20 @@ mod tests {
     #[test]
     fn test_set_capacity_exhaustion() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, true);
+        let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 1000usize).unwrap_err();
+        let err = repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0], 1000usize)
+            .unwrap_err();
         assert_contains!(err.to_string(), "could not allocate a new slot",);
     }
 
     #[test]
     fn test_set_dim_mismatch() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
+        let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0, 3.0], 1000usize).unwrap_err();
+        let err = repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0, 3.0], 1000usize)
+            .unwrap_err();
         assert_contains!(
             err.to_string(),
             "vector dim 3 does not match quantizer dim 2",
@@ -1683,19 +1718,25 @@ mod tests {
         .build(repr::Options { ids: None })
         .unwrap();
 
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 0usize).unwrap_err();
+        let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
+
+        let err =
+            repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0], 0usize).unwrap_err();
         assert_contains!(err.to_string(), "ID translation is not configured");
 
         // The only slot must have been released - otherwise this fails to allocate.
-        let err = repr::private::Insert::set(&quantized, &[1.0, 2.0], 0usize).unwrap_err();
+        let err =
+            repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0], 0usize).unwrap_err();
         assert_contains!(err.to_string(), "ID translation is not configured");
     }
 
     #[test]
     fn test_set_at_with_ids() {
         let (quantized, _) = make_test_repr(Metric::SquaredL2, Rerank::None, false);
+        let write_guard = repr::private::Representation::write_guard(&quantized).unwrap();
 
-        let err = repr::private::Insert::set_at(&quantized, &[1.0, 2.0], 0).unwrap_err();
+        let err =
+            repr::private::Insert::set_at(&quantized, &write_guard, &[1.0, 2.0], 0).unwrap_err();
         assert_contains!(
             err.to_string(),
             "cannot use `set_at` when ID translation is enabled"
@@ -1761,21 +1802,34 @@ mod tests {
 
         // Free up one slot.
         let slot = quantized.start_point_ids.end();
-        repr::private::Representation::retire(
-            &quantized,
-            &quantized.store.write_guard().unwrap(),
-            slot,
-        )
-        .unwrap();
+        {
+            let write_guard = quantized.store.write_guard().unwrap();
+            repr::private::Representation::retire(&quantized, &write_guard, slot).unwrap();
+        }
+
+        for i in 0..epoch::Registry::RECLAIM_DEPTH - 1 {
+            assert_eq!(
+                repr::private::Representation::reclaim(&quantized),
+                Some(0),
+                "failed on attempt {i}",
+            );
+        }
+
+        let write_guard = quantized.store.write_guard().unwrap();
 
         // Insert something that is incompressible.
-        let err =
-            repr::private::Insert::set(&quantized, &[f32::INFINITY, f32::INFINITY], 1000usize)
-                .unwrap_err();
+        let err = repr::private::Insert::set(
+            &quantized,
+            &write_guard,
+            &[f32::INFINITY, f32::INFINITY],
+            1000usize,
+        )
+        .unwrap_err();
         assert_contains!(err.to_string(), "infinity");
 
         // If we insert again, this should succeed.
-        let guard = repr::private::Insert::set(&quantized, &[1.0, 2.0], 1000usize).unwrap();
-        assert_eq!(repr::Guard::id(&guard), slot);
+        let protected =
+            repr::private::Insert::set(&quantized, &write_guard, &[1.0, 2.0], 1000usize).unwrap();
+        assert_eq!(repr::Protected::id(&protected), slot);
     }
 }

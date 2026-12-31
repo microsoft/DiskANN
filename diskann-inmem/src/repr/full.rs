@@ -72,7 +72,7 @@ use crate::{
 /// In release builds, this method truncates `bytes.len()` to a multiple of `size_of::<T>()`.
 ///
 /// Debug builds assert that the length is in fact a multiple.
-fn unaligned_from_bytes<T>(bytes: &[u8]) -> UnalignedSlice<'_, T>
+pub(super) fn unaligned_from_bytes<T>(bytes: &[u8]) -> UnalignedSlice<'_, T>
 where
     T: bytemuck::Pod,
 {
@@ -369,20 +369,27 @@ where
         let store = Store::new(layout, store, (packed, ids))?;
 
         // Initialize start points.
-        for (i, row) in std::iter::zip(start_point_ids, start_points.rows()) {
-            #[expect(
-                clippy::expect_used,
-                reason = "failing this is an internal, unrecoverable bug"
-            )]
-            let mut slot = store
-                .slot(i)
-                .expect("internal store should leave frozen-points available for writing");
-            slot.data()
-                .0
-                .as_mut_slice()
-                .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(row));
+        {
+            #[expect(clippy::expect_used, reason = "stores have at least one guard slot")]
+            let write_guard = store
+                .write_guard()
+                .expect("stores have at least one guard slot");
 
-            slot.freeze();
+            for (i, row) in std::iter::zip(start_point_ids, start_points.rows()) {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "failing this is an internal, unrecoverable bug"
+                )]
+                let mut slot = store
+                    .slot(&write_guard, i)
+                    .expect("internal store should leave frozen-points available for writing");
+                slot.data()
+                    .0
+                    .as_mut_slice()
+                    .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(row));
+
+                slot.freeze();
+            }
         }
 
         Ok(Self {
@@ -463,7 +470,7 @@ repr::internal::macros::representation!(
 );
 
 repr::internal::macros::set_guard!(
-    /// A [`repr::Guard`] for [`Full`].
+    /// A [`repr::Protected`] for [`Full`].
     (Packed, Optional<ids::Untyped>)
 );
 
@@ -492,9 +499,14 @@ impl<'a, T> repr::private::Insert<'a, &'a [T]> for Full<T>
 where
     T: FullPrecision,
 {
-    type Guard = Guard<'a>;
+    type Protected = Protected<'a>;
 
-    fn set<I>(&'a self, v: &'a [T], id: I) -> ANNResult<Guard<'a>>
+    fn set<I>(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        v: &'a [T],
+        id: I,
+    ) -> ANNResult<Protected<'a>>
     where
         I: Send + 'static,
     {
@@ -502,7 +514,7 @@ where
 
         let mut exclusive = self
             .store
-            .acquire()
+            .acquire(guard)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         let data = exclusive.data();
@@ -518,11 +530,15 @@ where
             None => return Err(repr::cannot_use_set_without_ids()),
         }
 
-        let stage_publish = exclusive.stage_publish();
-        Ok(Guard::new(stage_publish))
+        Ok(Protected::new(exclusive.protect()))
     }
 
-    fn set_at(&self, v: &[T], id: u32) -> ANNResult<Guard<'_>> {
+    fn set_at(
+        &'a self,
+        guard: &'a epoch::WriteGuard<'a>,
+        v: &[T],
+        id: u32,
+    ) -> ANNResult<Protected<'a>> {
         if self.has_ids() {
             return Err(repr::cannot_use_set_at_with_ids());
         }
@@ -531,7 +547,7 @@ where
 
         let mut exclusive = self
             .store
-            .slot(id)
+            .slot(guard, id)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         exclusive
@@ -540,8 +556,7 @@ where
             .as_mut_slice()
             .copy_from_slice(bytemuck::must_cast_slice::<T, u8>(v));
 
-        let stage_publish = exclusive.stage_publish();
-        Ok(Guard::new(stage_publish))
+        Ok(Protected::new(exclusive.protect()))
     }
 
     fn prune_accessor(
@@ -1124,12 +1139,15 @@ mod tests {
             }
         }
 
+        let write_guard = repr::private::Representation::write_guard(&full).unwrap();
         for (i, row) in data.rows().enumerate() {
-            let guard = repr::private::Insert::set(&full, row, i).unwrap();
-            let slot = repr::Guard::id(&guard);
+            let protected = repr::private::Insert::set(&full, &write_guard, row, i).unwrap();
+            let slot = repr::Protected::id(&protected);
             reference.insert(LogicalId(i), SlotId(slot), row);
-            repr::Guard::publish(guard);
+            repr::Protected::publish(protected);
         }
+
+        drop(write_guard);
 
         (full, reference)
     }
@@ -1279,17 +1297,20 @@ mod tests {
     /// Test that:
     ///
     /// 1. Slot exhaustion is handled properly.
-    /// 2. Data is not visible until publishing.
-    /// 3. Dropping a [`Guard`] avoids publishing.
+    /// 2. Data is readable while protected.
+    /// 3. Dropping a [`Protected`] retires the slot without publishing.
     /// 4. We can properly reuse slots.
     #[test]
     fn test_guard_and_reuse() {
         let (full, mut reference) = make_test_repr(Metric::L2);
 
-        let err = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize)
-            .unwrap_err()
-            .to_string();
-        assert_contains!(err, "could not allocate a new slot");
+        {
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let err = repr::private::Insert::set(&full, &write_guard, &[-10.0, -10.0], 1000usize)
+                .unwrap_err()
+                .to_string();
+            assert_contains!(err, "could not allocate a new slot");
+        }
 
         let id = LogicalId(2);
         let slot = reference.slot_id_for(id);
@@ -1299,24 +1320,19 @@ mod tests {
         // This reader observes the retirement of `id/slot`. Dropping it should allow the
         // system to progress so we can reuse the slot.
         {
-            let guard = repr::private::Representation::read_guard(&full).unwrap();
-            let reader = full.reader(guard);
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let reader = full.reader(write_guard.read_guard().share());
             assert_eq!(
                 reader.read(slot.value()).unwrap(),
                 bytemuck::bytes_of(&[-1.0f32, 1.0])
             );
 
-            repr::private::Representation::retire(
-                &full,
-                &full.store.write_guard().unwrap(),
-                slot.value(),
-            )
-            .unwrap();
+            repr::private::Representation::retire(&full, &write_guard, slot.value()).unwrap();
             reference.delete(id);
 
             assert!(reader.read(slot.value()).is_none());
 
-            let err = repr::private::Insert::set(&full, &[-2.0, 1.0], 1000usize)
+            let err = repr::private::Insert::set(&full, &write_guard, &[-2.0, 1.0], 1000usize)
                 .unwrap_err()
                 .to_string();
             assert_contains!(err, "could not allocate a new slot");
@@ -1324,35 +1340,62 @@ mod tests {
             // `reader` gets dropped.
         }
 
-        // Values are not readable until published.
+        // Reclaim everything retired so far so the next `set` can reuse `slot`.
+        let reclaim = || {
+            for i in 0..epoch::Registry::RECLAIM_DEPTH {
+                assert!(
+                    repr::private::Representation::reclaim(&full).is_some(),
+                    "failed on cycle {i}",
+                );
+            }
+        };
+
+        reclaim();
+
+        // Values are readable in the `protected` state.
         //
-        // Dropping a `guard` does not publish.
+        // Dropping a `guard` undoes this action.
         {
-            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize).unwrap();
+            let data: &[f32] = &[-10.0, -10.0];
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let protected =
+                repr::private::Insert::set(&full, &write_guard, data, 1000usize).unwrap();
             assert_eq!(
-                repr::Guard::id(&guard),
+                repr::Protected::id(&protected),
                 slot.value(),
                 "expected the same slot to be reused because of the tight capacity"
             );
 
             let read_guard = repr::private::Representation::read_guard(&full).unwrap();
             let reader = full.reader(read_guard);
-            assert!(reader.read(slot.value()).is_none());
+            assert_eq!(
+                reader.read(slot.value()).unwrap(),
+                bytemuck::must_cast_slice::<f32, u8>(data)
+            );
 
-            // Dropping means the slot is reclaimed.
+            drop(protected);
+
+            assert!(
+                reader.read(slot.value()).is_none(),
+                "dropping a `protected` marks the slot as retiring"
+            );
         }
 
+        reclaim();
+
         {
-            let read_guard = repr::private::Representation::read_guard(&full).unwrap();
-            let reader = full.reader(read_guard);
-            let guard = repr::private::Insert::set(&full, &[-10.0, -10.0], 1000usize).unwrap();
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let reader = full.reader(write_guard.read_guard().share());
+            let protected =
+                repr::private::Insert::set(&full, &write_guard, &[-10.0, -10.0], 1000usize)
+                    .unwrap();
             assert_eq!(
-                repr::Guard::id(&guard),
+                repr::Protected::id(&protected),
                 slot.value(),
                 "expected the same slot to be reused because of the tight capacity"
             );
 
-            repr::Guard::publish(guard);
+            repr::Protected::publish(protected);
             assert_eq!(
                 reader.read(slot.value()).unwrap(),
                 bytemuck::bytes_of(&[-10.0f32, -10.0]),
@@ -1364,9 +1407,15 @@ mod tests {
     fn test_set_dim_mismatch() {
         let (full, _) = make_test_repr(Metric::L2);
 
+        let write_guard = repr::private::Representation::write_guard(&full).unwrap();
         for dim in [1, 3] {
-            let err = repr::private::Insert::set(&full, vec![1.0; dim].as_slice(), 1000usize)
-                .unwrap_err();
+            let err = repr::private::Insert::set(
+                &full,
+                &write_guard,
+                vec![1.0; dim].as_slice(),
+                1000usize,
+            )
+            .unwrap_err();
             assert_contains!(
                 err.to_string(),
                 format!("expected slice of length 2 - instead got {dim}"),
@@ -1387,11 +1436,13 @@ mod tests {
         .build(repr::Options { ids: None })
         .unwrap();
 
-        let err = repr::private::Insert::set(&full, &[1.0, 2.0], 0usize).unwrap_err();
+        let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+
+        let err = repr::private::Insert::set(&full, &write_guard, &[1.0, 2.0], 0usize).unwrap_err();
         assert_contains!(err.to_string(), "ID translation is not configured");
 
         // The only slot must have been released - otherwise this fails to allocate.
-        let err = repr::private::Insert::set(&full, &[1.0, 2.0], 0usize).unwrap_err();
+        let err = repr::private::Insert::set(&full, &write_guard, &[1.0, 2.0], 0usize).unwrap_err();
         assert_contains!(err.to_string(), "ID translation is not configured");
     }
 
@@ -1399,7 +1450,9 @@ mod tests {
     fn test_set_at_with_ids() {
         let (full, _) = make_test_repr(Metric::L2);
 
-        let err = repr::private::Insert::set_at(&full, &[1.0, 2.0], 0).unwrap_err();
+        let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+
+        let err = repr::private::Insert::set_at(&full, &write_guard, &[1.0, 2.0], 0).unwrap_err();
         assert_contains!(
             err.to_string(),
             "cannot use `set_at` when ID translation is enabled"
@@ -1563,9 +1616,11 @@ mod tests {
         // We know the internal start IDs begin at 0. This is not a stability guarantee.
         let start_id: u32 = 0;
         let internal_query = {
-            let guard = repr::private::Insert::set(&full, &query, 1usize).unwrap();
-            let id = <_ as repr::Guard>::id(&guard);
-            <_ as repr::Guard>::publish(guard);
+            let write_guard = repr::private::Representation::write_guard(&full).unwrap();
+            let protected =
+                repr::private::Insert::set(&full, &write_guard, &query, 1usize).unwrap();
+            let id = <_ as repr::Protected>::id(&protected);
+            <_ as repr::Protected>::publish(protected);
             id
         };
 

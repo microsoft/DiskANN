@@ -74,22 +74,22 @@ macro_rules! set_guard {
     ($(#[$doc:meta])* $slots:ty) => {
         $(#[$doc])*
         #[derive(Debug)]
-        pub(crate) struct Guard<'a> {
-            slot: $crate::store::StagedPublish<'a, $slots>,
+        pub(crate) struct Protected<'a> {
+            protected: $crate::store::Protected<'a, $slots>,
         }
 
-        impl<'a> Guard<'a> {
-            fn new(slot: $crate::store::StagedPublish<'a, $slots>) -> Self {
-                Self { slot }
+        impl<'a> Protected<'a> {
+            fn new(protected: $crate::store::Protected<'a, $slots>) -> Self {
+                Self { protected }
             }
         }
 
-        impl $crate::repr::Guard for Guard<'_> {
+        impl $crate::repr::Protected for Protected<'_> {
             fn publish(self) {
-                self.slot.publish();
+                self.protected.publish();
             }
             fn id(&self) -> u32 {
-                self.slot.slot()
+                self.protected.slot()
             }
         }
     }

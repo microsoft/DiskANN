@@ -172,7 +172,9 @@ trait Testable: std::fmt::Debug + Sized + Sync {
 
     /// Construct a [`Writer`] into a slot. Returns `None` is an available slot could not
     /// be found.
-    fn writer(&self) -> Option<Self::Writer<'_>>;
+    fn writer<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(Option<Self::Writer<'_>>) -> R;
 
     /// Create the [`ReaderState`]. This will be called once per reader thread.
     fn reader_state<'a>(
@@ -460,7 +462,7 @@ where
 
         while !self.should_stop() {
             ops.add(1);
-            match self.store.writer() {
+            let success = self.store.writer(|writer| match writer {
                 Some(writer) => {
                     let stamp = self.stamp.fetch_add(1, Relaxed);
                     writer.write(stamp);
@@ -468,11 +470,16 @@ where
                     let live = self.live.fetch_add(1, Relaxed) + 1;
                     peak_live.max(live);
                     acquires_ok.add(1);
+                    true
                 }
                 None => {
                     acquires_fail.add(1);
-                    std::thread::yield_now();
+                    false
                 }
+            });
+
+            if !success {
+                std::thread::yield_now();
             }
         }
     }

@@ -135,7 +135,7 @@
 //! * The nature of index operation configuration (e.g. [`diskann::graph::Config`]) is in
 //!   flux, including how it is used to build an [`Index`].
 
-use std::num::NonZeroUsize;
+use std::{mem::ManuallyDrop, num::NonZeroUsize};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use diskann::{
@@ -170,6 +170,9 @@ pub mod buildonly;
 
 #[cfg(feature = "diskann-builtins")]
 mod builtins;
+
+#[cfg(test)]
+mod test;
 
 ///////////
 // Index //
@@ -303,12 +306,15 @@ where
         self.representation.id_limit()
     }
 
-    fn temp_delete(&self, guard: &epoch::WriteGuard<'_>, id: &M) -> ANNResult<u32> {
+    fn delete(&self, guard: &epoch::WriteGuard<'_>, id: &M) -> ANNResult<u32> {
         // This guarantees that we have a valid mapping, but defers the actual deletion until
         // we know it's also safe to retire the internal slot.
         //
         // This ensures both either succeed or are aborted.
         let entry = match self.to_internal.entry(id.clone()) {
+            Entry::Occupied(occupied) if *occupied.get() == IdLimit::SENTINEL.value() => {
+                return Err(ANNError::message("ID is busy"));
+            }
             Entry::Occupied(occupied) => occupied,
             Entry::Vacant(_) => return Err(ANNError::message("id already deleted")),
         };
@@ -331,6 +337,8 @@ where
 
     /// This is meant as a test of the built-in implementation in `diskann` in a non-trivial
     /// context. It should not be used outside of that context.
+    ///
+    /// This is *not* a production interface.
     #[doc(hidden)]
     #[cfg(feature = "diskann-builtins")]
     pub fn batch_insert_builtin<'a, T>(
@@ -349,17 +357,22 @@ where
             // Acquire a write guard and hold onto it for the duration of the batch insert.
             let write = self.write()?;
 
-            // FIXME: allow all IDs to be rolled-back.
-            // FIXME: assert lengths are the same.
-            let ids: Vec<u32> = std::iter::zip(data.rows(), ids.iter())
+            let data = std::sync::Arc::new(data);
+            let inserts: Vec<_> = std::iter::zip(data.rows(), ids.iter())
                 .map(|(v, id)| write.set(v, id.clone()))
                 .collect::<ANNResult<_>>()?;
 
-            let batch_insert = builtins::BatchInsert::new(self.clone(), data, &ids)?;
+            let ids: Vec<_> = inserts.iter().map(|i| i.slot()).collect();
+
+            let batch_insert = builtins::BatchInsert::new(self.clone(), data.clone(), &ids)?;
             diskann::graph::algorithms::batch::insert::standard(handle, &self.graph, ids, || {
                 batch_insert.clone()
             })
-            .await
+            .await?;
+
+            inserts.into_iter().for_each(|insert| insert.publish());
+
+            Ok(())
         })
     }
 }
@@ -626,41 +639,63 @@ impl<'a, R, M> Write<'a, R, M>
 where
     M: Id,
 {
-    // FIXME: Add a proper roll-back guard.
-    //
-    // Also, pre-check external to internal ID translation before attempting to acquire a
-    // slot and reserve said translation within the DashMap without blocking.
-    //
-    // This goes hand-in-hand with proper roll-back.
-    fn set<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<u32>
+    /// Establish an external-to-internal ID mapping for `id`, write `vector` into the
+    /// representation, and return an [`Insert`] capable of (partially) rolling back.
+    ///
+    /// Returns an error if:
+    ///
+    /// * `id` already exists in the index.
+    /// * [`repr::private::Insert::set`] returns an error.
+    ///
+    /// If an error is returned, no mapping is established.
+    ///
+    /// The interior of this function and the returned [`Insert`] protect `id` against a
+    /// concurrent insert and [`Index::delete`].
+    ///
+    /// If [`Insert`] is dropped without calling [`Insert::publish`], the external-to-internal
+    /// ID will be rolled back and the internal slot retired.
+    ///
+    /// Finally, `id` will not be returned from search until [`Insert::publish`].
+    fn set<'q, T>(&'q self, vector: T, id: M) -> ANNResult<Insert<'q, R::Protected, M>>
     where
-        R: repr::Insert,
-        'a: 'q,
+        R: repr::private::Insert<'q, T>,
     {
-        // TODO: Proper cleanup via `Guard` or some other mechanism on the event of
-        // insert failure after `set_element` returns.
+        // Determine whether or not this external ID already exists.
         //
-        // The internal `Guard` is sufficient for local rollback, but not after
-        // `set_element` returns.
-        let guard = repr::private::Insert::set(&self.index.representation, vector, id.clone())?;
-        let internal = <_ as repr::Guard>::id(&guard);
+        // If it does, we want to reserve it in the translation layer. We do this by writing
+        // the sentinal `IdLimit` value.
+        //
+        // We do not want to hold onto the `DashMap` entry because that will keep the bucket
+        // locked during slot acquisition, compression, and all other steps.
+        //
+        // This also protects the external to internal mapping during `set`.
+        //
+        // If `set` fails, this will roll back the ID mapping.
+        let reserved = Reserved::new(&self.index.to_internal, id.clone())?;
+
+        let protected = repr::private::Insert::set(
+            &self.index.representation,
+            &self.guard,
+            vector,
+            id.clone(),
+        )?;
 
         // Set external to internal mapping.
-        match self.index.to_internal.entry(id) {
-            Entry::Occupied(_) => return Err(ANNError::message("external ID already exists")),
-            Entry::Vacant(vacant) => vacant.insert(internal),
-        };
+        reserved.update(<_ as repr::Protected>::id(&protected));
 
-        // Now that insert has succeeded - publish the slot. This method cannot fail, so
-        // we do not need to worry about potentially unwinding the ID mapping.
-        <_ as repr::Guard>::publish(guard);
+        // Protect for the duration of insert.
+        let insert = Insert {
+            protected,
+            reserved,
+        };
 
         // This is a rather expensive update.
         //
         // However, counters are only active with the `integration-test` feature, which
         // is not expected to be enabled for general use.
         self.index.local_counters().set_vector(1);
-        Ok(internal)
+
+        Ok(insert)
     }
 
     /// Insert `vector` into the index and associate it with `id`.
@@ -671,20 +706,24 @@ where
     ///
     /// Currently, there is no protection against concurrent deletion and reinsertion for
     /// the same `id`. This will be addressed in the near future.
-    pub fn insert<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<()>
+    pub fn insert<'q>(&'q self, vector: R::Vector<'q>, id: M) -> ANNResult<()>
     where
         R: repr::Insert,
-        'a: 'q,
     {
         // TODO: It would be great to fuse setting with creation of the search accessor.
         //
         // For some quantization schemes, it could avoid compressing the vector twice.
-        let internal = self.set(vector, id)?;
+        let insert = self.set(vector, id)?;
         let mut access = self.insert_access(vector)?;
-        let fut =
-            diskann::graph::algorithms::insert::insert(&mut access, &self.index.graph, internal);
+        let fut = diskann::graph::algorithms::insert::insert(
+            &mut access,
+            &self.index.graph,
+            insert.slot(),
+        );
 
-        poll_synchronous(fut)
+        poll_synchronous(fut)?;
+        insert.publish();
+        Ok(())
     }
 
     /// Delete the `id` from the index and fix-up the graph around it.
@@ -702,13 +741,11 @@ where
     where
         R: repr::Insert,
     {
-        // FIXME: Actually think this through.
         use diskann::graph::algorithms::inplace_delete;
 
         const THREE: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
-        let id = self.index.temp_delete(&self.guard, id)?;
-
+        let id = self.index.delete(&self.guard, id)?;
         let mut access = algorithms::InplaceDelete::new(self.prune_accessor());
         let mut workspace = inplace_delete::Workspace::new();
         let kind = inplace_delete::TwoHopAndOneHop {
@@ -716,7 +753,6 @@ where
         };
 
         let fut = workspace.two_hop_and_one_hop(&mut access, &kind, &self.index.graph, id);
-
         poll_synchronous(fut)
     }
 
@@ -728,17 +764,14 @@ where
         R: repr::Insert,
         'a: 'q,
     {
-        let insert = algorithms::Insert::new(
-            repr::private::Insert::insert_search_accessor(
-                &self.index.representation,
-                vector,
-                &self.guard,
-                self.index.local_counters(),
-            )?,
-            self.prune_accessor(),
-        );
+        let (search, prune) = repr::private::Insert::insert_accessors(
+            &self.index.representation,
+            vector,
+            &self.guard,
+            self.index.local_counters(),
+        )?;
 
-        Ok(insert)
+        Ok(algorithms::Insert::new(search, prune))
     }
 
     /// Construct an [`accessors::Prune`].
@@ -751,6 +784,129 @@ where
             &self.guard,
             self.index.local_counters(),
         )
+    }
+}
+
+//----------//
+// Reserved //
+//----------//
+
+/// A reserved external ID in a [`DashMap`].
+///
+/// When dropped without calling [`Self::dismiss`], the ID mapping is undone.
+struct Reserved<'a, M>
+where
+    M: Id,
+{
+    ids: &'a DashMap<M, u32>,
+    id: ManuallyDrop<M>,
+}
+
+impl<'a, M> Reserved<'a, M>
+where
+    M: Id,
+{
+    /// Create a new [`Reserved`] for `id`.
+    ///
+    /// This is successful if `id` is not already present in `ids` and when successful,
+    /// reserves `id` by temporarily assigning [`IdLimit::SENTINEL`] as the internal ID.
+    ///
+    /// Returns an error if `id` is already present in `ids`.
+    ///
+    /// FIXME: Return and propagate a concretely typed error.
+    #[track_caller]
+    fn new(ids: &'a DashMap<M, u32>, id: M) -> ANNResult<Self> {
+        match ids.entry(id.clone()) {
+            Entry::Occupied(_) => Err(ANNError::message("external ID already exists")),
+            Entry::Vacant(vacant) => {
+                vacant.insert(IdLimit::SENTINEL.value());
+                Ok(Self {
+                    ids,
+                    id: ManuallyDrop::new(id),
+                })
+            }
+        }
+    }
+
+    /// Update the mapped internal ID to `internal`.
+    ///
+    /// This should only be called once, but is not enforced in the type system.
+    #[expect(
+        clippy::panic,
+        reason = "code in this module must respect ID reservation"
+    )]
+    fn update(&self, internal: u32) {
+        match self.ids.get_mut(&self.id) {
+            Some(mut ref_mut) => *ref_mut.value_mut() = internal,
+            None => panic!("sentinel ID value was not respected"),
+        }
+    }
+
+    /// Dismiss the guard, effectively committing the existing internal ID.
+    fn dismiss(self) {
+        // Suppress our `Drop` (which would undo the mapping) but still drop `id`.
+        let mut me = ManuallyDrop::new(self);
+
+        // Drop the ID to prevent a memory leak.
+        if std::mem::needs_drop::<M>() {
+            // SAFETY: We've taken ownership of `self`.
+            unsafe { ManuallyDrop::drop(&mut me.id) }
+        }
+    }
+}
+
+impl<M> Drop for Reserved<'_, M>
+where
+    M: Id,
+{
+    fn drop(&mut self) {
+        self.ids.remove(&self.id);
+
+        // SAFETY: We're in `Drop`.
+        unsafe { ManuallyDrop::drop(&mut self.id) };
+    }
+}
+
+//--------//
+// Insert //
+//--------//
+
+/// This struct protects an insert operation with rollback capabilities.
+///
+/// When dropped outside of [`Self::publish`], the following actions will be taken:
+///
+/// * The [`repr::Protected`]'s `Drop` will fire, retiring the slot.
+/// * The external to internal ID mapping established for this operation will be undone.
+#[must_use = "insert must be finished"]
+struct Insert<'a, T, M>
+where
+    T: repr::Protected,
+    M: Id,
+{
+    protected: T,
+    reserved: Reserved<'a, M>,
+}
+
+impl<'a, T, M> Insert<'a, T, M>
+where
+    T: repr::Protected,
+    M: Id,
+{
+    /// Return the ID of the internal slot associated with this insert.
+    fn slot(&self) -> u32 {
+        self.protected.id()
+    }
+
+    /// Consume `self`, call [`repr::Protected::publish`], and commit the external to internal
+    /// ID translation.
+    fn publish(self) {
+        let Self {
+            protected,
+            reserved,
+        } = self;
+
+        protected.publish();
+        reserved.dismiss();
     }
 }
 
@@ -941,10 +1097,22 @@ mod tests {
             index
                 .write()
                 .unwrap()
-                .insert(&[10.0, 10.0], ArcId::new(1))
+                .insert(&[10.0, 10.0], ArcId::new(10001))
                 .unwrap_err()
                 .to_string(),
             "could not allocate a new slot",
+        );
+
+        // When attempting to insert an ID that already exists, that error should take precedence.
+        // This tests that we perform an ID check before attempting to acquire an internal slot.
+        assert_contains!(
+            index
+                .write()
+                .unwrap()
+                .insert(&[10.0, 10.0], ArcId::new(1))
+                .unwrap_err()
+                .to_string(),
+            "external ID already exists",
         );
 
         assert!(index.try_reclaim().is_none());

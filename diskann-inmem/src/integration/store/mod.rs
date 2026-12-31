@@ -41,10 +41,19 @@ macro_rules! boilerplate {
                 self.store.try_drain()
             }
 
-            /// Acquire a slot, returning a [`Writer`]. Returns `None` if no slot is
-            /// available for writing.
-            pub fn acquire(&self) -> Option<$writer<'_>> {
-                self.store.acquire().map($writer::new)
+            /// Acquire a slot under a fresh write guard and pass the resulting [`Writer`]
+            /// to `f`, returning `f`'s result.
+            ///
+            /// `f` receives `None` if no slot is available or no write guard could be
+            /// obtained.
+            pub fn acquire<F, R>(&self, f: F) -> R
+            where
+                F: FnOnce(Option<$writer>) -> R,
+            {
+                match self.store.write_guard() {
+                    Ok(g) => f(self.store.acquire(&g).map($writer::new)),
+                    Err($crate::epoch::Unavailable) => f(None),
+                }
             }
 
             /// Attempt to retire slot `i`. Returns `true` only if the slot was successfully
@@ -95,7 +104,7 @@ macro_rules! boilerplate {
 
             /// Publish the slot - making it accessible to readers.
             pub fn publish(self) {
-                self.slot.stage_publish().publish();
+                self.slot.protect().publish();
             }
         }
     };

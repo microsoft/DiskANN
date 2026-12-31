@@ -116,8 +116,11 @@ impl super::Testable for packed::Store {
     type Writer<'a> = packed::Writer<'a>;
     type ReaderState<'a> = ReaderState<'a>;
 
-    fn writer(&self) -> Option<Self::Writer<'_>> {
-        <packed::Store>::acquire(self)
+    fn writer<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(Option<Self::Writer<'_>>) -> R,
+    {
+        <packed::Store>::acquire(self, f)
     }
 
     fn reader_state<'a>(

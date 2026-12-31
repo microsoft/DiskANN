@@ -103,10 +103,11 @@ mod tests {
         .unwrap();
 
         // Insert in reverse order to decouple logical ids from slot ids.
+        let write_guard = store.write_guard().unwrap();
         for i in (0..10).rev() {
             let v = i as f32;
 
-            let mut exclusive = store.acquire().unwrap();
+            let mut exclusive = store.acquire(&write_guard).unwrap();
 
             map.insert(
                 LogicalId(i),
@@ -119,15 +120,13 @@ mod tests {
                 .as_mut_slice()
                 .copy_from_slice(bytemuck::bytes_of(&v));
 
-            exclusive.stage_publish().publish();
+            exclusive.protect().publish();
         }
 
         // If we rerank - IDs should come out in reverse order.
         let counters = Counters::new();
         let mut reranker = Reranker::new(
-            store
-                .with_read_guard(|simple, guard| simple.reader(guard))
-                .unwrap(),
+            store.slots().reader(write_guard.read_guard().share()),
             repr::test::TestQueryDistance::new(&[-1.0]),
             counters.local(),
         );

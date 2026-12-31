@@ -314,20 +314,23 @@ mod tests {
             };
 
             // Insert
-            for i in (0..=5).rev() {
-                let v = (i as f32) - 2.5;
+            {
+                let write_guard = store.write_guard().unwrap();
+                for i in (0..=5).rev() {
+                    let v = (i as f32) - 2.5;
 
-                let mut exclusive = store.acquire().unwrap();
+                    let mut exclusive = store.acquire(&write_guard).unwrap();
 
-                map.insert(
-                    LogicalId(i),
-                    SlotId(exclusive.slot()),
-                    std::slice::from_ref(&v),
-                );
+                    map.insert(
+                        LogicalId(i),
+                        SlotId(exclusive.slot()),
+                        std::slice::from_ref(&v),
+                    );
 
-                reranker.store(std::slice::from_ref(&v), exclusive.data());
+                    reranker.store(std::slice::from_ref(&v), exclusive.data());
 
-                exclusive.stage_publish().publish();
+                    exclusive.protect().publish();
+                }
             }
 
             // Delete

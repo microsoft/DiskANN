@@ -314,23 +314,28 @@ mod tests {
 
         let mut reference = Reference::new(dim);
         let mut data = vec![0.0; dim];
+        let write_guard = store.write_guard().unwrap();
         for (i, &slot) in (0..fill_to).rev().zip(published_slots) {
             data.fill(i as f32);
-            let mut exclusive = store.slot(u32::try_from(slot).unwrap()).unwrap();
+            let mut exclusive = store
+                .slot(&write_guard, u32::try_from(slot).unwrap())
+                .unwrap();
             exclusive
                 .data()
                 .as_mut_slice()
                 .copy_from_slice(bytemuck::must_cast_slice(&data));
 
-            let stage_publish = exclusive.stage_publish();
-            let slot = stage_publish.slot();
+            let protected = exclusive.protect();
+            let slot = protected.slot();
             reference.insert(LogicalId(i), SlotId(slot), &data);
-            stage_publish.publish();
+            protected.publish();
         }
 
         for (i, &slot) in frozen_slots.iter().enumerate() {
             data.fill(-(i as f32));
-            let mut exclusive = store.slot(u32::try_from(slot).unwrap()).unwrap();
+            let mut exclusive = store
+                .slot(&write_guard, u32::try_from(slot).unwrap())
+                .unwrap();
             exclusive
                 .data()
                 .as_mut_slice()
@@ -346,6 +351,8 @@ mod tests {
                 .iter()
                 .all(|(_, slot, _)| id_limit.is_in_bounds(slot.value()))
         );
+
+        drop(write_guard);
 
         (store, reference)
     }
@@ -447,17 +454,19 @@ mod tests {
         //
         for tag_lookahead in lookaheads {
             for data_lookahead in lookaheads {
+                let write_guard = store.write_guard().unwrap();
+
                 // Retired
-                let g0 = store.acquire().unwrap();
-                let g1 = store.acquire().unwrap();
+                let g0 = store.acquire(&write_guard).unwrap();
+                let g1 = store.acquire(&write_guard).unwrap();
 
                 // Abort
-                let g2 = store.acquire().unwrap();
-                let g3 = store.acquire().unwrap().stage_publish();
+                let g2 = store.acquire(&write_guard).unwrap();
+                let g3 = store.acquire(&write_guard).unwrap().protect();
 
                 // Held
-                let g4 = store.acquire().unwrap();
-                let g5 = store.acquire().unwrap().stage_publish();
+                let g4 = store.acquire(&write_guard).unwrap();
+                let g5 = store.acquire(&write_guard).unwrap();
 
                 let ids = test_ids(
                     &reference,
@@ -475,12 +484,9 @@ mod tests {
                 );
 
                 // Do the submit + retire loop.
-                {
-                    let guard = store.write_guard().unwrap();
-                    for g in [g0, g1] {
-                        let id = g.stage_publish().publish();
-                        store.retire(&guard, id.into_usize()).unwrap();
-                    }
+                for g in [g0, g1] {
+                    let id = g.protect().publish();
+                    store.retire(&write_guard, id.into_usize()).unwrap();
                 }
 
                 // Abort
@@ -572,10 +578,11 @@ mod tests {
         //
         // 2. We publish two new points and immediately retire them.
         //    This tests that we correctly make these points unreadable.
-        let g0 = store.acquire().unwrap();
-        let g1 = store.acquire().unwrap();
-        let g2 = store.acquire().unwrap();
-        let g3 = store.acquire().unwrap().stage_publish();
+        let write_guard = store.write_guard().unwrap();
+        let g0 = store.acquire(&write_guard).unwrap();
+        let g1 = store.acquire(&write_guard).unwrap();
+        let g2 = store.acquire(&write_guard).unwrap();
+        let g3 = store.acquire(&write_guard).unwrap();
 
         let mut candidates = test_ids(
             &reference,
@@ -587,18 +594,13 @@ mod tests {
         candidates.extend((id_limit.value()..=(id_limit.value() + 5)).map(SlotId));
         candidates.shuffle(&mut rng);
 
-        {
-            let guard = store.write_guard().unwrap();
-            for g in [g0, g1] {
-                let id = g.stage_publish().publish();
-                store.retire(&guard, id.into_usize()).unwrap();
-            }
+        for g in [g0, g1] {
+            let id = g.protect().publish();
+            store.retire(&write_guard, id.into_usize()).unwrap();
         }
 
         let mut prune = Prune::new(
-            store
-                .with_read_guard(|packed, guard| packed.reader(guard))
-                .unwrap(),
+            store.slots().reader(write_guard.read_guard().share()),
             TestDistance,
         );
 

@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Sequencer(Arc<SequencerInner>);
 
+#[derive(Debug)]
 struct SequencerInner {
     state: Mutex<State>,
     condvar: Condvar,

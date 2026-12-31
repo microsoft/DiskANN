@@ -52,6 +52,7 @@ use thiserror::Error;
 use crate::{
     counters::LocalCounters,
     epoch,
+    index::accessors,
     num::{Capacity, IdLimit, MaxDegree},
     store,
 };
@@ -76,6 +77,10 @@ pub mod quantized;
 #[cfg(feature = "quantization")]
 #[cfg_attr(docsrs, doc(cfg(feature = "quantization")))]
 pub use quantized::Quantized;
+
+// A `Representation` dedicated to ruining our day.
+#[cfg(test)]
+pub(crate) mod spectre;
 
 #[cfg(test)]
 mod test;
@@ -120,7 +125,7 @@ pub trait Representation: private::Representation {}
 #[expect(private_bounds)]
 pub trait Search: Representation + for<'a> private::Search<'a, Self::Query<'a>> {
     /// The type of the query.
-    type Query<'a>: Send + Sync + Copy; // FIXME: Remove unnecessary bounds
+    type Query<'a>: Copy; // FIXME: Remove unnecessary bounds
 }
 
 /// An insert-specific specialization of [`Search`].
@@ -129,23 +134,27 @@ pub trait Search: Representation + for<'a> private::Search<'a, Self::Query<'a>> 
 /// to [`diskann`] to fully resolve.
 #[expect(private_bounds)]
 pub trait Insert: Search + for<'a> private::Insert<'a, Self::Vector<'a>> {
-    type Vector<'a>: Send + Sync + Copy; // FIXME: Remove unnecessaryBounds
+    type Vector<'a>: Copy; // FIXME: Remove unnecessaryBounds
 }
 
 //----------------//
 // Private Traits //
 //----------------//
 
-/// An insert guard providing deferred commitment of pending writes.
+/// A written slot awaiting publication, returned by [`private::Insert::set`] and
+/// [`private::Insert::set_at`].
 ///
-/// Guards provide several services:
+/// While protected, the slot's data is readable (so graph construction can compute distances
+/// to it) but it is not yet visible through external ID translation, and it cannot be
+/// retired by anyone else.
 ///
-/// * [`Guard::id`] returns the associated internal ID.
-/// * [`Guard::publish`] commits the change, making the data at the slot publicly visible.
+/// * [`Protected::id`] returns the associated internal ID.
+/// * [`Protected::publish`] finishes publication, making the slot fully visible.
 ///
-/// Dropping a guard without calling [`Guard::publish`] indicates a failed insert and
-/// implementations should abort the write and leave the data unpublished.
-pub(crate) trait Guard {
+/// Dropping without calling [`Protected::publish`] indicates a failed insert and must retire
+/// the slot.
+#[must_use]
+pub(crate) trait Protected {
     fn id(&self) -> u32;
     fn publish(self);
 }
@@ -223,7 +232,7 @@ pub(crate) mod private {
     }
 
     pub(crate) trait Search<'a, T>: 'static {
-        /// Construct a [`crate::index::accessors::Search`] for the query.
+        /// Construct a [`accessors::Search`] for the query.
         ///
         /// # Panics
         ///
@@ -233,11 +242,11 @@ pub(crate) mod private {
             query: T,
             guard: epoch::ReadGuard<'a>,
             counters: LocalCounters<'a>,
-        ) -> ANNResult<crate::index::accessors::Search<'a>>;
+        ) -> ANNResult<accessors::Search<'a>>;
     }
 
     pub(crate) trait Insert<'a, T>: Search<'a, T> {
-        type Guard: Guard;
+        type Protected: Protected + Send;
 
         /// Attempt to write the data in `element` and `id` into the [`Representation`].
         ///
@@ -245,11 +254,20 @@ pub(crate) mod private {
         /// translation is disabled in `self`, this function must fail since there will be
         /// no way to retrieve the stored data.
         ///
-        /// Returns [`Self::Guard`] to retrieve the allocated internal ID for `element` and to
-        /// defer commitment of the write until external code is ready.
+        /// Returns [`Self::Protected`] to retrieve the allocated internal ID for `element`
+        /// and to defer publication until external code is ready.
         ///
-        /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
-        fn set<I>(&'a self, element: T, id: I) -> ANNResult<Self::Guard>
+        /// Dropping an unpublished [`Self::Protected`] must retire the slot.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `guard` did not come from `self`.
+        fn set<I>(
+            &'a self,
+            guard: &'a epoch::WriteGuard<'a>,
+            element: T,
+            id: I,
+        ) -> ANNResult<Self::Protected>
         where
             I: Send + 'static;
 
@@ -258,19 +276,32 @@ pub(crate) mod private {
         ///
         /// This function may only be used when ID translation is disabled.
         ///
-        /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
-        fn set_at(&'a self, element: T, slot: u32) -> ANNResult<Self::Guard>;
+        /// Dropping an unpublished [`Self::Protected`] must retire the slot.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `guard` did not come from `self`.
+        fn set_at(
+            &'a self,
+            guard: &'a epoch::WriteGuard<'a>,
+            element: T,
+            slot: u32,
+        ) -> ANNResult<Self::Protected>;
 
         /// # Panics
         ///
         /// Panics if `WriteGuard` did not come from `self`.
-        fn insert_search_accessor(
+        fn insert_accessors(
             &'a self,
             query: T,
             guard: &epoch::WriteGuard<'a>,
             counters: LocalCounters<'a>,
-        ) -> ANNResult<crate::index::accessors::Search<'a>> {
-            self.search_accessor(query, guard.read_guard().share(), counters)
+        ) -> ANNResult<(accessors::Search<'a>, accessors::Prune<'a>)> {
+            let search =
+                self.search_accessor(query, guard.read_guard().share(), counters.fork())?;
+            let prune = self.prune_accessor(guard, counters);
+
+            Ok((search, prune))
         }
 
         /// # Panics
@@ -280,13 +311,9 @@ pub(crate) mod private {
             &'a self,
             guard: &epoch::WriteGuard<'a>,
             counters: LocalCounters<'a>,
-        ) -> crate::index::accessors::Prune<'a>;
+        ) -> accessors::Prune<'a>;
     }
 }
-
-//-----------------//
-// Internal Traits //
-//-----------------//
 
 /// Trait-object-based implementation of
 /// [`diskann::graph::glue::SearchAccessor::expand_beam`].

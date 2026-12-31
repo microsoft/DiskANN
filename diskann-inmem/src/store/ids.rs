@@ -118,7 +118,7 @@ impl<I> Drop for Inner<I> {
             for (i, slot) in self.ids.iter_mut().enumerate() {
                 if let Some(tag) = self.tags.get_acquire(i) {
                     match Exhaustive::new(tag) {
-                        Exhaustive::Published | Exhaustive::Retiring => {
+                        Exhaustive::Published | Exhaustive::Retiring | Exhaustive::Protected => {
                             let init = slot.get_mut();
 
                             // SAFETY: Following the `Slots` protocol, any slot tagged as
@@ -127,6 +127,10 @@ impl<I> Drop for Inner<I> {
                             // Slots tagged as `retiring` are likewise valid. Since we are
                             // in `drop`, these slots will not be drained for full reclamation
                             // so it's our responsibility to drop them.
+                            //
+                            // Finally, slots tagged as `protected` should not occur, but if
+                            // they do, they have been fully written and thus need to be
+                            // dropped.
                             unsafe { init.assume_init_drop() };
                         }
                         Exhaustive::Frozen
@@ -593,7 +597,6 @@ mod tests {
     };
 
     use diskann::utils::IntoUsize;
-    use diskann_utils::assert_contains;
     use hashbrown::{HashMap, HashSet};
 
     use crate::{
@@ -625,10 +628,10 @@ mod tests {
         // Trying to publish without writing an ID should panic but leave everything in
         // a valid state.
         let err = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let exclusive = store.slot(0).unwrap();
+            let exclusive = store.slot(&guard, 0).unwrap();
 
             // Panics!
-            let _ = exclusive.stage_publish();
+            let _ = exclusive.protect();
         }))
         .unwrap_err();
 
@@ -637,7 +640,7 @@ mod tests {
         // Try to reuse the slot. In this case, trying to freeze a point with a written ID
         // should panic and still leave us in a valid state.
         let err = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut exclusive = store.slot(0).unwrap();
+            let mut exclusive = store.slot(&guard, 0).unwrap();
             exclusive.data().write(Box::new(42usize)).unwrap();
 
             // Panics!
@@ -653,19 +656,19 @@ mod tests {
         // Now we set the store with a frozen point, a published point, a retired point,
         // and an owned point. Make sure the `Reader` agrees and importantly, `Drop` will
         // clean up retired points.
-        store.slot(0).unwrap().freeze();
+        store.slot(&guard, 0).unwrap().freeze();
 
-        let mut e = store.slot(1).unwrap();
+        let mut e = store.slot(&guard, 1).unwrap();
         e.data().write(Box::new(1usize)).unwrap();
-        e.stage_publish().publish();
+        e.protect().publish();
 
-        let mut e = store.slot(2).unwrap();
+        let mut e = store.slot(&guard, 2).unwrap();
         e.data().write(Box::new(2usize)).unwrap();
-        e.stage_publish().publish();
+        e.protect().publish();
 
         store.retire(&guard, 2).unwrap();
 
-        let _held = store.slot(3);
+        let _held = store.slot(&guard, 3);
 
         assert!(store.slots().typed::<String>().is_none());
 
@@ -683,6 +686,59 @@ mod tests {
         drop(reader);
         drop(store);
         drop(ids);
+    }
+
+    // External IDs must only be visible once a slot is fully published. A `PROTECTED`
+    // slot's data is readable, but its ID must not be. Dropping the `Protected` must retire
+    // the slot and eventually drop its ID.
+    #[test]
+    fn protected_ids_are_not_readable() {
+        let store = create_store::<Arc<usize>>(IdLimit::new(2));
+        let ids = store.slots().typed::<Arc<usize>>().unwrap();
+
+        let published = Arc::new(0usize);
+        let dropped = Arc::new(1usize);
+
+        {
+            let guard = store.write_guard().unwrap();
+            let reader = ids.reader(guard.read_guard().share());
+
+            // Protect then publish.
+            let mut e = store.slot(&guard, 0).unwrap();
+            e.data().write(published.clone()).unwrap();
+            let protected = e.protect();
+
+            assert_eq!(store.tag_for(0), tag::Tag::PROTECTED);
+            assert!(
+                reader.read(0).is_none(),
+                "protected IDs must not be readable"
+            );
+
+            protected.publish();
+            assert_eq!(**reader.read(0).unwrap(), 0);
+
+            // Protect then drop.
+            let mut e = store.slot(&guard, 1).unwrap();
+            e.data().write(dropped.clone()).unwrap();
+            drop(e.protect());
+
+            assert_eq!(store.tag_for(1), tag::Tag::RETIRING);
+            assert!(reader.read(1).is_none());
+        }
+
+        assert_eq!(
+            Arc::strong_count(&dropped),
+            2,
+            "retired IDs live until reclaimed"
+        );
+        assert_eq!(store.drain_all(), 1);
+        assert_eq!(store.tag_for(1), tag::Tag::AVAILABLE);
+        assert_eq!(Arc::strong_count(&dropped), 1, "reclamation drops the ID");
+        assert_eq!(Arc::strong_count(&published), 2);
+
+        drop(store);
+        drop(ids);
+        assert_eq!(Arc::strong_count(&published), 1);
     }
 
     // A pathological struct that panics on drop.
@@ -724,16 +780,16 @@ mod tests {
         let armed = Arc::new(AtomicBool::new(true));
         let store = create_store::<PanicOnDrop>(IdLimit::new(10));
 
-        for i in 0..4 {
-            let mut slot = store.slot(i).unwrap();
-            slot.data()
-                .write(PanicOnDrop::new(armed.clone(), i))
-                .unwrap();
-            slot.stage_publish().publish();
-        }
-
         {
             let guard = store.write_guard().unwrap();
+            for i in 0..4 {
+                let mut slot = store.slot(&guard, i).unwrap();
+                slot.data()
+                    .write(PanicOnDrop::new(armed.clone(), i))
+                    .unwrap();
+                slot.protect().publish();
+            }
+
             store.retire(&guard, 0).unwrap();
             store.retire(&guard, 1).unwrap();
         }
@@ -779,14 +835,10 @@ mod tests {
         let dbg = format!("{:?}", inner);
         assert_eq!(dbg, "ids::Inner { .. }",);
 
-        let mut exclusive = store.slot(0).unwrap();
+        let guard = store.write_guard().unwrap();
+        let mut exclusive = store.slot(&guard, 0).unwrap();
         let dbg = format!("{:?}", exclusive.data());
         assert_eq!(dbg, "Exclusive { written: false, .. }");
-
-        exclusive.data().write(Box::new(10usize)).unwrap();
-        let staged = exclusive.stage_publish();
-        let dbg = format!("{:?}", staged);
-        assert_contains!(dbg, "Staged { .. }");
     }
 
     // This test uses a combination of readers, writers, and retirers in a loop with
@@ -805,7 +857,8 @@ mod tests {
 
         // Verify our default state.
         {
-            let reader = ids.reader(store.read_guard().unwrap());
+            let guard = store.write_guard().unwrap();
+            let reader = ids.reader(guard.read_guard().share());
             for i in range {
                 assert!(reader.read(i).is_none());
             }
@@ -818,7 +871,7 @@ mod tests {
             // freeze some IDs.
             let mut frozen = Vec::new();
             for _ in 0..3 {
-                let exclusive = store.acquire().unwrap();
+                let exclusive = store.acquire(&guard).unwrap();
                 frozen.push(exclusive.slot());
                 exclusive.freeze();
             }
@@ -889,7 +942,8 @@ mod tests {
                 let mut state = State::Succeed;
 
                 while !done.load(Ordering::Relaxed) {
-                    if let Some(mut data) = store.acquire() {
+                    let write_guard = store.write_guard().unwrap();
+                    if let Some(mut data) = store.acquire(&write_guard) {
                         match state {
                             State::Succeed => {
                                 // Providing the incorrect type should fail non-catastrophically.
@@ -911,7 +965,7 @@ mod tests {
                                 );
 
                                 count += 1;
-                                data.stage_publish().publish();
+                                data.protect().publish();
                                 writes.fetch_add(1, Ordering::Relaxed);
                                 state = State::Fail0;
                             }
@@ -928,7 +982,7 @@ mod tests {
                             State::Fail2 => {
                                 // Stage the publish but don't commit.
                                 data.data().write(Box::new(count)).unwrap();
-                                let _staged = data.stage_publish();
+                                let _protected = data.protect();
                                 state = State::Succeed;
                             }
                         }
@@ -998,6 +1052,9 @@ mod tests {
                         retired += 1;
                     }
                     tag::Exhaustive::Owned => panic!("no tag should be left in the Owned state"),
+                    tag::Exhaustive::Protected => {
+                        panic!("even during failure, a slot should not be left as \"protected\"")
+                    }
                     tag::Exhaustive::Invalid(code) => panic!("invalid tag: {}", code),
                 }
             }
@@ -1011,13 +1068,14 @@ mod tests {
         assert_eq!(reclaimed, retired);
 
         // Make sure that all slots can be reused.
+        let write_guard = store.write_guard().unwrap();
         for id in 0..id_limit.value() {
             match tag::Exhaustive::new(store.tag_for(id)) {
                 tag::Exhaustive::Frozen => {}
                 tag::Exhaustive::Available => {
-                    let mut exclusive = store.slot(id).unwrap();
+                    let mut exclusive = store.slot(&write_guard, id).unwrap();
                     exclusive.data().write(Box::new(id as usize)).unwrap();
-                    exclusive.stage_publish().publish();
+                    exclusive.protect().publish();
                 }
                 other => panic!("invalid state: {:?}", other),
             }
