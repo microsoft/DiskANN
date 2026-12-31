@@ -41,13 +41,28 @@
 //! currently two kinds of haunting:
 //!
 //! * Counting: fire after a set number of events. [`Id`] panics after a set number of
-//!   clones, and [`Haunt::FaultQueryDistance`] and [`Haunt::FaultPruneDistance`] panic or
-//!   return an error after a set number of distance computations (via [`haunt::Trigger`]).
+//!   clones, and [`Haunt::QueryDistance`] and [`Haunt::PruneDistance`] fire after a set
+//!   number of distance computations (via [`haunt::Trigger`]).
 //!
-//! * Pausing: suspend at a [`Site`], then either resume or fault. This is used by the
-//!   `Haunt::Pause*` variants.
+//! * Stepping: at a fixed point in control flow, optionally pause, then either resume or
+//!   fault. This is [`Haunt::At`].
 //!
 //! Apart from [`Id`], haunts are attached to a [`Vector`] and passed into index operations.
+//!
+//! Not every fault is possible at every [`Site`]:
+//!
+//! | Site                   | Error | Panic | Pause | Haunt                    |
+//! |------------------------|-------|-------|-------|--------------------------|
+//! | `QueryDistance`        | ✓     | ✓     |       | [`Haunt::QueryDistance`] |
+//! | `PruneDistance`        |       | ✓     |       | [`Haunt::PruneDistance`] |
+//! | `IdClone`              |       | ✓     |       | [`Id::haunted`]          |
+//! | `SetPreAcquisition`    | ✓     | ✓     | ✓     | [`Haunt::at`]            |
+//! | `SetPostAcquisition`   | ✓     | ✓     | ✓     | [`Haunt::at`]            |
+//! | `SetPostProtection`    | ✓     | ✓     | ✓     | [`Haunt::at`]            |
+//! | `CreateSearchAccessor` | ✓     | ✓     | ✓     | [`Haunt::at`]            |
+//!
+//! Prune distances cannot error because `diskann` does not support fallible prune, and
+//! `Clone` cannot return an error.
 //!
 //! ## Inspecting Faults
 //!
@@ -333,7 +348,7 @@ impl Spectre {
         self.check_dim(query.data.len())?;
 
         if let Some(haunt) = query.haunt {
-            haunt.pause(Site::CreateSearchAccessor)?;
+            haunt.visit(Site::CreateSearchAccessor)?;
         }
 
         let distance = QueryDistance::new(query, self.metric);
@@ -525,7 +540,7 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
         self.check_dim(v.data.len())?;
 
         if let Some(haunt) = v.haunt {
-            haunt.pause(Site::SetPreAcquisition)?;
+            haunt.visit(Site::SetPreAcquisition)?;
         }
 
         let mut exclusive = self
@@ -534,7 +549,7 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         if let Some(haunt) = v.haunt {
-            haunt.pause(Site::SetPostAcquisition)?;
+            haunt.visit(Site::SetPostAcquisition)?;
         }
 
         let slot = exclusive.slot();
@@ -557,7 +572,7 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
         let protected = Protected::new(exclusive.protect());
 
         if let Some(haunt) = v.haunt {
-            haunt.pause(Site::SetPostProtection)?;
+            haunt.visit(Site::SetPostProtection)?;
         }
 
         Ok(protected)
@@ -576,7 +591,7 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
         self.check_dim(v.data.len())?;
 
         if let Some(haunt) = v.haunt {
-            haunt.pause(Site::SetPreAcquisition)?;
+            haunt.visit(Site::SetPreAcquisition)?;
         }
 
         let mut exclusive = self
@@ -585,7 +600,7 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
 
         if let Some(haunt) = v.haunt {
-            haunt.pause(Site::SetPostAcquisition)?;
+            haunt.visit(Site::SetPostAcquisition)?;
         }
 
         let data = exclusive.data();
@@ -601,7 +616,7 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
         let protected = Protected::new(exclusive.protect());
 
         if let Some(haunt) = v.haunt {
-            haunt.pause(Site::SetPostProtection)?;
+            haunt.visit(Site::SetPostProtection)?;
         }
 
         Ok(protected)

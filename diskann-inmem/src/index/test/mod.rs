@@ -16,19 +16,17 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use diskann::utils::IntoUsize;
-use diskann_utils::views::rowmajor;
+use diskann_utils::{assert_contains, lazy_format, views::rowmajor};
 use diskann_vector::distance::Metric;
 use hashbrown::HashSet;
 
 use crate::{
     Index,
     num::{Capacity, IdLimit, MaxDegree},
-    repr::spectre::{self, Haunt, Id, Kind, Outcome, Site, Spectre, Vector},
+    repr::spectre::{self, Haunt, Id, Kind, Outcome, Site, Spectre, Vector, Pause},
     store::{self, checked::Checked, ids, optional::Optional, packed::Packed},
     tag::{self, Tag},
 };
-
-mod interactions;
 
 type TestIndex = Index<Spectre, spectre::Id>;
 
@@ -274,24 +272,32 @@ fn seeded_test_index() -> TestIndex {
 
 #[test]
 fn haunted_distances() {
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     enum Haunting {
-        Query,
+        Query(Kind),
+        // `diskann` does not support fallible prune, so prune distances can only panic.
         Prune,
     }
 
     impl Haunting {
-        fn haunt(&self, after: NonZeroUsize, kind: Kind) -> Haunt<'static> {
+        fn haunt(self, after: NonZeroUsize) -> Haunt<'static> {
             match self {
-                Self::Query => Haunt::fault_query_distance(after, kind),
-                Self::Prune => Haunt::fault_prune_distance(after, kind),
+                Self::Query(kind) => Haunt::QueryDistance { after, kind },
+                Self::Prune => Haunt::PruneDistance { after },
             }
         }
 
-        fn site(&self) -> Site {
+        fn site(self) -> Site {
             match self {
-                Self::Query => Site::QueryDistance,
+                Self::Query(_) => Site::QueryDistance,
                 Self::Prune => Site::PruneDistance,
+            }
+        }
+
+        fn kind(self) -> Kind {
+            match self {
+                Self::Query(kind) => kind,
+                Self::Prune => Kind::Panic,
             }
         }
     }
@@ -300,18 +306,17 @@ fn haunted_distances() {
     let prune_first_success = NonZeroUsize::new(2).unwrap();
 
     let cases = [
-        (Haunting::Query, Kind::Error, query_first_success),
-        (Haunting::Query, Kind::Panic, query_first_success),
-        (Haunting::Prune, Kind::Panic, prune_first_success),
-        // FIXME: `diskann` does not allow fallible prune distance functions.
-        // (Haunting::Prune, Kind::Error, prune_first_success),
+        (Haunting::Query(Kind::Error), query_first_success),
+        (Haunting::Query(Kind::Panic), query_first_success),
+        (Haunting::Prune, prune_first_success),
     ];
 
     let data = &[1.0, 1.0];
     let id = Id::new("a");
 
-    for (haunting, kind, first_success) in cases {
-        let vector = |after| Vector::haunted(data, haunting.haunt(after, kind));
+    for (haunting, first_success) in cases {
+        let kind = haunting.kind();
+        let vector = |after| Vector::haunted(data, haunting.haunt(after));
 
         for after in 1..first_success.get() {
             let after = NonZeroUsize::new(after).unwrap();
@@ -383,4 +388,104 @@ fn haunted_ids() {
         ["a", "b"],
         "first success = {first_success}"
     );
+}
+
+///////////////////////
+// Insert and Delete //
+///////////////////////
+
+/// The sites that support [`Haunt::at`] during insert.
+const INSERT_SITES: [Site; 4] = [
+    Site::SetPreAcquisition,
+    Site::SetPostAcquisition,
+    Site::SetPostProtection,
+    Site::CreateSearchAccessor,
+];
+
+/// This tests that once insert starts (defined as the external ID has been reserved):
+///
+/// * A delete cannot proceed until the insert completes.
+/// * Another insert cannot happen for the same ID concurrenctly.
+#[test]
+fn test_interactions() {
+    let id = Id::new("a");
+    let data = &[1.0, 1.0];
+    let conflict = Vector::new(&[0.5, 0.5]);
+
+    let faults = [None, Some(Kind::Error), Some(Kind::Panic)];
+
+    for fault in faults {
+        for site in INSERT_SITES {
+            let mut index = test_index();
+
+            let ctx = lazy_format!("fault = {fault:?}, site = {site:?}");
+            assert_is_clique(index.representation.inspect_store().neighbors());
+
+            let pause = Pause::new();
+            std::thread::scope(|s| {
+                // This is the thread that runs and gets paused.
+                let inserter = s.spawn(|| {
+                    Outcome::run(|| {
+                        let vector = Vector::haunted(data, Haunt::at(site, Some(&pause), fault));
+                        index.write().unwrap().insert(vector, id.clone())
+                    })
+                });
+
+                // Wait until the inserter is at the pause point.
+                let unpause = pause.until_paused();
+
+                let write = index.write().unwrap();
+
+                // Attempting to insert the same ID is an error.
+                //
+                // FIXME: Unique error type for this condition.
+                match write.insert(conflict, id.clone()) {
+                    Ok(()) => panic!("Operation succeeded when it shouldn't: {ctx}"),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        assert_contains!(msg, "external ID already exists", "{ctx}");
+                    }
+                }
+
+                // Attempting to delete the same ID is an error.
+                //
+                // FIXME: Unique error type for this condition and return the same kind
+                // of error regardless of phase.
+                match write.delete(&id) {
+                    Ok(()) => panic!("Operation succeeded when it shouldn't: {ctx}"),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        assert!(
+                            msg.contains("ID is busy") || msg.contains("PROTECTED"),
+                            "msg = {msg}, {ctx}",
+                        );
+                    }
+                }
+
+                // Searching does not yield the ID being inserted.
+                assert!(
+                    search(&index, data).is_empty(),
+                    "ID being inserted should not be returned - {ctx}"
+                );
+
+                // Make sure that the error we expected showed up.
+                unpause.unpause();
+                let outcome = inserter.join().unwrap();
+
+                match fault {
+                    None => {
+                        assert!(outcome.is_ok(), "{ctx}");
+                        assert_eq!(&*search(&index, data), ["a"], "{ctx}");
+                    }
+                    Some(kind) => {
+                        outcome.assert_fault(site, kind, format_args!("{ctx}"));
+                    }
+                };
+            });
+
+            assert_consistent(&mut index);
+            index.try_reclaim_all();
+            assert_consistent(&mut index);
+        }
+    }
 }

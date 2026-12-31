@@ -12,6 +12,8 @@ use diskann::{ANNError, ANNResult};
 //------//
 
 /// Where a fault originated from.
+///
+/// See the [module documentation](super) for which faults each site supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Site {
     /// Query distance computation during search or insert.

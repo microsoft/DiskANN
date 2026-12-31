@@ -4,6 +4,7 @@
  */
 
 use std::{
+    assert_matches,
     num::NonZeroUsize,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -11,76 +12,83 @@ use std::{
 use super::{Error, Kind, Site};
 
 /// A pause or fault to inject into an operation.
+///
+/// Each variant only admits the faults its site supports. See the module documentation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Haunt<'a> {
-    /// Fire on the `after`-th distance computed by the search accessor.
+    /// Error or panic on the `after`-th distance computed by the search accessor.
     ///
     /// For inserts, this fires during the initial candidate search, before any edges
     /// are formed. The count restarts for each search accessor that is created.
-    FaultQueryDistance { after: NonZeroUsize, kind: Kind },
+    QueryDistance { after: NonZeroUsize, kind: Kind },
 
-    /// Fire on the `after`-th distance computed by the prune accessor.
+    /// Panic on the `after`-th distance computed by the prune accessor.
     ///
+    /// Errors are not possible here because `diskann` does not support fallible prune.
     /// The count restarts for each prune accessor that is created.
-    FaultPruneDistance { after: NonZeroUsize, kind: Kind },
+    PruneDistance { after: NonZeroUsize },
 
-    /// Pause at [`Site::SetPreAcquisition`], then resume or fire `fault`.
-    PauseSetPreAcquisition {
-        pause: &'a Pause,
-        fault: Option<Kind>,
-    },
-
-    /// Pause at [`Site::SetPostAcquisition`], then resume or fire `fault`.
-    PauseSetPostAcquisition {
-        pause: &'a Pause,
-        fault: Option<Kind>,
-    },
-
-    /// Pause at [`Site::SetPostProtection`], then resume or fire `fault`.
-    PauseSetPostProtection {
-        pause: &'a Pause,
-        fault: Option<Kind>,
-    },
-
-    /// Pause at [`Site::CreateSearchAccessor`], then resume or fire `fault`.
-    PauseCreateSearchAccessor {
-        pause: &'a Pause,
+    /// At `site`, optionally wait on `pause`, then resume or fire `fault`.
+    ///
+    /// Construct with [`Haunt::at`], which checks that `site` supports this.
+    At {
+        site: Site,
+        pause: Option<&'a Pause>,
         fault: Option<Kind>,
     },
 }
 
-impl Haunt<'_> {
-    /// Convenience constructor for [`Haunt::FaultQueryDistance`].
-    pub(crate) fn fault_query_distance(after: NonZeroUsize, kind: Kind) -> Self {
-        Self::FaultQueryDistance { after, kind }
+impl<'a> Haunt<'a> {
+    /// Construct a [`Haunt::At`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `site` is not one of the fixed points in control flow (the `Set*` sites
+    /// or [`Site::CreateSearchAccessor`]).
+    #[track_caller]
+    pub(crate) fn at(site: Site, pause: Option<&'a Pause>, fault: Option<Kind>) -> Self {
+        assert_matches!(
+            site,
+            Site::SetPreAcquisition
+                | Site::SetPostAcquisition
+                | Site::SetPostProtection
+                | Site::CreateSearchAccessor,
+            "{site:?} does not support `Haunt::At`",
+        );
+
+        Self::At { site, pause, fault }
     }
 
-    /// Convenience constructor for [`Haunt::FaultPruneDistance`].
-    pub(crate) fn fault_prune_distance(after: NonZeroUsize, kind: Kind) -> Self {
-        Self::FaultPruneDistance { after, kind }
-    }
+    /// If `self` targets `site`, optionally pause and then resume or fault.
+    pub(super) fn visit(&self, site: Site) -> Result<(), Error> {
+        match *self {
+            Self::At {
+                site: target,
+                pause,
+                fault,
+            } if target == site => {
+                if let Some(pause) = pause {
+                    pause.wait();
+                }
 
-    /// If `self` targets `site`, pause and then resume or fault.
-    pub(super) fn pause(&self, site: Site) -> Result<(), Error> {
-        match (self, site) {
-            (Self::PauseSetPreAcquisition { pause, fault }, Site::SetPreAcquisition)
-                | (Self::PauseSetPostAcquisition { pause, fault }, Site::SetPostAcquisition)
-                | (Self::PauseSetPostProtection { pause, fault }, Site::SetPostProtection)
-                | (Self::PauseCreateSearchAccessor { pause, fault }, Site::CreateSearchAccessor)
-                => {
-                pause.wait(*fault, site)
-            },
-            _ => Ok(())
+                match fault {
+                    Some(kind) => Err(kind.fire(site)),
+                    None => Ok(()),
+                }
+            }
+            _ => Ok(()),
         }
     }
 
-    /// Create a [`Trigger`] if `self` targets `site`.
+    /// Create a [`Trigger`] if `self` targets the distance computation at `site`.
     pub(super) fn trigger(&self, site: Site) -> Option<Trigger> {
-        match (self, site) {
-            (Self::FaultQueryDistance { after, kind }, Site::QueryDistance)
-            | (Self::FaultPruneDistance { after, kind }, Site::PruneDistance) => {
-                Some(Trigger::new(*after, *kind, site))
-            },
+        match (*self, site) {
+            (Self::QueryDistance { after, kind }, Site::QueryDistance) => {
+                Some(Trigger::new(after, kind, site))
+            }
+            (Self::PruneDistance { after }, Site::PruneDistance) => {
+                Some(Trigger::new(after, Kind::Panic, site))
+            }
             _ => None,
         }
     }
@@ -171,14 +179,9 @@ impl Pause {
         Self(crate::test::Sequencer::new())
     }
 
-    /// Operation side: block until released, then resume or fire `fault` at `site`.
-    pub(super) fn wait(&self, fault: Option<Kind>, site: Site) -> Result<(), Error> {
+    /// Operation side: block until released.
+    fn wait(&self) {
         self.0.wait_for(0);
-        if let Some(fault) = fault {
-            Err(fault.fire(site))
-        } else {
-            Ok(())
-        }
     }
 
     /// Test side: block until the operation is paused at this [`Pause`].
