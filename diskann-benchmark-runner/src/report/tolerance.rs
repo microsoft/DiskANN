@@ -6,6 +6,14 @@
 //! Tools to prevent regressions by checking against increases or decreases in values.
 //!
 //! Since benchmarks can be inherently noisy, these tools allow for some fuzziness in values.
+//!
+//! # Floating-Point Precision
+//!
+//! Integer absolute checks are exact. Floating-point absolute checks with a non-zero
+//! limit include a first-order IEEE 754 rounding allowance scaled by machine epsilon and
+//! the dynamic range of the compared values so exact boundaries (such as `0.96 -> 0.95`
+//! against `0.01`) are not rejected due to representation error. Zero and sub-epsilon
+//! limits remain exact.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -565,8 +573,8 @@ impl Tolerance {
                 (passed, Some(relative))
             }
             Self::AbsoluteDecrease(limit) => {
-                let passed =
-                    absolute.direction != Direction::Decrease || !absolute.value.gt(limit.limit());
+                let passed = absolute.direction != Direction::Decrease
+                    || difference.absolute_within(limit.limit());
                 (passed, None)
             }
             Self::RelativeIncrease(limit) => {
@@ -575,8 +583,8 @@ impl Tolerance {
                 (passed, Some(relative))
             }
             Self::AbsoluteIncrease(limit) => {
-                let passed =
-                    absolute.direction != Direction::Increase || !absolute.value.gt(limit.limit());
+                let passed = absolute.direction != Direction::Increase
+                    || difference.absolute_within(limit.limit());
                 (passed, None)
             }
             Self::RelativeChange(limit) => {
@@ -585,7 +593,7 @@ impl Tolerance {
                 (passed, Some(relative))
             }
             Self::AbsoluteChange(limit) => {
-                let passed = !absolute.value.gt(limit.limit());
+                let passed = difference.absolute_within(limit.limit());
                 (passed, None)
             }
         };
@@ -848,10 +856,57 @@ enum Difference {
         direction: Direction,
         old: f64,
         new: f64,
+        epsilon: f64,
     },
 }
 
 impl Difference {
+    /// Check whether the absolute change in `self` is within `limit`.
+    ///
+    /// Integer differences are exact. Floating-point differences allow a first-order
+    /// IEEE 754 rounding margin of `4u * max(|old|, |new|, limit) = 2 * eps * scale`
+    /// (with unit roundoff `u = eps / 2` across `old`, `new`, `limit`, and subtraction)
+    /// whenever the margin is strictly smaller than `limit`.
+    fn absolute_within(&self, limit: Absolute) -> bool {
+        match *self {
+            Self::PosInt {
+                absolute,
+                direction: _,
+                old: _,
+                new: _,
+            }
+            | Self::NegInt {
+                absolute,
+                direction: _,
+                old: _,
+                new: _,
+            } => !Absolute::Int(absolute).gt(limit),
+            Self::Float {
+                absolute,
+                direction: _,
+                old,
+                new,
+                epsilon,
+            } => {
+                if !Absolute::Float(absolute).gt(limit) {
+                    return true;
+                }
+                // At `>= 2^53`, `f64` values are exact integers; gating on `absolute`
+                // preserves monotonicity in `limit`, keeps equal `Int`/`Float` limits
+                // consistent, and guarantees `v as f64` is lossless (since `limit < absolute`).
+                if absolute.get() >= (1u64 << 53) as f64 {
+                    return false;
+                }
+                let limit = match limit {
+                    Absolute::Int(v) => v as f64,
+                    Absolute::Float(v) => v.get(),
+                };
+                let margin = (2.0 * epsilon) * old.abs().max(new.abs()).max(limit);
+                margin < limit && absolute.get() - limit <= margin
+            }
+        }
+    }
+
     /// Return the values of `old`, `new`, and absolute change.
     fn values(&self) -> (Number, Number, AbsoluteChange) {
         match *self {
@@ -880,6 +935,7 @@ impl Difference {
                 direction,
                 old,
                 new,
+                epsilon: _,
             } => (
                 old.into(),
                 new.into(),
@@ -979,6 +1035,7 @@ impl Difference {
                 direction,
                 old,
                 new,
+                epsilon: _,
             } => {
                 check_finite(old, new)?;
                 check_sign_and_zero(old, new)?;
@@ -1077,6 +1134,7 @@ macro_rules! difference {
                     direction,
                     old,
                     new,
+                    epsilon: $T::EPSILON as f64,
                 })
             }
         }
@@ -1831,6 +1889,7 @@ mod tests {
                 direction: got_direction,
                 old: got_old,
                 new: got_new,
+                epsilon: _,
             } = difference
             else {
                 panic!("expected floating-point difference, got {difference:?}");
@@ -2282,5 +2341,93 @@ mod tests {
         for (check, expected) in cases {
             assert_eq!(serde_json::to_value(check).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn test_floating_point_absolute_boundary_rounding() {
+        use Status::{Fail, Pass};
+
+        let spec = FmtSpec::new().with_precision(4);
+        let float_dec = |l| MaxAbsoluteDecrease::try_from_f64(l).unwrap();
+        let two_to_53 = 1u64 << 53;
+        let above = (two_to_53 + 2) as f64;
+
+        // Table covering dynamic-range scaling (unit / 1e6 / 1e-6), integer limits,
+        // `>= 2^53` exactness/monotonicity, and strict zero/sub-epsilon limits.
+        let cases = [
+            // Unit scale (`0.96 - 0.95 > 0.01`)
+            (float_dec(0.01), 0.96, 0.95, Pass),
+            (float_dec(0.01), 0.96, 0.9499, Fail),
+            // Large scale (`1e6`: overshoot ~9.3e-12 requires scaling by |old|/|new|)
+            (float_dec(0.01), 1_000_000.01, 1_000_000.0, Pass),
+            (float_dec(0.01), 1_000_000.01, 999_999.999, Fail),
+            // Small scale (`1e-6`)
+            (float_dec(1e-6), 3e-6, 2e-6, Pass),
+            (float_dec(1e-6), 3e-6, 1.9e-6, Fail),
+            // Resolution coarser than limit (`ulp(1e14) > 0.01`): rounding guard stays strict
+            (float_dec(0.01), 1e14 + 0.01, 1e14, Fail),
+            // Float inputs with integer limit (`2.14 - 1.14 > 1`)
+            (MaxAbsoluteDecrease::from_u64(1), 2.14, 1.14, Pass),
+            (MaxAbsoluteDecrease::from_u64(1), 2.14, 1.13, Fail),
+            // Magnitudes `>= 2^53` stay exact and monotonic across `Int`/`Float` limits
+            (
+                MaxAbsoluteDecrease::from_u64(two_to_53 - 1),
+                above,
+                0.0,
+                Fail,
+            ),
+            (MaxAbsoluteDecrease::from_u64(two_to_53), above, 0.0, Fail),
+            (float_dec(two_to_53 as f64), above, 0.0, Fail),
+            (
+                MaxAbsoluteDecrease::from_u64(u64::MAX),
+                18_446_744_073_709_551_616.0,
+                0.0,
+                Fail,
+            ),
+            // Zero and sub-epsilon limits stay strict
+            (float_dec(0.0), 1.0, 1.0f64.next_down(), Fail),
+            (float_dec(1e-17), 1.0, 1.0f64.next_down(), Fail),
+        ];
+        for (tol, old, new, expected) in cases {
+            assert_eq!(
+                tol.higher_is_better(old, new, spec).status(),
+                expected,
+                "old={old}, new={new}"
+            );
+        }
+
+        // Wiring for Increase/Change and f32 precision (`f32::EPSILON`).
+        assert_eq!(
+            MaxAbsoluteIncrease::try_from_f64(0.01)
+                .unwrap()
+                .lower_is_better(0.95, 0.96, spec)
+                .status(),
+            Pass
+        );
+        assert_eq!(
+            MaxAbsoluteChange::try_from_f64(0.01)
+                .unwrap()
+                .equal_with_tolerance(0.96, 0.95, spec)
+                .status(),
+            Pass
+        );
+        assert_eq!(
+            float_dec(0.01)
+                .higher_is_better(0.05f32, 0.04f32, spec)
+                .status(),
+            Pass
+        );
+        assert_eq!(
+            float_dec(0.01)
+                .higher_is_better(0.05f32, 0.039f32, spec)
+                .status(),
+            Fail
+        );
+        assert_eq!(
+            float_dec(1e-12)
+                .higher_is_better(1.0f32, 1.0f32.next_down(), spec)
+                .status(),
+            Fail
+        );
     }
 }
