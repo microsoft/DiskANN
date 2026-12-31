@@ -72,7 +72,7 @@ pub(crate) struct Context<'ctx, I> {
 
 /// Position-wise state tracking.
 ///
-/// Refer to the inline documentation in [`robust_prune`] for documentation on the use
+/// Refer to the inline documentation in [`robust_prune_rounds`] for documentation on the use
 /// of these fields.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct State {
@@ -92,10 +92,69 @@ pub(crate) struct State {
 ///
 /// The function writes selected candidate indexes to `states[..result]` and
 /// returns `result`. The caller converts those indexes to graph IDs.
+///
+/// The first round prunes with an alpha of 1. While the set is not full, later
+/// rounds raise it up to `alpha` and keep the earlier selections.
 pub(in crate::graph) fn robust_prune<V, D>(
     candidates: SortedNeighbors<'_, Option<V>>,
     states: &mut [State],
     degree: usize,
+    alpha: f32,
+    prune_kind: PruneKind,
+    compute_distance: D,
+) -> usize
+where
+    D: FnMut(&V, &V) -> f32,
+{
+    robust_prune_rounds(
+        candidates,
+        states,
+        degree,
+        1.0,
+        alpha,
+        prune_kind,
+        compute_distance,
+    )
+}
+
+/// Select a degree-bounded neighbor set in one pass at `alpha`.
+///
+/// This follows Algorithm 2 (RobustPrune) of the
+/// [PiPNN paper](https://arxiv.org/abs/2602.21247): every candidate is tested
+/// against `alpha` from the start. The parameters and the return value have the
+/// same meaning as in [`robust_prune`], but the selected neighbors can differ.
+#[cfg(feature = "pipnn")]
+pub(in crate::graph) fn robust_prune_single_pass<V, D>(
+    candidates: SortedNeighbors<'_, Option<V>>,
+    states: &mut [State],
+    degree: usize,
+    alpha: f32,
+    prune_kind: PruneKind,
+    compute_distance: D,
+) -> usize
+where
+    D: FnMut(&V, &V) -> f32,
+{
+    robust_prune_rounds(
+        candidates,
+        states,
+        degree,
+        alpha,
+        alpha,
+        prune_kind,
+        compute_distance,
+    )
+}
+
+/// The selection loop shared by [`robust_prune`] and `robust_prune_single_pass`.
+///
+/// Rounds start at `initial_alpha` and end after the round at `alpha`, so equal
+/// values run exactly one round.
+fn robust_prune_rounds<V, D>(
+    candidates: SortedNeighbors<'_, Option<V>>,
+    states: &mut [State],
+    degree: usize,
+    initial_alpha: f32,
     alpha: f32,
     prune_kind: PruneKind,
     mut compute_distance: D,
@@ -103,7 +162,7 @@ pub(in crate::graph) fn robust_prune<V, D>(
 where
     D: FnMut(&V, &V) -> f32,
 {
-    let mut current_alpha = 1.0f32;
+    let mut current_alpha = initial_alpha;
     let increment_factor = alpha.min(1.2);
 
     // For an alpha value `A`, a candidate `i` is promoted to a neighbor if for all

@@ -12,7 +12,7 @@
 //! 1. The dataset is split into overlapping leaves.
 //! 2. Each point selects its `leaf_k` nearest neighbors inside each of its
 //!    leaves. The selected pairs form one candidate list per point.
-//! 3. Each list that is longer than the graph degree is pruned with Vamana
+//! 3. Each list that is longer than the graph degree is pruned with single-pass
 //!    RobustPrune.
 //!
 //! Describe the rows with [`Rows`] or your own [`Dataset`], set the parameters
