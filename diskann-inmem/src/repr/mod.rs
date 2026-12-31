@@ -79,9 +79,8 @@ pub mod quantized;
 pub use quantized::Quantized;
 
 // A `Representation` dedicated to ruining our day.
-#[cfg(any(test, feature = "integration-test"))]
-#[doc(hidden)]
-pub mod spectre;
+#[cfg(test)]
+pub(crate) mod spectre;
 
 #[cfg(test)]
 mod test;

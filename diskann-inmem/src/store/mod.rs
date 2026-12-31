@@ -398,10 +398,7 @@ where
 
     /// Attempt to exclude all workers from the [`Store`], potentially blocking as it waits
     /// for current workers to finish.
-    #[cfg_attr(
-        not(test),
-        expect(unused, reason = "this will be used for serialization")
-    )]
+    #[expect(unused, reason = "this will be used for serialization")]
     pub(crate) fn try_exclude_workers(&self) -> Option<epoch::WorkerExclusionGuard<'_>> {
         self.registry.try_exclude_workers()
     }
@@ -780,6 +777,7 @@ where
         (store, slot, guard)
     }
 
+    #[cfg(test)]
     fn slot(&self) -> u32 {
         self.slot
     }
@@ -880,7 +878,7 @@ where
     // Test //
 
     /// Return the slot associated with this write.
-    #[cfg(any(test, feature = "integration-test"))]
+    #[cfg(test)]
     pub(crate) fn slot(&self) -> u32 {
         self.owned.slot()
     }

@@ -375,8 +375,9 @@ impl Lock<'_> {
         unsafe { self.ptr.write(len as u32) };
     }
 
+    /// Provide access to the adjacency list as a raw slice.
     #[cfg(test)]
-    fn as_slice(&self) -> &[u32] {
+    pub(crate) fn as_slice(&self) -> &[u32] {
         let len = self.len();
 
         // SAFETY: by construction - this access is in-bounds and `Lock` has exclusive

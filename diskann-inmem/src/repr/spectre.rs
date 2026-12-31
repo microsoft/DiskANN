@@ -31,6 +31,7 @@
 
 use std::{
     any::Any,
+    marker::PhantomData,
     num::NonZeroUsize,
     sync::{
         Arc,
@@ -90,6 +91,7 @@ impl Panic {
 /// to this type.
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 #[error("operation failed at {:?}", self.site)]
+#[must_use]
 pub(crate) struct Error {
     site: Site,
 }
@@ -99,10 +101,6 @@ diskann::convert_error!(Error);
 impl Error {
     pub(crate) fn new(site: Site) -> Self {
         Self { site }
-    }
-
-    pub(crate) fn site(&self) -> Site {
-        self.site
     }
 }
 
@@ -116,6 +114,10 @@ pub(crate) enum Site {
     QueryDistance,
     PruneDistance,
     IdClone,
+    SetPreAcquisition,
+    SetPostAcquisition,
+    SetPostProtection,
+    CreateSearchAccessor,
 }
 
 //---------//
@@ -342,7 +344,6 @@ impl Spectre {
     ///
     /// This is purely for testing purposes and is **not** a good idea for general
     /// representations.
-    #[cfg(test)]
     pub(crate) fn inspect_store(&self) -> &SpectreStore {
         &self.store
     }
@@ -397,13 +398,67 @@ impl Spectre {
         })
     }
 
+    /// Construct the [`accessors::Search`] for this representation.
+    ///
+    /// # Haunts Processed
+    ///
+    /// * [`Haunt::FaultQueryDistance`]: Fail after the requested number of calculations.
+    /// * [`Haunt::PauseSearchAccessor`]: Pause before any actions are taken.
+    fn make_search_accessor<'a>(
+        &'a self,
+        query: Vector<'a>,
+        guard: epoch::ReadGuard<'a>,
+        counters: LocalCounters<'a>,
+    ) -> ANNResult<accessors::Search<'a>> {
+        self.check_dim(query.data.len())?;
+
+        if let Some(Haunt::PauseCreateSearchAccessor { pause, fault }) = query.haunt {
+            pause.wait(fault, Site::CreateSearchAccessor)?;
+        }
+
+        let distance = QueryDistance::new(query, self.metric);
+        let expand_beam = repr::internal::packed::ExpandBeam::new(
+            self.reader(guard),
+            distance,
+            prefetch::Loop::new(),
+            None,
+            None,
+        );
+
+        Ok(crate::index::accessors::Search::new(
+            self.store.neighbors(),
+            expand_beam.boxed(),
+            None,
+            self.start_point_ids,
+            counters,
+        ))
+    }
+
+    /// Construct the [`accessors::Prune`] for this representation.
+    ///
+    /// # Haunts Processed
+    ///
+    /// * [`Haunt::FaultPruneDistance`]: Fail after the requested number of calculations.
     fn make_prune_accessor<'a>(
         &'a self,
-        haunt: Option<Haunt>,
+        haunt: Option<Haunt<'a>>,
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> accessors::Prune<'a> {
-        let distance = Distance::new(self.metric, haunt, Site::PruneDistance);
+        // Arm distance faults if requested.
+        let trigger = if let Some(haunt) = haunt
+            && let Haunt::FaultPruneDistance {
+                after,
+                kind,
+                _lifetime,
+            } = haunt
+        {
+            Some(Trigger::new(after, kind, Site::PruneDistance))
+        } else {
+            None
+        };
+
+        let distance = Distance::new(self.metric, trigger);
 
         let prune =
             repr::internal::packed::Prune::new(self.reader(guard.read_guard().share()), distance);
@@ -441,7 +496,7 @@ impl Spectre {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Vector<'a> {
     data: &'a [f32],
-    haunt: Option<Haunt>,
+    haunt: Option<Haunt<'a>>,
 }
 
 impl<'a> Vector<'a> {
@@ -451,7 +506,7 @@ impl<'a> Vector<'a> {
     }
 
     /// A vector that will trigger `haunt` during the operation it is used in.
-    pub(crate) fn haunted(data: &'a [f32], haunt: Haunt) -> Self {
+    pub(crate) fn haunted(data: &'a [f32], haunt: Haunt<'a>) -> Self {
         Self {
             data,
             haunt: Some(haunt),
@@ -465,41 +520,66 @@ impl<'a> Vector<'a> {
 }
 
 /// A haunt to inject into an operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Haunt {
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub(crate) enum Haunt<'a> {
     /// Trigger on the `after`-th distance computed by the search accessor.
     ///
     /// For inserts, this fires during the initial candidate search, before any edges
     /// are formed.
-    FaultQueryDistance { after: NonZeroUsize, kind: Kind },
+    FaultQueryDistance {
+        after: NonZeroUsize,
+        kind: Kind,
+        _lifetime: PhantomData<&'a ()>,
+    },
 
     /// Trigger on the `after`-th distance computed by the prune accessor.
-    FaultPruneDistance { after: NonZeroUsize, kind: Kind },
+    FaultPruneDistance {
+        after: NonZeroUsize,
+        kind: Kind,
+        _lifetime: PhantomData<&'a ()>,
+    },
 
-    /// Panic while committing the slot data in `set`. This leaks the slot in the `OWNED`
-    /// state by design.
-    #[cfg(test)]
-    CommitPanic,
+    /// Pause during `set`, then continue or fault as requested.
+    ///
+    /// This happen before slot acquisition.
+    PauseSetPreAcquisition {
+        pause: &'a Pause,
+        fault: Option<Kind>,
+    },
+
+    PauseSetPostAcquisition {
+        pause: &'a Pause,
+        fault: Option<Kind>,
+    },
+
+    PauseSetPostProtection {
+        pause: &'a Pause,
+        fault: Option<Kind>,
+    },
+
+    PauseCreateSearchAccessor {
+        pause: &'a Pause,
+        fault: Option<Kind>,
+    },
 }
 
-impl Haunt {
+impl Haunt<'_> {
     /// Convenience constructor for [`Haunt::FaultQueryDistance`].
     pub(crate) fn fault_query_distance(after: NonZeroUsize, kind: Kind) -> Self {
-        Self::FaultQueryDistance { after, kind }
+        Self::FaultQueryDistance {
+            after,
+            kind,
+            _lifetime: PhantomData,
+        }
     }
 
     /// Convenience constructor for [`Haunt::PruneDistance`].
     pub(crate) fn fault_prune_distance(after: NonZeroUsize, kind: Kind) -> Self {
-        Self::FaultPruneDistance { after, kind }
-    }
-
-    fn trigger(self, site: Site) -> Option<Trigger> {
-        match (self, site) {
-            (Self::FaultQueryDistance { after, kind }, Site::QueryDistance)
-            | (Self::FaultPruneDistance { after, kind }, Site::PruneDistance) => {
-                Some(Trigger::new(after, kind, site))
-            }
-            _ => None,
+        Self::FaultPruneDistance {
+            after,
+            kind,
+            _lifetime: PhantomData,
         }
     }
 }
@@ -514,8 +594,11 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(crate) const fn all() -> [Self; 2] {
-        [Self::Error, Self::Panic]
+    fn fire(self, site: Site) -> Error {
+        match self {
+            Self::Error => Error::new(site),
+            Self::Panic => Panic::yeet(site),
+        }
     }
 }
 
@@ -538,10 +621,7 @@ impl Trigger {
 
     fn check(&self) -> Result<(), Error> {
         if self.countdown.decrement() {
-            match self.kind {
-                Kind::Error => Err(Error::new(self.site)),
-                Kind::Panic => Panic::yeet(self.site),
-            }
+            Err(self.kind.fire(self.site))
         } else {
             Ok(())
         }
@@ -563,10 +643,10 @@ struct Distance {
 
 impl Distance {
     /// A distance computation that fires `haunt` if it targets `site`.
-    fn new(metric: Metric, haunt: Option<Haunt>, site: Site) -> Self {
+    fn new(metric: Metric, trigger: Option<Trigger>) -> Self {
         Self {
             distance: VDistance::new(metric, None),
-            trigger: haunt.and_then(|f| f.trigger(site)),
+            trigger,
         }
     }
 }
@@ -595,9 +675,21 @@ struct QueryDistance<'a> {
 
 impl<'a> QueryDistance<'a> {
     fn new(query: Vector<'a>, metric: Metric) -> Self {
+        let trigger = if let Some(haunt) = query.haunt
+            && let Haunt::FaultQueryDistance {
+                after,
+                kind,
+                _lifetime,
+            } = haunt
+        {
+            Some(Trigger::new(after, kind, Site::QueryDistance))
+        } else {
+            None
+        };
+
         Self {
             query: query.data,
-            distance: Distance::new(metric, query.haunt, Site::QueryDistance),
+            distance: Distance::new(metric, trigger),
         }
     }
 }
@@ -621,25 +713,7 @@ impl<'a> repr::private::Search<'a, Vector<'a>> for Spectre {
         guard: epoch::ReadGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<crate::index::accessors::Search<'a>> {
-        self.check_dim(query.data.len())?;
-
-        let distance = QueryDistance::new(query, self.metric);
-
-        let expand_beam = repr::internal::packed::ExpandBeam::new(
-            self.reader(guard),
-            distance,
-            prefetch::Loop::new(),
-            None,
-            None,
-        );
-
-        Ok(crate::index::accessors::Search::new(
-            self.store.neighbors(),
-            expand_beam.boxed(),
-            None,
-            self.start_point_ids,
-            counters,
-        ))
+        self.make_search_accessor(query, guard, counters)
     }
 }
 
@@ -661,10 +735,18 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
     {
         self.check_dim(v.data.len())?;
 
+        if let Some(Haunt::PauseSetPreAcquisition { pause, fault }) = v.haunt {
+            pause.wait(fault, Site::SetPreAcquisition)?;
+        }
+
         let mut exclusive = self
             .store
             .acquire(guard)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
+
+        if let Some(Haunt::PauseSetPostAcquisition { pause, fault }) = v.haunt {
+            pause.wait(fault, Site::SetPostAcquisition)?;
+        }
 
         let slot = exclusive.slot();
         let data = exclusive.data();
@@ -677,18 +759,19 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
         // Assign `checked`.
         data.1.set(slot.into());
 
-        #[cfg(test)]
-        if v.haunt == Some(Haunt::CommitPanic) {
-            data.1.panic_on_commit();
-        }
-
         // Assign IDs.
         match &mut data.2 {
             Some(ids) => ids.write(id).context("INTERNAL ERROR")?,
             None => return Err(repr::cannot_use_set_without_ids()),
         }
 
-        Ok(Protected::new(exclusive.protect()))
+        let protected = Protected::new(exclusive.protect());
+
+        if let Some(Haunt::PauseSetPostProtection { pause, fault }) = v.haunt {
+            pause.wait(fault, Site::SetPostProtection)?;
+        }
+
+        Ok(protected)
     }
 
     fn set_at(
@@ -703,10 +786,18 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
 
         self.check_dim(v.data.len())?;
 
+        if let Some(Haunt::PauseSetPreAcquisition { pause, fault }) = v.haunt {
+            pause.wait(fault, Site::SetPreAcquisition)?;
+        }
+
         let mut exclusive = self
             .store
             .slot(guard, id)
             .ok_or_else(|| ANNError::message("could not allocate a new slot"))?;
+
+        if let Some(Haunt::PauseSetPostAcquisition { pause, fault }) = v.haunt {
+            pause.wait(fault, Site::SetPostAcquisition)?;
+        }
 
         let data = exclusive.data();
 
@@ -718,7 +809,13 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
         // Assign `checked`.
         data.1.set(id.into());
 
-        Ok(Protected::new(exclusive.protect()))
+        let protected = Protected::new(exclusive.protect());
+
+        if let Some(Haunt::PauseSetPostProtection { pause, fault }) = v.haunt {
+            pause.wait(fault, Site::SetPostProtection)?;
+        }
+
+        Ok(protected)
     }
 
     fn insert_accessors(
@@ -727,13 +824,8 @@ impl<'a> repr::private::Insert<'a, Vector<'a>> for Spectre {
         guard: &epoch::WriteGuard<'a>,
         counters: LocalCounters<'a>,
     ) -> ANNResult<(accessors::Search<'a>, accessors::Prune<'a>)> {
-        let search = repr::private::Search::search_accessor(
-            self,
-            vector,
-            guard.read_guard().share(),
-            counters.fork(),
-        )?;
-
+        let search =
+            self.make_search_accessor(vector, guard.read_guard().share(), counters.fork())?;
         let prune = self.make_prune_accessor(vector.haunt, guard, counters);
         Ok((search, prune))
     }
@@ -794,5 +886,49 @@ impl Countdown {
                 Err(actual) => current = actual,
             }
         }
+    }
+}
+
+//---------//
+// Pausing //
+//---------//
+
+#[derive(Debug)]
+pub(crate) struct Pause(crate::test::Sequencer);
+
+impl Pause {
+    pub(crate) fn new() -> Self {
+        Self(crate::test::Sequencer::new())
+    }
+
+    /// Test side: pause until released.
+    pub(super) fn wait(&self, fault: Option<Kind>, site: Site) -> Result<(), Error> {
+        self.0.wait_for(0);
+        if let Some(fault) = fault {
+            Err(fault.fire(site))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Control side: block until the unit under test is paused.
+    pub(crate) fn until_paused(&self) -> Unpause<'_> {
+        self.0.until_waiting_for(0);
+        Unpause(&self.0)
+    }
+}
+
+pub(crate) struct Unpause<'a>(&'a crate::test::Sequencer);
+
+impl Unpause<'_> {
+    /// Unpause the waiting device under test.
+    pub(crate) fn unpause(self) {
+        /* implemented in `Drop` */
+    }
+}
+
+impl Drop for Unpause<'_> {
+    fn drop(&mut self) {
+        self.0.advance_past(0);
     }
 }

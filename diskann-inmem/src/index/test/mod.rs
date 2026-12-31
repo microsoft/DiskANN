@@ -15,7 +15,7 @@
 
 use std::num::{NonZeroU32, NonZeroUsize};
 
-use diskann::{ANNError, ANNResult};
+use diskann::utils::IntoUsize;
 use diskann_utils::views::rowmajor;
 use diskann_vector::distance::Metric;
 use hashbrown::HashSet;
@@ -27,6 +27,8 @@ use crate::{
     store::{self, checked::Checked, ids, optional::Optional, packed::Packed},
     tag::{self, Tag},
 };
+
+mod interactions;
 
 type TestIndex = Index<Spectre, spectre::Id>;
 
@@ -74,14 +76,34 @@ fn test_index() -> TestIndex {
     neighbors.set(3, &[0, 1, 2, 4]).unwrap();
     neighbors.set(4, &[0, 1, 2, 3]).unwrap();
 
+    assert_is_clique(neighbors);
     index
+}
+
+// Verify that the graph is a clique
+fn assert_is_clique(neighbors: &crate::neighbors::Neighbors) {
+    let entries = neighbors.entries();
+    let mut seen = vec![false; entries.into_usize()];
+    for i in 0..entries {
+        seen.fill(false);
+        seen[i.into_usize()] = true;
+
+        for &j in neighbors.lock(i).unwrap().as_slice() {
+            let seen = &mut seen[j.into_usize()];
+
+            assert!(!*seen, "entry {j} seen more than once!");
+            *seen = true;
+        }
+
+        assert!(
+            seen.iter().all(|x| *x),
+            "not a clique for node {i}: {seen:?}"
+        );
+    }
 }
 
 /// Generous upper bound on the number of results any search in these tests can return.
 const SEARCH_K: usize = 16;
-
-/// Upper bound on [`sweep`] iterations. Hitting this indicates the operation never succeeds.
-const MAX_SWEEP: usize = 10_000;
 
 //---------//
 // Helpers //
@@ -259,7 +281,7 @@ fn haunted_distances() {
     }
 
     impl Haunting {
-        fn haunt(&self, after: NonZeroUsize, kind: Kind) -> Haunt {
+        fn haunt(&self, after: NonZeroUsize, kind: Kind) -> Haunt<'static> {
             match self {
                 Self::Query => Haunt::fault_query_distance(after, kind),
                 Self::Prune => Haunt::fault_prune_distance(after, kind),
@@ -287,9 +309,6 @@ fn haunted_distances() {
 
     let data = &[1.0, 1.0];
     let id = Id::new("a");
-
-    let seed_vector = Vector::new(&[0.5, 0.5]);
-    let seed_id = Id::new("b");
 
     for (haunting, kind, first_success) in cases {
         let vector = |after| Vector::haunted(data, haunting.haunt(after, kind));
@@ -359,6 +378,9 @@ fn haunted_ids() {
     exorcism.exorcise();
 
     assert_consistent(&mut index);
-    assert_eq!(&*search(&index, vector.data()), ["a", "b"], "first success = {first_success}");
+    assert_eq!(
+        &*search(&index, vector.data()),
+        ["a", "b"],
+        "first success = {first_success}"
+    );
 }
-

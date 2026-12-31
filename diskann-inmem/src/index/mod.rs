@@ -312,6 +312,9 @@ where
         //
         // This ensures both either succeed or are aborted.
         let entry = match self.to_internal.entry(id.clone()) {
+            Entry::Occupied(occupied) if *occupied.get() == IdLimit::SENTINEL.value() => {
+                return Err(ANNError::message("ID is busy"));
+            }
             Entry::Occupied(occupied) => occupied,
             Entry::Vacant(_) => return Err(ANNError::message("id already deleted")),
         };
@@ -334,6 +337,8 @@ where
 
     /// This is meant as a test of the built-in implementation in `diskann` in a non-trivial
     /// context. It should not be used outside of that context.
+    ///
+    /// This is *not* a production interface.
     #[doc(hidden)]
     #[cfg(feature = "diskann-builtins")]
     pub fn batch_insert_builtin<'a, T>(
