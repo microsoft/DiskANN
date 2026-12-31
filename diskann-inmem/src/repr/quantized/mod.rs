@@ -687,7 +687,7 @@ struct AccessorArgs {
 repr::internal::macros::representation!(Quantized { ids = 2 });
 
 repr::internal::macros::set_guard!(
-    /// A [`repr::Guard`] for [`Quantized`].
+    /// A [`repr::Protected`] for [`Quantized`].
     (Intrusive, Optional<Simple>, Optional<ids::Untyped>)
 );
 

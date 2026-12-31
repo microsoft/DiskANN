@@ -931,9 +931,13 @@ mod tests {
         // Here, we go through the whole lifecycle multiple times, acquiring all slots,
         // retiring, reclaiming, and again.
         for generation in 0..2 {
-            for i in 0..epoch::Registry::RECLAIM_DEPTH - 2 {
-                assert_eq!(s.try_drain(), Some(0), "failed on attempt {i}",);
-            }
+            // Reclaim everything retired by the previous generation.
+            let expected = if generation == 0 {
+                0
+            } else {
+                frozen.into_usize()
+            };
+            assert_eq!(s.drain_all(), expected);
 
             let guard = s.write_guard().unwrap();
             let mut seen = vec![false; entries.into_usize()];

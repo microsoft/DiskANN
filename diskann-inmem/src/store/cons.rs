@@ -695,4 +695,53 @@ mod tests {
         assert_eq!(store.tag_for(1), Tag::OWNED);
         assert_eq!(store.tag_for(2), Tag::AVAILABLE);
     }
+
+    // Dropping a `Protected` must retire every component of a composite store, and each
+    // component must be reclaimable afterwards.
+    #[test]
+    fn cons_protected_drop_retires() {
+        let store = cons_store();
+
+        {
+            let guard = store.write_guard().unwrap();
+            let first = store.slots().0.reader(guard.read_guard().share());
+            let second = store.slots().1.reader(guard.read_guard().share());
+            let third = store.slots().2.reader(guard.read_guard().share());
+
+            let mut exclusive = store.slot(&guard, 0).unwrap();
+            exclusive.data().0.set(10);
+            exclusive.data().1.set(20);
+            exclusive.data().2.set(30);
+            let protected = exclusive.protect();
+
+            // All components are readable while protected.
+            assert_eq!(store.tag_for(0), Tag::PROTECTED);
+            assert_eq!(first.read(0).unwrap().get(), 10);
+            assert_eq!(second.read(0).unwrap().get(), 20);
+            assert_eq!(third.read(0).unwrap().get(), 30);
+
+            drop(protected);
+
+            // All components are retired.
+            assert_eq!(store.tag_for(0), Tag::RETIRING);
+            assert!(first.read(0).is_none());
+            assert!(second.read(0).is_none());
+            assert!(third.read(0).is_none());
+        }
+
+        assert_eq!(store.drain_all(), 1);
+        assert_eq!(store.tag_for(0), Tag::AVAILABLE);
+        assert!(store.slots().0.is_available(0));
+        assert!(store.slots().1.is_available(0));
+        assert!(store.slots().2.is_available(0));
+
+        // The slot can be reused. `Checked` verifies the full lifecycle on acquisition.
+        let guard = store.write_guard().unwrap();
+        let mut exclusive = store.slot(&guard, 0).unwrap();
+        exclusive.data().0.set(11);
+        exclusive.data().1.set(21);
+        exclusive.data().2.set(31);
+        exclusive.protect().publish();
+        assert_eq!(store.tag_for(0), Tag::PUBLISHED);
+    }
 }

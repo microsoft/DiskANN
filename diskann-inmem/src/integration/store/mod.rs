@@ -41,10 +41,11 @@ macro_rules! boilerplate {
                 self.store.try_drain()
             }
 
-            /// Acquire a slot, returning a [`Writer`]. Returns `None` if no slot is
-            /// available for writing.
+            /// Acquire a slot under a fresh write guard and pass the resulting [`Writer`]
+            /// to `f`, returning `f`'s result.
             ///
-            /// Returns `true` if `f` was called. Otherwise, returns `false`.
+            /// `f` receives `None` if no slot is available or no write guard could be
+            /// obtained.
             pub fn acquire<F, R>(&self, f: F) -> R
             where
                 F: FnOnce(Option<$writer>) -> R,

@@ -470,7 +470,7 @@ repr::internal::macros::representation!(
 );
 
 repr::internal::macros::set_guard!(
-    /// A [`repr::Packed`] for [`Full`].
+    /// A [`repr::Protected`] for [`Full`].
     (Packed, Optional<ids::Untyped>)
 );
 
@@ -1297,8 +1297,8 @@ mod tests {
     /// Test that:
     ///
     /// 1. Slot exhaustion is handled properly.
-    /// 2. Data is not visible until publishing.
-    /// 3. Dropping a [`Guard`] avoids publishing.
+    /// 2. Data is readable while protected.
+    /// 3. Dropping a [`Protected`] retires the slot without publishing.
     /// 4. We can properly reuse slots.
     #[test]
     fn test_guard_and_reuse() {
@@ -1340,19 +1340,11 @@ mod tests {
             // `reader` gets dropped.
         }
 
-        // Reclaim.
-        //
-        // We subtract 2 from the guaranteed reclaim depth:
-        //
-        // * The `set` above will have advanced the epoch while trying to find space, but
-        //   is limited to a single advancement.
-        //
-        // * The `set` below will also try to advance the epoch and will succeed.
+        // Reclaim everything retired so far so the next `set` can reuse `slot`.
         let reclaim = || {
-            for i in 0..epoch::Registry::RECLAIM_DEPTH - 2 {
-                assert_eq!(
-                    repr::private::Representation::reclaim(&full),
-                    Some(0),
+            for i in 0..epoch::Registry::RECLAIM_DEPTH {
+                assert!(
+                    repr::private::Representation::reclaim(&full).is_some(),
                     "failed on cycle {i}",
                 );
             }

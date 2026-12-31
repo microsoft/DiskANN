@@ -779,9 +779,7 @@ mod tests {
             }
         }
 
-        for i in 0..epoch::Registry::RECLAIM_DEPTH - 1 {
-            assert_eq!(s.try_drain(), Some(0), "failed on attempt {i}",);
-        }
+        assert_eq!(s.drain_all(), entries.into_usize());
 
         // Verify that we can claim all slots again.
         let mut count = 0;

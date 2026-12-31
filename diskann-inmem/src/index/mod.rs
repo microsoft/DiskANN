@@ -639,6 +639,23 @@ impl<'a, R, M> Write<'a, R, M>
 where
     M: Id,
 {
+    /// Establish an external-to-internal ID mapping for `id`, write `vector` into the
+    /// representation, and return an [`Insert`] capable of (partially) rolling back.
+    ///
+    /// Returns an error if:
+    ///
+    /// * `id` already exists in the index.
+    /// * [`repr::private::Insert::set`] returns an error.
+    ///
+    /// If an error is returned, no mapping is established.
+    ///
+    /// The interior of this function and the returned [`Insert`] protect `id` against a
+    /// concurrent insert and [`Index::delete`].
+    ///
+    /// If [`Insert`] is dropped without calling [`Insert::publish`], the external-to-internal
+    /// ID will be rolled back and the internal slot retired.
+    ///
+    /// Finally, `id` will not be returned from search until [`Insert::publish`].
     fn set<'q, T>(&'q self, vector: T, id: M) -> ANNResult<Insert<'q, R::Protected, M>>
     where
         R: repr::private::Insert<'q, T>,
@@ -653,7 +670,7 @@ where
         //
         // This also protects the external to internal mapping during `set`.
         //
-        // If that fails, this will roll back the ID mapping.
+        // If `set` fails, this will roll back the ID mapping.
         let reserved = Reserved::new(&self.index.to_internal, id.clone())?;
 
         let protected = repr::private::Insert::set(
@@ -774,6 +791,9 @@ where
 // Reserved //
 //----------//
 
+/// A reserved external ID in a [`DashMap`].
+///
+/// When dropped without calling [`Self::dismiss`], the ID mapping is undone.
 struct Reserved<'a, M>
 where
     M: Id,
@@ -786,6 +806,14 @@ impl<'a, M> Reserved<'a, M>
 where
     M: Id,
 {
+    /// Create a new [`Reserved`] for `id`.
+    ///
+    /// This is successful if `id` is not already present in `ids` and when successful,
+    /// reserves `id` by temporarily assigning [`IdLimit::SENTINEL`] as the internal ID.
+    ///
+    /// Returns an error if `id` is already present in `ids`.
+    ///
+    /// FIXME: Return and propagate a concretely typed error.
     #[track_caller]
     fn new(ids: &'a DashMap<M, u32>, id: M) -> ANNResult<Self> {
         match ids.entry(id.clone()) {
@@ -800,6 +828,9 @@ where
         }
     }
 
+    /// Update the mapped internal ID to `internal`.
+    ///
+    /// This should only be called once, but is not enforced in the type system.
     #[expect(
         clippy::panic,
         reason = "code in this module must respect ID reservation"
@@ -811,12 +842,16 @@ where
         }
     }
 
+    /// Dismiss the guard, effectively committing the existing internal ID.
     fn dismiss(self) {
-        // Since `Clear` has trivial drop, we can forget it without leaking memory.
+        // Suppress our `Drop` (which would undo the mapping) but still drop `id`.
         let mut me = ManuallyDrop::new(self);
 
-        // SAFETY: We've taken ownership of `self`.
-        unsafe { ManuallyDrop::drop(&mut me.id) }
+        // Drop the ID to prevent a memory leak.
+        if std::mem::needs_drop::<M>() {
+            // SAFETY: We've taken ownership of `self`.
+            unsafe { ManuallyDrop::drop(&mut me.id) }
+        }
     }
 }
 
@@ -838,10 +873,10 @@ where
 
 /// This struct protects an insert operation with rollback capabilities.
 ///
-/// There are multiple levels to a protected operation:
+/// When dropped outside of [`Self::publish`], the following actions will be taken:
 ///
-/// * The external to internal ID translation needs to establish uniqueness.
-/// * An internal slot needs to be found and initi
+/// * The [`repr::Protected`]'s `Drop` will fire, retiring the slot.
+/// * The external to internal ID mapping established for this operation will be undone.
 #[must_use = "insert must be finished"]
 struct Insert<'a, T, M>
 where
@@ -857,10 +892,13 @@ where
     T: repr::Protected,
     M: Id,
 {
+    /// Return the ID of the internal slot associated with this insert.
     fn slot(&self) -> u32 {
         self.protected.id()
     }
 
+    /// Consume `self`, call [`repr::Protected::publish`], and commit the external to internal
+    /// ID translation.
     fn publish(self) {
         let Self {
             protected,

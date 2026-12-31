@@ -141,17 +141,18 @@ pub trait Insert: Search + for<'a> private::Insert<'a, Self::Vector<'a>> {
 // Private Traits //
 //----------------//
 
-/// TODO: Rewrite
+/// A written slot awaiting publication, returned by [`private::Insert::set`] and
+/// [`private::Insert::set_at`].
 ///
-/// An insert guard providing deferred commitment of pending writes.
+/// While protected, the slot's data is readable (so graph construction can compute distances
+/// to it) but it is not yet visible through external ID translation, and it cannot be
+/// retired by anyone else.
 ///
-/// Guards provide several services:
+/// * [`Protected::id`] returns the associated internal ID.
+/// * [`Protected::publish`] finishes publication, making the slot fully visible.
 ///
-/// * [`Guard::id`] returns the associated internal ID.
-/// * [`Guard::publish`] commits the change, making the data at the slot publicly visible.
-///
-/// Dropping a guard without calling [`Guard::publish`] indicates a failed insert and
-/// implementations should abort the write and leave the data unpublished.
+/// Dropping without calling [`Protected::publish`] indicates a failed insert and must retire
+/// the slot.
 #[must_use]
 pub(crate) trait Protected {
     fn id(&self) -> u32;
@@ -253,10 +254,14 @@ pub(crate) mod private {
         /// translation is disabled in `self`, this function must fail since there will be
         /// no way to retrieve the stored data.
         ///
-        /// Returns [`Self::Guard`] to retrieve the allocated internal ID for `element` and to
-        /// defer commitment of the write until external code is ready.
+        /// Returns [`Self::Protected`] to retrieve the allocated internal ID for `element`
+        /// and to defer publication until external code is ready.
         ///
-        /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
+        /// Dropping an unpublished [`Self::Protected`] must retire the slot.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `guard` did not come from `self`.
         fn set<I>(
             &'a self,
             guard: &'a epoch::WriteGuard<'a>,
@@ -271,10 +276,14 @@ pub(crate) mod private {
         ///
         /// This function may only be used when ID translation is disabled.
         ///
-        /// Dropping an unpublished [`Guard`] must abort the write and leave its data unpublished.
+        /// Dropping an unpublished [`Self::Protected`] must retire the slot.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `guard` did not come from `self`.
         fn set_at(
             &'a self,
-            gaurd: &'a epoch::WriteGuard<'a>,
+            guard: &'a epoch::WriteGuard<'a>,
             element: T,
             slot: u32,
         ) -> ANNResult<Self::Protected>;

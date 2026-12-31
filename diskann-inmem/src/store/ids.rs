@@ -127,6 +127,10 @@ impl<I> Drop for Inner<I> {
                             // Slots tagged as `retiring` are likewise valid. Since we are
                             // in `drop`, these slots will not be drained for full reclamation
                             // so it's our responsibility to drop them.
+                            //
+                            // Finally, slots tagged as `protected` should not occur, but if
+                            // they do, they have been fully written and thus need to be
+                            // dropped.
                             unsafe { init.assume_init_drop() };
                         }
                         Exhaustive::Frozen
@@ -684,6 +688,59 @@ mod tests {
         drop(ids);
     }
 
+    // External IDs must only be visible once a slot is fully published. A `PROTECTED`
+    // slot's data is readable, but its ID must not be. Dropping the `Protected` must retire
+    // the slot and eventually drop its ID.
+    #[test]
+    fn protected_ids_are_not_readable() {
+        let store = create_store::<Arc<usize>>(IdLimit::new(2));
+        let ids = store.slots().typed::<Arc<usize>>().unwrap();
+
+        let published = Arc::new(0usize);
+        let dropped = Arc::new(1usize);
+
+        {
+            let guard = store.write_guard().unwrap();
+            let reader = ids.reader(guard.read_guard().share());
+
+            // Protect then publish.
+            let mut e = store.slot(&guard, 0).unwrap();
+            e.data().write(published.clone()).unwrap();
+            let protected = e.protect();
+
+            assert_eq!(store.tag_for(0), tag::Tag::PROTECTED);
+            assert!(
+                reader.read(0).is_none(),
+                "protected IDs must not be readable"
+            );
+
+            protected.publish();
+            assert_eq!(**reader.read(0).unwrap(), 0);
+
+            // Protect then drop.
+            let mut e = store.slot(&guard, 1).unwrap();
+            e.data().write(dropped.clone()).unwrap();
+            drop(e.protect());
+
+            assert_eq!(store.tag_for(1), tag::Tag::RETIRING);
+            assert!(reader.read(1).is_none());
+        }
+
+        assert_eq!(
+            Arc::strong_count(&dropped),
+            2,
+            "retired IDs live until reclaimed"
+        );
+        assert_eq!(store.drain_all(), 1);
+        assert_eq!(store.tag_for(1), tag::Tag::AVAILABLE);
+        assert_eq!(Arc::strong_count(&dropped), 1, "reclamation drops the ID");
+        assert_eq!(Arc::strong_count(&published), 2);
+
+        drop(store);
+        drop(ids);
+        assert_eq!(Arc::strong_count(&published), 1);
+    }
+
     // A pathological struct that panics on drop.
     //
     // This tests our handling of IDs whose `Drop` panics during reclamation.
@@ -995,7 +1052,9 @@ mod tests {
                         retired += 1;
                     }
                     tag::Exhaustive::Owned => panic!("no tag should be left in the Owned state"),
-                    tag::Exhaustive::Protected => todo!("not sure what the semantics are yet"),
+                    tag::Exhaustive::Protected => {
+                        panic!("even during failure, a slot should not be left as \"protected\"")
+                    }
                     tag::Exhaustive::Invalid(code) => panic!("invalid tag: {}", code),
                 }
             }

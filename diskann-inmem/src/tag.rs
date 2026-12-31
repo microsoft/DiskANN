@@ -34,6 +34,12 @@ use crate::num::IdLimit;
 /// * [`Tag::PUBLISHED`]: The associated slot has been published and may be freely accessed
 ///   by readers.
 ///
+/// * [`Tag::PROTECTED`]: The associated data is fully written and readable, but the slot is
+///   still owned by the thread that wrote it. Only that thread may transition out of this
+///   state, either by finishing publication or by retiring the slot. Consumers that must
+///   only observe fully published data (e.g., external ID translation) should check for
+///   [`Tag::PUBLISHED`] exactly rather than using [`Tag::can_read`].
+///
 /// * [`Tag::FROZEN`]: This data is protected and is not expected to be mutated. Readers
 ///   may still freely access this data. `FROZEN` has no defined transitions in this
 ///   protocol; once a slot is frozen it remains so for the lifetime of the structure.
@@ -66,8 +72,15 @@ use crate::num::IdLimit;
 /// * [`Tag::AVAILABLE`] -> [`Tag::OWNED`]: Use a CAS to ensure unique ownership. Once in
 ///   the owned state, unsynchronized writes can be made to associated data.
 ///
-/// * [`Tag::OWNED`] -> [`Tag::PUBLISHED`]: Must be done as an [`Ordering::Release`] store
-///   and only by the thread that acquired ownership.
+/// * [`Tag::OWNED`] -> [`Tag::PROTECTED`]: Must be done as an [`Ordering::Release`] store
+///   and only by the thread that acquired ownership. Associated data becomes readable, and
+///   writes to it may no longer be made.
+///
+/// * [`Tag::PROTECTED`] -> [`Tag::PUBLISHED`]: Must be done as an [`Ordering::Release`]
+///   store and only by the thread that owns the protected slot.
+///
+/// * [`Tag::PROTECTED`] -> [`Tag::RETIRING`]: Only by the thread that owns the protected
+///   slot, otherwise following the same rules as `PUBLISHED -> RETIRING`.
 ///
 /// * [`Tag::PUBLISHED`] -> [`Tag::RETIRING`]: Must be done while under a
 ///   [`ReadGuard`](super::epoch::ReadGuard) and may be done with relaxed atomics. Writes to
@@ -103,9 +116,8 @@ impl Tag {
     /// The slot has been published and is freely readable. See [`Tag`].
     pub(crate) const PUBLISHED: Self = Self::new(u8::MAX - 1);
 
-    /// The slot has been published and is freely readable. However, it is exclusively owned
-    /// by some worker and only that worker is allowed to transition out of the `PUBLISHED`
-    /// state.
+    /// The slot is fully written and readable, but still owned by the thread that wrote it.
+    /// Only that thread may transition out of the `PROTECTED` state. See [`Tag`].
     pub(crate) const PROTECTED: Self = Self::new(u8::MAX - 2);
 
     //------------//

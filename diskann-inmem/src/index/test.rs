@@ -3,15 +3,20 @@
  * Licensed under the MIT license.
  */
 
-//! Error-path tests for [`Index`] driven by [`Spectre`].
+//! Tests for [`Index`] driven by [`Spectre`].
+//!
+//! These cover two areas:
+//!
+//! * Fault recovery: an insert that errors or panics at any injected [`Site`] must leave
+//!   the index consistent, with no trace of the failed insert.
+//! * Interactions: while an insert is paused at a [`Site`], a conflicting insert or a
+//!   delete of the same external ID is rejected, and search does not return the ID.
 //!
 //! The infrastructure here is meant to keep individual cases short:
 //!
-//! * [`test_index`] builds a tiny, deterministic fixture.
+//! * [`test_index`] builds a tiny, deterministic fixture whose graph is a clique.
 //! * [`Outcome::run`] runs an operation, capturing errors and panics.
 //! * [`assert_consistent`] checks every invariant that must hold between operations.
-//! * [`sweep`] walks a fault through every reachable injection point of an operation,
-//!   checking consistency after each attempt on a fresh fixture.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 
@@ -23,7 +28,7 @@ use hashbrown::HashSet;
 use crate::{
     Index,
     num::{Capacity, IdLimit, MaxDegree},
-    repr::spectre::{self, Haunt, Id, Kind, Outcome, Site, Spectre, Vector, Pause},
+    repr::spectre::{self, Haunt, Id, Kind, Outcome, Pause, Site, Spectre, Vector},
     store::{self, checked::Checked, ids, optional::Optional, packed::Packed},
     tag::{self, Tag},
 };
@@ -405,7 +410,7 @@ const INSERT_SITES: [Site; 4] = [
 /// This tests that once insert starts (defined as the external ID has been reserved):
 ///
 /// * A delete cannot proceed until the insert completes.
-/// * Another insert cannot happen for the same ID concurrenctly.
+/// * Another insert cannot happen for the same ID concurrently.
 #[test]
 fn test_interactions() {
     let id = Id::new("a");

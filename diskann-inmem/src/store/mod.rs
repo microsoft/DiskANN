@@ -26,14 +26,16 @@ mod internal_docs {
     //!
     //! * [`Exclusive::freeze`]: Mark the data as an internal "frozen" point. In this stage,
     //!   data is readable.
-    //! * [`Exclusive::protect`]: Perform the first part in a two-stage commit to
-    //!   publish data as readable. [`StagedPublish::publish`] must be called to finish the
-    //!   commit and make data readable.
+    //! * [`Exclusive::protect`]: Commit the data and mark it readable, but keep the slot
+    //!   owned by the caller as a [`Protected`]. [`Protected::publish`] finishes
+    //!   publication. Dropping a [`Protected`] instead retires the slot.
     //!
-    //! If either an [`Exclusive`] or [`StagedPublish`] is dropped, its corresponding slot
-    //! is returned to the [`Store`] without publishing its contents.
+    //! If an [`Exclusive`] is dropped, its corresponding slot is returned to the [`Store`]
+    //! without publishing its contents.
     //!
-    //! The index of the slot chosen may be obtained via [`StagedPublish::slot`].
+    //! The index of the slot chosen may be obtained via [`Protected::slot`].
+    //!
+    //! All writing operations require an [`epoch::WriteGuard`] from this store.
     //!
     //! ## Deleting
     //!
@@ -41,7 +43,10 @@ mod internal_docs {
     //! as unavailable for future readers. However, the retired slot will not be reused until
     //! the [`Store`] can guarantee that no readers that could be using the data are active.
     //!
-    //! Slots are automatically reclaimed as part of slot acquisition in the "writing" phase.
+    //! Slot acquisition opportunistically reclaims retired slots. However, because the
+    //! caller's own [`epoch::WriteGuard`] pins the epoch, acquisition can advance the epoch
+    //! at most once. Fully reclaiming retired slots requires calling [`Store::try_drain`]
+    //! repeatedly while no guards are held.
     //!
     //! ## Neighbor Access
     //!
@@ -438,34 +443,6 @@ where
         None
     }
 
-    // /// Retire a slot in the `PROTECTED` state.
-    // ///
-    // /// This must be called by the owner of the `PROTECTED` slot and will panic if the slot
-    // /// is not marked as [`Tag::PROTECTED`].
-    // fn retire_protected(&self, guard: &epoch::WriteGuard<'_>, id: u32) {
-    //     self.registry.assert_guard_belongs(guard.read_guard());
-    //     let tag = &self.tags[id.into_usize()];
-
-    //     match tag.compare_exchange(
-    //         Tag::PROTECTED,
-    //         Tag::RETIRING,
-    //         Ordering::Relaxed,
-    //         Ordering::Relaxed,
-    //     ) {
-    //         Ok(_) => {
-    //             // SAFETY: The above compare-exchange ensures that we transitioned the
-    //             // authoritative state from "protected" to "retired" and prevents other
-    //             // threads from attempting the same transition.
-    //             unsafe { slots::Slots::retire(self.slots(), id, Lifecycle::new()) };
-    //             self.registry.enqueue_retired(guard, id);
-    //         }
-    //         Err(wrong) => {
-    //             std::hint::cold_path();
-    //             panic!("CONCURRENCY VIOLATION: Slot was in the {wrong} state");
-    //         }
-    //     }
-    // }
-
     /// Attempt to retire slot `i`. If successful, this slot will be placed in an internal
     /// retirement queue for reclamation once we can prove no readers are active that could
     /// have observed this transition.
@@ -683,6 +660,27 @@ where
     pub(crate) fn tag_for(&self, i: u32) -> Tag {
         self.tags[i.into_usize()].load(Ordering::Acquire)
     }
+
+    /// Advance the epoch [`epoch::Registry::RECLAIM_DEPTH`] times, reclaiming every slot
+    /// retired before this call. Returns the total number of slots reclaimed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the epoch cannot be advanced, which means a guard is still held.
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn drain_all(&self) -> usize {
+        (0..epoch::Registry::RECLAIM_DEPTH)
+            .map(|i| {
+                let drained = self.try_drain();
+                assert!(
+                    drained.is_some(),
+                    "epoch could not advance on attempt {i}: is a guard still held?"
+                );
+                drained.unwrap_or(0)
+            })
+            .sum()
+    }
 }
 
 /// Errors occurring during [`Store::new`].
@@ -801,7 +799,7 @@ where
 ///
 /// This is the only safe way to interact with a [`slots::Exclusive`] since this ensures that
 /// one of the terminal methods is called. Dropping a [`Exclusive`] without calling
-/// [`Exclusive::stage_publish`] or [`Exclusive::freeze`] automatically invokes
+/// [`Exclusive::protect`] or [`Exclusive::freeze`] automatically invokes
 /// [`slots::Exclusive::abort`].
 ///
 /// # Safety
@@ -909,6 +907,11 @@ where
 /// Slot data in this state is generally readable, but the tag stays at [`Tag::PROTECTED`].
 /// If dropped outside of [`Self::publish`], the slot will be retired without ever writing
 /// [`Tag::PUBLISHED`] to the authoritative store.
+///
+/// # Panics
+///
+/// Dropping panics if the slot is no longer [`Tag::PROTECTED`], which indicates a
+/// concurrency violation. If this happens while already unwinding, the process aborts.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Protected<'a, T>
@@ -1136,7 +1139,7 @@ mod tests {
         assert!(reader.read(idx).is_none());
         assert!(!s.can_read_approximate(idx.into_usize()).unwrap());
 
-        // Repeat the above to move to `StagedPublish`.
+        // Repeat the above to move to `Protected`.
         let idx = {
             let write_guard = s.write_guard().unwrap();
             let mut slot = s
@@ -1242,6 +1245,55 @@ mod tests {
     }
 
     #[test]
+    fn dropping_protected_retires() {
+        let s = store(4, 0).unwrap();
+        let write_guard = s.write_guard().unwrap();
+        let reader = reader(&s);
+
+        assert!(reader.read(0).is_none());
+        assert_eq!(s.tag_for(0), Tag::AVAILABLE);
+
+        {
+            let mut exclusive = s.slot(&write_guard, 0).unwrap();
+            assert_eq!(s.tag_for(0), Tag::OWNED);
+            assert!(reader.read(0).is_none());
+
+            exclusive.data().set(10);
+
+            assert_eq!(exclusive.slot(), 0);
+
+            let protected = exclusive.protect();
+            assert_eq!(protected.slot(), 0);
+            assert_eq!(s.tag_for(0), Tag::PROTECTED);
+            assert_eq!(
+                reader.read(0).map(|v| v.get()),
+                Some(10),
+                "the protected state is readable"
+            );
+
+            // `protected` gets dropped.
+        }
+
+        assert_eq!(s.tag_for(0), Tag::RETIRING);
+        assert!(
+            reader.read(0).is_none(),
+            "dropping a `protected` should retire its slot"
+        );
+
+        // Drop our guards so epoch advancement can run.
+        drop((reader, write_guard));
+        assert_eq!(s.drain_all(), 1);
+
+        assert_eq!(s.tag_for(0), Tag::AVAILABLE);
+
+        let write_guard = s.write_guard().unwrap();
+
+        // Acquiring the slot uses `Checked`'s error detection to ensure the full lifecycle
+        // was respected.
+        let _ = s.slot(&write_guard, 0).unwrap();
+    }
+
+    #[test]
     fn acquire_exhausts_then_reports_none() {
         let s = store(2, 1).unwrap();
         let write_guard = s.write_guard().unwrap();
@@ -1290,6 +1342,52 @@ mod tests {
             s.retire(&guard, slot.slot() as usize),
             Err(RetireError::SlotIsReserved { .. })
         ));
+
+        // A protected slot can only be retired by dropping its `Protected`. This is what
+        // prevents a delete from racing an in-flight insert.
+        let mut slot = s.acquire(&guard).unwrap();
+        slot.data().set(10);
+        let protected = slot.protect();
+        assert_matches!(
+            s.retire(&guard, protected.slot() as usize),
+            Err(RetireError::SlotIsReserved {
+                tag: Tag::PROTECTED
+            })
+        );
+        assert_eq!(s.tag_for(protected.slot()), Tag::PROTECTED);
+
+        // Once published, the slot can be retired.
+        let i = protected.publish();
+        s.retire(&guard, i as usize).unwrap();
+    }
+
+    /// Slot acquisition under a [`epoch::WriteGuard`] can advance the epoch at most once,
+    /// so it cannot reclaim slots retired in the guard's own epoch. Callers must drop their
+    /// guards and drain explicitly.
+    #[test]
+    fn acquire_advances_epoch_at_most_once() {
+        let s = store(1, 0).unwrap();
+
+        {
+            let guard = s.write_guard().unwrap();
+            let mut slot = s.acquire(&guard).unwrap();
+            slot.data().set(10);
+            let i = slot.protect().publish();
+            s.retire(&guard, i as usize).unwrap();
+        }
+
+        {
+            let guard = s.write_guard().unwrap();
+            assert!(
+                s.acquire(&guard).is_none(),
+                "the retired slot needs more than one epoch advancement to be reclaimed"
+            );
+        }
+
+        assert_eq!(s.drain_all(), 1);
+
+        let guard = s.write_guard().unwrap();
+        assert!(s.acquire(&guard).is_some());
     }
 
     #[test]
@@ -1311,10 +1409,10 @@ mod tests {
         assert_matches!(reader.read(idx), None);
 
         // The slot can also not be retired again.
-        assert!(matches!(
+        assert_matches!(
             s.retire(&guard, idx.into_usize()),
             Err(RetireError::SlotIsReserved { .. })
-        ));
+        );
     }
 
     //---------//
@@ -1357,9 +1455,7 @@ mod tests {
             }
         }
 
-        for i in 0..epoch::Registry::RECLAIM_DEPTH - 1 {
-            assert_eq!(s.try_drain(), Some(0), "failed on attempt {i}",);
-        }
+        assert_eq!(s.drain_all(), entries);
 
         // Verify that we can claim all slots again.
         let mut count = 0;
