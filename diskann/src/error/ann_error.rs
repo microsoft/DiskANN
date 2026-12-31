@@ -258,6 +258,7 @@ impl From<std::convert::Infallible> for ANNError {
 
 convert_error!(io::Error);
 convert_error!(LayoutError);
+convert_error!(std::collections::TryReserveError);
 convert_error!(TryFromIntError);
 convert_error!(TryFromSliceError);
 convert_error!(diskann_utils::io::ReadBinError);
