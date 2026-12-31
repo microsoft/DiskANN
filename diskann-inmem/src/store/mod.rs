@@ -438,30 +438,33 @@ where
         None
     }
 
-    /// Retire a slot in the `PROTECTED` state.
-    ///
-    /// This must be called by the owner of the `PROTECTED` slot and will panic if the slot
-    /// is not marked as [`Tag::PROTECTED`].
-    fn retire_protected(&self, guard: &epoch::WriteGuard<'_>, id: u32) {
-        self.registry.assert_guard_belongs(guard.read_guard());
-        let tag = &self.tags[id.into_usize()];
+    // /// Retire a slot in the `PROTECTED` state.
+    // ///
+    // /// This must be called by the owner of the `PROTECTED` slot and will panic if the slot
+    // /// is not marked as [`Tag::PROTECTED`].
+    // fn retire_protected(&self, guard: &epoch::WriteGuard<'_>, id: u32) {
+    //     self.registry.assert_guard_belongs(guard.read_guard());
+    //     let tag = &self.tags[id.into_usize()];
 
-        match tag.compare_exchange(
-            Tag::PROTECTED,
-            Tag::RETIRING,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => {
-                unsafe { slots::Slots::retire(self.slots(), id, Lifecycle::new()) };
-                self.registry.enqueue_retired(guard, id);
-            }
-            Err(wrong) => {
-                std::hint::cold_path();
-                panic!("CONCURRENCY VIOLATION: Slot was in the {} state", wrong);
-            }
-        }
-    }
+    //     match tag.compare_exchange(
+    //         Tag::PROTECTED,
+    //         Tag::RETIRING,
+    //         Ordering::Relaxed,
+    //         Ordering::Relaxed,
+    //     ) {
+    //         Ok(_) => {
+    //             // SAFETY: The above compare-exchange ensures that we transitioned the
+    //             // authoritative state from "protected" to "retired" and prevents other
+    //             // threads from attempting the same transition.
+    //             unsafe { slots::Slots::retire(self.slots(), id, Lifecycle::new()) };
+    //             self.registry.enqueue_retired(guard, id);
+    //         }
+    //         Err(wrong) => {
+    //             std::hint::cold_path();
+    //             panic!("CONCURRENCY VIOLATION: Slot was in the {wrong} state");
+    //         }
+    //     }
+    // }
 
     /// Attempt to retire slot `i`. If successful, this slot will be placed in an internal
     /// retirement queue for reclamation once we can prove no readers are active that could
@@ -770,6 +773,7 @@ impl<'a, T> Owned<'a, T>
 where
     T: slots::Slots,
 {
+    /// Dismiss the [`Owned`] without updating the state of the protected tag.
     #[must_use]
     fn dismiss(self) -> (&'a Store<T>, u32, &'a epoch::WriteGuard<'a>) {
         let Self { store, slot, guard } = self;
@@ -777,6 +781,7 @@ where
         (store, slot, guard)
     }
 
+    /// Return the internal slot ID protected by `self`.
     #[cfg(test)]
     fn slot(&self) -> u32 {
         self.slot
@@ -827,6 +832,17 @@ where
         &mut self.data
     }
 
+    /// Stage and commit this slot as "published".
+    ///
+    /// All steps to the "published" state are taken *except* the authoritative tag is set
+    /// to [`Tag::PROTECTED`].
+    ///
+    /// This effectively makes data readable except for in collections that explicitly require
+    /// [`Tag::PUBLISHED`] like [`ids::Ids`].
+    ///
+    /// Returns a [`Protected`] that must be [`published`](Protected::publish) to perform
+    /// the final tag transition to [`Tag::PUBLISHED`]. Dropping the [`Protected`] will
+    /// instead retire this slot.
     pub(crate) fn protect(self) -> Protected<'a, T> {
         let Self { data, owned } = self;
 
@@ -888,6 +904,11 @@ where
 // Protected //
 //-----------//
 
+/// Protect a slot in a readable state, created by [`Exclusive::protect`].
+///
+/// Slot data in this state is generally readable, but the tag stays at [`Tag::PROTECTED`].
+/// If dropped outside of [`Self::publish`], the slot will be retired without ever writing
+/// [`Tag::PUBLISHED`] to the authoritative store.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Protected<'a, T>
@@ -903,10 +924,12 @@ impl<'a, T> Protected<'a, T>
 where
     T: slots::Slots,
 {
+    /// Return the internal slot ID protected by `self`.
     pub(crate) fn slot(&self) -> u32 {
         self.slot
     }
 
+    /// Consume `self` and mark the authoritative tag store as [`Tag::PUBLISHED`].
     pub(crate) fn publish(self) -> u32 {
         let me = ManuallyDrop::new(self);
         me.store.tags[me.slot.into_usize()].store(Tag::PUBLISHED, Ordering::Release);
@@ -918,8 +941,34 @@ impl<T> Drop for Protected<'_, T>
 where
     T: slots::Slots,
 {
+    #[expect(
+        clippy::panic,
+        reason = "code in this module must respect the protected state"
+    )]
     fn drop(&mut self) {
-        self.store.retire_protected(&self.guard, self.slot);
+        let tag = &self.store.tags[self.slot.into_usize()];
+
+        match tag.compare_exchange(
+            Tag::PROTECTED,
+            Tag::RETIRING,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                // SAFETY: The `Protected` establishes a chain of custody of this slot from
+                // "owned" to "protected", and thus still owns this slot with the data
+                // in the "published" state.
+                //
+                // The CAS is an extra safety measure to detect concurrency violations.
+                unsafe { slots::Slots::retire(self.store.slots(), self.slot, Lifecycle::new()) };
+                self.store.registry.enqueue_retired(self.guard, self.slot);
+            }
+            Err(wrong) => {
+                std::hint::cold_path();
+
+                panic!("CONCURRENCY VIOLATION: Slot was in the {wrong} state");
+            }
+        }
     }
 }
 

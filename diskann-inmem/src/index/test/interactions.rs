@@ -73,18 +73,14 @@ fn test_interactions() {
     let data = &[1.0, 1.0];
     let conflict = Vector::new(&[0.5, 0.5]);
 
-    let faults = [
-        None,
-        Some(Kind::Error),
-        Some(Kind::Panic),
-    ];
+    let faults = [None, Some(Kind::Error), Some(Kind::Panic)];
 
     for fault in faults {
         for site in sites {
             let mut index = test_index();
 
             let ctx = lazy_format!("fault = {fault:?}, site = {site:?}");
-            assert_is_clique(&index.representation.inspect_store().neighbors());
+            assert_is_clique(index.representation.inspect_store().neighbors());
 
             let pause = Pause::new();
             std::thread::scope(|s| {
@@ -141,7 +137,7 @@ fn test_interactions() {
                     None => {
                         assert!(outcome.is_ok(), "{ctx}");
                         assert_eq!(&*search(&index, data), ["a"], "{ctx}");
-                    },
+                    }
                     Some(kind) => {
                         outcome.assert_fault(site.site(), kind, format_args!("{ctx}"));
                     }

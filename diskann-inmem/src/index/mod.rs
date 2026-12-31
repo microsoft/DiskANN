@@ -800,6 +800,10 @@ where
         }
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "code in this module must respect ID reservation"
+    )]
     fn update(&self, internal: u32) {
         match self.ids.get_mut(&self.id) {
             Some(mut ref_mut) => *ref_mut.value_mut() = internal,

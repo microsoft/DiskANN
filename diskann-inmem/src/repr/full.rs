@@ -370,6 +370,7 @@ where
 
         // Initialize start points.
         {
+            #[expect(clippy::expect_used, reason = "stores have at least one guard slot")]
             let write_guard = store
                 .write_guard()
                 .expect("stores have at least one guard slot");
@@ -1377,7 +1378,7 @@ mod tests {
             let reader = full.reader(read_guard);
             assert_eq!(
                 reader.read(slot.value()).unwrap(),
-                bytemuck::must_cast_slice::<f32, u8>(&data)
+                bytemuck::must_cast_slice::<f32, u8>(data)
             );
 
             drop(protected);
