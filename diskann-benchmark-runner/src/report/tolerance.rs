@@ -869,15 +869,24 @@ impl Difference {
     /// whenever the margin is strictly smaller than `limit`.
     fn absolute_within(&self, limit: Absolute) -> bool {
         match *self {
-            Self::PosInt { absolute, .. } | Self::NegInt { absolute, .. } => {
-                !Absolute::Int(absolute).gt(limit)
+            Self::PosInt {
+                absolute,
+                direction: _,
+                old: _,
+                new: _,
             }
+            | Self::NegInt {
+                absolute,
+                direction: _,
+                old: _,
+                new: _,
+            } => !Absolute::Int(absolute).gt(limit),
             Self::Float {
                 absolute,
+                direction: _,
                 old,
                 new,
                 epsilon,
-                ..
             } => {
                 if !Absolute::Float(absolute).gt(limit) {
                     return true;
@@ -926,7 +935,7 @@ impl Difference {
                 direction,
                 old,
                 new,
-                ..
+                epsilon: _,
             } => (
                 old.into(),
                 new.into(),
@@ -1026,7 +1035,7 @@ impl Difference {
                 direction,
                 old,
                 new,
-                ..
+                epsilon: _,
             } => {
                 check_finite(old, new)?;
                 check_sign_and_zero(old, new)?;
@@ -1880,7 +1889,7 @@ mod tests {
                 direction: got_direction,
                 old: got_old,
                 new: got_new,
-                ..
+                epsilon: _,
             } = difference
             else {
                 panic!("expected floating-point difference, got {difference:?}");
