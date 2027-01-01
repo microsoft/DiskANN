@@ -68,6 +68,23 @@ pub fn parse_query_filter(filter: &Value) -> Result<ASTExpr, QueryFilterError> {
     parse_query_filter_with_depth(filter, 0)
 }
 
+/// Parse the operands of `$and` or `$or`.
+fn parse_operands(
+    op: &str,
+    operands: &[Value],
+    depth: usize,
+) -> Result<Vec<ASTExpr>, QueryFilterError> {
+    if operands.is_empty() {
+        return Err(QueryFilterError::ParseFailure(format!(
+            "Empty {op} array or no valid expressions"
+        )));
+    }
+    operands
+        .iter()
+        .map(|v| parse_query_filter_with_depth(v, depth + 1))
+        .collect()
+}
+
 /// Internal function that keeps track of the current nesting depth
 fn parse_query_filter_with_depth(
     filter: &Value,
@@ -80,51 +97,34 @@ fn parse_query_filter_with_depth(
         });
     }
     if let Some(obj) = filter.as_object() {
-        // Logical operators
-        if let Some(arr) = obj.get("$and").and_then(|v| v.as_array()) {
-            let mut exprs = Vec::new();
-            for v in arr {
-                let expr = parse_query_filter_with_depth(v, depth + 1)?;
-                exprs.push(expr)
-            }
-            if exprs.is_empty() {
-                return Err(QueryFilterError::ParseFailure(
-                    "Empty $and array or no valid expressions".to_string(),
-                ));
-            }
-            return Ok(ASTExpr::And(exprs));
-        }
-
-        if let Some(arr) = obj.get("$or").and_then(|v| v.as_array()) {
-            let mut exprs = Vec::new();
-            for v in arr {
-                let expr = parse_query_filter_with_depth(v, depth + 1)?;
-                exprs.push(expr)
-            }
-            if exprs.is_empty() {
-                return Err(QueryFilterError::ParseFailure(
-                    "Empty $or array or no valid expressions".to_string(),
-                ));
-            }
-            return Ok(ASTExpr::Or(exprs));
-        }
-
-        if let Some(sub) = obj.get("$not") {
-            return match parse_query_filter_with_depth(sub, depth + 1) {
-                Ok(expr) => Ok(ASTExpr::Not(Box::new(expr))),
-                Err(e) => Err(e),
-            };
-        }
-
-        // Check for unknown $-prefixed fields that aren't processed above
-        for (field, _) in obj.iter() {
-            if field.starts_with('$') {
-                return Err(QueryFilterError::UnsupportedLogicalOperator(field.clone()));
-            }
-        } // If not a logical operator, treat each field as an implicit AND
+        // Every entry of the object is one term of an implicit AND.
         let mut subexprs = vec![];
         for (field, cond) in obj.iter() {
+            match (field.as_str(), cond) {
+                ("$and", Value::Array(arr)) => {
+                    subexprs.push(ASTExpr::And(parse_operands("$and", arr, depth)?));
+                    continue;
+                }
+                ("$or", Value::Array(arr)) => {
+                    subexprs.push(ASTExpr::Or(parse_operands("$or", arr, depth)?));
+                    continue;
+                }
+                ("$not", sub) => {
+                    let expr = parse_query_filter_with_depth(sub, depth + 1)?;
+                    subexprs.push(ASTExpr::Not(Box::new(expr)));
+                    continue;
+                }
+                (op, _) if op.starts_with('$') => {
+                    return Err(QueryFilterError::UnsupportedLogicalOperator(op.to_string()));
+                }
+                _ => {}
+            }
             if let Some(cond_obj) = cond.as_object() {
+                if cond_obj.is_empty() {
+                    return Err(QueryFilterError::ParseFailure(format!(
+                        "No condition given for field {field}"
+                    )));
+                }
                 for (op, val) in cond_obj.iter() {
                     let op = match op.as_str() {
                         "$eq" => CompareOp::Eq(val.clone()),
@@ -181,6 +181,12 @@ fn parse_query_filter_with_depth(
                         op,
                     });
                 }
+            } else {
+                // `{"field": value}` is shorthand for `{"field": {"$eq": value}}`.
+                subexprs.push(ASTExpr::Compare {
+                    field: field.clone(),
+                    op: CompareOp::Eq(cond.clone()),
+                });
             }
         }
         if !subexprs.is_empty() {
@@ -377,6 +383,60 @@ mod tests {
         } else {
             panic!("Expected implicit AND, got {:?}", ast);
         }
+    }
+
+    #[test]
+    fn test_implicit_and_with_logical_operators() {
+        // Conditions next to a logical operator must not be dropped.
+        let compare = |field: &str, value: i64| ASTExpr::Compare {
+            field: field.to_string(),
+            op: CompareOp::Eq(json!(value)),
+        };
+        let filter = json!({
+            "a": {"$eq": 1},
+            "$and": [{"b": {"$eq": 2}}],
+            "$or": [{"c": {"$eq": 3}}, {"d": {"$eq": 4}}],
+            "$not": {"e": {"$eq": 5}}
+        });
+        let Ok(ASTExpr::And(subs)) = parse_query_filter(&filter) else {
+            panic!("Expected implicit AND");
+        };
+        // The order of the terms follows the JSON map and is not significant.
+        assert_eq!(subs.len(), 4);
+        for expected in [
+            compare("a", 1),
+            ASTExpr::And(vec![compare("b", 2)]),
+            ASTExpr::Or(vec![compare("c", 3), compare("d", 4)]),
+            ASTExpr::Not(Box::new(compare("e", 5))),
+        ] {
+            assert!(subs.contains(&expected), "{expected:?} missing in {subs:?}");
+        }
+    }
+
+    #[test]
+    fn test_field_without_condition_is_an_error() {
+        for filter in [
+            json!({"a": {}}),
+            json!({"a": {}, "b": {"$eq": 1}}),
+            json!({"a": {}, "$or": [{"b": {"$eq": 1}}]}),
+            json!({"$not": {"a": {}, "b": {"$eq": 1}}}),
+        ] {
+            let result = parse_query_filter(&filter);
+            assert!(
+                matches!(result, Err(QueryFilterError::ParseFailure(_))),
+                "Expected ParseFailure for {filter}, got: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_plain_value_is_equality() {
+        let parse = |filter| parse_query_filter(&filter).unwrap();
+        assert_eq!(parse(json!({"a": 1})), parse(json!({"a": {"$eq": 1}})));
+        assert_eq!(
+            parse(json!({"a": 1, "b": {"$gt": 2}})),
+            parse(json!({"a": {"$eq": 1}, "b": {"$gt": 2}}))
+        );
     }
 
     #[test]
