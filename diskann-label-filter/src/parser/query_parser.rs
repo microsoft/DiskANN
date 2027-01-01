@@ -120,6 +120,11 @@ fn parse_query_filter_with_depth(
                 _ => {}
             }
             if let Some(cond_obj) = cond.as_object() {
+                if cond_obj.is_empty() {
+                    return Err(QueryFilterError::ParseFailure(format!(
+                        "No condition given for field {field}"
+                    )));
+                }
                 for (op, val) in cond_obj.iter() {
                     let op = match op.as_str() {
                         "$eq" => CompareOp::Eq(val.clone()),
@@ -405,6 +410,22 @@ mod tests {
             ASTExpr::Not(Box::new(compare("e", 5))),
         ] {
             assert!(subs.contains(&expected), "{expected:?} missing in {subs:?}");
+        }
+    }
+
+    #[test]
+    fn test_field_without_condition_is_an_error() {
+        for filter in [
+            json!({"a": {}}),
+            json!({"a": {}, "b": {"$eq": 1}}),
+            json!({"a": {}, "$or": [{"b": {"$eq": 1}}]}),
+            json!({"$not": {"a": {}, "b": {"$eq": 1}}}),
+        ] {
+            let result = parse_query_filter(&filter);
+            assert!(
+                matches!(result, Err(QueryFilterError::ParseFailure(_))),
+                "Expected ParseFailure for {filter}, got: {result:?}"
+            );
         }
     }
 
