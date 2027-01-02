@@ -44,7 +44,7 @@ use futures_util::FutureExt;
 use crate::{
     ANNError, ANNResult, HasId,
     error::StandardError,
-    graph::{SearchOutputBuffer, adjacencylist, workingset},
+    graph::{SearchOutputBuffer, adjacencylist, search::VisitedSet, workingset},
     neighbor::Neighbor,
 };
 
@@ -556,21 +556,21 @@ pub trait PredicateMut<T> {
 /// on element inclusion.
 pub trait HybridPredicate<T>: Predicate<T> + PredicateMut<T> {}
 
-/// A [`HybridPredicate`] using a hash-set as its implementation. The implementation of
-/// [`Predicate`] checks for presence in the table while [`PredicateMut`] tries to insert the
+/// A [`HybridPredicate`] using a [`VisitedSet`] as its implementation. The implementation of
+/// [`Predicate`] checks for presence in the set while [`PredicateMut`] tries to insert the
 /// item, indicates whether or not the item already existed.
-pub struct NotInMut<'a, K>(&'a mut hashbrown::HashSet<K>);
+pub struct NotInMut<'a, K>(&'a mut VisitedSet<K>);
 
 impl<'a, K> NotInMut<'a, K> {
     /// Construct a new `NotInMut` around `set`.
-    pub fn new(set: &'a mut hashbrown::HashSet<K>) -> Self {
+    pub fn new(set: &'a mut VisitedSet<K>) -> Self {
         Self(set)
     }
 }
 
 impl<T> Predicate<T> for NotInMut<'_, T>
 where
-    T: Eq + std::hash::Hash,
+    T: Eq + std::hash::Hash + 'static,
 {
     fn eval(&self, item: &T) -> bool {
         !self.0.contains(item)
@@ -579,7 +579,7 @@ where
 
 impl<T> PredicateMut<T> for NotInMut<'_, T>
 where
-    T: Clone + Eq + std::hash::Hash,
+    T: Clone + Eq + std::hash::Hash + 'static,
 {
     fn eval_mut(&mut self, item: &T) -> bool {
         self.0.insert(item.clone())
@@ -588,7 +588,7 @@ where
 
 impl<T> PredicateMut<Accept<T>> for NotInMut<'_, T>
 where
-    T: Clone + Eq + std::hash::Hash,
+    T: Clone + Eq + std::hash::Hash + 'static,
 {
     fn eval_mut(&mut self, item: &Accept<T>) -> bool {
         self.eval_mut(item.get())
@@ -596,7 +596,7 @@ where
 }
 
 /// The interfaces `contains` and `insert` agree with each other.
-impl<T> HybridPredicate<T> for NotInMut<'_, T> where T: Clone + Eq + std::hash::Hash {}
+impl<T> HybridPredicate<T> for NotInMut<'_, T> where T: Clone + Eq + std::hash::Hash + 'static {}
 
 /// Opt-in trait for strategies that have a default post-processor.
 pub trait DefaultPostProcessor<O>: HasId + Sized

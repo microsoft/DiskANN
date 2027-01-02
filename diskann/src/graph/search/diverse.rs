@@ -5,11 +5,10 @@
 
 //! Diversity-aware search.
 
-use hashbrown::HashSet;
 use std::num::NonZeroUsize;
 use thiserror::Error;
 
-use super::{Knn, Search, record::NoopSearchRecord, scratch::SearchScratch};
+use super::{Knn, Search, VisitedSet, record::NoopSearchRecord, scratch::SearchScratch};
 use crate::{
     ANNError, ANNResult,
     error::IntoANNResult,
@@ -159,7 +158,7 @@ where
 
         SearchScratch {
             best: diverse_queue,
-            visited: HashSet::with_capacity(scratch::estimate_node_visited_set_size(
+            visited: VisitedSet::with_capacity(scratch::estimate_node_visited_set_size(
                 max_degree_hint.get(),
                 self.inner.l_value().get(),
             )),
